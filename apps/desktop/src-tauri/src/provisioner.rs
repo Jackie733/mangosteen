@@ -330,21 +330,39 @@ pub fn parse_cli_status_json(raw: &str) -> Result<CliStatusProbe, String> {
         return Err("mgs status --json 返回为空".to_string());
     }
     let val: serde_json::Value = serde_json::from_str(trimmed).or_else(|_| {
-        // Fallback: find the last JSON object line in case login scripts printed banners.
-        trimmed
-            .lines()
-            .rev()
-            .find_map(|line| {
-                let l = line.trim();
-                if l.starts_with('{') && l.ends_with('}') {
-                    serde_json::from_str::<serde_json::Value>(l).ok()
-                } else {
-                    None
-                }
+        // Fallback 1: single-line JSON object at the end in case login scripts printed banners.
+        if let Some(v) = trimmed.lines().rev().find_map(|line| {
+            let l = line.trim();
+            if l.starts_with('{') && l.ends_with('}') {
+                serde_json::from_str::<serde_json::Value>(l).ok()
+            } else {
+                None
+            }
+        }) {
+            return Ok(v);
+        }
+        // Fallback 2: multi-line pretty-printed JSON object (real `mgs status --json` output via `printJson`)
+        // preceded by login shell banners or followed by trailing lines.
+        let end = trimmed.rfind('}').map(|i| i + 1).unwrap_or(trimmed.len());
+        let slice = &trimmed[..end];
+        let mut starts: Vec<usize> = slice
+            .char_indices()
+            .filter_map(|(idx, ch)| {
+                (ch == '{' && (idx == 0 || slice.as_bytes()[idx - 1] == b'\n')).then_some(idx)
             })
-            .ok_or_else(|| "无法解析 mgs status --json 输出".to_string())
+            .collect();
+        starts.reverse();
+        for idx in starts {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&slice[idx..]) {
+                if v.is_object() {
+                    return Ok(v);
+                }
+            }
+        }
+        Err("无法解析 mgs status --json 输出".to_string())
     })?;
 
+    let info = val.get("info").and_then(|v| v.as_object());
     let running = val
         .get("running")
         .and_then(|v| v.as_bool())
@@ -352,6 +370,7 @@ pub fn parse_cli_status_json(raw: &str) -> Result<CliStatusProbe, String> {
         .unwrap_or(false);
     let url = val
         .get("url")
+        .or_else(|| info.and_then(|i| i.get("url")))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -373,15 +392,18 @@ pub fn parse_cli_status_json(raw: &str) -> Result<CliStatusProbe, String> {
         .unwrap_or_default();
     let version = val
         .get("version")
+        .or_else(|| info.and_then(|i| i.get("version")))
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
     let pid = val
         .get("pid")
         .or_else(|| val.get("serverPid"))
+        .or_else(|| info.and_then(|i| i.get("pid")))
         .and_then(|v| v.as_u64())
         .and_then(|n| u32::try_from(n).ok());
     let raw_error = val
-        .get("reason")
+        .get("runtimeIdError")
+        .or_else(|| val.get("reason"))
         .or_else(|| val.get("error"))
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
@@ -2334,11 +2356,34 @@ Host dev_mac
         assert!(wrong_port.is_err());
         assert!(wrong_port.unwrap_err().contains("4319"));
 
-        // Uninitialized runtime returns runtimeId: null cleanly.
+        // Uninitialized runtime returns runtimeId: null cleanly (both legacy `reason` and CLI `runtimeIdError`).
         let uninit = parse_cli_status_json(r#"{"running":false,"runtimeId":null,"reason":"not_initialized"}"#).unwrap();
         assert!(!uninit.running);
         assert_eq!(uninit.runtime_id, None);
         assert_eq!(uninit.raw_error.as_deref(), Some("not_initialized"));
+
+        // Real pretty-printed multi-line `mgs status --json` output after SSH/WSL login banner
+        // with nested `info.{pid,version,url}` and `runtimeIdError`.
+        let pretty_running = "Last login: Mon Dec 29 10:00:00\n{\n  \"running\": true,\n  \"info\": {\n    \"pid\": 4242,\n    \"port\": 4318,\n    \"hostname\": \"127.0.0.1\",\n    \"url\": \"http://127.0.0.1:4318\",\n    \"startedAt\": 1700000000000,\n    \"version\": \"1.1.0\"\n  },\n  \"projectsCount\": 1,\n  \"activeProjectId\": \"demo\",\n  \"url\": \"http://127.0.0.1:4318\",\n  \"runtimeId\": \"11111111-1111-4111-8111-111111111111\",\n  \"capabilities\": [\n    \"runtime-id\",\n    \"attached-runtime\",\n    \"scope-local\"\n  ],\n  \"service\": null\n}\n";
+        let parsed_pretty = parse_cli_status_json(pretty_running).unwrap();
+        assert!(parsed_pretty.running);
+        assert_eq!(parsed_pretty.url.as_deref(), Some("http://127.0.0.1:4318"));
+        assert_eq!(
+            parsed_pretty.runtime_id.as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        assert_eq!(
+            parsed_pretty.capabilities,
+            vec!["runtime-id", "attached-runtime", "scope-local"]
+        );
+        assert_eq!(parsed_pretty.version.as_deref(), Some("1.1.0"));
+        assert_eq!(parsed_pretty.pid, Some(4242));
+
+        let pretty_uninit = "banner line\n{\n  \"running\": false,\n  \"info\": null,\n  \"url\": null,\n  \"runtimeId\": null,\n  \"runtimeIdError\": \"Runtime 身份尚未初始化\",\n  \"capabilities\": []\n}\n";
+        let parsed_uninit = parse_cli_status_json(pretty_uninit).unwrap();
+        assert!(!parsed_uninit.running);
+        assert_eq!(parsed_uninit.runtime_id, None);
+        assert_eq!(parsed_uninit.raw_error.as_deref(), Some("Runtime 身份尚未初始化"));
     }
 
     #[test]

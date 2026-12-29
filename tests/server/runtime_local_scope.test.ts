@@ -1350,4 +1350,230 @@ describe("M0 & M2 Runtime Identity, Local Scope, Outbound Export & Security Boun
     expect(shutdownAllCalled).toBe(false);
     expect(sharedTerminal.getInfo(localPty.id)?.status).toBe("running");
   }, 15_000);
+
+  test("end-to-end CLI <-> Real Server: `mgs node export enable|status|disable` dynamically attaches & detaches outbound tunnel between two real Hubs without stopping local runs", async () => {
+    const cliPath = path.resolve(import.meta.dir, "../../src/cli/index.ts");
+    const runMgsCli = async (
+      args: string[],
+      envHubDir: string,
+      envHomeDir: string,
+      cwd: string,
+    ): Promise<{ code: number; stdout: string; stderr: string }> => {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: envHomeDir,
+        MANGOSTEEN_HUB_DIR: envHubDir,
+      };
+      delete env.MANGOSTEEN_ROOT;
+      delete env.INVOCATION_ID;
+      delete env.XPC_SERVICE_NAME;
+      const proc = Bun.spawn([process.execPath, cliPath, ...args], {
+        cwd,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [code, stdout, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      return { code, stdout, stderr };
+    };
+
+    // 1. Hub 1 ("Ubuntu" aggregator) in its own isolated MANGOSTEEN_HUB_DIR.
+    const ubuntuHubDir = setupIsolatedHubDir("mgs-cli-e2e-ubuntu-");
+    const ubuntuRepo = makeTempGitRepo("mgs-cli-e2e-ubuntu-repo-");
+    await initProject(ubuntuRepo, { name: "ubuntu-main", privacyMode: "local" });
+    registerHubProject(ubuntuRepo, { name: "ubuntu-main", activate: true });
+
+    const ubuntuServer = await startMangosteenServer({
+      root: ubuntuRepo,
+      port: 0,
+      hostname: "127.0.0.1",
+      writeDiscovery: false,
+      hubMode: true,
+      executor: new HubExecutor({ initialHarnesses: [] }),
+    });
+    stopCallbacks.push(() => ubuntuServer.stop());
+
+    const reg = createRegisteredNode({ id: "wsl-cli", name: "WSL CLI Runtime" }, ubuntuHubDir);
+
+    // 2. Hub 2 ("WSL" independent Runtime) in a separate OS process with its own isolated MANGOSTEEN_HUB_DIR.
+    const wslHubDir = makeTempDir("mgs-cli-e2e-wsl-hub-");
+    const wslHomeDir = makeTempDir("mgs-cli-e2e-wsl-home-");
+    const wslRepo = makeTempGitRepo("mgs-cli-e2e-wsl-repo-");
+    const wsl = await spawnAttachedChildRuntime({ hubDir: wslHubDir, repoRoot: wslRepo });
+    const scopedProjectId = `wsl-cli::${wsl.projectId}`;
+
+    // Verify `mgs status --json` against the running WSL Hub returns matching runtimeId & capabilities.
+    const statusRes = await runMgsCli(["status", "--json"], wslHubDir, wslHomeDir, wslRepo);
+    expect(statusRes.code).toBe(0);
+    const statusJson = JSON.parse(statusRes.stdout) as {
+      running: boolean;
+      runtimeId: string;
+      capabilities: string[];
+      info: { pid: number; port: number };
+    };
+    expect(statusJson.running).toBe(true);
+    expect(statusJson.runtimeId).toBe(wsl.runtimeId);
+    expect(statusJson.capabilities).toEqual(["runtime-id", "attached-runtime", "scope-local"]);
+    expect(statusJson.info.port).toBe(wsl.port);
+
+    // 3. Configure node_client.json via real CLI `--save-only` (outbound export still disabled).
+    const connectRes = await runMgsCli(
+      ["node", "connect", ubuntuServer.url, "--id", "wsl-cli", "--token", reg.token, "--save-only", "--json"],
+      wslHubDir,
+      wslHomeDir,
+      wslRepo,
+    );
+    expect(connectRes.code).toBe(0);
+    expect(connectRes.stdout).not.toContain(reg.token);
+
+    // Initial `mgs node export status --json` hits real GET /api/hub/node-export on WSL Hub.
+    const initialStatus = await runMgsCli(["node", "export", "status", "--json"], wslHubDir, wslHomeDir, wslRepo);
+    expect(initialStatus.code).toBe(0);
+    expect(JSON.parse(initialStatus.stdout)).toEqual({
+      enabled: false,
+      connected: false,
+      nodeId: null,
+      hubUrl: null,
+      error: null,
+      serviceReachable: true,
+    });
+
+    // 4. Start a live local run + pending elicitation on WSL Hub BEFORE enabling export.
+    const createTaskRes = await fetch(`${wsl.url}/api/tasks?project=${encodeURIComponent(wsl.projectId)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "CLI Export Live Run", useWorktree: false }),
+    });
+    expect(createTaskRes.status).toBe(201);
+    const taskId = ((await createTaskRes.json()) as { detail: { state: { id: string } } }).detail.state.id;
+
+    const dispatchRes = await fetch(
+      `${wsl.url}/api/tasks/${taskId}/turns?project=${encodeURIComponent(wsl.projectId)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "WAIT_ELICITATION keep local run alive across export toggle" }),
+      },
+    );
+    expect(dispatchRes.status).toBe(200);
+
+    const wslRunningBefore = await waitFor(async () => {
+      const st = (await (await fetch(`${wsl.url}/api/hub/state?scope=local`)).json()) as {
+        activeRuns: Array<{ id: string; taskId: string }>;
+        pendingElicitations: Array<{ elicitationId: string; runId: string; taskId: string }>;
+      };
+      return st.activeRuns.length === 1 && st.pendingElicitations.length === 1 ? st : null;
+    }, 6_000);
+    const runId = wslRunningBefore.activeRuns[0]!.id;
+    const elicitationId = wslRunningBefore.pendingElicitations[0]!.elicitationId;
+
+    // 5. Real `mgs node export enable --json`: writes node_export.json + hits real POST /api/hub/node-export/reload!
+    const enableRes = await runMgsCli(["node", "export", "enable", "--json"], wslHubDir, wslHomeDir, wslRepo);
+    expect(enableRes.code).toBe(0);
+    expect(enableRes.stdout).not.toContain(reg.token);
+    expect(enableRes.stderr).not.toContain(reg.token);
+    expect(JSON.parse(enableRes.stdout)).toEqual({
+      enabled: true,
+      connected: true,
+      nodeId: "wsl-cli",
+      hubUrl: ubuntuServer.url,
+      error: null,
+      reloaded: true,
+      serviceReachable: true,
+    });
+
+    // Ubuntu Hub now dynamically sees wsl-cli online with its runtimeId, project, active run & pending elicitation.
+    const ubuntuOnlineState = await waitFor(async () => {
+      const st = (await (await fetch(`${ubuntuServer.url}/api/hub/state`)).json()) as {
+        nodes: Array<{ id: string; online: boolean; runtimeId?: string }>;
+        projects: Array<{ id: string; runtimeId?: string }>;
+        activeRuns: Array<{ id: string; nodeId: string }>;
+        pendingElicitations: Array<{ elicitationId: string; nodeId: string }>;
+      };
+      const node = st.nodes.find((n) => n.id === "wsl-cli");
+      return node?.online && st.activeRuns.some((r) => r.id === runId && r.nodeId === "wsl-cli") ? st : null;
+    }, 6_000);
+    expect(ubuntuOnlineState.nodes.find((n) => n.id === "wsl-cli")?.runtimeId).toBe(wsl.runtimeId);
+    expect(ubuntuOnlineState.projects.find((p) => p.id === scopedProjectId)?.runtimeId).toBe(wsl.runtimeId);
+    expect(
+      ubuntuOnlineState.pendingElicitations.some((e) => e.elicitationId === elicitationId && e.nodeId === "wsl-cli"),
+    ).toBe(true);
+
+    // 6. Real `mgs node export status --json`: hits real GET /api/hub/node-export and reports live connected state.
+    const onlineStatus = await runMgsCli(["node", "export", "status", "--json"], wslHubDir, wslHomeDir, wslRepo);
+    expect(onlineStatus.code).toBe(0);
+    expect(onlineStatus.stdout).not.toContain(reg.token);
+    expect(JSON.parse(onlineStatus.stdout)).toEqual({
+      enabled: true,
+      connected: true,
+      nodeId: "wsl-cli",
+      hubUrl: ubuntuServer.url,
+      error: null,
+      serviceReachable: true,
+    });
+
+    // 7. Real `mgs node export disable --json`: removes config + hits real POST /api/hub/node-export/reload!
+    const disableRes = await runMgsCli(["node", "export", "disable", "--json"], wslHubDir, wslHomeDir, wslRepo);
+    expect(disableRes.code).toBe(0);
+    expect(disableRes.stdout).not.toContain(reg.token);
+    expect(JSON.parse(disableRes.stdout)).toEqual({
+      enabled: false,
+      connected: false,
+      nodeId: null,
+      hubUrl: null,
+      error: null,
+      removed: true,
+      reloaded: true,
+      serviceReachable: true,
+    });
+
+    // Ubuntu Hub sees wsl-cli disconnected.
+    await waitFor(async () => {
+      const st = (await (await fetch(`${ubuntuServer.url}/api/hub/state`)).json()) as {
+        nodes: Array<{ id: string; online: boolean }>;
+      };
+      return st.nodes.find((n) => n.id === "wsl-cli" && !n.online);
+    }, 5_000);
+
+    // Local active run & pending elicitation on WSL Hub MUST remain running uninterrupted after detach!
+    const wslAfterDisable = (await (await fetch(`${wsl.url}/api/hub/state?scope=local`)).json()) as {
+      activeRuns: Array<{ id: string }>;
+      pendingElicitations: Array<{ elicitationId: string }>;
+    };
+    expect(wslAfterDisable.activeRuns.map((r) => r.id)).toEqual([runId]);
+    expect(wslAfterDisable.pendingElicitations.map((e) => e.elicitationId)).toEqual([elicitationId]);
+
+    // Resolve the local elicitation directly on WSL Hub -> run completes cleanly!
+    const answerRes = await fetch(
+      `${wsl.url}/api/runs/${encodeURIComponent(runId)}/elicitations/${encodeURIComponent(elicitationId)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "accept" }),
+      },
+    );
+    expect(answerRes.status).toBe(200);
+    await waitFor(async () => {
+      const st = (await (await fetch(`${wsl.url}/api/hub/state?scope=local`)).json()) as {
+        activeRuns: Array<{ id: string }>;
+      };
+      return st.activeRuns.length === 0;
+    }, 5_000);
+
+    // Final `mgs node export status --json` confirms clean disabled state with reachable local service.
+    const finalStatus = await runMgsCli(["node", "export", "status", "--json"], wslHubDir, wslHomeDir, wslRepo);
+    expect(finalStatus.code).toBe(0);
+    expect(JSON.parse(finalStatus.stdout)).toEqual({
+      enabled: false,
+      connected: false,
+      nodeId: null,
+      hubUrl: null,
+      error: null,
+      serviceReachable: true,
+    });
+  }, 30_000);
 });

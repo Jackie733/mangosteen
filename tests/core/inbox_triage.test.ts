@@ -7,6 +7,12 @@ import {
   type InboxSourceStateInput,
 } from "../../src/core/inbox_triage.ts";
 import {
+  ATTENTION_PRIORITY as WEB_ATTENTION_PRIORITY,
+  collectInboxTasks as webCollectInboxTasks,
+  compareInboxTaskItems as webCompareInboxTaskItems,
+  isAttentionStatus as webIsAttentionStatus,
+} from "../../src/web/lib/inbox.ts";
+import {
   GENERAL_WORKSPACE_ID,
   GENERAL_WORKSPACE_NAME,
   type TaskSummary,
@@ -282,5 +288,12 @@ describe("inbox_triage", () => {
     const snap = collectInboxTasks(webState, liveRuns, []);
     expect(snap.runningCount).toBe(1);
     expect(snap.running[0]?.task.id).toBe("task-1");
+
+    // Web facade (`src/web/lib/inbox.ts`) MUST share the exact single implementation from `src/core/inbox_triage.ts`.
+    expect(webCollectInboxTasks).toBe(collectInboxTasks);
+    expect(webIsAttentionStatus).toBe(isAttentionStatus);
+    expect(webCompareInboxTaskItems).toBe(compareInboxTaskItems);
+    expect(WEB_ATTENTION_PRIORITY).toBe(ATTENTION_PRIORITY);
+    expect(webCollectInboxTasks(webState, liveRuns, [])).toEqual(snap);
   });
 });

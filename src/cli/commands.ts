@@ -586,9 +586,16 @@ export async function executeCliCommand(
       const onExit = () => lease.release();
       process.once("exit", onExit);
       try {
-        ensureRuntimeId(hubDir);
+        const runtimeId = ensureRuntimeId(hubDir);
         if (shutdown.requested) return 0;
-        const handle = await startMangosteenServer({ root, port, hostname: host, hubMode });
+        const handle = await startMangosteenServer({
+          root,
+          port,
+          hostname: host,
+          hubMode,
+          runtimeId,
+          instanceNonce: lease.record.instanceNonce,
+        });
         try {
           if (handle.port > 0) {
             lease.updatePort(handle.port);

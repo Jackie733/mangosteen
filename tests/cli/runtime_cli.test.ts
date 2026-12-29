@@ -829,4 +829,149 @@ describe("mgs status --json runtimeId & capabilities (and no mgs runtime-id comm
     expect(corruptPayload.runtimeIdError).toBeTruthy();
     expect(corruptPayload.capabilities).toEqual([]);
   });
+
+  test("end-to-end: real `mgs serve` + `mgs status --json` return matching runtimeId, capabilities, and runtime.lock instanceNonce", async () => {
+    const root = makeTempDir("mgs-e2e-serve-status-");
+    const homeDir = path.join(root, "home");
+    const hubDir = path.join(root, "hub");
+    const projectDir = path.join(root, "proj");
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(hubDir, { recursive: true });
+    fs.mkdirSync(projectDir, { recursive: true });
+
+    const env = createIsolatedEnv(hubDir, homeDir);
+
+    // 1. Start a real foreground Hub via `mgs serve --port 0`.
+    const serveProc = trackProc(
+      Bun.spawn([process.execPath, cliPath, "serve", "--port", "0", "--root", projectDir], {
+        cwd: projectDir,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    );
+
+    await waitForCondition(() => {
+      const lock = readRuntimeLockRecord(hubDir);
+      return Boolean(
+        lock &&
+          lock.pid === serveProc.pid &&
+          typeof lock.port === "number" &&
+          lock.port > 0 &&
+          fs.existsSync(path.join(hubDir, "daemon.json")),
+      );
+    }, 15_000);
+
+    const lock = readRuntimeLockRecord(hubDir)!;
+    const boundPort = lock.port!;
+    expect(boundPort).toBeGreaterThan(0);
+    const diskRuntimeId = readRuntimeId(hubDir)!;
+    expect(diskRuntimeId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+
+    // 2. Verify real `/api/health` matches `runtime.lock` `instanceNonce`, `runtimeId`, and capabilities.
+    const healthRes = await fetch(`http://127.0.0.1:${boundPort}/api/health`);
+    expect(healthRes.status).toBe(200);
+    const health = (await healthRes.json()) as {
+      ok: boolean;
+      serverPid: number;
+      runtimeId: string;
+      instanceNonce: string;
+      capabilities: string[];
+    };
+    expect(health.ok).toBe(true);
+    expect(health.serverPid).toBe(serveProc.pid);
+    expect(health.runtimeId).toBe(diskRuntimeId);
+    expect(health.instanceNonce).toBe(lock.instanceNonce);
+    expect(health.capabilities).toEqual(["runtime-id", "attached-runtime", "scope-local"]);
+
+    // 3. Verify real `mgs status --json` against the running `mgs serve` Hub.
+    const statusProc = trackProc(
+      Bun.spawn([process.execPath, cliPath, "status", "--json"], {
+        cwd: projectDir,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    );
+    const [statusCode, statusOut, statusErr] = await Promise.all([
+      statusProc.exited,
+      readStreamText(statusProc.stdout),
+      readStreamText(statusProc.stderr),
+    ]);
+    expect(statusCode).toBe(0);
+    expect(statusErr).toBe("");
+    const statusPayload = JSON.parse(statusOut) as {
+      running: boolean;
+      url: string | null;
+      runtimeId: string | null;
+      runtimeIdError?: string;
+      capabilities: string[];
+      info: { pid: number; port: number; url: string; version: string } | null;
+    };
+    expect(statusPayload.running).toBe(true);
+    expect(statusPayload.url).toBe(`http://127.0.0.1:${boundPort}`);
+    expect(statusPayload.info?.pid).toBe(serveProc.pid);
+    expect(statusPayload.info?.port).toBe(boundPort);
+    expect(statusPayload.runtimeId).toBe(diskRuntimeId);
+    expect(statusPayload.runtimeId).toBe(health.runtimeId);
+    expect(statusPayload.runtimeIdError).toBeUndefined();
+    expect(statusPayload.capabilities).toEqual(["runtime-id", "attached-runtime", "scope-local"]);
+
+    // 4. Verify a conflicting `mgs serve` probe confirms `instanceNonce` via `/api/health` (`healthConfirmed: true`).
+    const conflictProc = trackProc(
+      Bun.spawn([process.execPath, cliPath, "serve", "--port", "0", "--root", projectDir, "--json"], {
+        cwd: projectDir,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    );
+    const [conflictCode, conflictErr] = await Promise.all([
+      conflictProc.exited,
+      readStreamText(conflictProc.stderr),
+    ]);
+    expect(conflictCode).toBe(RUNTIME_CONFLICT_EXIT_CODE);
+    const conflictJson = JSON.parse(conflictErr) as {
+      error: {
+        code: string;
+        message: string;
+        details?: { holderPid?: number; holderPort?: number; holderInstanceNonce?: string; healthConfirmed?: boolean };
+      };
+    };
+    expect(conflictJson.error.code).toBe("runtime_already_running");
+    expect(conflictJson.error.details?.holderPid).toBe(serveProc.pid);
+    expect(conflictJson.error.details?.holderPort).toBe(boundPort);
+    expect(conflictJson.error.details?.holderInstanceNonce).toBe(lock.instanceNonce);
+    expect(conflictJson.error.details?.healthConfirmed).toBe(true);
+    expect(conflictJson.error.message).toContain(`127.0.0.1:${boundPort}`);
+
+    // 5. Clean shutdown -> `runtime.lock` removed and `mgs status --json` reports stopped with persisted runtimeId.
+    serveProc.kill("SIGTERM");
+    expect(await serveProc.exited).toBe(0);
+    expect(fs.existsSync(runtimeLockPath(hubDir))).toBe(false);
+
+    const stoppedStatusProc = trackProc(
+      Bun.spawn([process.execPath, cliPath, "status", "--json"], {
+        cwd: projectDir,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    );
+    const [stoppedCode, stoppedOut] = await Promise.all([
+      stoppedStatusProc.exited,
+      readStreamText(stoppedStatusProc.stdout),
+    ]);
+    expect(stoppedCode).toBe(0);
+    const stoppedPayload = JSON.parse(stoppedOut) as {
+      running: boolean;
+      runtimeId: string | null;
+      runtimeIdError?: string;
+      capabilities: string[];
+    };
+    expect(stoppedPayload.running).toBe(false);
+    expect(stoppedPayload.runtimeId).toBe(diskRuntimeId);
+    expect(stoppedPayload.runtimeIdError).toBeUndefined();
+    expect(stoppedPayload.capabilities).toEqual([]);
+  }, 25_000);
 });
