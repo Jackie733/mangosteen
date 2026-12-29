@@ -10,6 +10,7 @@ import {
   type NodeExportConfig,
 } from "../core/node_export.ts";
 import { acquireRuntimeLease, ensureRuntimeId, readRuntimeId } from "../core/runtime_lease.ts";
+import { defaultHubPort } from "../core/shell.ts";
 import { GENERAL_WORKSPACE_ID } from "../core/types.ts";
 import { collectDiagnostics, writeDiagnosticsBundle } from "../hub/diagnostics.ts";
 import {
@@ -307,7 +308,7 @@ export async function executeCliCommand(
       const portFlag = flags.get("port");
       const hostFlag = flags.get("host");
       const expectedHost = installation?.host ?? "127.0.0.1";
-      const port = typeof portFlag === "string" ? Number(portFlag) : installation?.port ?? 4318;
+      const port = typeof portFlag === "string" ? Number(portFlag) : installation?.port ?? defaultHubPort();
       const hostname = typeof hostFlag === "string" ? hostFlag : expectedHost;
       if ((portFlag !== undefined && typeof portFlag !== "string") || !Number.isSafeInteger(port) || port < 1 || port > 65535) {
         throw new MangosteenError("invalid_input", `无效端口号: ${String(portFlag)}`);
@@ -376,7 +377,7 @@ export async function executeCliCommand(
       const portFlag = flags.get("port");
       const hostFlag = flags.get("host");
       const expectedHost = installation?.host ?? "127.0.0.1";
-      const port = typeof portFlag === "string" ? Number(portFlag) : installation?.port ?? 4318;
+      const port = typeof portFlag === "string" ? Number(portFlag) : installation?.port ?? defaultHubPort();
       const hostname = typeof hostFlag === "string" ? hostFlag : expectedHost;
       if ((portFlag !== undefined && typeof portFlag !== "string") || !Number.isSafeInteger(port) || port < 1 || port > 65535) {
         throw new MangosteenError("invalid_input", `无效端口号: ${String(portFlag)}`);

@@ -29,7 +29,7 @@ import type {
   MigrateDeviceRuntimeInput,
 } from "../types.ts";
 
-export type AddDeviceTab = "wsl" | "ssh" | "manual";
+export type AddDeviceTab = "local" | "wsl" | "ssh" | "manual";
 
 export interface AddDeviceDialogProps {
   open: boolean;
@@ -78,6 +78,10 @@ export function AddDeviceDialog({
   const [tab, setTab] = useState<AddDeviceTab>(initialTab);
   const [error, setError] = useState<{ text: string; tone: StatusTone } | null>(null);
 
+  // Native Windows local runtime state (default port 4319 to avoid WSL2 4318 forwarding collision)
+  const [localWinPort, setLocalWinPort] = useState(() => String(envInfo?.defaultLocalPort ?? 4319));
+  const [localWinJoin, setLocalWinJoin] = useState(true);
+
   // WSL / Local state
   const [wslDistro, setWslDistro] = useState("");
   const [wslName, setWslName] = useState("");
@@ -122,8 +126,9 @@ export function AddDeviceDialog({
     setTab(initialTab);
     setError(null);
     setWslDistro(initialDistro || wslDistros[0] || "");
+    setLocalWinPort(String(envInfo?.defaultLocalPort ?? (isWindows ? 4319 : 4318)));
     setManualPassword("");
-  }, [open, initialTab, initialDistro, wslDistros.join(",")]);
+  }, [open, initialTab, initialDistro, wslDistros.join(","), envInfo?.defaultLocalPort, isWindows]);
 
   const handleClose = (nextOpen: boolean) => {
     if (!nextOpen && busy) return;
@@ -132,6 +137,17 @@ export function AddDeviceDialog({
       setError(null);
     }
     onOpenChange(nextOpen);
+  };
+
+  const handleLocalWindowsProvision = async () => {
+    setError(null);
+    const port = parsePortOrDefault(localWinPort, envInfo?.defaultLocalPort ?? 4319);
+    try {
+      await onProvisionLocalHub(port, localWinJoin);
+      onOpenChange(false);
+    } catch (err) {
+      setError({ text: String(err), tone: "err" });
+    }
   };
 
   const handleWslMigrate = async () => {
@@ -342,6 +358,19 @@ export function AddDeviceDialog({
         <DialogPanel className="space-y-4">
           {/* Clean SegmentedControl — ONLY ONE focused form visible at a time */}
           <SegmentedControl size="sm" className="w-full" aria-label="设备类型">
+            {isWindows && (
+              <SegmentedControlItem
+                className="flex-1"
+                data-testid="add-tab-local"
+                data-checked={tab === "local" ? "" : undefined}
+                onClick={() => {
+                  setTab("local");
+                  setError(null);
+                }}
+              >
+                本机 Windows
+              </SegmentedControlItem>
+            )}
             <SegmentedControlItem
               className="flex-1"
               data-testid="add-tab-wsl"
@@ -392,6 +421,35 @@ export function AddDeviceDialog({
               {error.tone !== "ok" && <AlertTriangle aria-hidden="true" />}
               <AlertTitle className="text-xs">{error.text}</AlertTitle>
             </Alert>
+          )}
+
+          {/* TAB 0 (Windows): 原生本机 Windows Runtime */}
+          {tab === "local" && isWindows && (
+            <div data-testid="add-form-local" className="space-y-3.5">
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {envInfo?.localHubReachable
+                  ? `检测到本机 Windows Runtime 运行中${envInfo.localHubVersion ? `（v${envInfo.localHubVersion}）` : ""}，可直接接管并加入工作空间。`
+                  : envInfo?.bundledSeedAvailable
+                    ? "将从桌面端内置离线组件释放 mgs.exe 至用户目录并启动本机 Windows Runtime（原生管理 C:\\ / D:\\ 仓库与本机 Agent CLI，默认端口 4319 以避开 WSL2 4318 转发冲突）。"
+                    : "自动在本机安装并启动 Windows Runtime（原生管理 C:\\ / D:\\ 仓库与本机 Agent CLI，默认端口 4319 以避开 WSL2 4318 转发冲突）。"}
+              </p>
+              <div className="space-y-1.5">
+                <Label htmlFor="add-win-local-port">服务端口</Label>
+                <Input
+                  id="add-win-local-port"
+                  value={localWinPort}
+                  onChange={(e) => setLocalWinPort(e.target.value)}
+                  placeholder="4319"
+                />
+              </div>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                <Checkbox
+                  checked={localWinJoin}
+                  onCheckedChange={(v) => setLocalWinJoin(Boolean(v))}
+                />
+                <span>完成后自动加入工作空间</span>
+              </label>
+            </div>
           )}
 
           {/* TAB 1: 本机 WSL2 / 本机服务 */}
@@ -783,6 +841,18 @@ export function AddDeviceDialog({
         </DialogPanel>
 
         <DialogFooter>
+          {tab === "local" && isWindows && (
+            <Button
+              size="sm"
+              variant="default"
+              loading={busy}
+              data-testid="add-local-submit-btn"
+              onClick={() => void handleLocalWindowsProvision()}
+            >
+              {envInfo?.localHubReachable ? "接入本机 Windows 服务" : "一键启动并接入本机 Windows"}
+            </Button>
+          )}
+
           {tab === "wsl" && (
             <>
               {isWindows && (

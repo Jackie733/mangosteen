@@ -26,9 +26,10 @@ const INTERNAL_HUB_SECRET_EXACT_KEYS = new Set<string>([
 const INTERNAL_HUB_SECRET_PREFIXES = ["MANGOSTEEN_HUB_SECRET"] as const;
 
 function isInternalHubSecretKey(key: string): boolean {
+  const upper = key.toUpperCase();
   return (
-    INTERNAL_HUB_SECRET_EXACT_KEYS.has(key) ||
-    INTERNAL_HUB_SECRET_PREFIXES.some((prefix) => key.startsWith(prefix))
+    INTERNAL_HUB_SECRET_EXACT_KEYS.has(upper) ||
+    INTERNAL_HUB_SECRET_PREFIXES.some((prefix) => upper.startsWith(prefix))
   );
 }
 
@@ -50,16 +51,39 @@ export function buildLocalNoProxyEnv(baseEnv: NodeJS.ProcessEnv = process.env): 
  * Builds child subprocess environment using local high-trust minimal blacklisting:
  * preserves host developer toolchains, SSH agent, proxies, cloud/package credentials,
  * and MCP API keys while stripping Mangosteen Hub's own internal control-plane secrets.
+ * On Windows, merges keys case-insensitively so overrides like `PATH` cleanly replace `Path`.
  */
-export function buildSanitizedChildEnv(options: SanitizeEnvOptions): Record<string, string | undefined> {
+export function buildSanitizedChildEnv(
+  options: SanitizeEnvOptions & { platform?: NodeJS.Platform },
+): Record<string, string | undefined> {
+  const platform = options.platform ?? process.platform;
+  const caseInsensitive = platform === "win32";
   const source = options.baseEnv ?? process.env;
   const out: Record<string, string | undefined> = {};
+  const keyByLower = new Map<string, string>();
+
   for (const [key, val] of Object.entries(source)) {
     if (val === undefined || isInternalHubSecretKey(key)) continue;
+    if (caseInsensitive) {
+      const lower = key.toLowerCase();
+      const prev = keyByLower.get(lower);
+      if (prev && prev !== key) delete out[prev];
+      keyByLower.set(lower, key);
+    }
     out[key] = val;
   }
   if (options.overrides) {
     for (const [key, val] of Object.entries(options.overrides)) {
+      if (caseInsensitive) {
+        const lower = key.toLowerCase();
+        const prev = keyByLower.get(lower);
+        if (prev && prev !== key) delete out[prev];
+        if (val === undefined) {
+          keyByLower.delete(lower);
+        } else {
+          keyByLower.set(lower, key);
+        }
+      }
       if (val === undefined) {
         delete out[key];
       } else {

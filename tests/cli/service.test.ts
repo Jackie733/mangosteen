@@ -74,6 +74,43 @@ function fixture(platform: "darwin" | "linux" = "darwin", extra: Partial<UserSer
       return ok;
     }
     const action = command === "systemctl" ? args[1] : args[0];
+    if (command === "schtasks.exe") {
+      if (action === "/Query" && args[2] === "\\") {
+        return failSession ? { ...ok, exitCode: 1, stderr: "scheduler unavailable" } : ok;
+      }
+      if (action === "/Query") {
+        return loaded
+          ? { ...ok, stdout: `TaskName: ${args[2]}\nStatus: ${active ? "Running" : "Ready"}\n` }
+          : { ...ok, exitCode: 1, stderr: "ERROR: The system cannot find the file specified." };
+      }
+      if (action === "/Create") {
+        if (failAction === "install") return { ...ok, exitCode: 5, stderr: "manager refused test start" };
+        loaded = true;
+        return ok;
+      }
+      if (action === "/Run") {
+        if (failAction === "install" || failAction === "start") {
+          return { ...ok, exitCode: 5, stderr: "manager refused test start" };
+        }
+        const installation = JSON.parse(fs.readFileSync(path.join(hubDir, "service.json"), "utf8"));
+        server?.stop(true);
+        const host = installation.host ?? "127.0.0.1";
+        server = Bun.serve({ hostname: host, port: installation.port, fetch: () => Response.json({ ok: true, hubMode: true, serverPid: process.pid }) });
+        actualPort = server.port!;
+        loaded = true;
+        active = true;
+        fs.writeFileSync(path.join(hubDir, "daemon.json"), JSON.stringify({ pid: process.pid, port: actualPort, hostname: host, url: `http://${host}:${actualPort}`, root: home, startedAt: new Date().toISOString(), version: "test" }));
+        return ok;
+      }
+      if (action === "/End" || action === "/Delete") {
+        server?.stop(true);
+        server = null;
+        active = false;
+        if (action === "/Delete") loaded = false;
+        return ok;
+      }
+      return ok;
+    }
     const session = (command === "launchctl" && action === "print" && args.length === 2 && !args[1]!.includes("com.mangosteen")) || action === "show-environment";
     if (session) return failSession ? { ...ok, exitCode: 1, stderr: "session bus unavailable" } : ok;
     if (action === "print") return loaded ? { ...ok, stdout: `state = ${active ? "running" : "not running"}\n pid = ${pid}\n` } : { ...ok, exitCode: 113, stderr: "Could not find service" };
@@ -360,9 +397,9 @@ describe("native user service ownership and lifecycle", () => {
     expect(f.calls.some((call) => call.args[0] === "bootstrap" && call.args[1] === "gui/501" && call.args[2] === installed.definitionPath)).toBe(true);
   });
 
-  test("unsupported native Windows, relative XDG directories and control characters are rejected", async () => {
-    const windows = fixture("linux", { platform: "win32" });
-    await expect(windows.manager.installUserService()).rejects.toThrow("WSL2");
+  test("unsupported platforms, relative XDG directories and control characters are rejected", async () => {
+    const unsupported = fixture("linux", { platform: "freebsd" as NodeJS.Platform });
+    await expect(unsupported.manager.installUserService()).rejects.toThrow("暂不支持用户级服务托管");
     const relative = fixture("linux", { env: { PATH: "/usr/bin", XDG_CONFIG_HOME: "relative" } });
     await expect(relative.manager.installUserService()).rejects.toThrow("XDG_CONFIG_HOME");
     const bad = fixture("linux", { env: { PATH: "/usr/bin:/bad\npath" } });
@@ -370,6 +407,89 @@ describe("native user service ownership and lifecycle", () => {
     const wsl = fixture("linux", { env: { PATH: "/usr/bin", WSL_DISTRO_NAME: "Ubuntu" } });
     wsl.setSessionFailure(true);
     await expect(wsl.manager.installUserService({ port: await unusedPort() })).rejects.toThrow("learn.microsoft.com/en-us/windows/wsl/systemd");
+  });
+
+  test("win32: schtasks user service installs, reports healthy status, stops and uninstalls cleanly", async () => {
+    const f = fixture("linux", {
+      platform: "win32",
+      env: { USERPROFILE: os.tmpdir(), PATH: "C:\\Windows\\System32" },
+    });
+    // Override home/path checks with real POSIX temp paths formatted as win32-compatible paths by testing with explicit port
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-win-schtasks-"));
+    temporaryDirectories.push(tmp);
+    const port = await unusedPort();
+    let loaded = false;
+    let active = false;
+    let srv: ReturnType<typeof Bun.serve> | null = null;
+    const stopSrv = () => {
+      srv?.stop(true);
+      srv = null;
+    };
+    const calls: Array<{ command: string; args: string[] }> = [];
+    const fakeBin = path.join(tmp, "mgs.exe");
+    fs.writeFileSync(fakeBin, "fake-exe");
+    const mgr = createUserServiceManager({
+      platform: "win32",
+      home: tmp,
+      hubDir: path.join(tmp, "hub"),
+      execPath: fakeBin,
+      cliPath: path.resolve(import.meta.dir, "../../src/cli/index.ts"),
+      env: { USERPROFILE: tmp, PATH: `${tmp};/usr/bin` },
+      runCommand: async (command, args) => {
+        calls.push({ command, args: [...args] });
+        if (command === "git") return { exitCode: 0, stdout: "git version 2.47.0.windows.1", stderr: "" };
+        if (command === "schtasks.exe") {
+          const act = args[0];
+          if (act === "/Query" && args[2] === "\\") return { exitCode: 0, stdout: "", stderr: "" };
+          if (act === "/Query") {
+            return loaded
+              ? { exitCode: 0, stdout: `Status: ${active ? "Running" : "Ready"}\n`, stderr: "" }
+              : { exitCode: 1, stdout: "", stderr: "ERROR: The system cannot find the file specified." };
+          }
+          if (act === "/Create") {
+            loaded = true;
+            return { exitCode: 0, stdout: "SUCCESS", stderr: "" };
+          }
+          if (act === "/Run") {
+            srv?.stop(true);
+            srv = Bun.serve({ hostname: "127.0.0.1", port, fetch: () => Response.json({ ok: true, hubMode: true, serverPid: process.pid }) });
+            loaded = true;
+            active = true;
+            fs.writeFileSync(
+              path.join(tmp, "hub", "daemon.json"),
+              JSON.stringify({ pid: process.pid, port, hostname: "127.0.0.1", url: `http://127.0.0.1:${port}`, root: tmp, startedAt: new Date().toISOString(), version: "test" }),
+            );
+            return { exitCode: 0, stdout: "SUCCESS", stderr: "" };
+          }
+          if (act === "/End" || act === "/Delete") {
+            srv?.stop(true);
+            srv = null;
+            active = false;
+            try { fs.rmSync(path.join(tmp, "hub", "daemon.json"), { force: true }); } catch {}
+            if (act === "/Delete") loaded = false;
+            return { exitCode: 0, stdout: "SUCCESS", stderr: "" };
+          }
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    try {
+      const installed = await mgr.installUserService({ port });
+      expect(installed.installed).toBe(true);
+      expect(installed.manager).toBe("schtasks");
+      expect(installed.healthy).toBe(true);
+      expect(installed.url).toBe(`http://127.0.0.1:${port}`);
+      expect(fs.readFileSync(installed.definitionPath!, "utf8")).toContain("<LogonTrigger>");
+      expect(calls.some((c) => c.command === "schtasks.exe" && c.args[0] === "/Create")).toBe(true);
+      expect(calls.some((c) => c.command === "schtasks.exe" && c.args[0] === "/Run")).toBe(true);
+
+      const uninstalled = await mgr.controlUserService("uninstall");
+      expect(uninstalled.installed).toBe(false);
+      expect(calls.some((c) => c.command === "schtasks.exe" && c.args[0] === "/Delete")).toBe(true);
+    } finally {
+      stopSrv();
+      f.dispose();
+    }
   });
 
   test("port conflicts fail explicitly without creating installation records", async () => {

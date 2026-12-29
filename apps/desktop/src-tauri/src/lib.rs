@@ -362,6 +362,13 @@ pub fn run() {
             // Unjoined legacy profiles are never auto-dialed on startup.
             spawn_joined_watchers(&handle);
 
+            // Out-of-the-box local Runtime seeding & auto-bootstrap on fresh Windows/macOS installs.
+            // Runs asynchronously in the background without blocking main window startup.
+            let oob_handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                commands::bootstrap_local_oob_on_startup(oob_handle).await;
+            });
+
             // Auto-start desktop-hosted cross-device Feishu channel if previously enabled.
             let feishu_handle = handle.clone();
             tauri::async_runtime::spawn(async move {

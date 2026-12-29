@@ -560,10 +560,29 @@ export function isAutoRegistrableProjectRoot(root: string): boolean {
   return fs.existsSync(path.join(canonical, ".git")) || fs.existsSync(path.join(canonical, MANGOSTEEN_DIR, "project.json"));
 }
 
+/** Lists available Windows drive roots (e.g. `C:\`, `D:\`) for the folder browser. */
+export function listFilesystemRoots(
+  platform: NodeJS.Platform = process.platform,
+  existsFn: (p: string) => boolean = fs.existsSync,
+): string[] {
+  if (platform !== "win32") return ["/"];
+  const roots: string[] = [];
+  for (let code = 65; code <= 90; code++) {
+    const drive = `${String.fromCharCode(code)}:\\`;
+    try {
+      if (existsFn(drive)) roots.push(drive);
+    } catch {
+      // Ignore inaccessible/unmounted drive letters.
+    }
+  }
+  return roots;
+}
+
 /** Lists immediate subdirectories safely for the local directory browser modal. */
 export function browseDirectory(targetPath?: string): {
   currentPath: string;
   parentPath: string | null;
+  roots?: string[];
   isGitRepo: boolean;
   mangosteenInitialized: boolean;
   entries: BrowseEntry[];
@@ -572,6 +591,7 @@ export function browseDirectory(targetPath?: string): {
   const currentPath = canonicalRoot(rawTarget);
   const parsedParent = path.dirname(currentPath);
   const parentPath = parsedParent && parsedParent !== currentPath ? parsedParent : null;
+  const roots = process.platform === "win32" ? listFilesystemRoots() : undefined;
 
   const isGit = (dir: string) => fs.existsSync(path.join(dir, ".git"));
   const isMgs = (dir: string) => fs.existsSync(path.join(dir, MANGOSTEEN_DIR, "project.json"));
@@ -599,6 +619,7 @@ export function browseDirectory(targetPath?: string): {
   return {
     currentPath,
     parentPath,
+    ...(roots ? { roots } : {}),
     isGitRepo: isGit(currentPath),
     mangosteenInitialized: isMgs(currentPath),
     entries: entries.slice(0, 200),

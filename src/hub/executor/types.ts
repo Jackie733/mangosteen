@@ -1,7 +1,12 @@
 import { execFileSync, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import type { CodeRootLockLease } from "../../core/code_lock.ts";
-import { canonicalRoot } from "../../core/fs.ts";
+import { canonicalRoot, isProcessAlive } from "../../core/fs.ts";
+import {
+  killChildProcessTree,
+  readWindowsProcessStartTicks,
+  terminateWindowsProcessTree,
+} from "../../core/process_tree.ts";
 import type {
   AgentAction,
   AgentRunRecord,
@@ -210,64 +215,7 @@ export function resolveGitCommonDirs(codeRoot: string): string[] {
 }
 
 export function killProcessGroup(child: ChildProcess | undefined): void {
-  if (!child?.pid) return;
-  const pid = child.pid;
-  const alreadyExited = child.exitCode !== null || child.signalCode !== null;
-  if (alreadyExited) {
-    if (!isProcessGroupAlive(pid)) return;
-    try {
-      process.kill(-pid, "SIGTERM");
-    } catch {
-      return;
-    }
-    const timer = setTimeout(() => {
-      if (!isProcessGroupAlive(pid)) return;
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        // Ignore.
-      }
-    }, 1500);
-    timer.unref();
-    return;
-  }
-
-  try {
-    process.kill(-pid, "SIGTERM");
-  } catch {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // Ignore.
-    }
-  }
-  const timer = setTimeout(() => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      if (isProcessGroupAlive(pid)) {
-        try {
-          process.kill(-pid, "SIGKILL");
-        } catch {
-          // Ignore.
-        }
-      }
-      return;
-    }
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Ignore.
-      }
-    }
-  }, 1500);
-  timer.unref();
-  child.once("exit", () => {
-    if (!isProcessGroupAlive(pid)) {
-      clearTimeout(timer);
-    }
-  });
+  killChildProcessTree(child, { isGroupAlive: isProcessGroupAlive });
 }
 
 /**
@@ -316,7 +264,7 @@ export interface OrphanProcessIdentityExpectation {
  */
 export function readProcessIdentity(pid: number): string | null {
   if (!Number.isSafeInteger(pid) || pid <= 1) return null;
-  if (process.platform === "win32") return null;
+  if (process.platform === "win32") return readWindowsProcessStartTicks(pid);
   if (process.platform === "linux") {
     try {
       const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -455,7 +403,17 @@ export function terminateOrphanedProcessGroup(
   expected?: OrphanProcessIdentityExpectation,
 ): boolean {
   if (!Number.isSafeInteger(childPid) || childPid <= 1 || childPid === process.pid) return false;
-  if (process.platform === "win32") return false;
+  if (process.platform === "win32") {
+    if (!expected?.identity || !isProcessAlive(childPid)) return false;
+    if (readWindowsProcessStartTicks(childPid) !== expected.identity) return false;
+    terminateWindowsProcessTree(childPid, { force: false });
+    setTimeout(() => {
+      if (!isProcessAlive(childPid)) return;
+      if (readWindowsProcessStartTicks(childPid) !== expected.identity) return;
+      terminateWindowsProcessTree(childPid, { force: true });
+    }, 1500).unref();
+    return true;
+  }
   if (!isVerifiedOrphanProcessGroup(childPid, expected)) return false;
 
   try {

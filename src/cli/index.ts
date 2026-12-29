@@ -1,17 +1,32 @@
 #!/usr/bin/env bun
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
+import { getRuntimeBuildMetadata } from "../core/runtime_binary.ts";
 import { RUNTIME_CONFLICT_EXIT_CODE } from "../core/runtime_lease.ts";
+import { cleanupStaleUpgradeBackup } from "../hub/self_update.ts";
 import { parseCliArgs } from "./args.ts";
 import { executeCliCommand, type CliServices } from "./commands.ts";
-import { helpText, resolveDefaultRoot } from "./helpers.ts";
+import { helpText, printJson, resolveDefaultRoot } from "./helpers.ts";
 import * as userService from "./service.ts";
 
 export { DEFAULT_FOREGROUND_SERVE_PORT, resolveForegroundServePort } from "./args.ts";
 
 export async function runCli(argv: string[], services: CliServices = userService): Promise<number> {
+  if (process.platform === "win32") {
+    cleanupStaleUpgradeBackup();
+  }
   const parsed = parseCliArgs(argv);
   const asJson = parsed.flags.get("json") === true;
+
+  if (parsed.flags.get("version") === true || parsed.command === "version") {
+    const meta = getRuntimeBuildMetadata();
+    if (asJson) {
+      printJson(meta);
+    } else {
+      process.stdout.write(`${meta.version}\n`);
+    }
+    return 0;
+  }
 
   if (parsed.flags.get("help") === true || parsed.command === "help") {
     process.stdout.write(`${helpText()}\n`);

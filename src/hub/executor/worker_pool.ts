@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { atomicWriteJson, isProcessAlive, readJsonStrict } from "../../core/fs.ts";
+import { resolveCommandSpawn } from "../../core/shell.ts";
 import type { HarnessId, RunWorkerMode } from "../../core/types.ts";
 import { createCodexClientConnection, type CodexClientConnection } from "../codex_app_server.ts";
 import { ACP_PROFILES, type AcpHarnessProfile } from "../drivers/acp_profiles.ts";
@@ -385,9 +386,11 @@ export class ProtocolWorkerPool {
     delete spawnEnv.MANGOSTEEN_RUN_ID;
     spawnEnv.MANGOSTEEN_WORKER_ID = workerId;
 
-    const child = spawn(req.command, [...req.args], {
+    const resolvedSpawn = resolveCommandSpawn(req.command, req.args);
+    const child = spawn(resolvedSpawn.command, resolvedSpawn.args, {
       cwd: codeRoot,
-      detached: true,
+      detached: process.platform !== "win32",
+      windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
       env: spawnEnv,
     });

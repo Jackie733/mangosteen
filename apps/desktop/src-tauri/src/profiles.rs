@@ -9,7 +9,50 @@ use uuid::Uuid;
 pub const DEFAULT_LOCAL_HUB_ID: &str = "local-default";
 pub const DEFAULT_LOCAL_HUB_NAME: &str = "本机 Hub";
 pub const DEFAULT_LOCAL_HUB_URL: &str = "http://127.0.0.1:4318";
+pub const DEFAULT_WINDOWS_LOCAL_HUB_PORT: u16 = 4319;
+pub const DEFAULT_POSIX_LOCAL_HUB_PORT: u16 = 4318;
 pub const DEFAULT_QUICK_BAR_SHORTCUT: &str = "CommandOrControl+Shift+M";
+
+pub fn default_local_hub_port() -> u16 {
+    #[cfg(target_os = "windows")]
+    {
+        DEFAULT_WINDOWS_LOCAL_HUB_PORT
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        DEFAULT_POSIX_LOCAL_HUB_PORT
+    }
+}
+
+pub fn default_local_profile_kind() -> HubProfileKind {
+    #[cfg(target_os = "windows")]
+    {
+        HubProfileKind::LocalWindows
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        HubProfileKind::LocalMac
+    }
+}
+
+pub fn default_local_profile_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "本机 Windows"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "本机 macOS"
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        "本机 Linux"
+    }
+}
+
+pub fn is_local_host_profile_kind(kind: &HubProfileKind) -> bool {
+    matches!(kind, HubProfileKind::LocalMac | HubProfileKind::LocalWindows)
+}
 
 fn default_quick_bar_shortcut() -> String {
     DEFAULT_QUICK_BAR_SHORTCUT.to_string()
@@ -25,6 +68,7 @@ pub enum HubProfileKind {
     #[default]
     ManualUrl,
     LocalMac,
+    LocalWindows,
     LocalWsl,
     RemoteSsh,
 }
@@ -122,6 +166,10 @@ pub struct DesktopConfig {
     /// App-level desktop-hosted Feishu channel config (secret stored in OS keychain).
     #[serde(default)]
     pub feishu: DesktopFeishuConfig,
+    /// Set to `true` when the user explicitly removes their auto-provisioned local host profile
+    /// so subsequent launches do not re-create it unprompted.
+    #[serde(default)]
+    pub dismissed_local_oob: bool,
 }
 
 fn now_ms() -> u64 {
@@ -259,6 +307,7 @@ impl Default for DesktopConfig {
             output_language: None,
             webhook: None,
             feishu: DesktopFeishuConfig::default(),
+            dismissed_local_oob: false,
         }
     }
 }
@@ -591,5 +640,38 @@ mod tests {
         assert_ne!(h1, agg);
         assert!(h1.starts_with("p-") && h1.ends_with(".localhost"));
         assert!(agg.starts_with("agg-") && agg.ends_with(".localhost"));
+    }
+
+    #[test]
+    fn persists_local_windows_profile_and_oob_dismissal_flag() {
+        let dir = std::env::temp_dir().join(format!("mgs-desktop-win-prof-{}", Uuid::new_v4()));
+        let mut cfg = load_config(&dir);
+        assert!(!cfg.dismissed_local_oob);
+
+        let win = upsert_profile_with_meta(
+            &mut cfg,
+            None,
+            "本机 Windows".into(),
+            "http://127.0.0.1:4319".into(),
+            true,
+            ProfileMetadataPatch {
+                kind: Some(HubProfileKind::LocalWindows),
+                include_in_workspace: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        cfg.dismissed_local_oob = true;
+        save_config(&dir, &cfg).unwrap();
+
+        let reloaded = load_config(&dir);
+        assert!(reloaded.dismissed_local_oob);
+        assert_eq!(reloaded.profiles.len(), 1);
+        assert_eq!(reloaded.profiles[0].id, win.id);
+        assert_eq!(reloaded.profiles[0].kind, HubProfileKind::LocalWindows);
+        assert!(is_local_host_profile_kind(&reloaded.profiles[0].kind));
+        assert_eq!(profile_url_port(&reloaded.profiles[0].url), DEFAULT_WINDOWS_LOCAL_HUB_PORT);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

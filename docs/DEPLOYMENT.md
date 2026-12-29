@@ -2,10 +2,10 @@
 
 Mangosteen 采用**本地优先、多 Runtime 独立执行**架构：
 
-- **每台开发机运行独立常驻 Runtime**：macOS、Linux 与 WSL2 各自以当前用户运行独立的 `mgs serve` / `mgs service install` 实例（复用本机源码、Git 仓库、Agent CLI 及凭据），同一 `<hubDir>` 受单一所有者进程锁 `<hubDir>/runtime.lock` 保护（记录 `bootId` 与进程启动时间，冲突时以退出码 `78` 退出，systemd 配合 `RestartPreventExitStatus=78` 防止无限重启），并持久化唯一身份 `<hubDir>/runtime.json`（`runtimeId`）。
-- **桌面端直连各台 Runtime**：Mangosteen Desktop 通过单固定端口 `*.localhost` 子域名 Bridge（`p-<hash>.localhost`）、按配置独立的本机回环或 `ssh -L` 隧道、`?scope=local` 本机视图与 `runtimeId` 身份绑定，将多台设备聚合到内置「工作空间首页（Workspace Home）」。Ubuntu 或公网离线时，Windows 仍可独立管理本机 WSL；WSL 未启动时，桌面仍可独立操作 Ubuntu。
-- **可选移动端聚合入口（WireGuard）**：一台常在线的 Linux/Ubuntu Runtime 可继续兼任移动端聚合网关；其他设备的完整 Runtime 通过显式授权 `mgs node export enable` 向该入口建立出站隧道共享项目，**不再**在已有完整 Runtime 上安装第二个 `mgs node run` 服务。无头 `mgs node` 仅作为不运行本地 Web/Hub 时的互斥部署方式保留。
-- **用户级边界**：macOS 使用 LaunchAgent，Linux 和 WSL2 使用 `systemd --user`（默认尝试无 `sudo` 启用 `loginctl enable-linger`，可传 `--no-linger` 跳过）。不安装系统服务、不调用 `sudo`、不修改 `/etc/wsl.conf`、**绝不自动修改 Windows `%UserProfile%\.wslconfig`**，也不提供原生 Windows Bun 服务。WSL 登录后保活通过桌面端**默认关闭、用户主动开启**的 Windows 登录计划任务运行 `mgs service hold` 实现。Hub 默认只监听 `127.0.0.1:4318`；显式以 `mgs service install --host 0.0.0.0` 安装才启用局域网访问，并以访问密码保护（见 §3）。
+- **每台开发机运行独立常驻 Runtime**：Windows 原生、WSL2、Linux 与 macOS 各自以当前用户运行独立的 `mgs serve` / `mgs service install` 实例（复用本机源码、Git 仓库、Agent CLI 及凭据；原生 Windows 默认监听 `127.0.0.1:4319` 以避开 WSL2 `4318` 端口转发冲突，同一台 Windows 电脑可同时挂载本机 Windows 与多个 WSL 发行版），同一 `<hubDir>` 受单一所有者进程锁 `<hubDir>/runtime.lock` 保护（记录 `bootId` 与进程启动时间，冲突时以退出码 `78` 退出，systemd 配合 `RestartPreventExitStatus=78` 防止无限重启），并持久化唯一身份 `<hubDir>/runtime.json`（`runtimeId`）。
+- **桌面端开箱即用 & 多 Runtime 直连**：Windows 与 macOS 版 Mangosteen Desktop 安装包内置同平台 `mgs` 种子二进制（方案 B），首次启动即可离线释放至用户目录（Windows `%LOCALAPPDATA%\Mangosteen\bin\mgs.exe`，macOS `~/.local/bin/mgs`，绝不覆盖源码符号链接且版本号单调递增不降级）并自动接管或启动本机 Runtime。Desktop 通过单固定端口 `*.localhost` 子域名 Bridge（`p-<hash>.localhost`）、按配置独立的本机回环或 `ssh -L` 隧道、`?scope=local` 本机视图与 `runtimeId` 身份绑定，将多台设备聚合到内置「工作空间首页（Workspace Home）」。
+- **可选移动端聚合入口（WireGuard）**：一台常在线的 Linux/Ubuntu Runtime 可继续兼任移动端聚合网关；其他设备（含原生 Windows、WSL2、macOS）的完整 Runtime 通过显式授权 `mgs node export enable` 向该入口建立出站隧道共享项目，**不再**在已有完整 Runtime 上安装第二个 `mgs node run` 服务。无头 `mgs node` 仅作为不运行本地 Web/Hub 时的互斥部署方式保留。
+- **用户级边界**：macOS 使用 LaunchAgent，Linux 和 WSL2 使用 `systemd --user`（默认尝试无 `sudo` 启用 `loginctl enable-linger`，可传 `--no-linger` 跳过），原生 Windows 使用当前用户会话级任务计划程序（`schtasks.exe` `LogonTrigger` + `LeastPrivilege`，**零 UAC、不安装 Session 0 系统服务**）。不安装系统服务、不调用 `sudo`、不修改 `/etc/wsl.conf`、**绝不自动修改 Windows `%UserProfile%\.wslconfig`**。WSL 登录后保活通过桌面端**默认关闭、用户主动开启**的 Windows 登录计划任务运行 `mgs service hold` 实现。Hub 默认只监听回环（POSIX `127.0.0.1:4318`，原生 Windows `127.0.0.1:4319`）；显式以 `mgs service install --host 0.0.0.0` 安装才启用局域网访问，并以访问密码保护（见 §3）。
 
 macOS 已用 Bun 1.4.4 完成隔离部署验收：生产依赖冻结安装、完整 deploy 脚本、真实 launchd 安装/状态/幂等安装/启停/重启/崩溃恢复/卸载；卸载保留项目及 Hub 数据。HTTP health/HTML/JS/CSS、WebSocket `/ws`、CLI 冒烟检查均通过，Chromium 实际加载 Web 并添加切换项目。Linux 主机、WSL2、Windows 桌面端真机保活、重新登录及重启恢复需按 §8 与 §12 实机验收。Hub 健康不等于外部模型执行成功。
 
@@ -45,6 +45,22 @@ sudo loginctl enable-linger "$USER"
 - 即便使用 `root` 通过 SSH 登录，由于服务依然托管在 `systemd --user`（`user@0.service`）下，断开 SSH 或机器重启后的自动保活同样依赖 linger（`root` 为 UID 0，安装时通常可直接无 `sudo` 启用成功）。
 - `mgs service status`、`mgs node status` 与 `mgs status`（含 `--json`）会实时返回 `linger` 字段（`enabled` / `disabled` / `unavailable`）；非 `enabled` 时会明确提示「断开会话或注销后不保活」。
 - 卸载服务（`uninstall`）**不会**执行 `loginctl disable-linger`，避免影响同一用户下同时托管的另一服务或其他用户级 systemd 单元。
+
+### Windows 原生（Native Windows Runtime）
+
+Mangosteen 原生支持直接管理 Windows 本地仓库（`C:\`、`D:\` 等）与 Windows 本机安装的 Agent CLI（`codex`、`agy` 及自定义 ACP Agent），无需强依赖 WSL2，同时可与本机 WSL2 Runtime 并存：
+
+- **开箱即用（推荐）**：安装 Windows 版 Mangosteen Desktop 后，首次启动自动从安装包离线释放 `mgs.exe` 至 `%LOCALAPPDATA%\Mangosteen\bin\mgs.exe`（并加入当前用户 `Path`），默认在 `127.0.0.1:4319` 启动本机 Runtime 并加入工作空间（避开 WSL2 常用的 `4318` 端口转发）。
+- **独立 PowerShell CLI 安装**：
+
+```powershell
+irm https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/install.ps1 | iex
+# 或直接安装并启用用户登录计划任务（默认 127.0.0.1:4319，无 UAC）：
+& ([ScriptBlock]::Create((irm https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/install.ps1))) -Hub
+```
+
+- **默认 Shell 与终端**：项目 Checks、Worktree setup 脚本与沙箱预览默认使用 PowerShell（优先 `pwsh.exe`，回退 `powershell.exe`），可在 `.mangosteen/project.json` 通过 `"shell": "powershell" | "git-bash" | "cmd"` 按项目覆盖；内置持久化终端直接基于 Bun 原生 Windows ConPTY 运行 PowerShell；Git 操作自动启用 `-c core.longpaths=true` 并隐藏控制台窗口。
+- **用户级常驻与自更新**：`mgs service install` 使用当前用户级任务计划程序（`schtasks.exe`，任务名 `MangosteenHub-<hash>`，`LeastPrivilege` + `Hidden`，零 UAC）；`mgs.exe` 自更新采用 Windows rename-aside 策略（先将运行中的 `mgs.exe` 重命名为 `mgs.exe.old`，移入新二进制并在下次启动时清理）。
 
 ### WSL2
 
@@ -344,7 +360,8 @@ curl -fsSL https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/i
   - `--node-join <hubUrl> --node-id <id> --node-token <token>`：若目标机器已安装/运行完整 `mgs service` Runtime，自动切换为 `node connect --save-only` + `node export enable`，绝不并行安装第二个 `mgs node` 服务；仅在无完整 Runtime 时安装无头 `mgs node`。
   - `--allow-insecure-lan`：仅在显式传入时转发给 `mgs node export enable`。
   - **源码安装保护**：若目标 `mgs` 路径为指向 `*.ts` 的符号链接（如 `bun link`），跳过二进制覆盖，避免破坏本地源码开发环境。
-- **CI 发布产物**：[.github/workflows/release.yml](../.github/workflows/release.yml) 在推送 `hub-v*` tag 或手动 `workflow_dispatch` 时构建 `mgs-linux-x64`、`mgs-linux-arm64`、`mgs-darwin-arm64`，并同步产出 `manifest.json` 与 `install.sh`。
+- **CI 发布产物**：[.github/workflows/release.yml](../.github/workflows/release.yml) 在推送 `hub-v*` tag 或手动 `workflow_dispatch` 时构建 `mgs-linux-x64`、`mgs-linux-arm64`、`mgs-darwin-arm64`、`mgs-windows-x64.exe`，并同步产出 `manifest.json`、`install.sh` 与 `install.ps1`。
+- **桌面端开箱即用种子打包**：[.github/workflows/desktop-release.yml](../.github/workflows/desktop-release.yml) 构建 Windows（NSIS/MSI）与 macOS（DMG）安装包时同步内嵌对应平台的 `mgs` 种子二进制（`seed/mgs-seed.exe` / `seed/mgs-seed`），首次启动自动落盘至标准用户目录并离线初始化本机工作空间。
 - **桌面端多 Runtime 直连架构**：
   - **单固定端口 `*.localhost` 子域名 Bridge**：Desktop 仅监听一个持久化固定端口，按配置分配 `p-<profileId 短哈希>.localhost` 子域名路由，天然隔离不同设备的 `localStorage` 与 Cookie（Web 端存储键同时叠加 `runtimeId` 前缀作第二道防线），并按 Host 与连接代次注入对应配置钥匙串中的 Bearer 凭据，彻底杜绝切换设备时的迟到请求串台。（若特定平台的 WebView 不支持 `*.localhost`，退回为按配置持久化固定端口。）
   - **`?scope=local` 本机视图与身份绑定**：Desktop 详情与工作空间聚合请求强制附带 `scope=local`（`/api/hub/state?scope=local`、`/api/hub/attention?scope=local`、`/ws?scope=local`），确保 Ubuntu 上代理的 `wsl::demo` 不会与直连 WSL 重复出现；首次可信连接将 `profileId` 与 `runtimeId` 绑定，若目标 ID 异常变更则进入 `identity_mismatch` 阻断写入；缺少 `scope-local` 能力的旧服务标为 `upgrade_required` 并以单机模式打开。

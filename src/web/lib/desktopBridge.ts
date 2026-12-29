@@ -12,7 +12,7 @@ export interface DesktopInfo {
   activeProfileId: string | null;
   activeProfileName: string | null;
   activeHubUrl: string | null;
-  activeProfileKind?: "manual_url" | "local_mac" | "local_wsl" | "remote_ssh" | null;
+  activeProfileKind?: "manual_url" | "local_mac" | "local_windows" | "local_wsl" | "remote_ssh" | null;
   activeProfileUsesSshTunnel?: boolean;
   activeProfileIsLocal?: boolean;
   windowProfileId?: string | null;
@@ -46,7 +46,7 @@ export interface DesktopHubProfile {
   id: string;
   name: string;
   url: string;
-  kind?: "manual_url" | "local_mac" | "local_wsl" | "remote_ssh";
+  kind?: "manual_url" | "local_mac" | "local_windows" | "local_wsl" | "remote_ssh";
   wslDistro?: string | null;
   sshTarget?: string | null;
   sshRemotePort?: number | null;
@@ -68,6 +68,8 @@ export interface DesktopHubProfile {
 export interface DesktopEnvironmentInfo {
   platform: string;
   arch: string;
+  defaultLocalPort?: number;
+  bundledSeedAvailable?: boolean;
   localHubReachable: boolean;
   localHubVersion: string | null;
   localMgsPath: string | null;

@@ -7,7 +7,60 @@ import { MANGOSTEEN_DIR } from "./types.ts";
 
 const LOCK_STALE_MS = 15_000;
 const LOCK_WAIT_MS = 5_000;
+const WIN32_TRANSIENT_FS_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
 const inProcessQueue = new Map<string, Promise<void>>();
+
+/**
+ * Normalizes a Windows drive letter prefix (`c:\repo` -> `C:\repo`) so project IDs and prefix
+ * containment checks stay consistent across tools that report mixed drive casing.
+ */
+export function normalizePlatformPath(filePath: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32" && /^[a-z]:[\\/]/.test(filePath)) {
+    return `${filePath[0]!.toUpperCase()}${filePath.slice(1)}`;
+  }
+  return filePath;
+}
+
+/** Returns `O_NOFOLLOW` on POSIX and `0` on Windows (where symlink checks rely on `lstatSync`). */
+export function noFollowFlag(platform: NodeJS.Platform = process.platform): number {
+  return platform === "win32" ? 0 : (fs.constants.O_NOFOLLOW ?? 0);
+}
+
+/** Applies POSIX `fchmodSync` on non-Windows platforms and no-ops safely on Windows. */
+export function fchmodBestEffort(fd: number, mode: number, platform: NodeJS.Platform = process.platform): void {
+  if (platform === "win32") return;
+  fs.fchmodSync(fd, mode);
+}
+
+/** Applies POSIX `chmodSync` on non-Windows platforms and no-ops safely on Windows. */
+export function chmodBestEffort(filePath: string, mode: number, platform: NodeJS.Platform = process.platform): void {
+  if (platform === "win32") return;
+  fs.chmodSync(filePath, mode);
+}
+
+/**
+ * Runs a synchronous filesystem mutation with bounded retry on Windows transient lock errors
+ * (`EBUSY` / `EPERM` / `EACCES` caused by Defender or Search Indexer holding brief handles).
+ */
+export function retryWin32FsSync<T>(fn: () => T, platform: NodeJS.Platform = process.platform): T {
+  const maxAttempts = platform === "win32" ? 5 : 1;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return fn();
+    } catch (error) {
+      lastError = error;
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (attempt + 1 >= maxAttempts || !code || !WIN32_TRANSIENT_FS_CODES.has(code)) {
+        throw error;
+      }
+      if (typeof Bun !== "undefined" && typeof Bun.sleepSync === "function") {
+        Bun.sleepSync(30 * (attempt + 1));
+      }
+    }
+  }
+  throw lastError;
+}
 
 /** Resolves and validates the canonical project root directory. */
 export function canonicalRoot(root: string): string {
@@ -16,7 +69,7 @@ export function canonicalRoot(root: string): string {
   }
   let resolved: string;
   try {
-    resolved = fs.realpathSync(root);
+    resolved = normalizePlatformPath(fs.realpathSync(root));
   } catch {
     throw new MangosteenError("invalid_path", `项目目录不存在或无法访问: ${root}`);
   }
@@ -57,10 +110,13 @@ export function resolveSafeSubpath(verifiedDir: string, base: string, ...relativ
       throw new MangosteenError("invalid_path", `无法校验路径安全性: ${path.relative(base, cursor)}`);
     }
   }
-  if (!cursor.startsWith(`${base}${path.sep}`)) {
+  const baseWithSep = base.endsWith(path.sep) ? base : `${base}${path.sep}`;
+  const normalizedCursor = normalizePlatformPath(cursor);
+  const normalizedBase = normalizePlatformPath(baseWithSep);
+  if (!normalizedCursor.startsWith(normalizedBase)) {
     throw new MangosteenError("invalid_path", "路径越出项目根目录");
   }
-  return cursor;
+  return normalizedCursor;
 }
 
 /** Validates a relative path and ensures no traversal or symlink escape exists inside canonicalRoot. */
@@ -86,7 +142,7 @@ export function readBoundedText(filePath: string, maxBytes: number): string {
   if (!lstat.isFile()) {
     throw new MangosteenError("invalid_path", `目标不是普通文件: ${filePath}`);
   }
-  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollowFlag());
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) {
@@ -161,7 +217,7 @@ export function atomicWriteBuffer(
   const tempPath = `${filePath}.tmp-${randomUUID()}`;
   const fd = fs.openSync(
     tempPath,
-    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollowFlag(),
     mode ?? 0o644,
   );
   try {
@@ -173,7 +229,7 @@ export function atomicWriteBuffer(
         offset += written;
       }
       if (mode !== undefined) {
-        fs.fchmodSync(fd, mode);
+        fchmodBestEffort(fd, mode);
       }
       if (durable) {
         fs.fsyncSync(fd);
@@ -181,7 +237,7 @@ export function atomicWriteBuffer(
     } finally {
       fs.closeSync(fd);
     }
-    fs.renameSync(tempPath, filePath);
+    retryWin32FsSync(() => fs.renameSync(tempPath, filePath));
     if (durable) {
       syncDirBestEffort(dir);
     }
@@ -280,7 +336,7 @@ export function readJsonlTraceIncremental<T extends { seq: number; type: string 
   }
 
   if (lstat.size > entry.parsedBytes) {
-    const fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollowFlag());
     try {
       const stat = fs.fstatSync(fd);
       if (!stat.isFile()) {
@@ -451,7 +507,7 @@ function tryCreateLockFile(lockPath: string, holderMeta?: Record<string, string>
   try {
     const fd = fs.openSync(
       tmpPath,
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollowFlag(),
       0o600,
     );
     try {
@@ -472,7 +528,7 @@ function tryCreateLockFile(lockPath: string, holderMeta?: Record<string, string>
         try {
           const fallbackFd = fs.openSync(
             lockPath,
-            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollowFlag(),
             0o600,
           );
           try {

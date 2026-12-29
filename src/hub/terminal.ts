@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
+import { resolveInteractiveTerminalShell } from "../core/shell.ts";
 import { buildSanitizedChildEnv } from "./env_sanitizer.ts";
 
 export const MAX_TERMINAL_SCROLLBACK_CHARS = 64 * 1024;
@@ -121,33 +122,14 @@ export function validateTerminalDimensions(
 }
 
 function resolveDefaultShell(override?: string): { cmd: string; args: string[] } {
-  const candidates = [
-    override,
-    process.env.SHELL,
-    "/bin/bash",
-    "/bin/zsh",
-    "/bin/sh",
-  ].filter((v): v is string => Boolean(v && v.trim()));
-
-  for (const candidate of candidates) {
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      const base = path.basename(candidate);
-      // Avoid -l on /bin/sh since dash doesn't like some profile assumptions in minimal envs
-      const args = base === "bash" || base === "zsh" ? ["-i"] : [];
-      return { cmd: candidate, args };
-    } catch {
-      // try next candidate
-    }
-  }
-  return { cmd: "/bin/sh", args: [] };
+  return resolveInteractiveTerminalShell({ override });
 }
 
 function buildCleanShellEnv(taskId: string, shellPath: string): Record<string, string> {
   const sanitized = buildSanitizedChildEnv({
     purpose: "terminal",
     overrides: {
-      SHELL: shellPath,
+      ...(process.platform === "win32" ? {} : { SHELL: shellPath }),
       TERM: "xterm-256color",
       COLORTERM: "truecolor",
       MANGOSTEEN_TASK_ID: taskId,

@@ -286,7 +286,7 @@ impl ProfileConnectionEntry {
 pub fn direct_via_label(profile: &HubProfile) -> &'static str {
     match profile.kind {
         HubProfileKind::LocalWsl => "wsl_loopback",
-        HubProfileKind::LocalMac => "loopback",
+        HubProfileKind::LocalMac | HubProfileKind::LocalWindows => "loopback",
         HubProfileKind::RemoteSsh if profile.use_ssh_tunnel => "ssh_tunnel",
         HubProfileKind::RemoteSsh | HubProfileKind::ManualUrl => {
             if crate::provisioner::is_loopback_hub_url(&profile.url) {

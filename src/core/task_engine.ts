@@ -34,6 +34,7 @@ import {
   type ProjectChecksConfig,
   type ProjectGitHubConfig,
   type ProjectMetadata,
+  type ProjectShellPreference,
   type ProjectWorktreeConfig,
   type ProviderSessionCursor,
   type QueuedTurn,
@@ -185,6 +186,7 @@ export async function updateProjectConfig(
     name?: string;
     privacyMode?: PrivacyMode;
     outputLanguage?: OutputLanguage | null;
+    shell?: ProjectShellPreference | null;
     /** @deprecated Legacy field accepted as no-op for caller compatibility and never persisted. */
     automation?: Record<string, unknown>;
     checks?: ProjectChecksConfig;
@@ -203,6 +205,11 @@ export async function updateProjectConfig(
         ? { outputLanguage: undefined }
         : patch.outputLanguage !== undefined
           ? { outputLanguage: patch.outputLanguage }
+          : {}),
+      ...(patch.shell === null
+        ? { shell: undefined }
+        : patch.shell !== undefined
+          ? { shell: patch.shell }
           : {}),
       ...(patch.checks !== undefined ? { checks: patch.checks } : {}),
       ...(patch.github === null

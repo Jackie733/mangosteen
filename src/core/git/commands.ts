@@ -39,6 +39,7 @@ export function resolveGitCommitEnv(repoDir: string): NodeJS.ProcessEnv {
       return execFileSync("git", ["-C", repoDir, "config", "--get", key], {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
       }).trim();
     } catch {
       return "";
@@ -89,14 +90,16 @@ export function execGit(
       return;
     }
     try {
+      const effectiveArgs = process.platform === "win32" ? ["-c", "core.longpaths=true", ...args] : args;
       const child = execFile(
         "git",
-        args,
+        effectiveArgs,
         {
           cwd,
           timeout: timeoutMs,
           maxBuffer: 16 * 1024 * 1024,
           encoding: "buffer",
+          windowsHide: true,
           ...(env ? { env } : {}),
         },
         (error, stdout, stderr) => {
@@ -178,12 +181,14 @@ export function deleteGitRefsWithPrefixSync(repoDir: string, prefix: string): vo
     const out = execFileSync("git", ["-C", repoDir, "for-each-ref", "--format=%(refname)", prefix], {
       stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
+      windowsHide: true,
     }).trim();
     if (!out) return;
     for (const refName of out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
       try {
         execFileSync("git", ["-C", repoDir, "update-ref", "-d", refName], {
           stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
         });
       } catch {
         // Ignore already-deleted ref.

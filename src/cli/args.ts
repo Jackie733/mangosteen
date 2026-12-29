@@ -1,3 +1,5 @@
+import { defaultHubPort } from "../core/shell.ts";
+
 export interface ParsedArgs {
   command: string;
   positionals: string[];
@@ -5,9 +7,9 @@ export interface ParsedArgs {
 }
 
 /**
- * 前台 `mgs serve` 默认使用固定端口 4318（仍可通过 `--port 0` 申请随机端口）。
+ * 前台 `mgs serve` 默认使用固定端口（POSIX 4318，Windows 4319 以避开 WSL2 4318 端口转发冲突；仍可通过 `--port 0` 申请随机端口）。
  */
-export const DEFAULT_FOREGROUND_SERVE_PORT = 4318;
+export const DEFAULT_FOREGROUND_SERVE_PORT = defaultHubPort();
 
 export function resolveForegroundServePort(portFlag: string | boolean | undefined): number {
   return typeof portFlag === "string" ? Number(portFlag) : DEFAULT_FOREGROUND_SERVE_PORT;
@@ -17,6 +19,7 @@ const BOOLEAN_FLAGS: Record<string, true> = {
   json: true,
   general: true,
   help: true,
+  version: true,
   hub: true,
   single: true,
   "keep-home": true,
@@ -54,6 +57,8 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       }
     } else if (token === "-h") {
       flags.set("help", true);
+    } else if (token === "-v" || token === "-V") {
+      flags.set("version", true);
     } else {
       positionals.push(token);
     }

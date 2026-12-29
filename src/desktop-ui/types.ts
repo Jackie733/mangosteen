@@ -1,4 +1,4 @@
-export type HubProfileKind = "manual_url" | "local_mac" | "local_wsl" | "remote_ssh";
+export type HubProfileKind = "manual_url" | "local_mac" | "local_windows" | "local_wsl" | "remote_ssh";
 
 export type ConnectionStatus =
   | "idle"
@@ -347,6 +347,8 @@ export interface SetMobileExportResponse {
 export interface DesktopEnvironmentInfo {
   platform: string;
   arch: string;
+  defaultLocalPort?: number;
+  bundledSeedAvailable?: boolean;
   localHubReachable: boolean;
   localHubVersion?: string | null;
   localMgsPath?: string | null;

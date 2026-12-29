@@ -7,6 +7,8 @@ import { MangosteenError } from "./errors.ts";
 import { atomicWriteFile, canonicalRoot } from "./fs.ts";
 import { isGeneralWorkspaceMeta } from "./general_workspace.ts";
 import { observeGitSnapshot } from "./git.ts";
+import { killChildProcessTree } from "./process_tree.ts";
+import { resolveExecutionShell } from "./shell.ts";
 import { buildSanitizedChildEnv } from "../hub/env_sanitizer.ts";
 import { appendTaskMessage, recordTaskChecks } from "./task_engine.ts";
 import { readProjectMeta, readTaskState, taskChecksDir } from "./task_store.ts";
@@ -14,6 +16,7 @@ import { inspectTaskWorktree, resolveBaseBranchTipAsync, resolveTaskCodeRoot } f
 import {
   MAX_CHECK_LOG_BYTES,
   type ProjectCheckCommand,
+  type ProjectShellPreference,
   type TaskCheckResult,
   type TaskChecksSnapshot,
   type TaskDiffStats,
@@ -110,6 +113,7 @@ function execCheckCommand(
   command: string,
   timeoutMs = DEFAULT_CHECK_TIMEOUT_MS,
   signal?: AbortSignal,
+  shellPreference?: ProjectShellPreference,
 ): Promise<{ exitCode: number | null; timedOut: boolean; cancelled: boolean; durationMs: number; rawOutput: string }> {
   if (signal?.aborted) {
     return Promise.resolve({
@@ -129,13 +133,14 @@ function execCheckCommand(
         FORCE_COLOR: "0",
       },
     });
-    const shellBin = process.platform === "win32" ? "sh" : (Bun.which("bash") ?? "sh");
+    const shell = resolveExecutionShell(command, { preference: shellPreference });
 
-    const child = spawn(shellBin, ["-lc", command], {
+    const child = spawn(shell.command, shell.args, {
       cwd,
       env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
-      detached: true,
+      detached: process.platform !== "win32",
+      windowsHide: true,
     });
     let output = "";
     const append = (buf: Buffer) => {
@@ -147,28 +152,7 @@ function execCheckCommand(
     child.stderr?.on("data", append);
 
     const terminateChild = () => {
-      if (!child.pid) return;
-      const pid = child.pid;
-      try {
-        process.kill(-pid, "SIGTERM");
-      } catch {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // Ignore.
-        }
-      }
-      setTimeout(() => {
-        try {
-          process.kill(-pid, "SIGKILL");
-        } catch {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Ignore.
-          }
-        }
-      }, 1000).unref();
+      killChildProcessTree(child, { graceMs: 1_000 });
     };
 
     let timedOut = false;
@@ -688,7 +672,7 @@ export async function runTaskChecks(
         }
         opts.onCheckStart?.({ id: cmd.id, name: cmd.name, command: cmd.command });
         executedAnyCommand = true;
-        const res = await execCheckCommand(codeRoot, cmd.command, DEFAULT_CHECK_TIMEOUT_MS, opts.signal);
+        const res = await execCheckCommand(codeRoot, cmd.command, DEFAULT_CHECK_TIMEOUT_MS, opts.signal, projectMeta.shell);
         const sanitized = sanitizeOutput(res.rawOutput, MAX_CHECK_LOG_BYTES).text;
         atomicWriteFile(path.join(checksDir, `${resultId}.log`), sanitized);
         const preview = sanitized.length > 2000 ? `${sanitized.slice(0, 600)}\n…\n${sanitized.slice(-1200)}` : sanitized;

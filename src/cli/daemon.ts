@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import { isProcessAlive } from "../core/fs.ts";
 import { buildSelfSpawnArgs, isCompiledBinary } from "../core/runtime_binary.ts";
+import { defaultHubPort } from "../core/shell.ts";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -15,7 +16,7 @@ import {
 import type { DaemonInfo } from "../hub/types.ts";
 import { getLocalHubJson } from "./hub_http.ts";
 
-const DEFAULT_HUB_PORT = 4318;
+const DEFAULT_HUB_PORT = defaultHubPort();
 const DEFAULT_HUB_HOST = "127.0.0.1";
 const MAX_HUB_LOG_BYTES = 5 * 1024 * 1024;
 
@@ -139,6 +140,7 @@ export async function startDaemon(options: {
   const child = spawn(cmd, args, {
     cwd: binaryMode ? os.homedir() : path.resolve(cliEntry, "../../.."),
     detached: true,
+    windowsHide: true,
     stdio: ["ignore", outFd, outFd],
     env: childEnv,
   });
@@ -159,7 +161,29 @@ export async function startDaemon(options: {
 
 function isLikelyMangosteenDaemonPid(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  if (process.platform === "win32") return false;
+  if (process.platform === "win32") {
+    try {
+      const cmdline = execFileSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`,
+        ],
+        {
+          stdio: ["ignore", "pipe", "ignore"],
+          encoding: "utf8",
+          timeout: 3_000,
+          windowsHide: true,
+        },
+      ).trim();
+      if (!cmdline) return false;
+      return /(?:\bmangosteen\b|\bmgs(?:\.exe)?\b|src[\\/]cli[\\/]index\.ts).*serve\b|\bserve\b.*--hub\b/i.test(cmdline);
+    } catch {
+      return false;
+    }
+  }
   try {
     const cmdline = execFileSync("ps", ["-o", "args=", "-p", String(pid)], {
       stdio: ["ignore", "pipe", "ignore"],
@@ -224,7 +248,9 @@ export async function stopDaemon(): Promise<{ stopped: boolean; pid: number | nu
 
 export function openUrlInBrowser(url: string): void {
   try {
-    if (process.platform === "linux" && fs.existsSync("/mnt/c/Windows/System32/cmd.exe")) {
+    if (process.platform === "win32") {
+      spawn("cmd.exe", ["/c", "start", "", url], { detached: true, windowsHide: true, stdio: "ignore" }).unref();
+    } else if (process.platform === "linux" && fs.existsSync("/mnt/c/Windows/System32/cmd.exe")) {
       spawn("/mnt/c/Windows/System32/cmd.exe", ["/c", "start", "", url], { detached: true, stdio: "ignore" }).unref();
     } else if (process.platform === "darwin") {
       spawn("open", [url], { detached: true, stdio: "ignore" }).unref();

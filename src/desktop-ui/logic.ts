@@ -634,6 +634,7 @@ export function profileKindLabel(
   profile: { kind?: string; wslDistro?: string | null; useSshTunnel?: boolean } | null | undefined,
 ): string {
   if (!profile) return "";
+  if (profile.kind === "local_windows") return "本机 Windows";
   if (profile.kind === "local_mac") return "本机";
   if (profile.kind === "local_wsl") {
     return profile.wslDistro ? `WSL2 · ${profile.wslDistro}` : "WSL2";

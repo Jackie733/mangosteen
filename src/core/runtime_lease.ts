@@ -3,8 +3,9 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { MangosteenError } from "./errors.ts";
-import { atomicWriteJson, isProcessAlive, readJsonStrict } from "./fs.ts";
+import { atomicWriteJson, fchmodBestEffort, isProcessAlive, noFollowFlag, readJsonStrict } from "./fs.ts";
 import { resolveHubBaseDir } from "./general_workspace.ts";
+import { readWindowsProcessStartTicks, readWindowsSystemBootId } from "./process_tree.ts";
 
 /** Exit code returned when another Mangosteen Runtime already owns the hubDir lease (systemd RestartPreventExitStatus=78). */
 export const RUNTIME_CONFLICT_EXIT_CODE = 78;
@@ -149,6 +150,8 @@ export function readSystemBootId(): string {
     } catch {
       // Fall through.
     }
+  } else if (process.platform === "win32") {
+    return readWindowsSystemBootId();
   }
   return "unknown";
 }
@@ -174,6 +177,9 @@ export function readProcessStartTicks(pid: number): string | null {
     } catch {
       return null;
     }
+  }
+  if (process.platform === "win32") {
+    return readWindowsProcessStartTicks(pid);
   }
   return null;
 }
@@ -236,12 +242,12 @@ function tryPublishLockFile(
   try {
     const fd = fs.openSync(
       tmpPath,
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollowFlag(),
       0o600,
     );
     try {
       fs.writeFileSync(fd, payload, "utf8");
-      fs.fchmodSync(fd, 0o600);
+      fchmodBestEffort(fd, 0o600);
     } finally {
       fs.closeSync(fd);
     }
@@ -258,12 +264,12 @@ function tryPublishLockFile(
         try {
           const fallbackFd = fs.openSync(
             lockPath,
-            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollowFlag(),
             0o600,
           );
           try {
             fs.writeFileSync(fallbackFd, payload, "utf8");
-            fs.fchmodSync(fallbackFd, 0o600);
+            fchmodBestEffort(fallbackFd, 0o600);
           } finally {
             fs.closeSync(fallbackFd);
           }

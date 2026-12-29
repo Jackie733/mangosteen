@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { atomicWriteJson, readJsonStrict, withNamedAdvisoryLock } from "../core/fs.ts";
+import { resolveCommandSpawn } from "../core/shell.ts";
 import { resolveHubDir } from "./registry.ts";
 import {
   acpConfigPath,
@@ -41,24 +42,68 @@ export interface ProbeDependencies {
   signal?: AbortSignal;
 }
 
-function defaultWhich(cmd: string): string | null {
-  const found = Bun.which(cmd);
+export function defaultWhichForPlatform(
+  cmd: string,
+  opts: {
+    platform?: NodeJS.Platform;
+    home?: string;
+    env?: NodeJS.ProcessEnv;
+    bunWhich?: (c: string) => string | null;
+    statSync?: (p: string) => { isFile(): boolean };
+    accessSync?: (p: string, mode: number) => void;
+  } = {},
+): string | null {
+  const platform = opts.platform ?? process.platform;
+  const bunWhich = opts.bunWhich ?? ((c: string) => Bun.which(c) ?? null);
+  const found = bunWhich(cmd);
   if (found) return found;
-  const home = os.homedir();
+
+  const home = opts.home ?? os.homedir();
+  const env = opts.env ?? process.env;
+  const statFn = opts.statSync ?? ((p: string) => fs.statSync(p));
+  const accessFn = opts.accessSync ?? ((p: string, m: number) => fs.accessSync(p, m));
+
+  if (platform === "win32") {
+    const extNames = path.win32.extname(cmd) ? [cmd] : [`${cmd}.exe`, `${cmd}.cmd`, `${cmd}.bat`, cmd];
+    const dirs = [
+      env.LOCALAPPDATA ? path.win32.join(env.LOCALAPPDATA, "Mangosteen", "bin") : "",
+      path.win32.join(home, ".bun", "bin"),
+      env.APPDATA ? path.win32.join(env.APPDATA, "npm") : "",
+      path.win32.join(home, ".local", "bin"),
+      path.win32.join(home, "scoop", "shims"),
+      env.LOCALAPPDATA ? path.win32.join(env.LOCALAPPDATA, "Programs", "Antigravity", "resources", "app", "bin") : "",
+    ].filter(Boolean);
+    for (const dir of dirs) {
+      for (const name of extNames) {
+        const candidate = path.win32.join(dir, name);
+        try {
+          if (statFn(candidate).isFile()) return candidate;
+        } catch {
+          // Try next location.
+        }
+      }
+    }
+    return null;
+  }
+
   const candidates = [
     path.join(home, ".local/share/mise/shims", cmd),
     path.join(home, ".local/bin", cmd),
   ];
   for (const candidate of candidates) {
     try {
-      if (!fs.statSync(candidate).isFile()) continue;
-      fs.accessSync(candidate, fs.constants.X_OK);
+      if (!statFn(candidate).isFile()) continue;
+      accessFn(candidate, fs.constants.X_OK);
       return candidate;
     } catch {
       // Try the next executable location.
     }
   }
   return null;
+}
+
+function defaultWhich(cmd: string): string | null {
+  return defaultWhichForPlatform(cmd);
 }
 
 function defaultRunCmd(
@@ -70,24 +115,35 @@ function defaultRunCmd(
   if (signal?.aborted) return Promise.resolve({ code: 1, stdout: "" });
   const home = os.homedir();
   const cmdDir = path.isAbsolute(cmd) ? path.dirname(cmd) : "";
-  const extraDirs = [
-    cmdDir,
-    path.join(home, ".local/bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-  ].filter(Boolean);
-  const existingPath = process.env.PATH ?? "";
+  const extraDirs =
+    process.platform === "win32"
+      ? [
+          cmdDir,
+          process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Mangosteen", "bin") : "",
+          path.join(home, ".bun", "bin"),
+          process.env.APPDATA ? path.join(process.env.APPDATA, "npm") : "",
+          path.join(home, ".local", "bin"),
+        ].filter(Boolean)
+      : [
+          cmdDir,
+          path.join(home, ".local/bin"),
+          "/opt/homebrew/bin",
+          "/usr/local/bin",
+        ].filter(Boolean);
+  const existingPath = process.env.PATH ?? process.env.Path ?? "";
   const mergedPath = Array.from(new Set([...extraDirs, ...existingPath.split(path.delimiter).filter(Boolean)])).join(
     path.delimiter,
   );
+  const resolved = resolveCommandSpawn(cmd, args);
   return new Promise((resolve) => {
     execFile(
-      cmd,
-      args,
+      resolved.command,
+      resolved.args,
       {
         timeout: timeoutMs,
         encoding: "utf8",
         maxBuffer: 2 * 1024 * 1024,
+        windowsHide: true,
         env: { ...process.env, PATH: mergedPath },
         ...(signal ? { signal } : {}),
       },

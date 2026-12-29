@@ -20,6 +20,7 @@ import {
 } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
 import { canonicalRoot, isProcessAlive, readBoundedText, readJsonlTraceIncremental } from "../../core/fs.ts";
+import { resolveCommandSpawn } from "../../core/shell.ts";
 import { observeGitSnapshot } from "../../core/git.ts";
 import { taskComparisonBaseAsync } from "../../core/task_worktree.ts";
 import { sanitizeHarnessSessionTitle } from "../../core/validate.ts";
@@ -1289,9 +1290,11 @@ export class RunSupervisor {
         child = leasedWorker.worker.child;
       } else {
         workerMode = "ephemeral";
-        child = spawn(spawnSpec.command, spawnSpec.args, {
+        const resolvedSpawn = resolveCommandSpawn(spawnSpec.command, spawnSpec.args);
+        child = spawn(resolvedSpawn.command, resolvedSpawn.args, {
           cwd,
-          detached: true,
+          detached: process.platform !== "win32",
+          windowsHide: true,
           stdio: spawnSpec.stdioPipe ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
           env: {
             ...baseSpawnEnv,

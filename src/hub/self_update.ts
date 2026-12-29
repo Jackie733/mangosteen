@@ -27,6 +27,7 @@ function execFileAsync(
 import { createNodeServiceManager } from "../cli/node_service.ts";
 import { createUserServiceManager } from "../cli/service.ts";
 import { MangosteenError } from "../core/errors.ts";
+import { defaultHubPort } from "../core/shell.ts";
 import {
   buildSelfSpawnArgs,
   DEFAULT_GITHUB_REPO,
@@ -37,7 +38,7 @@ import {
 import { readDaemonInfo, resolveHubDir } from "./registry.ts";
 
 const DEFAULT_HUB_HOST = "127.0.0.1";
-const DEFAULT_HUB_PORT = 4318;
+const DEFAULT_HUB_PORT = defaultHubPort();
 
 export interface ReleaseManifestBinary {
   file: string;
@@ -306,6 +307,10 @@ export function shellQuotePosix(value: string): string {
   return `'${value.replace(/'/g, "'\"'\"'")}'`;
 }
 
+export function quotePowerShellSingle(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
 /**
  * Builds a POSIX shell handoff that waits for the exiting Hub/Node process to release
  * its port before exec'ing the replacement process with preserved bind host/port.
@@ -323,6 +328,87 @@ export function buildUnmanagedRestartShellCommand(opts: {
     `unset MANGOSTEEN_HUB_PID INVOCATION_ID XPC_SERVICE_NAME`,
     `exec ${execLine} </dev/null ${redirect}`,
   ].join("; ");
+}
+
+/**
+ * Builds a Windows PowerShell handoff that waits for the exiting process PID to finish
+ * before launching the replacement binary hidden in the background.
+ */
+export function buildUnmanagedRestartPowerShellCommand(opts: {
+  oldPid: number;
+  cmd: string;
+  args: string[];
+  logFile?: string;
+}): string {
+  const argList = opts.args.map(quotePowerShellSingle).join(", ");
+  const redirect = opts.logFile
+    ? `-RedirectStandardOutput ${quotePowerShellSingle(opts.logFile)} -RedirectStandardError ${quotePowerShellSingle(opts.logFile)}`
+    : "";
+  return [
+    `for ($i = 0; $i -lt 100; $i++) { if (-not (Get-Process -Id ${Math.trunc(opts.oldPid)} -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 100 }`,
+    `Remove-Item Env:MANGOSTEEN_HUB_PID -ErrorAction SilentlyContinue`,
+    `Start-Process -FilePath ${quotePowerShellSingle(opts.cmd)} -ArgumentList @(${argList}) -WindowStyle Hidden ${redirect}`.trim(),
+  ].join("; ");
+}
+
+/**
+ * Atomically replaces an executable on disk. On Windows, renames the running `.exe` aside to
+ * `<execPath>.old` before moving the staged binary into place because Windows forbids overwriting
+ * an actively executing image directly.
+ */
+export function replaceBinaryAtomic(
+  execPath: string,
+  bytes: Buffer,
+  options: { platform?: NodeJS.Platform; pid?: number } = {},
+): { backupPath: string | null } {
+  const platform = options.platform ?? process.platform;
+  const pid = options.pid ?? process.pid;
+  const tmpPath = `${execPath}.upgrade.${pid}`;
+  fs.writeFileSync(tmpPath, bytes, { mode: 0o755 });
+  if (platform !== "win32") {
+    fs.chmodSync(tmpPath, 0o755);
+    fs.renameSync(tmpPath, execPath);
+    return { backupPath: null };
+  }
+  const backupPath = `${execPath}.old`;
+  try {
+    if (fs.existsSync(backupPath)) fs.rmSync(backupPath, { force: true });
+  } catch {
+    // Best-effort removal of previous backup.
+  }
+  fs.renameSync(execPath, backupPath);
+  try {
+    fs.renameSync(tmpPath, execPath);
+  } catch (err) {
+    // Roll back so the installation never ends up missing its executable.
+    try {
+      if (!fs.existsSync(execPath) && fs.existsSync(backupPath)) {
+        fs.renameSync(backupPath, execPath);
+      }
+    } catch {
+      // Ignore rollback failure.
+    }
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore temp cleanup failure.
+    }
+    throw err;
+  }
+  return { backupPath };
+}
+
+/** Best-effort removal of a stale `<execPath>.old` left behind by a Windows rename-aside self-update. */
+export function cleanupStaleUpgradeBackup(execPath: string = process.execPath): void {
+  try {
+    const resolved = fs.realpathSync(execPath);
+    const oldPath = `${resolved}.old`;
+    if (fs.existsSync(oldPath)) {
+      fs.rmSync(oldPath, { force: true });
+    }
+  } catch {
+    // Ignore when backup is still held or absent.
+  }
 }
 
 export function buildServiceRestartSubArgs(role: "hub" | "node"): string[] {
@@ -371,6 +457,7 @@ export function scheduleHubRestart(opts?: {
         };
         const child = spawnImpl(cmd, args, {
           detached: true,
+          windowsHide: true,
           stdio: "ignore",
           env: childEnv,
         });
@@ -402,12 +489,10 @@ export function scheduleHubRestart(opts?: {
         ];
   const { cmd, args } = buildSelfSpawnArgs(subArgs);
   const logFile = path.join(hubDir, role === "node" ? "node.log" : "daemon.log");
-  const handoffCmd = buildUnmanagedRestartShellCommand({
-    oldPid: previousPid,
-    cmd,
-    args,
-    logFile,
-  });
+  const isWin = process.platform === "win32";
+  const handoffCmd = isWin
+    ? buildUnmanagedRestartPowerShellCommand({ oldPid: previousPid, cmd, args, logFile })
+    : buildUnmanagedRestartShellCommand({ oldPid: previousPid, cmd, args, logFile });
 
   setTimeout(() => {
     try {
@@ -418,11 +503,18 @@ export function scheduleHubRestart(opts?: {
       delete childEnv.MANGOSTEEN_HUB_PID;
       delete childEnv.INVOCATION_ID;
       delete childEnv.XPC_SERVICE_NAME;
-      const child = spawnImpl("sh", ["-c", handoffCmd], {
-        detached: true,
-        stdio: "ignore",
-        env: childEnv,
-      });
+      const child = isWin
+        ? spawnImpl("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", handoffCmd], {
+            detached: true,
+            windowsHide: true,
+            stdio: "ignore",
+            env: childEnv,
+          })
+        : spawnImpl("sh", ["-c", handoffCmd], {
+            detached: true,
+            stdio: "ignore",
+            env: childEnv,
+          });
       child.unref?.();
     } catch {
       return;
@@ -507,10 +599,7 @@ export async function performHubUpgrade(opts?: {
     }
 
     const execPath = fs.realpathSync(process.execPath);
-    const tmpPath = `${execPath}.upgrade.${process.pid}`;
-    fs.writeFileSync(tmpPath, bytes, { mode: 0o755 });
-    fs.chmodSync(tmpPath, 0o755);
-    fs.renameSync(tmpPath, execPath);
+    replaceBinaryAtomic(execPath, bytes);
 
     const restarting = !opts?.skipRestart;
     if (restarting) {

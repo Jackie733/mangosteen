@@ -5,6 +5,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot, isProcessAlive } from "../core/fs.ts";
+import { resolveWindowsOwnedLoopbackHosts, terminateWindowsProcessTree } from "../core/process_tree.ts";
+import { resolveExecutionShell } from "../core/shell.ts";
 import { sanitizeOutput } from "../core/validate.ts";
 import { buildSanitizedChildEnv } from "./env_sanitizer.ts";
 import { isProcessGroupAlive } from "./executor/types.ts";
@@ -309,6 +311,10 @@ export function resolveOwnedLoopbackHostsForProcessGroup(rootPid: number, port: 
     }
   }
 
+  if (process.platform === "win32") {
+    return resolveWindowsOwnedLoopbackHosts(rootPid, port);
+  }
+
   return [];
 }
 
@@ -329,12 +335,17 @@ const isGroupAlive = isProcessGroupAlive;
 function reapProcessGroup(pid: number | undefined | null, child?: ChildProcess | null): void {
   if (!pid || pid <= 0) return;
   if (process.platform === "win32") {
-    try {
-      if (!child || (child.exitCode === null && child.signalCode === null)) {
-        process.kill(pid, "SIGTERM");
-      }
-    } catch {
-      // Ignore exited process.
+    const alreadyExited = Boolean(child && (child.exitCode !== null || child.signalCode !== null));
+    terminateWindowsProcessTree(pid, { force: alreadyExited });
+    if (!alreadyExited) {
+      const timer = setTimeout(() => {
+        terminateWindowsProcessTree(pid, { force: true });
+      }, 1500);
+      timer.unref?.();
+      child?.once("exit", () => {
+        clearTimeout(timer);
+        terminateWindowsProcessTree(pid, { force: true });
+      });
     }
     return;
   }
@@ -674,19 +685,14 @@ export class PreviewManager {
           MANGOSTEEN_TASK_ID: input.taskId,
         },
       });
-      const child =
-        process.platform === "win32"
-          ? spawn("cmd", ["/c", cleanCommand], {
-              cwd: resolvedCodeRoot,
-              stdio: ["ignore", "pipe", "pipe"],
-              env: childEnv,
-            })
-          : spawn("bash", ["-lc", cleanCommand], {
-              cwd: resolvedCodeRoot,
-              detached: true,
-              stdio: ["ignore", "pipe", "pipe"],
-              env: childEnv,
-            });
+      const shell = resolveExecutionShell(cleanCommand);
+      const child = spawn(shell.command, shell.args, {
+        cwd: resolvedCodeRoot,
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: childEnv,
+      });
 
       entry.port = port;
       entry.pid = child.pid ?? null;

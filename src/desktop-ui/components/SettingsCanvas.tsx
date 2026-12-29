@@ -139,7 +139,7 @@ export interface SettingsCanvasProps {
   inFlightKeepalive: ReadonlySet<string>;
   inFlightMobileExport: ReadonlySet<string>;
   busyProfileId: string | null;
-  onOpenAddDevice: (preset?: { tab?: "wsl" | "ssh" | "manual"; distro?: string }) => void;
+  onOpenAddDevice: (preset?: { tab?: "local" | "wsl" | "ssh" | "manual"; distro?: string }) => void;
   onEditProfile: (profile: HubProfileView) => void;
   onJoinProfile: (profileId: string) => void;
   onLeaveProfile: (profileId: string) => void;
@@ -160,7 +160,7 @@ export interface SettingsCanvasProps {
 function ProfileKindIcon({ kind }: { kind: string }) {
   if (kind === "local_wsl") return <Terminal aria-hidden="true" className="size-4 text-muted-foreground" />;
   if (kind === "remote_ssh") return <Server aria-hidden="true" className="size-4 text-muted-foreground" />;
-  if (kind === "local_mac") return <Laptop aria-hidden="true" className="size-4 text-muted-foreground" />;
+  if (kind === "local_mac" || kind === "local_windows") return <Laptop aria-hidden="true" className="size-4 text-muted-foreground" />;
   return <Globe aria-hidden="true" className="size-4 text-muted-foreground" />;
 }
 
@@ -611,6 +611,30 @@ export function SettingsCanvas({
                       </Button>
                     </div>
                   </div>
+
+                  {/* ONE quiet native Windows discovery suggestion when on Windows without a local_windows profile */}
+                  {envInfo?.platform === "windows" &&
+                    !profiles.some((p) => p.kind === "local_windows") && (
+                      <div
+                        data-testid="settings-windows-local-discovery-row"
+                        className="flex items-center justify-between gap-3 rounded-lg border border-border bg-[var(--surface-sunken)]/60 px-3.5 py-2.5"
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5 text-xs">
+                          <Laptop aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                          <span className="truncate text-foreground">
+                            可接入本机 Windows 原生环境（默认端口 {envInfo.defaultLocalPort ?? 4319}，管理 C:\ / D:\ 仓库与本机 Agent）
+                          </span>
+                        </div>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          data-testid="settings-windows-local-quick-setup-btn"
+                          onClick={() => onOpenAddDevice({ tab: "local" })}
+                        >
+                          一键接入
+                        </Button>
+                      </div>
+                    )}
 
                   {/* ONE quiet WSL discovery suggestion ONLY when Windows detects unsaved distro(s) */}
                   {undiscoveredWsl.length > 0 && (

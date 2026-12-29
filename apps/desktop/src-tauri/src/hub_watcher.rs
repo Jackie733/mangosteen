@@ -566,7 +566,7 @@ pub fn spawn_profile_watcher(app: AppHandle, profile_id: String) -> u64 {
                                 None
                             }
                         }
-                        HubProfileKind::LocalMac => {
+                        HubProfileKind::LocalMac | HubProfileKind::LocalWindows => {
                             tauri::async_runtime::spawn_blocking(probe_local_cli_status)
                                 .await
                                 .ok()

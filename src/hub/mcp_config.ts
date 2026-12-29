@@ -4,7 +4,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, canonicalRoot, readJsonStrict } from "../core/fs.ts";
+import { killChildProcessTree } from "../core/process_tree.ts";
 import { getRuntimeBuildMetadata } from "../core/runtime_binary.ts";
+import { resolveCommandSpawn } from "../core/shell.ts";
 import { isRecord, isSafeText, sanitizeOutput } from "../core/validate.ts";
 import {
   MCP_TRANSPORT_TYPES,
@@ -643,10 +645,12 @@ async function probeStdioMcpServer(
     });
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(server.command!, server.args ?? [], {
+      const resolvedSpawn = resolveCommandSpawn(server.command!, server.args ?? []);
+      child = spawn(resolvedSpawn.command, resolvedSpawn.args, {
         cwd: opts.cwd,
         env: childEnv,
         detached: process.platform !== "win32",
+        windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
       });
     } catch (err) {
@@ -667,11 +671,7 @@ async function probeStdioMcpServer(
 
     const killChild = () => {
       try {
-        if (child.pid && process.platform !== "win32") {
-          process.kill(-child.pid, "SIGKILL");
-        } else {
-          child.kill("SIGKILL");
-        }
+        killChildProcessTree(child, { graceMs: 500 });
       } catch {
         // Ignore already-exited child.
       }

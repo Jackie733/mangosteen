@@ -1818,7 +1818,12 @@ export function DesktopMainApp() {
           onOpenAddDevice={() =>
             setAddDialogState({
               open: true,
-              tab: envInfo?.platform === "windows" ? "wsl" : "ssh",
+              tab:
+                envInfo?.platform === "windows"
+                  ? profiles.some((p) => p.kind === "local_windows")
+                    ? "wsl"
+                    : "local"
+                  : "ssh",
             })
           }
           onRefreshAll={() => void refreshWorkspace(null)}
@@ -1892,7 +1897,13 @@ export function DesktopMainApp() {
                 onOpenAddDevice={(preset) =>
                   setAddDialogState({
                     open: true,
-                    tab: preset?.tab ?? (envInfo?.platform === "windows" ? "wsl" : "ssh"),
+                    tab:
+                      preset?.tab ??
+                      (envInfo?.platform === "windows"
+                        ? profiles.some((p) => p.kind === "local_windows")
+                          ? "wsl"
+                          : "local"
+                        : "ssh"),
                     distro: preset?.distro,
                   })
                 }

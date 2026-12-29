@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import { resolveCommandSpawn } from "../../core/shell.ts";
 import { killProcessGroup } from "../executor/types.ts";
 
 const DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024;
@@ -105,10 +106,12 @@ export function probeJsonRpcInitialize(opts: {
   return new Promise((resolve) => {
     let settled = false;
     let stderrBuf = "";
-    const child = spawn(opts.command, opts.args, {
+    const resolvedSpawn = resolveCommandSpawn(opts.command, opts.args);
+    const child = spawn(resolvedSpawn.command, resolvedSpawn.args, {
       cwd: opts.cwd,
       env: opts.env,
       detached: process.platform !== "win32",
+      windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
 

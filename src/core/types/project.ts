@@ -14,6 +14,10 @@ export const OUTPUT_LANGUAGES = ["zh-CN", "en", "auto"] as const;
 
 export type OutputLanguage = (typeof OUTPUT_LANGUAGES)[number];
 
+export const PROJECT_SHELL_PREFERENCES = ["auto", "powershell", "git-bash", "cmd"] as const;
+
+export type ProjectShellPreference = (typeof PROJECT_SHELL_PREFERENCES)[number];
+
 export const GIT_REMOTE_PROVIDERS = ["github", "gitee"] as const;
 
 export type GitRemoteProvider = (typeof GIT_REMOTE_PROVIDERS)[number];
@@ -71,6 +75,8 @@ export interface ProjectMetadata {
   name: string;
   privacyMode: PrivacyMode;
   outputLanguage?: OutputLanguage;
+  /** Optional Windows shell override for project checks, setup scripts, and preview commands. */
+  shell?: ProjectShellPreference;
   checks?: ProjectChecksConfig;
   github?: ProjectGitHubConfig;
   worktree?: ProjectWorktreeConfig;

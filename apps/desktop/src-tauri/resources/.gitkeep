@@ -1,0 +1,2 @@
+# Placeholder so Tauri resource glob `resources/*` stays valid during local dev and cargo tests.
+# CI release builds populate `mgs-seed.exe` (Windows) or `mgs-seed` (macOS) here before `tauri build`.

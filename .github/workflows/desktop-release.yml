@@ -62,6 +62,12 @@ jobs:
         working-directory: apps/desktop
         run: bun install
 
+      - name: Build bundled Windows Runtime seed binary (mgs-seed.exe)
+        shell: pwsh
+        run: |
+          bun run scripts/build-binary.ts --target bun-windows-x64 --outfile apps/desktop/src-tauri/resources/mgs-seed.exe
+          .\apps\desktop\src-tauri\resources\mgs-seed.exe --version
+
       - name: Build desktop UI assets
         working-directory: apps/desktop
         run: bun run build:ui
@@ -113,6 +119,12 @@ jobs:
       - name: Install desktop CLI dependencies
         working-directory: apps/desktop
         run: bun install
+
+      - name: Build bundled macOS Runtime seed binary (mgs-seed)
+        run: |
+          bun run scripts/build-binary.ts --target bun-darwin-arm64 --outfile apps/desktop/src-tauri/resources/mgs-seed
+          chmod +x apps/desktop/src-tauri/resources/mgs-seed
+          ./apps/desktop/src-tauri/resources/mgs-seed --version
 
       - name: Build desktop UI assets
         working-directory: apps/desktop

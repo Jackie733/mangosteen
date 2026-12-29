@@ -1,14 +1,14 @@
 use crate::editors::detect_wsl_distros;
-use crate::profiles::{profile_short_hash, profile_url_port};
+use crate::profiles::{default_local_hub_port, profile_short_hash, profile_url_port};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use url::Url;
 
 pub const DEFAULT_RELEASE_REPO: &str = "Jackie733/mangosteen";
@@ -34,6 +34,8 @@ fn configure_hidden(cmd: &mut Command) {
 pub struct DesktopEnvironmentInfo {
     pub platform: String,
     pub arch: String,
+    pub default_local_port: u16,
+    pub bundled_seed_available: bool,
     pub local_hub_reachable: bool,
     pub local_hub_version: Option<String>,
     pub local_mgs_path: Option<String>,
@@ -439,19 +441,72 @@ pub fn is_ssh_available() -> bool {
         .is_ok()
 }
 
-pub fn find_local_mgs_binary() -> Option<PathBuf> {
-    if let Some(home) = dirs::home_dir() {
-        for candidate in [
-            home.join(".local").join("bin").join("mgs"),
-            home.join(".bun").join("bin").join("mgs"),
-        ] {
-            if candidate.is_file() {
-                return Some(candidate);
+pub fn default_user_mgs_install_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("Mangosteen").join("bin").join("mgs.exe"));
             }
         }
+        return dirs::home_dir().map(|h| h.join(".local").join("bin").join("mgs.exe"));
     }
     #[cfg(not(target_os = "windows"))]
     {
+        dirs::home_dir().map(|h| h.join(".local").join("bin").join("mgs"))
+    }
+}
+
+pub fn find_local_mgs_binary() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(preferred) = default_user_mgs_install_path() {
+            if preferred.is_file() {
+                return Some(preferred);
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            for candidate in [
+                home.join(".local").join("bin").join("mgs.exe"),
+                home.join(".bun").join("bin").join("mgs.exe"),
+                home.join(".local").join("bin").join("mgs"),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        let mut cmd = Command::new("where.exe");
+        configure_hidden(&mut cmd);
+        cmd.arg("mgs").stdin(Stdio::null());
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let p = PathBuf::from(trimmed);
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            for candidate in [
+                home.join(".local").join("bin").join("mgs"),
+                home.join(".bun").join("bin").join("mgs"),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
         for static_bin in ["/opt/homebrew/bin/mgs", "/usr/local/bin/mgs"] {
             let p = PathBuf::from(static_bin);
             if p.is_file() {
@@ -486,8 +541,216 @@ pub fn find_local_mgs_binary() -> Option<PathBuf> {
                 }
             }
         }
+        None
+    }
+}
+
+// ---------- Option B: Bundled Runtime Seed Binary (Windows & macOS Out-of-the-Box) ----------
+
+/// Parses a SemVer string (e.g. `1.2.0`, `v1.2.3-beta.1`, `hub-v1.3.0`) into `(major, minor, patch)`.
+pub fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("hub-")
+        .trim_start_matches('v')
+        .trim_start_matches('V');
+    let core = cleaned.split(['-', '+', ' ', '\r', '\n']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Pure policy check for bundled seed installation:
+/// - NEVER overwrites a source-repo symlink (`bun link` developer checkout).
+/// - Seeds when no binary is installed yet.
+/// - Upgrades monotonically only when `seed_version > installed_version` (never downgrades).
+pub fn should_seed_binary(
+    installed_version: Option<&str>,
+    seed_version: Option<&str>,
+    is_source_symlink: bool,
+) -> bool {
+    if is_source_symlink {
+        return false;
+    }
+    let Some(inst_raw) = installed_version else {
+        return true;
+    };
+    let (Some(inst), Some(seed)) = (parse_semver_tuple(inst_raw), seed_version.and_then(parse_semver_tuple)) else {
+        return false;
+    };
+    seed > inst
+}
+
+pub fn is_source_mgs_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    if let Ok(target) = std::fs::read_link(path) {
+        let lower = target.to_string_lossy().to_ascii_lowercase();
+        if lower.ends_with(".ts") || lower.ends_with(".tsx") || lower.ends_with(".js") || lower.ends_with(".mjs") {
+            return true;
+        }
+    }
+    true
+}
+
+pub fn probe_mgs_binary_version(bin: &Path) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    configure_hidden(&mut cmd);
+    cmd.arg("--version").stdin(Stdio::null());
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if parse_semver_tuple(&text).is_some() {
+                return Some(text);
+            }
+        }
+    }
+    let mut status_cmd = Command::new(bin);
+    configure_hidden(&mut status_cmd);
+    status_cmd.args(["status", "--json"]).stdin(Stdio::null());
+    if let Ok(out) = status_cmd.output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Ok(parsed) = parse_cli_status_json(&text) {
+            if let Some(v) = parsed.version {
+                if parse_semver_tuple(&v).is_some() {
+                    return Some(v);
+                }
+            }
+        }
     }
     None
+}
+
+pub fn bundled_seed_binary_path(app: &AppHandle) -> Option<PathBuf> {
+    let res_dir = app.path().resource_dir().ok()?;
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &["seed/mgs-seed.exe", "resources/mgs-seed.exe", "mgs-seed.exe"]
+    } else {
+        &["seed/mgs-seed", "resources/mgs-seed", "mgs-seed"]
+    };
+    for rel in candidates {
+        let full = res_dir.join(rel);
+        if let Ok(meta) = std::fs::metadata(&full) {
+            // Ignore tiny placeholder files like `.gitkeep` (real compiled binaries are >10 MiB).
+            if meta.is_file() && meta.len() > 1024 {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub struct SeedBinaryOutcome {
+    pub path: PathBuf,
+    pub seeded: bool,
+    pub upgraded: bool,
+    pub version: Option<String>,
+}
+
+/// Ensures the user's standard `mgs` binary (`%LOCALAPPDATA%\Mangosteen\bin\mgs.exe` on Windows,
+/// `~/.local/bin/mgs` on macOS/Linux) is seeded from the Desktop bundle when missing or older,
+/// without ever overwriting source-repo symlinks or downgrading a newer standalone install.
+pub fn ensure_seeded_local_mgs_binary(app: &AppHandle) -> Result<Option<SeedBinaryOutcome>, String> {
+    let Some(seed_path) = bundled_seed_binary_path(app) else {
+        return Ok(None);
+    };
+    let Some(target_path) = default_user_mgs_install_path() else {
+        return Err("无法解析本机用户二进制安装目录".to_string());
+    };
+
+    if is_source_mgs_symlink(&target_path) {
+        let ver = probe_mgs_binary_version(&target_path);
+        return Ok(Some(SeedBinaryOutcome {
+            path: target_path,
+            seeded: false,
+            upgraded: false,
+            version: ver,
+        }));
+    }
+
+    let existed = target_path.is_file();
+    let installed_ver = if existed {
+        probe_mgs_binary_version(&target_path)
+    } else {
+        None
+    };
+    let seed_ver = probe_mgs_binary_version(&seed_path);
+
+    if !should_seed_binary(installed_ver.as_deref(), seed_ver.as_deref(), false) {
+        return Ok(Some(SeedBinaryOutcome {
+            path: target_path,
+            seeded: false,
+            upgraded: false,
+            version: installed_ver.or(seed_ver),
+        }));
+    }
+
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建本机 Runtime 目录失败 ({}): {e}", parent.display()))?;
+    }
+
+    let tmp_path = target_path.with_extension(format!("seed-tmp-{}", std::process::id()));
+    std::fs::copy(&seed_path, &tmp_path)
+        .map_err(|e| format!("释放内置 mgs 种子二进制失败: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if existed {
+            let old_path = target_path.with_extension("exe.old");
+            let _ = std::fs::remove_file(&old_path);
+            let _ = std::fs::rename(&target_path, &old_path);
+        }
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, &target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("落盘本机 mgs 二进制失败: {err}"));
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(parent) = target_path.parent() {
+        ensure_windows_user_path_entry(parent);
+    }
+
+    Ok(Some(SeedBinaryOutcome {
+        path: target_path,
+        seeded: true,
+        upgraded: existed,
+        version: seed_ver,
+    }))
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_windows_user_path_entry(dir: &Path) {
+    let dir_str = dir.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$d = '{dir_str}'; $cur = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+         $parts = @(); if ($cur) {{ $parts = $cur.Split(';') | Where-Object {{ $_.Trim() -ne '' }} }}; \
+         if (-not ($parts | Where-Object {{ $_.TrimEnd('\\') -ieq $d.TrimEnd('\\') }})) {{ \
+           [Environment]::SetEnvironmentVariable('Path', ((@($parts) + $d) -join ';'), 'User') \
+         }}"
+    );
+    let mut cmd = Command::new("powershell.exe");
+    configure_hidden(&mut cmd);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = cmd.status();
 }
 
 // ---------- M1 & M2: CLI `mgs status --json`, Offline Binary Discovery & Identity Cross-Check ----------
@@ -1364,10 +1627,13 @@ pub async fn wake_wsl_and_probe(
     (last_probe, cli_probe, detail)
 }
 
-pub async fn detect_environment() -> DesktopEnvironmentInfo {
-    let local_version = probe_hub_health("http://127.0.0.1:4318").await;
+pub async fn detect_environment(app: Option<&AppHandle>) -> DesktopEnvironmentInfo {
+    let default_port = default_local_hub_port();
+    let local_url = format!("http://127.0.0.1:{default_port}");
+    let local_version = probe_hub_health(&local_url).await;
     let wsl_distros = detect_wsl_distros();
     let local_mgs_path = find_local_mgs_binary().map(|p| p.to_string_lossy().to_string());
+    let bundled_seed_available = app.and_then(bundled_seed_binary_path).is_some();
     let ssh_available = is_ssh_available();
     let ssh_hosts = if ssh_available {
         list_ssh_config_hosts()
@@ -1378,6 +1644,8 @@ pub async fn detect_environment() -> DesktopEnvironmentInfo {
     DesktopEnvironmentInfo {
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
+        default_local_port: default_port,
+        bundled_seed_available,
         local_hub_reachable: local_version.is_some(),
         local_hub_version: local_version,
         local_mgs_path,
@@ -2611,15 +2879,168 @@ pub async fn wait_for_hub_probe_with_scope_local(
     last
 }
 
-/// Runs install, legacy-node migration, or upgrade on a local macOS/Linux host.
+/// Runs native Windows install, upgrade, or startup using the seeded or installed `mgs.exe`.
+async fn provision_or_upgrade_windows_local_runtime(
+    app: &AppHandle,
+    options: &HubBootstrapOptions,
+    allow_remote_download: bool,
+) -> Result<ProvisionResult, String> {
+    let mut logs: Vec<String> = Vec::new();
+    let mut upgraded_binary = false;
+
+    let app_for_seed = app.clone();
+    match tauri::async_runtime::spawn_blocking(move || ensure_seeded_local_mgs_binary(&app_for_seed))
+        .await
+        .map_err(|e| format!("释放内置 Windows Runtime 任务异常: {e}"))?
+    {
+        Ok(Some(outcome)) => {
+            if outcome.seeded {
+                upgraded_binary = outcome.upgraded;
+                let msg = format!(
+                    "已从桌面端离线释放本机 Runtime 至 {} ({})",
+                    outcome.path.display(),
+                    outcome.version.as_deref().unwrap_or("bundled")
+                );
+                emit_log(app, &msg, "stdout");
+                logs.push(msg);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            emit_log(app, &format!("离线种子释放跳过：{err}"), "stderr");
+            logs.push(format!("离线种子释放跳过：{err}"));
+        }
+    }
+
+    let mut mgs_bin = find_local_mgs_binary();
+    if (mgs_bin.is_none() || options.force_upgrade) && allow_remote_download {
+        let repo = release_repo();
+        let script_url = format!(
+            "https://raw.githubusercontent.com/{repo}/main/scripts/install.ps1"
+        );
+        emit_log(
+            app,
+            &format!("正在通过 PowerShell 安装/升级 Windows Runtime ({script_url})..."),
+            "stdout",
+        );
+        let ps_cmd = format!(
+            "$s = Invoke-RestMethod -Uri '{url}'; & ([ScriptBlock]::Create($s)) -Repo '{repo}' -NoService",
+            url = script_url.replace('\'', "''"),
+            repo = repo.replace('\'', "''"),
+        );
+        let app_clone = app.clone();
+        let (ps_logs, _) = tauri::async_runtime::spawn_blocking(move || {
+            let mut cmd = Command::new("powershell.exe");
+            configure_hidden(&mut cmd);
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &ps_cmd,
+            ]);
+            run_command_streaming(&app_clone, cmd, None)
+        })
+        .await
+        .map_err(|e| format!("PowerShell 安装 Windows Runtime 任务异常: {e}"))??;
+        logs.extend(ps_logs);
+        upgraded_binary = true;
+        mgs_bin = find_local_mgs_binary();
+    }
+
+    let Some(bin) = mgs_bin else {
+        return Err(
+            "本机未找到 mgs.exe（安装包未携带离线种子且未启用联网下载），请安装 Mangosteen Windows Runtime 后重试"
+                .to_string(),
+        );
+    };
+
+    let target_url = format!("http://{}:{}", options.host, options.port);
+    let bin_start = bin.clone();
+    let host_arg = options.host.clone();
+    let port_str = options.port.to_string();
+    let force_restart = options.force_upgrade;
+    let app_clone = app.clone();
+    let (start_logs, _) = tauri::async_runtime::spawn_blocking(move || {
+        // Check if managed scheduled-task service is already installed; if so, restart/start via service manager
+        // so Desktop and CLI never fight over `runtime.lock`.
+        let mut status_cmd = Command::new(&bin_start);
+        configure_hidden(&mut status_cmd);
+        status_cmd
+            .args(["service", "status", "--json"])
+            .stdin(Stdio::null());
+        let has_service = status_cmd
+            .output()
+            .ok()
+            .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+            .and_then(|v| v.get("installed").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+
+        let mut cmd = Command::new(&bin_start);
+        configure_hidden(&mut cmd);
+        if has_service {
+            cmd.args([
+                "service",
+                if force_restart { "restart" } else { "start" },
+            ]);
+        } else if force_restart {
+            cmd.args(["restart", "--host", &host_arg, "--port", &port_str]);
+        } else {
+            cmd.args(["start", "--host", &host_arg, "--port", &port_str]);
+        }
+        run_command_streaming(&app_clone, cmd, None)
+    })
+    .await
+    .map_err(|e| format!("启动本机 Windows Runtime 任务异常: {e}"))??;
+    logs.extend(start_logs);
+
+    let version = wait_for_hub_health(&target_url, Duration::from_secs(12)).await;
+    Ok(ProvisionResult {
+        ok: version.is_some(),
+        url: target_url,
+        version,
+        service_mode: Some("windows-local".to_string()),
+        logs,
+        mode: Some("hub".to_string()),
+        migrated_legacy_node: false,
+        mobile_export_enabled: false,
+        upgraded_binary,
+        backup_dir: None,
+    })
+}
+
+/// Runs install, legacy-node migration, or upgrade on a local macOS/Linux/Windows host.
+/// Option B: always checks/seeds the Desktop-bundled runtime binary first for offline OOB support.
 pub async fn provision_or_upgrade_local_runtime(
     app: &AppHandle,
     options: &HubBootstrapOptions,
     allow_remote_download: bool,
 ) -> Result<ProvisionResult, String> {
     if cfg!(target_os = "windows") {
-        return Err("Windows 本机请使用 WSL2 迁移或升级通道".to_string());
+        return provision_or_upgrade_windows_local_runtime(app, options, allow_remote_download)
+            .await;
     }
+
+    // Seed bundled macOS/Linux binary into `~/.local/bin/mgs` first so fresh Desktop installs work 100% offline.
+    let app_for_seed = app.clone();
+    if let Ok(Ok(Some(outcome))) =
+        tauri::async_runtime::spawn_blocking(move || ensure_seeded_local_mgs_binary(&app_for_seed))
+            .await
+    {
+        if outcome.seeded {
+            emit_log(
+                app,
+                &format!(
+                    "已从桌面端离线释放本机 Runtime 至 {} ({})",
+                    outcome.path.display(),
+                    outcome.version.as_deref().unwrap_or("bundled")
+                ),
+                "stdout",
+            );
+        }
+    }
+
     let repo = release_repo();
     let mgs_state = tauri::async_runtime::spawn_blocking(probe_local_mgs_state)
         .await
@@ -2878,7 +3299,70 @@ pub async fn run_mobile_export_local(
     options: &MobileExportScriptOptions,
 ) -> Result<(Vec<String>, Option<serde_json::Value>), String> {
     if cfg!(target_os = "windows") {
-        return Err("Windows 本机请通过 WSL2 设备配置手机入口共享".to_string());
+        let Some(bin) = find_local_mgs_binary() else {
+            return Err("本机未找到 mgs.exe，请先初始化本机 Windows Runtime".to_string());
+        };
+        let secrets: Vec<String> = options
+            .token
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .collect();
+        let enabled = options.enabled;
+        let hub_url = options.hub_url.clone();
+        let node_id = options.node_id.clone();
+        let token = options.token.clone();
+        let allow_insecure_lan = options.allow_insecure_lan;
+        let app_clone = app.clone();
+        let (logs, status_val) = tauri::async_runtime::spawn_blocking(move || {
+            let mut all_logs = Vec::new();
+            if enabled {
+                if let (Some(u), Some(id), Some(tk)) = (hub_url, node_id, token) {
+                    let mut conn = Command::new(&bin);
+                    configure_hidden(&mut conn);
+                    conn.args([
+                        "node",
+                        "connect",
+                        &u,
+                        "--id",
+                        &id,
+                        "--token",
+                        &tk,
+                        "--save-only",
+                    ]);
+                    let (l, _) =
+                        run_command_streaming_with_redaction(&app_clone, conn, None, secrets.clone())?;
+                    all_logs.extend(l);
+                }
+                let mut en = Command::new(&bin);
+                configure_hidden(&mut en);
+                en.args(["node", "export", "enable"]);
+                if allow_insecure_lan {
+                    en.arg("--allow-insecure-lan");
+                }
+                let (l, _) =
+                    run_command_streaming_with_redaction(&app_clone, en, None, secrets.clone())?;
+                all_logs.extend(l);
+            } else {
+                let mut dis = Command::new(&bin);
+                configure_hidden(&mut dis);
+                dis.args(["node", "export", "disable"]);
+                let (l, _) =
+                    run_command_streaming_with_redaction(&app_clone, dis, None, secrets.clone())?;
+                all_logs.extend(l);
+            }
+            let mut st = Command::new(&bin);
+            configure_hidden(&mut st);
+            st.args(["node", "export", "status", "--json"]).stdin(Stdio::null());
+            let parsed = st
+                .output()
+                .ok()
+                .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
+            Ok::<_, String>((all_logs, parsed))
+        })
+        .await
+        .map_err(|e| format!("Windows 本机手机共享配置任务异常: {e}"))??;
+        return Ok((logs, status_val));
     }
     let script = build_mobile_export_script(options)?;
     let secrets: Vec<String> = options
@@ -4895,5 +5379,24 @@ exit 0
         assert!(hub_dir.join("node_client.json").is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bundled_seed_policy_is_monotonic_and_protects_source_symlinks() {
+        assert_eq!(parse_semver_tuple("1.2.0"), Some((1, 2, 0)));
+        assert_eq!(parse_semver_tuple("v1.3.4"), Some((1, 3, 4)));
+        assert_eq!(parse_semver_tuple("hub-v2.0.1-rc.1"), Some((2, 0, 1)));
+        assert_eq!(parse_semver_tuple("not-a-version"), None);
+
+        // Fresh install always seeds.
+        assert!(should_seed_binary(None, Some("1.2.0"), false));
+        // Monotonic upgrade when bundled seed is newer.
+        assert!(should_seed_binary(Some("1.2.0"), Some("1.3.0"), false));
+        // Never re-seed same version or downgrade a newer standalone binary.
+        assert!(!should_seed_binary(Some("1.2.0"), Some("1.2.0"), false));
+        assert!(!should_seed_binary(Some("1.4.0"), Some("1.2.0"), false));
+        // Never overwrite a source-repo symlink (`bun link`).
+        assert!(!should_seed_binary(None, Some("1.2.0"), true));
+        assert!(!should_seed_binary(Some("1.0.0"), Some("9.9.9"), true));
     }
 }

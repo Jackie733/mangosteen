@@ -285,6 +285,7 @@ export interface BrowseDirEntry {
 export interface BrowseDirResponse {
   currentPath: string;
   parentPath: string | null;
+  roots?: string[];
   isGitRepo: boolean;
   mangosteenInitialized: boolean;
   entries: BrowseDirEntry[];

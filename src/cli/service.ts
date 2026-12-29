@@ -12,8 +12,9 @@ import {
   readRuntimeLockRecord,
 } from "../core/runtime_lease.ts";
 import { MangosteenError } from "../core/errors.ts";
-import { atomicWriteFile, atomicWriteJson, isProcessAlive } from "../core/fs.ts";
+import { atomicWriteFile, atomicWriteJson, chmodBestEffort, isProcessAlive } from "../core/fs.ts";
 import { hubBindUrl } from "../core/net.ts";
+import { defaultHubPort } from "../core/shell.ts";
 import { readDaemonInfo, resolveHubDir } from "../hub/registry.ts";
 import type { DaemonInfo } from "../hub/types.ts";
 import { ensureAuthCredentials, isLoopbackBind } from "../server/auth.ts";
@@ -22,6 +23,7 @@ import { getLocalHubJson } from "./hub_http.ts";
 import { ensureUserLinger, probeUserLinger, type LingerResult, type LingerStatus } from "./linger.ts";
 import {
   PROXY_ENV_KEYS,
+  buildWindowsTaskXml,
   collectProxyEnv,
   escapeSystemdValue as unit,
   escapeXml as xml,
@@ -120,6 +122,16 @@ function definition(s: ServiceInstallation): string {
     const log = path.join(s.hubDir, "service.log");
     return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<!-- ${MARKER} -->\n<plist version="1.0"><dict>\n<key>Label</key><string>${xml(s.id)}</string>\n<key>ProgramArguments</key><array>${serviceArgs(s).map((arg) => `<string>${xml(arg)}</string>`).join("")}</array>\n<key>WorkingDirectory</key><string>${xml(s.workingDirectory)}</string>\n<key>EnvironmentVariables</key><dict>${Object.entries(environment).map(([key, value]) => `<key>${key}</key><string>${xml(value)}</string>`).join("")}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>StandardOutPath</key><string>${xml(log)}</string>\n<key>StandardErrorPath</key><string>${xml(log)}</string>\n</dict></plist>\n`;
   }
+  if (s.manager === "schtasks") {
+    const [cmd, ...args] = serviceArgs(s);
+    return buildWindowsTaskXml({
+      marker: MARKER,
+      description: `Mangosteen user Hub (${s.id})`,
+      command: cmd!,
+      arguments: args,
+      workingDirectory: s.workingDirectory,
+    });
+  }
   return systemdDefinition(s, true);
 }
 function isOwnedDefinition(s: ServiceInstallation, diskContent: string): boolean {
@@ -132,7 +144,7 @@ function execute(command: string, args: string[], env: NodeJS.ProcessEnv): Promi
   const { promise, resolve, reject } = Promise.withResolvers<ServiceCommandResult>();
   const execEnv = command === "loginctl" ? { ...env, LC_ALL: "C" } : env;
   const timeout = command === "loginctl" ? 5_000 : 15_000;
-  execFile(command, args, { env: execEnv, encoding: "utf8", timeout, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+  execFile(command, args, { env: execEnv, encoding: "utf8", timeout, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
     if (error && (typeof error.code !== "number" || error.killed)) {
       reject(new MangosteenError("execution_failed", `${command} ${args.join(" ")}: ${error.message}${stderr ? `\n${stderr.trim()}` : ""}`));
     } else resolve({ exitCode: error ? Number(error.code) : 0, stdout, stderr });
@@ -147,23 +159,31 @@ function assertRegular(file: string): void {
 export function createUserServiceManager(options: UserServiceOptions = {}): UserServiceManager {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
-  const home = options.home ?? env.HOME ?? os.homedir();
+  const home = options.home ?? (platform === "win32" ? (env.USERPROFILE ?? env.HOME ?? os.homedir()) : (env.HOME ?? os.homedir()));
   const hubDir = canonicalPath(options.hubDir ?? resolveHubDir());
   const configPath = path.join(hubDir, "service.json");
   const run = options.runCommand ?? ((command: string, args: string[]) => execute(command, args, env));
   const uid = options.uid ?? process.getuid?.();
   const domain = `gui/${uid}`;
+  const isAbsForPlatform = (p: string) => (platform === "win32" ? path.win32.isAbsolute(p) : path.isAbsolute(p));
+  const pathSepForPlatform = platform === "win32" ? ";" : path.delimiter;
   function manager(): Manager {
     if (platform === "darwin") return "launchd";
     if (platform === "linux") return "systemd";
-    fail("用户级服务仅支持 macOS 和 Linux/WSL2；Windows 请在 WSL2 发行版内安装（参见 docs/DEPLOYMENT.md）。");
+    if (platform === "win32") return "schtasks";
+    fail(`当前平台 (${platform}) 暂不支持用户级服务托管。`);
   }
   function identity(kind: Manager): { id: string; definitionPath: string } {
     const hash = createHash("sha256").update(hubDir).digest("hex").slice(0, 12);
+    if (kind === "schtasks") {
+      const id = `MangosteenHub-${hash}`;
+      if (!isAbsForPlatform(home)) fail("USERPROFILE/HOME 必须是绝对路径");
+      return { id, definitionPath: path.join(hubDir, `${id}.xml`) };
+    }
     const id = kind === "launchd" ? `com.mangosteen.hub-${hash}` : `mangosteen-hub-${hash}.service`;
-    if (!path.isAbsolute(home)) fail("HOME 必须是绝对路径");
+    if (!isAbsForPlatform(home)) fail("HOME 必须是绝对路径");
     const configHome = env.XDG_CONFIG_HOME || path.join(home, ".config");
-    if (kind === "systemd" && !path.isAbsolute(configHome)) fail("XDG_CONFIG_HOME 必须是绝对路径");
+    if (kind === "systemd" && !isAbsForPlatform(configHome)) fail("XDG_CONFIG_HOME 必须是绝对路径");
     return { id, definitionPath: kind === "launchd" ? path.join(home, "Library", "LaunchAgents", `${id}.plist`) : path.join(configHome, "systemd", "user", id) };
   }
   function readServiceInstallation(): ServiceInstallation | null {
@@ -191,18 +211,21 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       validateProxyEnvRecord(s.proxyEnv, "服务安装记录字段无效");
     }
     const expected = identity(s.manager);
-    if (s.id !== expected.id || s.definitionPath !== expected.definitionPath || s.hubDir !== hubDir || s.workingDirectory !== home || !path.isAbsolute(s.bunPath) || !path.isAbsolute(s.cliPath) || s.path.split(path.delimiter).some((part) => !path.isAbsolute(part))) fail(`服务安装记录与当前用户/Hub 不匹配: ${configPath}`);
+    if (s.id !== expected.id || s.definitionPath !== expected.definitionPath || s.hubDir !== hubDir || s.workingDirectory !== home || !isAbsForPlatform(s.bunPath) || !isAbsForPlatform(s.cliPath) || s.path.split(pathSepForPlatform).some((part) => !isAbsForPlatform(part))) fail(`服务安装记录与当前用户/Hub 不匹配: ${configPath}`);
     if (!fs.existsSync(s.definitionPath)) fail(`服务定义缺失: ${s.definitionPath}；请恢复定义后卸载或重新安装`);
     assertRegular(s.definitionPath);
     if (!isOwnedDefinition(s, fs.readFileSync(s.definitionPath, "utf8"))) fail(`拒绝修改不属于当前 Mangosteen 安装的服务定义: ${s.definitionPath}`);
     return s;
   }
   async function command(kind: Manager, args: string[]): Promise<ServiceCommandResult> {
-    const executable = kind === "launchd" ? "launchctl" : "systemctl";
+    const executable = kind === "launchd" ? "launchctl" : kind === "schtasks" ? "schtasks.exe" : "systemctl";
     const actualArgs = kind === "systemd" ? ["--user", ...args] : args;
     try { return await run(executable, actualArgs); } catch (error) { fail(`${executable} ${actualArgs.join(" ")}: ${error instanceof Error ? error.message : String(error)}\n${sessionHint()}`); }
   }
   function sessionHint(): string {
+    if (platform === "win32") {
+      return "需要当前 Windows 用户会话支持任务计划程序 (schtasks.exe)；安装程序不调用 UAC 或系统服务。也可直接运行 mgs serve --port 4319 前台启动。";
+    }
     let wsl = Boolean(env.WSL_DISTRO_NAME);
     if (platform === "linux" && !wsl) {
       try { wsl = /microsoft|wsl/i.test(fs.readFileSync("/proc/sys/kernel/osrelease", "utf8")); } catch { /* Not WSL. */ }
@@ -211,14 +234,32 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
   }
   async function checked(kind: Manager, args: string[]): Promise<ServiceCommandResult> {
     const result = await command(kind, args);
-    if (result.exitCode !== 0) fail(`${kind === "launchd" ? "launchctl" : "systemctl --user"} ${args.join(" ")} 失败 (${result.exitCode}): ${result.stderr.trim() || result.stdout.trim()}\n${sessionHint()}`);
+    const label = kind === "launchd" ? "launchctl" : kind === "schtasks" ? "schtasks.exe" : "systemctl --user";
+    if (result.exitCode !== 0) fail(`${label} ${args.join(" ")} 失败 (${result.exitCode}): ${result.stderr.trim() || result.stdout.trim()}\n${sessionHint()}`);
     return result;
   }
   async function ensureManager(kind: Manager): Promise<void> {
     if (kind === "launchd" && uid === undefined) fail("无法确定当前用户 UID");
+    if (kind === "schtasks") {
+      await checked(kind, ["/Query", "/TN", "\\"]);
+      return;
+    }
     await checked(kind, kind === "launchd" ? ["print", domain] : ["show-environment"]);
   }
   async function nativeState(s: ServiceInstallation): Promise<{ loaded: boolean; active: boolean; pid: number }> {
+    if (s.manager === "schtasks") {
+      const result = await command(s.manager, ["/Query", "/TN", s.id, "/FO", "LIST", "/V"]);
+      if (result.exitCode !== 0) {
+        if (/cannot find|cannot be found|not exist|找不到/i.test(`${result.stderr}\n${result.stdout}`)) {
+          return { loaded: false, active: false, pid: 0 };
+        }
+        fail(`schtasks.exe /Query 失败: ${result.stderr || result.stdout}\n${sessionHint()}`);
+      }
+      const runningByTask = /Status:\s*(?:Running|正在运行)/i.test(result.stdout);
+      const info = daemonInfo();
+      const pid = info && isProcessAlive(info.pid) ? info.pid : 0;
+      return { loaded: true, active: runningByTask || pid > 0, pid };
+    }
     const result = await command(s.manager, s.manager === "launchd" ? ["print", `${domain}/${s.id}`] : ["show", s.id, "--property=LoadState,ActiveState,MainPID"]);
     if (s.manager === "launchd") {
       if (result.exitCode !== 0) {
@@ -277,7 +318,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       }
       await delay(150);
     }
-    fail(`用户服务未在 30 秒内通过健康检查（端口 ${s.port}，不会自动换端口）。检查 ${s.manager === "launchd" ? path.join(hubDir, "service.log") : `journalctl --user -u ${s.id}`}；安装记录已保留，可运行 mgs service status/uninstall。`);
+    fail(`用户服务未在 30 秒内通过健康检查（端口 ${s.port}，不会自动换端口）。检查 ${s.manager === "launchd" ? path.join(hubDir, "service.log") : s.manager === "schtasks" ? path.join(hubDir, "hub.log") : `journalctl --user -u ${s.id}`}；安装记录已保留，可运行 mgs service status/uninstall。`);
   }
   async function start(s: ServiceInstallation, restart = false, opts: { includeLinger?: boolean } = {}): Promise<ServiceStatus> {
     // A stale source/Bun location must not trigger executable discovery or detached fallback.
@@ -285,7 +326,14 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       try { fs.accessSync(file, fs.constants.R_OK); } catch { fail(`服务路径不可读: ${file}；请从固定源码目录重新运行部署安装`); }
     }
     if (s.manager === "systemd") await checked(s.manager, [restart ? "restart" : "start", s.id]);
-    else {
+    else if (s.manager === "schtasks") {
+      if (restart) await stop(s, false);
+      const state = await nativeState(s);
+      if (!state.loaded) {
+        await checked(s.manager, ["/Create", "/TN", s.id, "/XML", s.definitionPath, "/F"]);
+      }
+      await checked(s.manager, ["/Run", "/TN", s.id]);
+    } else {
       const state = await nativeState(s);
       if (state.loaded) await checked(s.manager, ["kickstart", ...(restart ? ["-k"] : []), `${domain}/${s.id}`]);
       else await checked(s.manager, ["bootstrap", domain, s.definitionPath]);
@@ -295,7 +343,22 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
   async function stop(s: ServiceInstallation, uninstall = false): Promise<void> {
     const state = await nativeState(s);
     if (s.manager === "systemd") await checked(s.manager, uninstall ? ["disable", "--now", s.id] : ["stop", s.id]);
-    else if (state.loaded) await checked(s.manager, ["bootout", domain, s.definitionPath]);
+    else if (s.manager === "schtasks") {
+      if (state.loaded) {
+        await command(s.manager, ["/End", "/TN", s.id]);
+        if (uninstall) {
+          await checked(s.manager, ["/Delete", "/TN", s.id, "/F"]);
+        }
+      }
+      const info = daemonInfo();
+      if (info && isProcessAlive(info.pid)) {
+        try {
+          process.kill(info.pid, "SIGTERM");
+        } catch {
+          // Already exited.
+        }
+      }
+    } else if (state.loaded) await checked(s.manager, ["bootout", domain, s.definitionPath]);
     const deadline = Date.now() + 30_000;
     while ((await nativeState(s)).active) {
       if (Date.now() >= deadline) fail(`服务未停止，保留安装定义和记录: ${s.id}`);
@@ -312,7 +375,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       return generatedPassword ? { ...enriched, generatedPassword } : enriched;
     };
     const existing = readServiceInstallation();
-    const port = installOptions.port ?? existing?.port ?? 4318;
+    const port = installOptions.port ?? existing?.port ?? defaultHubPort(platform);
     validPort(port);
     const rawHost = installOptions.host !== undefined ? installOptions.host.trim() : existing?.host;
     if (rawHost !== undefined) validHost(rawHost);
@@ -320,13 +383,16 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     const bindHost = host ?? "127.0.0.1";
     const id = identity(kind);
     validateText(home);
-    try { if (!fs.statSync(home).isDirectory()) fail("HOME 不是目录"); fs.accessSync(home, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK); } catch { fail(`用户 HOME 不可访问: ${home}`); }
+    try {
+      if (!fs.statSync(home).isDirectory()) fail("HOME 不是目录");
+      fs.accessSync(home, platform === "win32" ? fs.constants.R_OK | fs.constants.W_OK : fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    } catch { fail(`用户 HOME 不可访问: ${home}`); }
     let bunPath: string;
     const binaryMode = !options.cliPath && isCompiledBinary();
     let cliPath: string;
     try {
       bunPath = fs.realpathSync(options.execPath ?? process.execPath);
-      fs.accessSync(bunPath, fs.constants.R_OK | fs.constants.X_OK);
+      fs.accessSync(bunPath, platform === "win32" ? fs.constants.R_OK : fs.constants.R_OK | fs.constants.X_OK);
       if (binaryMode) {
         cliPath = bunPath;
       } else {
@@ -339,7 +405,8 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     const git = await run("git", ["--version"]);
     if (git.exitCode !== 0) fail(`Git 不可用: ${git.stderr || git.stdout}`);
     await ensureManager(kind);
-    const searchPath = [...new Set([...(env.PATH ?? "").split(path.delimiter).filter((part) => part && path.isAbsolute(part)), path.dirname(bunPath)])].join(path.delimiter);
+    const rawPath = env.PATH ?? env.Path ?? "";
+    const searchPath = [...new Set([...rawPath.split(pathSepForPlatform).filter((part) => part && isAbsForPlatform(part)), path.dirname(bunPath)])].join(pathSepForPlatform);
     const proxyEnv = collectProxyEnv(env);
     const next: ServiceInstallation = { schemaVersion: 1, manager: kind, ...id, bunPath, cliPath, workingDirectory: home, hubDir, port, ...(host ? { host } : {}), path: validateText(searchPath), ...(proxyEnv ? { proxyEnv } : {}) };
     // Render before stopping anything so invalid manager syntax cannot interrupt a working Hub.
@@ -387,7 +454,10 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     // user, so a private mode does not affect service startup.
     atomicWriteFile(next.definitionPath, contents, next.proxyEnv ? 0o600 : undefined);
     atomicWriteJson(configPath, next);
-    fs.chmodSync(configPath, 0o600);
+    chmodBestEffort(configPath, 0o600, platform);
+    if (kind === "schtasks") {
+      await checked(kind, ["/Create", "/TN", next.id, "/XML", next.definitionPath, "/F"]);
+    }
     if (kind === "systemd") {
       await checked(kind, ["daemon-reload"]);
       await checked(kind, ["enable", "--now", next.id]);

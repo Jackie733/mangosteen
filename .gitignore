@@ -3,6 +3,7 @@
 dist/
 apps/desktop/src-tauri/target/
 apps/desktop/src-tauri/gen/schemas/
+apps/desktop/src-tauri/resources/mgs-seed*
 apps/desktop/dist/
 node_modules
 .env

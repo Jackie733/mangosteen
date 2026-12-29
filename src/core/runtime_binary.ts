@@ -85,5 +85,7 @@ export function resolveReleaseTargetName(
   if (platform === "darwin" && arch === "x64") return "mgs-darwin-x64";
   if (platform === "linux" && arch === "x64") return "mgs-linux-x64";
   if (platform === "linux" && arch === "arm64") return "mgs-linux-arm64";
+  if (platform === "win32" && arch === "x64") return "mgs-windows-x64.exe";
+  if (platform === "win32" && arch === "arm64") return "mgs-windows-arm64.exe";
   return null;
 }

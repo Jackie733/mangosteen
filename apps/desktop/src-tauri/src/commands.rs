@@ -7,13 +7,15 @@ use crate::editors::{
 use crate::hub_watcher::{emit_workspace_changed_and_badge, spawn_profile_watcher};
 use crate::keychain::{delete_hub_password, has_hub_password, load_hub_password, store_hub_password};
 use crate::profiles::{
-    delete_profile, find_profile_by_runtime_id, matches_ssh_profile, matches_wsl_profile,
-    normalize_hub_url, profile_url_port, save_config, upsert_profile_with_meta, DesktopConfig,
-    HubProfile, HubProfileKind, ProfileMetadataPatch,
+    default_local_hub_port, default_local_profile_kind, default_local_profile_name, delete_profile,
+    find_profile_by_runtime_id, is_local_host_profile_kind, matches_ssh_profile,
+    matches_wsl_profile, normalize_hub_url, profile_url_port, save_config, upsert_profile_with_meta,
+    DesktopConfig, HubProfile, HubProfileKind, ProfileMetadataPatch,
 };
 use crate::provisioner::{
-    check_desktop_update, cross_check_runtime_identity, detect_environment, is_loopback_hub_url,
-    parse_mobile_export_status_json, probe_hub_http, probe_local_cli_status, probe_ssh_cli_status,
+    bundled_seed_binary_path, check_desktop_update, cross_check_runtime_identity,
+    detect_environment, find_local_mgs_binary, is_loopback_hub_url, parse_mobile_export_status_json,
+    probe_hub_health, probe_hub_http, probe_local_cli_status, probe_ssh_cli_status,
     provision_local_mac_hub, provision_local_node, provision_or_migrate_ssh_runtime,
     provision_or_migrate_wsl_runtime, provision_or_upgrade_local_runtime, provision_ssh_hub,
     provision_ssh_node, provision_wsl_hub, provision_wsl_node, run_mobile_export_local,
@@ -1069,7 +1071,7 @@ async fn probe_profile_cli_and_http(
                     None
                 }
             }
-            HubProfileKind::LocalMac => {
+            HubProfileKind::LocalMac | HubProfileKind::LocalWindows => {
                 tauri::async_runtime::spawn_blocking(probe_local_cli_status)
                     .await
                     .ok()
@@ -1544,7 +1546,15 @@ pub async fn desktop_delete_profile(
     require_bundled_origin(&window)?;
     let cfg_clone = {
         let mut cfg = state.config.lock().unwrap();
+        let deleting_local = cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .is_some_and(|p| is_local_host_profile_kind(&p.kind));
         delete_profile(&mut cfg, &id)?;
+        if deleting_local {
+            cfg.dismissed_local_oob = true;
+        }
         save_config(&state.config_dir, &cfg)?;
         cfg.clone()
     };
@@ -3120,12 +3130,13 @@ pub async fn desktop_pick_directory(
 
 #[tauri::command]
 pub async fn desktop_detect_environment(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
 ) -> Result<DesktopEnvironmentInfo, String> {
     let _ = resolve_caller_origin(&window, &state)?;
     invalidate_wsl_distro_cache();
-    Ok(detect_environment().await)
+    Ok(detect_environment(Some(&app)).await)
 }
 
 async fn finish_provision_hub(
@@ -3204,13 +3215,19 @@ pub async fn desktop_provision_local_hub(
     port: Option<u16>,
 ) -> Result<ProvisionHubResponse, String> {
     require_bundled_origin(&window)?;
-    let port = port.unwrap_or(4318);
+    let port = port.unwrap_or_else(default_local_hub_port);
+    let local_kind = default_local_profile_kind();
+    let local_name = default_local_profile_name().to_string();
     let provision = provision_local_mac_hub(&app, port).await?;
     let existing_id = {
-        let cfg = state.config.lock().unwrap();
+        let mut cfg = state.config.lock().unwrap();
+        if cfg.dismissed_local_oob {
+            cfg.dismissed_local_oob = false;
+            let _ = save_config(&state.config_dir, &cfg);
+        }
         cfg.profiles
             .iter()
-            .find(|p| p.kind == HubProfileKind::LocalMac && profile_url_port(&p.url) == port)
+            .find(|p| p.kind == local_kind && profile_url_port(&p.url) == port)
             .map(|p| p.id.clone())
     };
     finish_provision_hub(
@@ -3218,9 +3235,9 @@ pub async fn desktop_provision_local_hub(
         &state,
         provision,
         existing_id,
-        "本机 Hub".to_string(),
+        local_name,
         ProfileMetadataPatch {
-            kind: Some(HubProfileKind::LocalMac),
+            kind: Some(local_kind),
             wsl_distro: Some(None),
             ssh_target: Some(None),
             ssh_remote_port: Some(None),
@@ -3231,6 +3248,75 @@ pub async fn desktop_provision_local_hub(
         "保存本机 Hub 配置失败",
     )
     .await
+}
+
+/// Out-of-the-box local Runtime bootstrap executed asynchronously on fresh Desktop launches
+/// (both Windows and macOS): when no profiles exist and the user hasn't dismissed local OOB,
+/// adopts an already-running local Runtime or seeds & starts the bundled binary offline.
+pub async fn bootstrap_local_oob_on_startup(app: AppHandle) {
+    let state = app.state::<DesktopAppState>();
+    let should_run = {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles.is_empty() && !cfg.dismissed_local_oob
+    };
+    if !should_run {
+        return;
+    }
+
+    let port = default_local_hub_port();
+    let target_url = format!("http://127.0.0.1:{port}");
+    let already_running = probe_hub_health(&target_url).await.is_some();
+    let has_seed_or_bin =
+        bundled_seed_binary_path(&app).is_some() || find_local_mgs_binary().is_some();
+
+    if !already_running && !has_seed_or_bin {
+        return;
+    }
+
+    let opts = HubBootstrapOptions::simple("127.0.0.1", port);
+    let provision = if already_running {
+        match provision_local_mac_hub(&app, port).await {
+            Ok(p) => p,
+            Err(_) => return,
+        }
+    } else {
+        // Offline-only OOB bootstrap: uses the bundled seed or local installed binary without
+        // making unprompted GitHub network calls on startup.
+        match provision_or_upgrade_local_runtime(&app, &opts, false).await {
+            Ok(p) if p.ok && p.version.is_some() => p,
+            _ => return,
+        }
+    };
+
+    // Re-check that the user didn't add a profile or dismiss OOB while seeding was in progress.
+    let still_empty = {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles.is_empty() && !cfg.dismissed_local_oob
+    };
+    if !still_empty {
+        return;
+    }
+
+    let local_kind = default_local_profile_kind();
+    let local_name = default_local_profile_name().to_string();
+    let _ = finish_provision_hub(
+        &app,
+        &state,
+        provision,
+        None,
+        local_name,
+        ProfileMetadataPatch {
+            kind: Some(local_kind),
+            wsl_distro: Some(None),
+            ssh_target: Some(None),
+            ssh_remote_port: Some(None),
+            use_ssh_tunnel: Some(false),
+            ..Default::default()
+        },
+        true,
+        "自动接入本机 Hub 失败",
+    )
+    .await;
 }
 
 #[tauri::command]
@@ -3726,7 +3812,7 @@ pub async fn desktop_upgrade_device_runtime(
             let eff = resolve_effective_profile_url(&state, &profile, None).await?;
             (prov, eff)
         }
-        HubProfileKind::LocalMac => {
+        HubProfileKind::LocalMac | HubProfileKind::LocalWindows => {
             let port = profile_url_port(&profile.url);
             let opts = HubBootstrapOptions {
                 host: "127.0.0.1".to_string(),
@@ -3792,7 +3878,7 @@ pub async fn desktop_upgrade_device_runtime(
                     None
                 }
             }
-            HubProfileKind::LocalMac => {
+            HubProfileKind::LocalMac | HubProfileKind::LocalWindows => {
                 tauri::async_runtime::spawn_blocking(probe_local_cli_status)
                     .await
                     .ok()
@@ -3884,9 +3970,11 @@ pub async fn desktop_set_mobile_export(
                 .ok_or_else(|| "该 SSH 配置缺少 SSH 主机名".to_string())?;
             run_mobile_export_on_ssh(&app, &ssh_target, &opts).await?
         }
-        HubProfileKind::LocalMac => run_mobile_export_local(&app, &opts).await?,
+        HubProfileKind::LocalMac | HubProfileKind::LocalWindows => {
+            run_mobile_export_local(&app, &opts).await?
+        }
         HubProfileKind::ManualUrl => {
-            if !cfg!(target_os = "windows") && is_loopback_hub_url(&profile.url) {
+            if is_loopback_hub_url(&profile.url) {
                 run_mobile_export_local(&app, &opts).await?
             } else {
                 return Err(

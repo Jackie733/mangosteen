@@ -1,6 +1,76 @@
 import { MangosteenError } from "../core/errors.ts";
 
-export type ServiceManagerKind = "launchd" | "systemd";
+export type ServiceManagerKind = "launchd" | "systemd" | "schtasks";
+
+/** Formats a single Windows command-line argument safely for Task Scheduler `<Arguments>`. */
+export function quoteWindowsTaskArg(value: string): string {
+  const clean = validateServiceText(value);
+  if (!/[\s"&|<>^()]/.test(clean) && clean.length > 0) {
+    return clean;
+  }
+  const escaped = clean
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, "$1$1");
+  return `"${escaped}"`;
+}
+
+/**
+ * Renders a user-level Windows Task Scheduler 1.2 XML definition (LogonTrigger, LeastPrivilege,
+ * Hidden, no UAC, no SCM Session 0) carrying the Mangosteen ownership marker.
+ */
+export function buildWindowsTaskXml(opts: {
+  marker: string;
+  description: string;
+  command: string;
+  arguments: string[];
+  workingDirectory: string;
+}): string {
+  const argsLine = opts.arguments.map(quoteWindowsTaskArg).join(" ");
+  return [
+    '<?xml version="1.0" encoding="UTF-16"?>',
+    `<!-- ${escapeXml(opts.marker)} -->`,
+    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+    "  <RegistrationInfo>",
+    `    <Description>${escapeXml(opts.description)}</Description>`,
+    "  </RegistrationInfo>",
+    "  <Triggers>",
+    "    <LogonTrigger>",
+    "      <Enabled>true</Enabled>",
+    "    </LogonTrigger>",
+    "  </Triggers>",
+    "  <Principals>",
+    '    <Principal id="Author">',
+    "      <LogonType>InteractiveToken</LogonType>",
+    "      <RunLevel>LeastPrivilege</RunLevel>",
+    "    </Principal>",
+    "  </Principals>",
+    "  <Settings>",
+    "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+    "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+    "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+    "    <AllowHardTerminate>true</AllowHardTerminate>",
+    "    <StartWhenAvailable>true</StartWhenAvailable>",
+    "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>",
+    "    <AllowStartOnDemand>true</AllowStartOnDemand>",
+    "    <Enabled>true</Enabled>",
+    "    <Hidden>true</Hidden>",
+    "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+    "    <RestartOnFailure>",
+    "      <Interval>PT1M</Interval>",
+    "      <Count>3</Count>",
+    "    </RestartOnFailure>",
+    "  </Settings>",
+    '  <Actions Context="Author">',
+    "    <Exec>",
+    `      <Command>${escapeXml(opts.command)}</Command>`,
+    `      <Arguments>${escapeXml(argsLine)}</Arguments>`,
+    `      <WorkingDirectory>${escapeXml(opts.workingDirectory)}</WorkingDirectory>`,
+    "    </Exec>",
+    "  </Actions>",
+    "</Task>",
+    "",
+  ].join("\n");
+}
 
 // Managed services do not inherit the installing shell's environment. Persist only the standard
 // proxy variables (both casings are used by different agent CLIs) so model traffic can reach the

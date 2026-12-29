@@ -25,9 +25,11 @@ import {
 import { normalizeOutputLanguage } from "../../core/language.ts";
 import {
   type BranchRefSource,
+  PROJECT_SHELL_PREFERENCES,
   type PrivacyMode,
   type ProjectChecksConfig,
   type ProjectGitHubConfig,
+  type ProjectShellPreference,
   type ProjectWorktreeConfig,
 } from "../../core/types.ts";
 import {
@@ -110,6 +112,7 @@ export async function handleProjectRoutes(
       name?: string;
       privacyMode?: PrivacyMode;
       outputLanguage?: string | null;
+      shell?: string | null;
       /** @deprecated Legacy field tolerated for compatibility and stripped on save. */
       automation?: Record<string, unknown>;
       checks?: ProjectChecksConfig;
@@ -123,6 +126,17 @@ export async function handleProjectRoutes(
         ? { outputLanguage: null }
         : body.outputLanguage !== undefined
           ? { outputLanguage: normalizeOutputLanguage(body.outputLanguage) }
+          : {}),
+      ...(body.shell === null
+        ? { shell: null }
+        : body.shell !== undefined
+          ? (() => {
+              const trimmed = String(body.shell).trim();
+              if (!(PROJECT_SHELL_PREFERENCES as readonly string[]).includes(trimmed)) {
+                throw new MangosteenError("invalid_input", `不支持的项目 Shell 类型: ${trimmed}`);
+              }
+              return { shell: trimmed as ProjectShellPreference };
+            })()
           : {}),
       ...(body.checks !== undefined ? { checks: body.checks } : {}),
       ...(body.github !== undefined ? { github: body.github } : {}),

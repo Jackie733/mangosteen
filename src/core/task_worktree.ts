@@ -6,6 +6,8 @@ import * as path from "node:path";
 import { withCodeRootLock } from "./code_lock.ts";
 import { MangosteenError } from "./errors.ts";
 import { atomicWriteBuffer, atomicWriteFile, canonicalRoot, readBoundedText, resolveSafePath } from "./fs.ts";
+import { killChildProcessTree } from "./process_tree.ts";
+import { resolveExecutionShell } from "./shell.ts";
 import {
   ensureGeneralTaskScratchDir,
   generalTaskScratchDirPath,
@@ -187,9 +189,11 @@ async function runSetupScript(
   wtPath: string,
   projectRoot: string,
   script: string,
+  shellPreference?: ProjectMetadata["shell"],
 ): Promise<{ status: "ok" | "failed"; error?: string }> {
   return new Promise((resolve) => {
-    const child = spawn("sh", ["-lc", script], {
+    const shell = resolveExecutionShell(script, { preference: shellPreference });
+    const child = spawn(shell.command, shell.args, {
       cwd: wtPath,
       env: buildSanitizedChildEnv({
         purpose: "setup",
@@ -198,6 +202,8 @@ async function runSetupScript(
           MANGOSTEEN_WORKTREE_PATH: wtPath,
         },
       }),
+      detached: process.platform !== "win32",
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let output = "";
@@ -210,11 +216,7 @@ async function runSetupScript(
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Ignore kill failure.
-      }
+      killChildProcessTree(child, { graceMs: 1_000 });
     }, WORKTREE_SETUP_TIMEOUT_MS);
 
     child.once("close", (code) => {
@@ -645,7 +647,7 @@ async function initializeWorktree(
   let setupError: string | undefined;
   const setupScript = projectMeta?.worktree?.setupScript?.trim();
   if (setupScript) {
-    const res = await runSetupScript(wtPath, base, setupScript);
+    const res = await runSetupScript(wtPath, base, setupScript, projectMeta?.shell);
     setupStatus = res.status;
     setupError = res.error;
   }

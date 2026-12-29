@@ -2,6 +2,7 @@ import { MangosteenError } from "../errors.ts";
 import {
   HARNESS_IDS,
   OUTPUT_LANGUAGES,
+  PROJECT_SHELL_PREFERENCES,
   REASONING_EFFORTS,
   WORKSPACE_KINDS,
   type HarnessId,
@@ -11,6 +12,7 @@ import {
   type ProjectChecksConfig,
   type ProjectGitHubConfig,
   type ProjectMetadata,
+  type ProjectShellPreference,
   type ProjectWorktreeConfig,
   type ReasoningEffort,
   type WorkspaceKind,
@@ -168,6 +170,12 @@ export function validateProjectMetadata(raw: unknown): ProjectMetadata {
   ) {
     throw new MangosteenError("corrupt_record", "project.json outputLanguage 格式不合法");
   }
+  if (
+    raw.shell !== undefined &&
+    (typeof raw.shell !== "string" || !(PROJECT_SHELL_PREFERENCES as readonly string[]).includes(raw.shell))
+  ) {
+    throw new MangosteenError("corrupt_record", "project.json shell 格式不合法");
+  }
   // Tolerate legacy `routing`, `automation`, `gitee`, and `checks.commands[*].runOnAutoCheck` on disk
   // while stripping them from the normalized metadata view.
   validateLegacyProjectAutomationConfig(raw.automation);
@@ -180,5 +188,6 @@ export function validateProjectMetadata(raw: unknown): ProjectMetadata {
     ...(raw.kind !== undefined ? { kind: raw.kind as WorkspaceKind } : {}),
     ...(checks !== undefined ? { checks } : {}),
     ...(raw.outputLanguage !== undefined ? { outputLanguage: raw.outputLanguage as OutputLanguage } : {}),
+    ...(raw.shell !== undefined ? { shell: raw.shell as ProjectShellPreference } : {}),
   };
 }

@@ -239,8 +239,9 @@ async function main(): Promise<void> {
     "utf8",
   );
 
-  const defaultName = resolveReleaseTargetName() ?? `mgs-${process.platform}-${process.arch}`;
+  const defaultName = resolveReleaseTargetName() ?? `mgs-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`;
   const outfile = opts.outfile ? path.resolve(opts.outfile) : path.join(DIST_DIR, defaultName);
+  fs.mkdirSync(path.dirname(outfile), { recursive: true });
 
   const compileArgs = [
     process.execPath,
@@ -265,10 +266,14 @@ async function main(): Promise<void> {
     throw new Error(`bun build --compile failed with exit code ${proc.exitCode}`);
   }
 
-  fs.chmodSync(outfile, 0o755);
+  if (process.platform !== "win32") {
+    fs.chmodSync(outfile, 0o755);
+  }
   const sizeMb = (fs.statSync(outfile).size / (1024 * 1024)).toFixed(1);
   console.log(`Compiled standalone binary: ${outfile} (${sizeMb} MiB)`);
-  writeManifest({ version, commit, buildTime, repo: opts.repo, tag: opts.tag });
+  if (!opts.outfile) {
+    writeManifest({ version, commit, buildTime, repo: opts.repo, tag: opts.tag });
+  }
 }
 
 await main();
