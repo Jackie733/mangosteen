@@ -408,7 +408,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.click(refresh);
       await patchContains("Change 0");
       await page.setViewport({ width: 1441, height: 900 });
-      const wsWidth1441 = await page.$eval(".mangosteen-workspace", (el) => el.getBoundingClientRect().width);
+      const wsWidth1441 = await page.$eval(".mangosteen-workspace", (el) => el.clientWidth);
       const maxCap1441 = Math.max(360, Math.floor(Math.min(wsWidth1441 * 0.68, wsWidth1441 - 420)));
       await waitForPanelWidth(page, "mgs-right-panel", 720);
       expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBeGreaterThanOrEqual(420);
@@ -424,7 +424,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       const target48 = Math.round(wsWidth1441 * 0.48);
       await waitForPanelWidth(page, "mgs-right-panel", target48);
       await page.click('[data-testid="sidebar-collapse-btn"]');
-      const wsWidthCollapsed = await page.$eval(".mangosteen-workspace", (el) => el.getBoundingClientRect().width);
+      const wsWidthCollapsed = await page.$eval(".mangosteen-workspace", (el) => el.clientWidth);
       await page.focus(separator);
       await page.keyboard.press("End");
       const maxCapCollapsed = Math.max(360, Math.floor(Math.min(wsWidthCollapsed * 0.68, wsWidthCollapsed - 420)));

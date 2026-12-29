@@ -196,4 +196,172 @@ describe("Phase 2 Track 2 — 48px Quiet Header, TaskControlPopover, Conditional
       await browser.close();
     }
   }, 40_000);
+
+  runTest("preserves 4-corner 12px radius & 1px border on Joined Paper Card in Web and simulated Tauri frameless mode", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, {
+      name: "FramelessChromeDemo",
+      automation: { autoCheck: false, autoHeal: false },
+    });
+    const task = await createTask(repoRoot, { title: "Frameless Chrome Check" });
+
+    const executor = new HubExecutor({
+      initialHarnesses: [mockCodexHarness()],
+    });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    try {
+      // 1. Web mode: full 4-corner 12px radius, 4-sided 1px border, normal top margin, no DesktopFramelessBar
+      const webPage: Page = await browser.newPage();
+      await webPage.setViewport({ width: 1440, height: 900 });
+      webPage.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+
+      await webPage.goto(`${server.url}/?task=${encodeURIComponent(task.id)}`, { waitUntil: "networkidle0" });
+      await webPage.waitForSelector(".mangosteen-workspace-desktop", { visible: true, timeout: 10_000 });
+
+      const webCard = await webPage.evaluate(() => {
+        const ws = document.querySelector<HTMLElement>(".mangosteen-workspace-desktop")!;
+        const cs = getComputedStyle(ws);
+        return {
+          borderTopLeftRadius: cs.borderTopLeftRadius,
+          borderTopRightRadius: cs.borderTopRightRadius,
+          borderBottomLeftRadius: cs.borderBottomLeftRadius,
+          borderBottomRightRadius: cs.borderBottomRightRadius,
+          borderTopWidth: cs.borderTopWidth,
+          borderRightWidth: cs.borderRightWidth,
+          borderBottomWidth: cs.borderBottomWidth,
+          borderLeftWidth: cs.borderLeftWidth,
+          marginTop: parseFloat(cs.marginTop),
+          framelessBarCount: document.querySelectorAll('[data-testid="desktop-frameless-bar"]').length,
+          windowControlsCount: document.querySelectorAll('[data-testid="desktop-window-controls"]').length,
+        };
+      });
+      expect(webCard.borderTopLeftRadius).toBe("12px");
+      expect(webCard.borderTopRightRadius).toBe("12px");
+      expect(webCard.borderBottomLeftRadius).toBe("12px");
+      expect(webCard.borderBottomRightRadius).toBe("12px");
+      expect(webCard.borderTopWidth).toBe("1px");
+      expect(webCard.borderRightWidth).toBe("1px");
+      expect(webCard.borderBottomWidth).toBe("1px");
+      expect(webCard.borderLeftWidth).toBe("1px");
+      expect(webCard.marginTop).toBeGreaterThanOrEqual(6);
+      expect(webCard.framelessBarCount).toBe(0);
+      expect(webCard.windowControlsCount).toBe(0);
+      await webPage.close();
+
+      // 2. Simulated Tauri Windows mode: 36px DesktopFramelessBar above intact 4-corner bordered paper card
+      const tauriPage: Page = await browser.newPage();
+      await tauriPage.setViewport({ width: 1440, height: 900 });
+      tauriPage.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+
+      await tauriPage.evaluateOnNewDocument(() => {
+        (window as unknown as Record<string, unknown>).__TAURI__ = {
+          core: {
+            invoke: async (cmd: string) => {
+              if (cmd === "desktop_get_info") {
+                return {
+                  version: "0.9.0",
+                  platform: "windows",
+                  arch: "x86_64",
+                  bridgeUrl: "",
+                  activeProfileId: "local",
+                  activeProfileName: "Local Hub",
+                  activeHubUrl: "http://127.0.0.1:4318",
+                  closeToTray: false,
+                };
+              }
+              if (cmd === "desktop_list_profiles") return [];
+              return null;
+            },
+          },
+          event: {
+            listen: async () => () => {},
+          },
+          window: {
+            getCurrentWindow: () => ({
+              minimize: async () => {},
+              toggleMaximize: async () => {},
+              close: async () => {},
+              isMaximized: async () => false,
+              isFullscreen: async () => false,
+              startDragging: async () => {},
+            }),
+          },
+        };
+      });
+
+      await tauriPage.goto(`${server.url}/?task=${encodeURIComponent(task.id)}`, { waitUntil: "networkidle0" });
+      await tauriPage.waitForSelector('[data-testid="desktop-frameless-bar"]', { visible: true, timeout: 10_000 });
+      await tauriPage.waitForSelector('[data-testid="stage-header"]', { visible: true, timeout: 10_000 });
+
+      const tauriCard = await tauriPage.evaluate(() => {
+        const bar = document.querySelector<HTMLElement>('[data-testid="desktop-frameless-bar"]')!;
+        const ws = document.querySelector<HTMLElement>(".mangosteen-workspace-desktop")!;
+        const header = document.querySelector<HTMLElement>('[data-testid="stage-header"]')!;
+        const cs = getComputedStyle(ws);
+        const barRect = bar.getBoundingClientRect();
+        const wsRect = ws.getBoundingClientRect();
+        return {
+          barHeight: Math.round(barRect.height),
+          barAboveCard: barRect.bottom <= wsRect.top + 0.5,
+          wrapperAttr: ws.parentElement?.getAttribute("data-tauri-frameless-top"),
+          borderTopLeftRadius: cs.borderTopLeftRadius,
+          borderTopRightRadius: cs.borderTopRightRadius,
+          borderBottomLeftRadius: cs.borderBottomLeftRadius,
+          borderBottomRightRadius: cs.borderBottomRightRadius,
+          borderTopWidth: cs.borderTopWidth,
+          borderRightWidth: cs.borderRightWidth,
+          borderBottomWidth: cs.borderBottomWidth,
+          borderLeftWidth: cs.borderLeftWidth,
+          marginTop: parseFloat(cs.marginTop),
+          windowControlsCount: document.querySelectorAll('[data-testid="desktop-window-controls"]').length,
+          controlsInBar: Boolean(bar.querySelector('[data-testid="desktop-window-controls"]')),
+          controlsInHeader: Boolean(header.querySelector('[data-testid="desktop-window-controls"]')),
+        };
+      });
+
+      expect(tauriCard.barHeight).toBe(36);
+      expect(tauriCard.barAboveCard).toBe(true);
+      expect(tauriCard.wrapperAttr).toBe("true");
+      expect(tauriCard.borderTopLeftRadius).toBe("12px");
+      expect(tauriCard.borderTopRightRadius).toBe("12px");
+      expect(tauriCard.borderBottomLeftRadius).toBe("12px");
+      expect(tauriCard.borderBottomRightRadius).toBe("12px");
+      expect(tauriCard.borderTopWidth).toBe("1px");
+      expect(tauriCard.borderRightWidth).toBe("1px");
+      expect(tauriCard.borderBottomWidth).toBe("1px");
+      expect(tauriCard.borderLeftWidth).toBe("1px");
+      expect(tauriCard.marginTop).toBe(0);
+      expect(tauriCard.windowControlsCount).toBe(1);
+      expect(tauriCard.controlsInBar).toBe(true);
+      expect(tauriCard.controlsInHeader).toBe(false);
+
+      // Toggling RightPanel open must NOT add duplicate window controls inside RightPanel
+      await tauriPage.click('[data-testid="toggle-right-panel-btn"]');
+      await tauriPage.waitForSelector('[data-testid="right-tab-diff"]', { visible: true, timeout: 5_000 });
+      const controlsWithRightPanel = await tauriPage.evaluate(
+        () => document.querySelectorAll('[data-testid="desktop-window-controls"]').length,
+      );
+      expect(controlsWithRightPanel).toBe(1);
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 40_000);
 });

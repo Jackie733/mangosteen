@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api.ts";
+import { DesktopFramelessBar, useShowFramelessTopBar } from "./components/mangosteen/DesktopTitlebar.tsx";
 import { isGlobalSearchShortcut } from "./components/mangosteen/GlobalSearchDialog.tsx";
 import { resolveHubSidebarStatus, Sidebar } from "./components/mangosteen/Sidebar.tsx";
 import { MangosteenWorkspace } from "./components/mangosteen/MangosteenWorkspace.tsx";
@@ -51,6 +52,7 @@ export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?
   const selectTask = useUiStore((s) => s.selectTask);
 
   const isPortraitTabletViewport = useIsPortraitTabletViewport();
+  const showFramelessTopBar = useShowFramelessTopBar();
   const isMediumTier = shellTier === "medium";
   const isPortraitTablet = isMediumTier && isPortraitTabletViewport;
   const isLandscapeTablet = isMediumTier && !isPortraitTabletViewport;
@@ -298,7 +300,13 @@ export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?
       </a>
       {isPortraitTablet && <TabletIconRail hub={hub} hubStatus={hubStatus} />}
       <Sidebar tabletDrawerMode={isPortraitTablet} />
-      <MangosteenWorkspace shellTier={shellTier} />
+      <div
+        className="flex min-h-0 min-w-0 flex-1 flex-col"
+        data-tauri-frameless-top={showFramelessTopBar ? "true" : undefined}
+      >
+        <DesktopFramelessBar />
+        <MangosteenWorkspace shellTier={shellTier} />
+      </div>
     </div>
   );
 }

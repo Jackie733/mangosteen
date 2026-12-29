@@ -88,11 +88,15 @@ export async function samplePanelMotion(page: Page, id: string, activate: () => 
       if (!reveal?.effect) return;
       reveal.currentTime = Number(reveal.effect.getTiming().duration) / 2;
       const bounds = panel.getBoundingClientRect();
-      const centerBounds = center.getBoundingClientRect();
+      const adjacent =
+        panelId === "mgs-sidebar"
+          ? (document.querySelector(".mangosteen-workspace-desktop") ?? center)
+          : center;
+      const adjacentBounds = adjacent.getBoundingClientRect();
       result.frame = {
         width: bounds.width,
         contentWidth: panel.firstElementChild!.getBoundingClientRect().width,
-        gap: panelId === "mgs-sidebar" ? centerBounds.left - bounds.right : bounds.left - centerBounds.right,
+        gap: panelId === "mgs-sidebar" ? adjacentBounds.left - bounds.right : bounds.left - adjacentBounds.right,
       };
     };
     panel.addEventListener("transitionrun", onTransition);

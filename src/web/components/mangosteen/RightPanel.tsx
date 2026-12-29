@@ -61,7 +61,6 @@ import { Textarea } from "../ui/textarea.tsx";
 import { ChecksTab } from "./ChecksTab.tsx";
 import { ContextTab } from "./ContextTab.tsx";
 import {
-  DesktopWindowControls,
   handleDesktopHeaderDoubleClick,
   useDesktopRuntimeInfo,
 } from "./DesktopTitlebar.tsx";
@@ -85,7 +84,7 @@ function resizeLimit(panel: HTMLElement): number {
   if (Number.isFinite(computed) && computed > 0) return computed;
   const workspace = panel.closest(".mangosteen-workspace");
   if (workspace) {
-    const w = workspace.getBoundingClientRect().width;
+    const w = workspace.clientWidth || workspace.getBoundingClientRect().width;
     return Math.max(RIGHT_PANEL_MIN_WIDTH, Math.min(w * 0.68, w - 420));
   }
   return RIGHT_PANEL_MIN_WIDTH;
@@ -155,7 +154,7 @@ function RightPanelFrame({
     const workspace = handle.closest(".mangosteen-workspace")!;
     const updateLimit = () => {
       setLimit(resizeLimit(panel));
-      setWorkspaceWidth(workspace.getBoundingClientRect().width);
+      setWorkspaceWidth(workspace.clientWidth || workspace.getBoundingClientRect().width);
     };
     updateLimit();
     const observer = new ResizeObserver(updateLimit);
@@ -179,7 +178,7 @@ function RightPanelFrame({
     const panel = handle.parentElement!;
     const workspace = handle.closest(".mangosteen-workspace");
     const max = resizeLimit(panel);
-    const w = workspace ? workspace.getBoundingClientRect().width : workspaceWidth;
+    const w = workspace ? (workspace.clientWidth || workspace.getBoundingClientRect().width) : workspaceWidth;
     if (!w || !Number.isFinite(w)) {
       setWidth(null);
       return;
@@ -360,8 +359,7 @@ export function RightPanel({
   const isOverlayViewport = useIsRightPanelOverlay();
   const isLargeViewport = useIsLargeViewport();
   const isOverlayRightPanel = isOverlayViewport && rightPanelOpen && Boolean(selectedTaskId && taskData);
-  const { isDesktop, isMac } = useDesktopRuntimeInfo();
-  const showWindowControlsHere = isDesktop && !isMac && rightPanelOpen;
+  const { isDesktop } = useDesktopRuntimeInfo();
 
   const openFullscreen = useCallback(() => {
     const scroller = findActiveRightPanelScroller(panelRef.current);
@@ -1183,9 +1181,7 @@ export function RightPanel({
       <div
         data-tauri-drag-region={isDesktop ? "" : undefined}
         onDoubleClick={handleDesktopHeaderDoubleClick}
-        className={`flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border pl-2 ${
-          showWindowControlsHere ? "pr-0" : "pr-2"
-        }`}
+        className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-2"
       >
         <div
           data-tauri-drag-region={isDesktop ? "" : undefined}
@@ -1353,7 +1349,6 @@ export function RightPanel({
           >
             <X aria-hidden="true" />
           </Button>
-          {showWindowControlsHere && <DesktopWindowControls className="ms-0" />}
         </div>
       </div>
 

@@ -46,7 +46,6 @@ import { DesktopOpenInMenu } from "../DesktopOpenInMenu.tsx";
 import {
   DesktopHubSwitcher,
   DesktopQuickBarButton,
-  DesktopWindowControls,
   handleDesktopHeaderDoubleClick,
   useDesktopRuntimeInfo,
 } from "../DesktopTitlebar.tsx";
@@ -237,9 +236,7 @@ export function TaskHeader({
     setEditingTitle(false);
   }, [projectId, selectedTaskId]);
 
-  const { isDesktop, isMac, showMacTrafficLightInset } = useDesktopRuntimeInfo();
-  const rightPanelShowing = rightPanelOpen && Boolean(selectedTaskId && detail);
-  const showWindowControlsHere = isDesktop && !isMac && !rightPanelShowing;
+  const { isDesktop, showMacTrafficLightInset } = useDesktopRuntimeInfo();
 
   const commitTitle = () => {
     setEditingTitle(false);
@@ -315,9 +312,8 @@ export function TaskHeader({
       data-tauri-drag-region={isDesktop ? "" : undefined}
       onDoubleClick={handleDesktopHeaderDoubleClick}
       className={cn(
-        "flex h-12 shrink-0 select-none items-center justify-between gap-2.5 border-b border-border/70 bg-[var(--surface-paper)]",
+        "flex h-12 shrink-0 select-none items-center justify-between gap-2.5 border-b border-border/70 bg-[var(--surface-paper)] pr-3 sm:pr-4",
         showMacTrafficLightInset && !sidebarOpen ? "pl-[78px]" : "pl-3 sm:pl-4",
-        showWindowControlsHere ? "pr-0" : "pr-3 sm:pr-4",
       )}
     >
       {/* Left: Sidebar toggle (when collapsed) + Project / Inline-renameable Title + High-shrink branch pill */}
@@ -450,7 +446,7 @@ export function TaskHeader({
         })() : null}
       </div>
 
-      {/* Right: Compact Signals & Delivery aggregate pill + Promote (General) + OpenIn/QuickBar + Overflow + RightPanel + WindowControls */}
+      {/* Right: Compact Signals & Delivery aggregate pill + Promote (General) + OpenIn/QuickBar + Overflow + RightPanel */}
       <div className="flex h-full shrink-0 items-center gap-1.5">
         {!desktopInboxOpen && detail && hasSignalSegments && (
           <div
@@ -818,8 +814,6 @@ export function TaskHeader({
             <PanelRight aria-hidden="true" className="size-4" />
           </Button>
         )}
-
-        {showWindowControlsHere && <DesktopWindowControls />}
       </div>
     </header>
   );

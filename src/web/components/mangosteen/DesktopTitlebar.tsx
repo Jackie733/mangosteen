@@ -209,20 +209,25 @@ export function DesktopQuickBarButton() {
   );
 }
 
-export function DesktopWindowControls({ className }: { className?: string }) {
+export function useShowFramelessTopBar(): boolean {
   const { isDesktop, isMac } = useDesktopRuntimeInfo();
-  if (!isDesktop || isMac) return null;
+  return isDesktop && !isMac;
+}
+
+export function DesktopWindowControls({ className }: { className?: string }) {
+  const showFramelessTopBar = useShowFramelessTopBar();
+  if (!showFramelessTopBar) return null;
 
   return (
     <div
       data-testid="desktop-window-controls"
-      className={cn("ms-1 flex h-full shrink-0 items-stretch border-l border-border/60", className)}
+      className={cn("flex shrink-0 items-center gap-1", className)}
     >
       <button
         type="button"
         aria-label="最小化"
         title="最小化"
-        className="inline-flex w-10 items-center justify-center text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        className="inline-flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         onClick={() => void desktopWindowControl("minimize")}
       >
         <Minus aria-hidden="true" className="size-3.5" />
@@ -231,7 +236,7 @@ export function DesktopWindowControls({ className }: { className?: string }) {
         type="button"
         aria-label="最大化或还原"
         title="最大化或还原"
-        className="inline-flex w-10 items-center justify-center text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        className="inline-flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         onClick={() => void desktopWindowControl("toggleMaximize")}
       >
         <Square aria-hidden="true" className="size-3" />
@@ -240,7 +245,7 @@ export function DesktopWindowControls({ className }: { className?: string }) {
         type="button"
         aria-label="关闭窗口"
         title="关闭窗口"
-        className="inline-flex w-10 items-center justify-center text-muted-foreground transition-colors hover:bg-destructive hover:text-white"
+        className="inline-flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/90 hover:text-white focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         onClick={() => void desktopWindowControl("close")}
       >
         <X aria-hidden="true" className="size-3.5" />
@@ -250,8 +255,28 @@ export function DesktopWindowControls({ className }: { className?: string }) {
 }
 
 /**
+ * Top frameless window drag strip + winc-style window controls on Windows/Linux Tauri.
+ * Renders directly above the Joined Paper Card so all four card corners & borders remain intact.
+ */
+export function DesktopFramelessBar() {
+  const showFramelessTopBar = useShowFramelessTopBar();
+  if (!showFramelessTopBar) return null;
+
+  return (
+    <div
+      data-testid="desktop-frameless-bar"
+      data-tauri-drag-region
+      onDoubleClick={handleDesktopHeaderDoubleClick}
+      className="flex h-9 shrink-0 select-none items-center justify-end bg-[var(--surface-navigator)] pr-2"
+    >
+      <DesktopWindowControls />
+    </div>
+  );
+}
+
+/**
  * Standalone frameless titlebar used only on the unauthenticated LoginGate screen.
- * Inside the main workspace, desktop controls are merged directly into the unified 48px top bar.
+ * Inside the main workspace, Windows/Linux window controls live in DesktopFramelessBar above the paper card.
  */
 export function DesktopTitlebar() {
   const { isDesktop, isMac, showMacTrafficLightInset } = useDesktopRuntimeInfo();
@@ -263,7 +288,7 @@ export function DesktopTitlebar() {
       data-testid="desktop-titlebar"
       className={cn(
         "flex shrink-0 select-none items-center justify-between border-b border-border bg-surface text-xs",
-        isMac ? "h-12 pr-3" : "h-10 pr-0",
+        isMac ? "h-12 pr-3" : "h-10 pr-2",
         showMacTrafficLightInset ? "pl-[78px]" : "pl-3",
       )}
       onDoubleClick={handleDesktopHeaderDoubleClick}
@@ -271,7 +296,7 @@ export function DesktopTitlebar() {
       <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2">
         <DesktopHubSwitcher compact />
       </div>
-      <DesktopWindowControls className="ms-0 border-l-0" />
+      <DesktopWindowControls />
     </header>
   );
 }

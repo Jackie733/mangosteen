@@ -65,19 +65,19 @@
   /* Craft-Agent-style Joined Paper Card on desktop viewports (>= 768px) */
   .mangosteen-workspace-desktop {
     background: var(--surface-paper);
+    min-height: 0;
   }
 
   @media (min-width: 768px) {
     .mangosteen-workspace-desktop {
       margin: var(--space-2) var(--space-2) var(--space-2) 0;
+      border: 1px solid var(--border);
       border-radius: 12px;
       box-shadow: var(--elev-2);
       overflow: hidden;
     }
-    .mangosteen-workspace-desktop[data-tauri="true"] {
+    [data-tauri-frameless-top="true"] .mangosteen-workspace-desktop {
       margin-top: 0;
-      border-top-left-radius: 0;
-      border-top-right-radius: 0;
     }
   }
 

@@ -98,7 +98,7 @@ export function FullscreenArtifactOverlay({
         className={cn(
           "flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border bg-[var(--surface-paper)]/95 backdrop-blur-sm",
           showMacTrafficLightInset ? "pl-[78px]" : "pl-3",
-          showWindowControlsHere ? "pr-0" : "pr-3",
+          showWindowControlsHere ? "pr-2" : "pr-3",
         )}
       >
         <div
@@ -145,7 +145,12 @@ export function FullscreenArtifactOverlay({
           >
             <X aria-hidden="true" className="size-3.5" />
           </Button>
-          {showWindowControlsHere && <DesktopWindowControls className="ms-0" />}
+          {showWindowControlsHere && (
+            <>
+              <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-border/70" />
+              <DesktopWindowControls />
+            </>
+          )}
         </div>
       </header>
 
