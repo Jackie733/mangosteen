@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, ChevronLeft, FolderKanban, Inbox, Plus, Search, Settings } from "lucide-react";
 import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../../core/types.ts";
@@ -11,7 +11,7 @@ import { isDesktopApp, syncDesktopBadgeCount } from "../lib/desktopBridge.ts";
 import { collectInboxTasks } from "../lib/inbox.ts";
 import { parseScopedProjectId } from "../lib/nodeScope.ts";
 import { computeHubAttentionCount, syncAppBadge } from "../lib/pwa.ts";
-import { parseRemoteRoute } from "../lib/taskRoute.ts";
+import { isValidRemoteTaskId, parseRemoteRoute } from "../lib/taskRoute.ts";
 import { cn } from "../lib/utils.ts";
 import { connectMangosteenWs, useHubStateQuery } from "../queries.ts";
 import { useStreamStore } from "../stores/streamStore.ts";
@@ -38,6 +38,7 @@ export function resolveMobileRouteAvailability(
   hub: HubStateResponse | undefined,
   projectId: string | null,
   invalidRoute: boolean,
+  missingProjectTaskId: string | null = null,
 ): MobileRouteAvailability {
   if (invalidRoute) {
     return {
@@ -47,6 +48,21 @@ export function resolveMobileRouteAvailability(
       description: "当前访问的项目链接格式无效或缺少项目标识，未自动切换到其他本机项目。",
       projectId: null,
     };
+  }
+  if (missingProjectTaskId && !projectId) {
+    if (!hub) {
+      return { status: "loading" };
+    }
+    if (hub.hubMode) {
+      return {
+        status: "unavailable",
+        reason: "invalid_route",
+        title: "链接不可用",
+        description: "当前访问的项目链接格式无效或缺少项目标识，未自动切换到其他本机项目。",
+        projectId: null,
+      };
+    }
+    return { status: "available" };
   }
   if (!projectId) {
     return { status: "available" };
@@ -101,17 +117,40 @@ export function resolveMobileRouteAvailability(
   return { status: "available" };
 }
 
-function readInitialMobileRoute(): { screen: MobileScreen; invalidRoute: boolean } {
+/**
+ * Recognizes the single-project deep-link form `/?task=<validTaskId>` (no `project` param at all,
+ * single valid `task` param). Valid ONLY when `hub.hubMode === false`; rejected as `invalid_route`
+ * once `hub.hubMode === true` is known, keeping `parseRemoteRoute` strictly Hub-safe.
+ */
+function parseSingleProjectTaskCandidate(search: string): string | null {
+  const params = new URLSearchParams(search);
+  const rawProjects = params.getAll("project");
+  const rawTasks = params.getAll("task");
+  if (rawProjects.length !== 0 || rawTasks.length !== 1) return null;
+  const rawTask = rawTasks[0] ?? "";
+  return isValidRemoteTaskId(rawTask) ? rawTask : null;
+}
+
+function readInitialMobileRoute(): {
+  screen: MobileScreen;
+  invalidRoute: boolean;
+  missingProjectTaskId: string | null;
+} {
   if (typeof window === "undefined") {
-    return { screen: "home", invalidRoute: false };
+    return { screen: "home", invalidRoute: false, missingProjectTaskId: null };
   }
-  const route = parseRemoteRoute(window.location.search);
-  if (!route) {
-    return { screen: "home", invalidRoute: true };
+  const search = window.location.search;
+  const route = parseRemoteRoute(search);
+  if (route) {
+    if (route.taskId) return { screen: "task", invalidRoute: false, missingProjectTaskId: null };
+    if (route.projectId) return { screen: "project", invalidRoute: false, missingProjectTaskId: null };
+    return { screen: "home", invalidRoute: false, missingProjectTaskId: null };
   }
-  if (route.taskId) return { screen: "task", invalidRoute: false };
-  if (route.projectId) return { screen: "project", invalidRoute: false };
-  return { screen: "home", invalidRoute: false };
+  const singleProjectTaskId = parseSingleProjectTaskCandidate(search);
+  if (singleProjectTaskId) {
+    return { screen: "task", invalidRoute: false, missingProjectTaskId: singleProjectTaskId };
+  }
+  return { screen: "home", invalidRoute: true, missingProjectTaskId: null };
 }
 
 function isTextInputElement(el: Element | null): boolean {
@@ -177,15 +216,23 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
   const [initialRouteState] = useState(readInitialMobileRoute);
   const [screen, setScreen] = useState<MobileScreen>(initialRouteState.screen);
   const [invalidRoute, setInvalidRoute] = useState<boolean>(initialRouteState.invalidRoute);
+  const [missingProjectTaskId, setMissingProjectTaskId] = useState<string | null>(
+    initialRouteState.missingProjectTaskId,
+  );
   const [returnTo, setReturnTo] = useState<"home" | "project">("home");
   const softKeyboardOpen = useSoftKeyboardActive();
+  const hubModeRef = useRef<boolean | undefined>(hub?.hubMode);
+  hubModeRef.current = hub?.hubMode;
+
+  const effectiveInvalidRoute =
+    invalidRoute || (Boolean(missingProjectTaskId) && hub?.hubMode === true);
 
   useEffect(() => connectMangosteenWs(), []);
 
   useEffect(() => {
-    if (!invalidRoute) return;
+    if (!effectiveInvalidRoute) return;
     useUiStore.getState().selectTask(null, null, { history: "none" });
-  }, [invalidRoute]);
+  }, [effectiveInvalidRoute]);
 
   useEffect(() => {
     if (!hub) return;
@@ -199,18 +246,29 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
 
   useEffect(() => {
     const onPopState = () => {
-      const route = parseRemoteRoute(window.location.search);
-      if (!route) {
-        setInvalidRoute(true);
-        useUiStore.getState().selectTask(null, null, { history: "none" });
-        setScreen("home");
+      const search = window.location.search;
+      const route = parseRemoteRoute(search);
+      if (route) {
+        setInvalidRoute(false);
+        setMissingProjectTaskId(null);
+        useUiStore.getState().selectTask(route.taskId, route.projectId, { history: "none" });
+        if (route.taskId) setScreen("task");
+        else if (route.projectId) setScreen("project");
+        else setScreen("home");
         return;
       }
-      setInvalidRoute(false);
-      useUiStore.getState().selectTask(route.taskId, route.projectId, { history: "none" });
-      if (route.taskId) setScreen("task");
-      else if (route.projectId) setScreen("project");
-      else setScreen("home");
+      const singleProjectTaskId = parseSingleProjectTaskCandidate(search);
+      if (singleProjectTaskId && hubModeRef.current !== true) {
+        setInvalidRoute(false);
+        setMissingProjectTaskId(singleProjectTaskId);
+        useUiStore.getState().selectTask(singleProjectTaskId, null, { history: "none" });
+        setScreen("task");
+        return;
+      }
+      setInvalidRoute(true);
+      setMissingProjectTaskId(null);
+      useUiStore.getState().selectTask(null, null, { history: "none" });
+      setScreen("home");
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -218,13 +276,13 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
 
   // Automatically enter task view when a task is created in Composer or chosen in GlobalSearch.
   useEffect(() => {
-    if (invalidRoute) return;
+    if (effectiveInvalidRoute) return;
     if (selectedTaskId) {
       setScreen("task");
     } else if (screen === "task") {
       setScreen(returnTo);
     }
-  }, [invalidRoute, selectedTaskId, screen, returnTo]);
+  }, [effectiveInvalidRoute, selectedTaskId, screen, returnTo]);
 
   const inboxAttentionCount = useMemo(() => {
     if (!hub) return 0;
@@ -245,6 +303,7 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
 
   const openTask = (projectId: string, taskId: string, from: "home" | "project") => {
     setInvalidRoute(false);
+    setMissingProjectTaskId(null);
     setReturnTo(from);
     selectTask(taskId, projectId, { history: "push" });
     setScreen("task");
@@ -252,12 +311,14 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
 
   const openProject = (projectId: string) => {
     setInvalidRoute(false);
+    setMissingProjectTaskId(null);
     selectTask(null, projectId, { history: "push" });
     setScreen("project");
   };
 
   const openCompose = (projectId?: string | null, from: "home" | "project" = "home") => {
     setInvalidRoute(false);
+    setMissingProjectTaskId(null);
     setReturnTo(from);
     const targetProject = projectId ?? defaultNewProjectId;
     if (targetProject) {
@@ -269,6 +330,7 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
 
   const goHome = (tab?: MobileTopTab) => {
     setInvalidRoute(false);
+    setMissingProjectTaskId(null);
     if (tab) setActiveTab(tab);
     selectTask(null, null, { history: "push" });
     setScreen("home");
@@ -276,6 +338,7 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
 
   const goBackFromTaskOrCompose = () => {
     if (returnTo === "project" && activeProjectId) {
+      setMissingProjectTaskId(null);
       selectTask(null, activeProjectId, { history: "push" });
       setScreen("project");
     } else {
@@ -288,12 +351,13 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
     hub,
     isRouteTargetScreen ? activeProjectId : null,
     invalidRoute,
+    screen === "task" ? missingProjectTaskId : null,
   );
 
   const showWorkspace =
-    !invalidRoute &&
+    !effectiveInvalidRoute &&
     ((screen === "task" && routeAvailability.status === "available") || screen === "compose");
-  const showBottomNav = !showWorkspace && !invalidRoute && screen === "home" && !softKeyboardOpen;
+  const showBottomNav = !showWorkspace && !effectiveInvalidRoute && screen === "home" && !softKeyboardOpen;
   const showPortalFab =
     showBottomNav && Boolean(hub) && (activeTab === "inbox" || activeTab === "projects");
 

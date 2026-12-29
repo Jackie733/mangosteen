@@ -235,5 +235,32 @@ describe("strict mobile remote route parsing (M1)", () => {
     if (invalid.status === "unavailable") {
       expect(invalid.reason).toBe("invalid_route");
     }
+
+    // `/?task=<id>` without `?project=` waits for hub load, is rejected in Hub mode,
+    // and is allowed ONLY in single-project mode (`hubMode: false`).
+    expect(resolveMobileRouteAvailability(undefined, null, false, "task-abc123")).toEqual({
+      status: "loading",
+    });
+
+    const missingProjectInHub = resolveMobileRouteAvailability(
+      hubWithLocalDemoOnly,
+      null,
+      false,
+      "task-abc123",
+    );
+    expect(missingProjectInHub.status).toBe("unavailable");
+    if (missingProjectInHub.status === "unavailable") {
+      expect(missingProjectInHub.reason).toBe("invalid_route");
+    }
+
+    const singleProjectHub: HubStateResponse = {
+      ...hubWithLocalDemoOnly,
+      hubMode: false,
+      activeProjectId: null,
+      projects: [],
+    };
+    expect(resolveMobileRouteAvailability(singleProjectHub, null, false, "task-abc123")).toEqual({
+      status: "available",
+    });
   });
 });
