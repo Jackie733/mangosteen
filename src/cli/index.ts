@@ -25,7 +25,8 @@ export async function runCli(argv: string[], services: CliServices = userService
       parsed.command === "check" ||
       parsed.command === "node" ||
       parsed.command === "nodes" ||
-      parsed.command === "desktop-feishu"
+      parsed.command === "desktop-feishu" ||
+      parsed.command === "mobile"
         ? process.cwd()
         : typeof rootArg === "string"
           ? canonicalRoot(rootArg)

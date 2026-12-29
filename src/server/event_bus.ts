@@ -37,9 +37,21 @@ export interface RuntimeEventBusOptions {
   isGeneralWorkspaceRoot?: (root: string) => boolean;
   /** Coalescing interval in ms for `run.delta` and `run.log` (default: 32ms). */
   streamBatchMs?: number;
+  /** Maximum number of structural events retained in memory for mobile `sinceSeq` replay (default: 1000). */
+  maxReplayEvents?: number;
   /** Optional hook invoked when a subscriber callback throws. */
   onSubscriberError?: (error: unknown) => void;
 }
+
+export interface SequencedRuntimeEvent {
+  seq: number;
+  source: RuntimeEventSource;
+  event: RuntimeEventPayload;
+}
+
+export type RuntimeEventReplayResult =
+  | { ok: true; currentSeq: number; events: SequencedRuntimeEvent[] }
+  | { ok: false; reason: "window_exceeded"; currentSeq: number; oldestSeq: number | null };
 
 interface SubscriberEntry {
   filter: RuntimeEventFilterInput;
@@ -171,9 +183,13 @@ export class RuntimeEventBus {
   private readonly resolveProjectIdByRoot?: (root: string) => string | undefined;
   private readonly isGeneralWorkspaceRoot?: (root: string) => boolean;
   private readonly streamBatchMs: number;
+  private readonly maxReplayEvents: number;
   private readonly onSubscriberError?: (error: unknown) => void;
   private readonly subscribers = new Set<SubscriberEntry>();
   private readonly pendingStreamEvents = new Map<string, PendingStreamEntry>();
+  private readonly replayBuffer: SequencedRuntimeEvent[] = [];
+  private nextSeq = 0;
+  private evictedUpToSeq = 0;
   private streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
@@ -181,11 +197,48 @@ export class RuntimeEventBus {
     this.resolveProjectIdByRoot = options.resolveProjectIdByRoot;
     this.isGeneralWorkspaceRoot = options.isGeneralWorkspaceRoot;
     this.streamBatchMs = options.streamBatchMs ?? STREAM_BATCH_MS;
+    this.maxReplayEvents = Math.max(0, options.maxReplayEvents ?? 1_000);
     this.onSubscriberError = options.onSubscriberError;
   }
 
   get subscriberCount(): number {
     return this.subscribers.size;
+  }
+
+  /** Monotonic sequence cursor of the latest recorded structural event (0 before first event). */
+  getCurrentSeq(): number {
+    return this.nextSeq;
+  }
+
+  /**
+   * Returns missed structural events strictly after `sinceSeq` matching `filter`.
+   * Signals `window_exceeded` if events after `sinceSeq` were evicted from the ring buffer,
+   * instructing mobile clients to perform a full snapshot resync.
+   */
+  replaySince(sinceSeq: number, filter?: RuntimeEventFilterInput): RuntimeEventReplayResult {
+    const currentSeq = this.nextSeq;
+    const normalizedSince = Number.isSafeInteger(sinceSeq) && sinceSeq >= 0 ? sinceSeq : 0;
+    if (normalizedSince > currentSeq || normalizedSince < this.evictedUpToSeq) {
+      return {
+        ok: false,
+        reason: "window_exceeded",
+        currentSeq,
+        oldestSeq: this.replayBuffer[0]?.seq ?? null,
+      };
+    }
+    const events: SequencedRuntimeEvent[] = [];
+    for (const item of this.replayBuffer) {
+      if (item.seq <= normalizedSince) continue;
+      if (
+        !matchesRuntimeEventFilter(item.event, item.source, filter, {
+          isGeneralWorkspaceRoot: this.isGeneralWorkspaceRoot,
+        })
+      ) {
+        continue;
+      }
+      events.push(item);
+    }
+    return { ok: true, currentSeq, events };
   }
 
   subscribe(filter: RuntimeEventFilterInput, handler: RuntimeEventHandler): () => void {
@@ -206,7 +259,10 @@ export class RuntimeEventBus {
   }
 
   publish(event: RuntimeEventPayload, source: RuntimeEventSource = "local"): void {
-    if (this.disposed || this.subscribers.size === 0) return;
+    if (this.disposed) return;
+
+    const isCoalescable = isCoalescableStreamEvent(event);
+    if (isCoalescable && this.subscribers.size === 0) return;
 
     const hasProjectId = typeof event.projectId === "string" && event.projectId.length > 0;
     const resolvedProjectId = hasProjectId
@@ -214,35 +270,47 @@ export class RuntimeEventBus {
       : source === "local" && typeof event.root === "string"
         ? this.resolveProjectIdByRoot?.(event.root)
         : undefined;
-    const enriched: RuntimeEventPayload =
+    const enrichedBase: RuntimeEventPayload =
       !hasProjectId && resolvedProjectId
         ? { ...event, projectId: resolvedProjectId, at: event.at ?? Date.now() }
         : { ...event, at: event.at ?? Date.now() };
 
-    if (isCoalescableStreamEvent(enriched)) {
-      if (!this.hasMatchingSubscriber(enriched, source)) {
+    if (isCoalescable) {
+      if (!this.hasMatchingSubscriber(enrichedBase, source)) {
         return;
       }
-      const eventType = enriched.type as "run.delta" | "run.log";
-      const kind = typeof enriched.kind === "string" ? enriched.kind : "";
-      const nodeKey = source === "node" && typeof enriched.nodeId === "string" ? enriched.nodeId : "";
-      const key = `${source}:${nodeKey}:${eventType}:${enriched.runId as string}:${kind}`;
+      const eventType = enrichedBase.type as "run.delta" | "run.log";
+      const kind = typeof enrichedBase.kind === "string" ? enrichedBase.kind : "";
+      const nodeKey = source === "node" && typeof enrichedBase.nodeId === "string" ? enrichedBase.nodeId : "";
+      const key = `${source}:${nodeKey}:${eventType}:${enrichedBase.runId as string}:${kind}`;
       const existing = this.pendingStreamEvents.get(key);
       if (existing) {
         if (eventType === "run.delta") {
-          existing.event.text = String(existing.event.text ?? "") + String(enriched.text);
+          existing.event.text = String(existing.event.text ?? "") + String(enrichedBase.text);
         } else {
-          existing.event.chunk = String(existing.event.chunk ?? "") + String(enriched.chunk);
+          existing.event.chunk = String(existing.event.chunk ?? "") + String(enrichedBase.chunk);
         }
-        existing.event.at = enriched.at;
+        existing.event.at = enrichedBase.at;
       } else {
-        this.pendingStreamEvents.set(key, { source, event: { ...enriched } });
+        this.pendingStreamEvents.set(key, { source, event: { ...enrichedBase } });
       }
       if (!this.streamFlushTimer) {
         this.streamFlushTimer = setTimeout(() => this.flush(), this.streamBatchMs);
       }
       return;
     }
+
+    const seq = ++this.nextSeq;
+    const enriched: RuntimeEventPayload = { ...enrichedBase, seq };
+    if (this.maxReplayEvents > 0) {
+      this.replayBuffer.push({ seq, source, event: enriched });
+      if (this.replayBuffer.length > this.maxReplayEvents) {
+        const dropped = this.replayBuffer.shift();
+        if (dropped) this.evictedUpToSeq = dropped.seq;
+      }
+    }
+
+    if (this.subscribers.size === 0) return;
 
     if (this.pendingStreamEvents.size > 0) {
       this.flush();

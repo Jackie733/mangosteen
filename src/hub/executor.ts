@@ -434,8 +434,17 @@ export class HubExecutor {
     return this.elicitationBroker.listPending(root ? { root: canonicalRoot(root) } : undefined);
   }
 
-  resolveElicitation(runId: string, elicitationId: string, payload: ElicitationResponsePayload) {
-    return this.elicitationBroker.resolve({ runId, elicitationId, response: payload });
+  getElicitationStatus(elicitationId: string) {
+    return this.elicitationBroker.getStatus(elicitationId);
+  }
+
+  resolveElicitation(
+    runId: string,
+    elicitationId: string,
+    payload: ElicitationResponsePayload,
+    resolvedBy?: string,
+  ) {
+    return this.elicitationBroker.resolve({ runId, elicitationId, response: payload, resolvedBy });
   }
 
   readRunLog(root: string, taskId: string, runId: string): string {
