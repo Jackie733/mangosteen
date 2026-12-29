@@ -170,7 +170,7 @@ describe("desktop-ui logic", () => {
     });
     expect(parseHashRoute("#settings/notifications")).toEqual({
       settingsOpen: true,
-      settingsSection: "notifications",
+      settingsSection: "general",
     });
     expect(parseHashRoute("#settings/channels")).toEqual({
       settingsOpen: true,
@@ -188,9 +188,13 @@ describe("desktop-ui logic", () => {
       settingsOpen: true,
       settingsSection: "mcp",
     });
+    expect(parseHashRoute("#settings/projects")).toEqual({
+      settingsOpen: true,
+      settingsSection: "projects",
+    });
     expect(parseHashRoute("#settings/about")).toEqual({
       settingsOpen: true,
-      settingsSection: "about",
+      settingsSection: "general",
     });
     expect(parseHashRoute("")).toEqual({ settingsOpen: false, settingsSection: "general" });
   });
@@ -511,8 +515,9 @@ describe("desktop-ui logic", () => {
         apiBaseUrl: "http://127.0.0.1:4319/p/ssh-116",
       },
     });
-    expect(normalizeSettingsSection("about")).toBe("about");
-    expect(normalizeRouteMode("aggregated")).toBe("aggregated");
+    expect(normalizeSettingsSection("about")).toBe("general");
+    expect(normalizeSettingsSection("projects")).toBe("projects");
+    expect(normalizeRouteMode("aggregated")).toBe("local");
     expect(normalizeRouteMode("local")).toBe("local");
 
     expect(

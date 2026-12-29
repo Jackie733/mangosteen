@@ -675,6 +675,20 @@ pub fn ensure_seeded_local_mgs_binary(app: &AppHandle) -> Result<Option<SeedBina
         }));
     }
 
+    // Also protect developer source-repo `bun link` installs in `~/.bun/bin/mgs` (or elsewhere on PATH)
+    // so seeding `~/.local/bin/mgs` never silently shadows an active source checkout.
+    if let Some(existing_bin) = find_local_mgs_binary() {
+        if existing_bin != target_path && is_source_mgs_symlink(&existing_bin) {
+            let ver = probe_mgs_binary_version(&existing_bin);
+            return Ok(Some(SeedBinaryOutcome {
+                path: existing_bin,
+                seeded: false,
+                upgraded: false,
+                version: ver,
+            }));
+        }
+    }
+
     let existed = target_path.is_file();
     let installed_ver = if existed {
         probe_mgs_binary_version(&target_path)
@@ -1541,11 +1555,24 @@ pub async fn probe_hub_health(base_url: &str) -> Option<String> {
     if body.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return None;
     }
+    let has_runtime_id = body
+        .get("runtimeId")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_scope_local = body
+        .get("capabilities")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.iter().any(|c| c.as_str() == Some("scope-local")));
+    if !has_runtime_id || !has_scope_local {
+        return None;
+    }
     let version = body
         .get("version")
         .and_then(|v| v.as_str())
-        .map(str::to_string);
-    Some(version.unwrap_or_else(|| "unknown".to_string()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)?;
+    Some(version)
 }
 
 /// Checks if a Hub is reachable (either `/api/health` 200 OK or `/api/auth/status` 200 OK for password-protected Hubs).
@@ -2326,7 +2353,7 @@ else
   fi
   if [ "$MGS_OUTDATED" -eq 1 ] || [ "$FORCE_UPGRADE" -eq 1 ]; then
     if is_source_install "$BIN"; then
-      echo "检测到源码仓库安装模式 ($BIN，installMode=source)，已跳过覆盖二进制文件；请在源码仓库执行 git pull && bun install 更新。"
+      echo "检测到源码仓库安装模式 (${{BIN}}，installMode=source)，已跳过覆盖二进制文件；请在源码仓库执行 git pull && bun install 更新。"
       if [ "$MGS_OUTDATED" -eq 1 ]; then
         echo "当前源码版 mgs 尚未包含 M0/M2 能力，请先拉取最新代码后重试。" >&2
         exit 1
@@ -2497,7 +2524,7 @@ if [ "$HAS_FULL_RUNTIME" -eq 1 ]; then
   echo "检测到目标环境已安装/运行完整 Mangosteen Runtime，将启用出站共享（node export），不重复安装 mgs node 服务..."
   if ! is_mgs_up_to_date "$BIN"; then
     if is_source_install "$BIN"; then
-      echo "检测到源码仓库安装模式 ($BIN，installMode=source) 且缺少 node export 能力，请先更新源码仓库后重试。" >&2
+      echo "检测到源码仓库安装模式 (${{BIN}}，installMode=source) 且缺少 node export 能力，请先更新源码仓库后重试。" >&2
       exit 1
     fi
     echo "正在升级 mgs 以支持 node export 出站共享..."
@@ -3010,8 +3037,50 @@ async fn provision_or_upgrade_windows_local_runtime(
     })
 }
 
-/// Runs install, legacy-node migration, or upgrade on a local macOS/Linux/Windows host.
-/// Option B: always checks/seeds the Desktop-bundled runtime binary first for offline OOB support.
+/// Resolves the user's real shell `PATH` when Mangosteen Desktop is launched from macOS Finder/Dock
+/// (where GUI apps only inherit `/usr/bin:/bin:/usr/sbin:/sbin`), so LaunchAgent installation
+/// captures Node/nvm/vite-plus/volta/homebrew/bun paths needed to discover `codex` and `agy`.
+#[cfg(target_os = "macos")]
+fn resolve_macos_login_shell_path() -> Option<String> {
+    let mut shells: Vec<String> = Vec::new();
+    if let Ok(sh) = std::env::var("SHELL") {
+        let trimmed = sh.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            shells.push(trimmed.to_string());
+        }
+    }
+    if !shells.iter().any(|s| s == "/bin/zsh") && Path::new("/bin/zsh").is_file() {
+        shells.push("/bin/zsh".to_string());
+    }
+    const MARKER: &str = "__MGS_PATH__=";
+    let probe_cmd = "printf '\\n__MGS_PATH__=%s\\n' \"$PATH\"";
+    for shell in shells {
+        for flag in ["-ilc", "-lc"] {
+            if let Ok(out) = Command::new(&shell)
+                .args([flag, probe_cmd])
+                .stdin(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Some(captured) = stdout
+                        .lines()
+                        .rev()
+                        .find_map(|line| line.strip_prefix(MARKER))
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty() && p.contains('/'))
+                    {
+                        return Some(captured.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Runs install, upgrade, or startup on a local macOS/Linux/Windows host.
+/// Always checks/seeds the Desktop-bundled runtime binary first for offline OOB support.
 pub async fn provision_or_upgrade_local_runtime(
     app: &AppHandle,
     options: &HubBootstrapOptions,
@@ -3069,6 +3138,10 @@ pub async fn provision_or_upgrade_local_runtime(
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("sh");
         cmd.arg("-s");
+        #[cfg(target_os = "macos")]
+        if let Some(login_path) = resolve_macos_login_shell_path() {
+            cmd.env("PATH", login_path);
+        }
         run_command_streaming(&app_clone, cmd, Some(script))
     })
     .await

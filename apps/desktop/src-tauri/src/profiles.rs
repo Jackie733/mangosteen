@@ -92,9 +92,8 @@ pub struct HubProfile {
     /// Bound Mangosteen Runtime UUID established on first verified connection (M2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_id: Option<String>,
-    /// Whether this profile participates in the multi-device workspace aggregation (M2/M3).
-    /// Legacy profiles default to `false` on upgrade so they are never auto-dialed unprompted.
-    #[serde(default)]
+    /// Whether this profile participates in the multi-device workspace aggregation.
+    #[serde(default = "default_true")]
     pub include_in_workspace: bool,
     /// Opt-in Windows logon keepalive task toggle for WSL profiles (M1, default false).
     #[serde(default)]
@@ -166,10 +165,6 @@ pub struct DesktopConfig {
     /// App-level desktop-hosted Feishu channel config (secret stored in OS keychain).
     #[serde(default)]
     pub feishu: DesktopFeishuConfig,
-    /// Set to `true` when the user explicitly removes their auto-provisioned local host profile
-    /// so subsequent launches do not re-create it unprompted.
-    #[serde(default)]
-    pub dismissed_local_oob: bool,
 }
 
 fn now_ms() -> u64 {
@@ -307,7 +302,6 @@ impl Default for DesktopConfig {
             output_language: None,
             webhook: None,
             feishu: DesktopFeishuConfig::default(),
-            dismissed_local_oob: false,
         }
     }
 }
@@ -604,26 +598,26 @@ mod tests {
         save_config(&dir, &cfg2).unwrap();
         assert!(load_config(&dir).profiles.is_empty());
 
-        // Legacy JSON without runtimeId / includeInWorkspace loads cleanly with includeInWorkspace=false (no auto-dial).
-        let legacy_json = r#"{
-          "schemaVersion": 1,
+        // Profile JSON without explicit `includeInWorkspace` joins the workspace by default.
+        let minimal_json = r#"{
+          "schemaVersion": 2,
           "closeToTray": true,
-          "activeProfileId": "hub-legacy",
+          "activeProfileId": "hub-default",
           "profiles": [{
-            "id": "hub-legacy",
-            "name": "Legacy",
+            "id": "hub-default",
+            "name": "Default",
             "url": "http://192.168.1.5:4318",
             "createdAt": 1,
             "updatedAt": 2
           }]
         }"#;
-        fs::write(profiles_file_path(&dir), legacy_json).unwrap();
-        let legacy_loaded = load_config(&dir);
-        assert_eq!(legacy_loaded.profiles[0].kind, HubProfileKind::ManualUrl);
-        assert!(!legacy_loaded.profiles[0].use_ssh_tunnel);
-        assert_eq!(legacy_loaded.profiles[0].runtime_id, None);
-        assert!(!legacy_loaded.profiles[0].include_in_workspace);
-        assert!(!legacy_loaded.profiles[0].wsl_keepalive_enabled);
+        fs::write(profiles_file_path(&dir), minimal_json).unwrap();
+        let loaded = load_config(&dir);
+        assert_eq!(loaded.profiles[0].kind, HubProfileKind::ManualUrl);
+        assert!(!loaded.profiles[0].use_ssh_tunnel);
+        assert_eq!(loaded.profiles[0].runtime_id, None);
+        assert!(loaded.profiles[0].include_in_workspace);
+        assert!(!loaded.profiles[0].wsl_keepalive_enabled);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -643,10 +637,9 @@ mod tests {
     }
 
     #[test]
-    fn persists_local_windows_profile_and_oob_dismissal_flag() {
+    fn persists_local_windows_profile_cleanly() {
         let dir = std::env::temp_dir().join(format!("mgs-desktop-win-prof-{}", Uuid::new_v4()));
         let mut cfg = load_config(&dir);
-        assert!(!cfg.dismissed_local_oob);
 
         let win = upsert_profile_with_meta(
             &mut cfg,
@@ -661,11 +654,9 @@ mod tests {
             },
         )
         .unwrap();
-        cfg.dismissed_local_oob = true;
         save_config(&dir, &cfg).unwrap();
 
         let reloaded = load_config(&dir);
-        assert!(reloaded.dismissed_local_oob);
         assert_eq!(reloaded.profiles.len(), 1);
         assert_eq!(reloaded.profiles[0].id, win.id);
         assert_eq!(reloaded.profiles[0].kind, HubProfileKind::LocalWindows);

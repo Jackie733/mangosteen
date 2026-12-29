@@ -268,6 +268,7 @@ pub fn run() {
             commands::desktop_pick_directory,
             // Unified Provisioning, Migration, Upgrade, Mobile Export & Auto-Update
             commands::desktop_detect_environment,
+            commands::desktop_bootstrap_local_oob,
             commands::desktop_provision_local_hub,
             commands::desktop_provision_wsl_hub,
             commands::desktop_provision_ssh_hub,

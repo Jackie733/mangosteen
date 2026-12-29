@@ -1509,6 +1509,16 @@ pub async fn start_local_bridge(
     };
     let app = build_bridge_router(ctx);
 
+    // Best-effort IPv6 loopback listener on the exact same port so macOS/Linux WebViews resolving
+    // `p-*.localhost` to `::1` before `127.0.0.1` connect immediately without ECONNREFUSED fallback.
+    #[cfg(not(target_os = "windows"))]
+    if let Ok(v6_listener) = TcpListener::bind(SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], port))).await {
+        let v6_app = app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(v6_listener, v6_app).await;
+        });
+    }
+
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });

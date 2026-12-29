@@ -86,10 +86,29 @@ export function defaultWhichForPlatform(
     return null;
   }
 
-  const candidates = [
-    path.join(home, ".local/share/mise/shims", cmd),
-    path.join(home, ".local/bin", cmd),
+  const extraDirs: string[] = [
+    path.join(home, ".local/share/mise/shims"),
+    path.join(home, ".local/bin"),
+    path.join(home, ".bun/bin"),
+    path.join(home, ".volta/bin"),
+    path.join(home, ".vite-plus/bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
   ];
+  for (const versionParent of [
+    path.join(home, ".vite-plus/js_runtime/node"),
+    path.join(home, ".nvm/versions/node"),
+  ]) {
+    try {
+      const entries = fs.readdirSync(versionParent).sort().reverse();
+      for (const entry of entries) {
+        extraDirs.push(path.join(versionParent, entry, "bin"));
+      }
+    } catch {
+      // Ignore missing version-manager directories.
+    }
+  }
+  const candidates = extraDirs.map((dir) => path.join(dir, cmd));
   for (const candidate of candidates) {
     try {
       if (!statFn(candidate).isFile()) continue;

@@ -641,28 +641,15 @@ pub fn spawn_profile_watcher(app: AppHandle, profile_id: String) -> u64 {
                 continue;
             }
 
-            // Step 3: Legacy server lacking `scope-local` capability -> UpgradeRequired (never mix into workspace!).
+            // Step 3: Reject incompatible Hub servers lacking `scope-local` (no legacy fallback).
             if !http_probe.supports_scope_local() {
-                state.bridge.revoke_mode(&profile.id, BridgeRouteMode::Local);
-                let _ = state
-                    .bridge
-                    .register_route(BridgeRouteRegistration {
-                        profile_id: profile.id.clone(),
-                        profile_name: profile.name.clone(),
-                        runtime_id: http_probe.runtime_id.clone(),
-                        generation,
-                        mode: BridgeRouteMode::Aggregated,
-                        base_url: effective_url.clone(),
-                        bearer_token: bearer.clone(),
-                        fallback_port: profile.fallback_bridge_port,
-                    })
-                    .await;
+                state.bridge.revoke_profile(&profile.id, generation);
                 state.registry.mark_status(
                     &profile.id,
                     generation,
-                    ConnectionStatus::UpgradeRequired,
+                    ConnectionStatus::Offline,
                     Some(
-                        "目标服务缺少 scope-local 能力，请升级至最新版或以「打开原聚合视图」访问"
+                        "目标服务不是受支持的 Mangosteen Runtime（缺少 scope-local 能力），请升级至最新 Hub"
                             .to_string(),
                     ),
                     http_probe.hub_version,
@@ -790,21 +777,6 @@ pub fn spawn_profile_watcher(app: AppHandle, profile_id: String) -> u64 {
                     }
                 }
             }
-
-            // Also keep explicit legacy aggregated route ready on its separate `agg-<hash>.localhost` host.
-            let _ = state
-                .bridge
-                .register_route(BridgeRouteRegistration {
-                    profile_id: profile.id.clone(),
-                    profile_name: profile.name.clone(),
-                    runtime_id: Some(verified_rt.clone()),
-                    generation,
-                    mode: BridgeRouteMode::Aggregated,
-                    base_url: effective_url.clone(),
-                    bearer_token: bearer.clone(),
-                    fallback_port: None,
-                })
-                .await;
 
             // Step 6: M3 §4 — Connect WS (`/ws?scope=local`) FIRST, THEN fetch snapshot!
             let Some(ws_url) = build_local_ws_url(&effective_url) else {

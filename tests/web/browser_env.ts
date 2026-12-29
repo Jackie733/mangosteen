@@ -13,9 +13,13 @@ function findChromeExecutable(): string | null {
   const envOverride = process.env.MANGOSTEEN_CHROME_PATH?.trim() || process.env.CHROME_PATH?.trim();
   if (envOverride && fs.existsSync(envOverride)) return envOverride;
 
-  // Check Playwright cache
-  const pwRoot = path.join(os.homedir(), ".cache", "ms-playwright");
-  if (fs.existsSync(pwRoot)) {
+  // Check Playwright cache (Linux & macOS)
+  const pwRoots = [
+    path.join(os.homedir(), ".cache", "ms-playwright"),
+    path.join(os.homedir(), "Library", "Caches", "ms-playwright"),
+  ];
+  for (const pwRoot of pwRoots) {
+    if (!fs.existsSync(pwRoot)) continue;
     try {
       for (const entry of fs.readdirSync(pwRoot).sort().reverse()) {
         if (!entry.startsWith("chromium")) continue;
@@ -24,6 +28,8 @@ function findChromeExecutable(): string | null {
           path.join(pwRoot, entry, "chrome-linux64", "chrome"),
           path.join(pwRoot, entry, "chrome-linux", "headless_shell"),
           path.join(pwRoot, entry, "chrome-headless-shell-linux64", "chrome-headless-shell"),
+          path.join(pwRoot, entry, "chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+          path.join(pwRoot, entry, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
         ];
         for (const c of candidates) {
           if (fs.existsSync(c)) return c;
@@ -31,6 +37,18 @@ function findChromeExecutable(): string | null {
       }
     } catch {
       // Ignore cache scan error.
+    }
+  }
+
+  if (process.platform === "darwin") {
+    const macAppCandidates = [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+      path.join(os.homedir(), "Applications", "Google Chrome.app", "Contents", "MacOS", "Google Chrome"),
+    ];
+    for (const c of macAppCandidates) {
+      if (fs.existsSync(c)) return c;
     }
   }
 

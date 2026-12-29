@@ -352,7 +352,8 @@ export function SettingsDialogLayout<T extends string>({
           <div
             ref={panelRef}
             tabIndex={-1}
-            role="region"
+            role="dialog"
+            aria-modal="true"
             aria-label={title}
             data-testid={testId}
             data-layout="in-canvas"

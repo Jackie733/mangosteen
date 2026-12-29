@@ -206,6 +206,7 @@ export const desktopIpc = {
   answerElicitation: (input: AnswerElicitationInput) =>
     invokeTauri<AnswerElicitationResult>("desktop_tray_answer_elicitation", { input }),
   detectEnvironment: () => invokeTauri<DesktopEnvironmentInfo>("desktop_detect_environment"),
+  bootstrapLocalOob: () => invokeTauri<void>("desktop_bootstrap_local_oob"),
   provisionLocalHub: (port?: number) =>
     invokeTauri<ProvisionHubResponse>("desktop_provision_local_hub", { port: port ?? 4318 }),
   migrateDeviceRuntime: (input: MigrateDeviceRuntimeInput) =>

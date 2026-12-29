@@ -20,12 +20,11 @@ import type {
 export type StatusTone = "ok" | "info" | "warn" | "err" | "muted";
 export type SettingsSection =
   | "general"
-  | "notifications"
+  | "connections"
   | "channels"
   | "models"
   | "mcp"
-  | "connections"
-  | "about";
+  | "projects";
 export type MainView = "workspace" | "automations";
 export type DesktopSidebarMode = "timeline" | "projects";
 
@@ -176,8 +175,8 @@ export function parseHashRoute(hash: string): {
   if (clean === "manage" || clean === "settings/connections" || clean === "settings/devices") {
     return { settingsOpen: true, settingsSection: "connections" };
   }
-  if (clean === "settings/notifications") {
-    return { settingsOpen: true, settingsSection: "notifications" };
+  if (clean === "settings/notifications" || clean === "settings/about") {
+    return { settingsOpen: true, settingsSection: "general" };
   }
   if (clean === "settings/channels") {
     return { settingsOpen: true, settingsSection: "channels" };
@@ -188,8 +187,8 @@ export function parseHashRoute(hash: string): {
   if (clean === "settings/mcp") {
     return { settingsOpen: true, settingsSection: "mcp" };
   }
-  if (clean === "settings/about") {
-    return { settingsOpen: true, settingsSection: "about" };
+  if (clean === "settings/projects" || clean === "settings/workspace") {
+    return { settingsOpen: true, settingsSection: "projects" };
   }
   return { settingsOpen: false, settingsSection: "general" };
 }
@@ -1116,18 +1115,16 @@ export function buildWorkspaceProjectRows(
 
 export function normalizeSettingsSection(raw: string | null | undefined): SettingsSection {
   const clean = raw?.trim().toLowerCase();
-  if (clean === "connections" || clean === "devices") return "connections";
-  if (clean === "notifications") return "notifications";
+  if (clean === "connections" || clean === "devices" || clean === "nodes") return "connections";
   if (clean === "channels") return "channels";
   if (clean === "models" || clean === "cli") return "models";
   if (clean === "mcp") return "mcp";
-  if (clean === "about") return "about";
+  if (clean === "projects" || clean === "workspace") return "projects";
   return "general";
 }
 
-export function normalizeRouteMode(raw: string | null | undefined): BridgeRouteMode {
-  const clean = raw?.trim().toLowerCase();
-  return clean === "aggregated" || clean === "legacy" ? "aggregated" : "local";
+export function normalizeRouteMode(_raw: string | null | undefined): BridgeRouteMode {
+  return "local";
 }
 
 export function pickDefaultDeviceProjectId(

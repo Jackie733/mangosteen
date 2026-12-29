@@ -212,12 +212,7 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
     eventBus.publish(event, source);
   };
 
-  const [webAssets] = await Promise.all([
-    createWebAssets(webDir, isDevWeb, (event) => broadcastUi(event)),
-    executor.recoverOrphanedRuns(getManagedRoots()).catch((err) => {
-      console.error(`[mangosteen] orphan run recovery warning: ${err instanceof Error ? err.message : String(err)}`);
-    }),
-  ]);
+  const webAssets = await createWebAssets(webDir, isDevWeb, (event) => broadcastUi(event));
 
   executor.startBackgroundSweep(getManagedRoots);
 
@@ -337,10 +332,6 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
   const { ensureWatcherFor, closeWatcherFor, closeAll: closeAllWatchers } = createProjectWatchers((ev) => {
     broadcastUi(ev, "local");
   });
-
-  for (const root of getManagedRoots()) {
-    ensureWatcherFor(root);
-  }
 
   const previewManager = new PreviewManager({
     getExcludedPorts: () => (actualBoundPort > 0 ? new Set([actualBoundPort]) : new Set()),
@@ -1205,6 +1196,21 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
   automations?.start();
 
   executor.startHarnessDiscovery();
+
+  // Defer project filesystem scans (orphan recovery + watchers) until after HTTP/daemon readiness
+  // so an inaccessible or macOS TCC-gated repository path can never block Hub port binding.
+  queueMicrotask(() => {
+    for (const root of getManagedRoots()) {
+      try {
+        ensureWatcherFor(root);
+      } catch (err) {
+        console.error(`[mangosteen] watcher init warning (${root}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    void executor.recoverOrphanedRuns(getManagedRoots()).catch((err) => {
+      console.error(`[mangosteen] orphan run recovery warning: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  });
 
   void feishu?.start();
 

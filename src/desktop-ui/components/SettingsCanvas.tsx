@@ -8,8 +8,9 @@ import {
   ChevronRight,
   Cpu,
   ExternalLink,
+  FolderGit2,
+  FolderPlus,
   Globe,
-  Info,
   Laptop,
   LogOut,
   MessageCircle,
@@ -144,6 +145,8 @@ export interface SettingsCanvasProps {
   onToggleMobileExport: (source: WorkspaceSourceSnapshot, nextEnabled: boolean) => void;
   onConfigureMobileExport: (source: WorkspaceSourceSnapshot) => void;
   onToggleWslKeepalive: (profileId: string, enabled: boolean) => void;
+  onAddProjectForDevice?: (profileId: string) => void;
+  onOpenProjectSettings?: (source: WorkspaceSourceSnapshot, projectId: string) => void;
   checkingUpdate: boolean;
   updateResult: DesktopUpdateCheckResult | null;
   onCheckUpdate: () => void;
@@ -236,12 +239,11 @@ function DeviceInlineOpLog({
 
 const NAV_ITEMS: Array<{ id: SettingsSection; label: string; icon: typeof Server }> = [
   { id: "general", label: "通用", icon: SlidersHorizontal },
-  { id: "notifications", label: "通知", icon: Bell },
-  { id: "channels", label: "消息渠道", icon: MessageCircle },
-  { id: "models", label: "模型与 CLI", icon: Cpu },
-  { id: "mcp", label: "MCP", icon: Plug },
   { id: "connections", label: "设备", icon: Server },
-  { id: "about", label: "关于与更新", icon: Info },
+  { id: "channels", label: "消息渠道", icon: MessageCircle },
+  { id: "models", label: "CLI 与模型", icon: Cpu },
+  { id: "mcp", label: "MCP", icon: Plug },
+  { id: "projects", label: "项目", icon: FolderGit2 },
 ];
 
 export function SettingsCanvas({
@@ -285,6 +287,8 @@ export function SettingsCanvas({
   onToggleMobileExport,
   onConfigureMobileExport,
   onToggleWslKeepalive,
+  onAddProjectForDevice,
+  onOpenProjectSettings,
   checkingUpdate,
   updateResult,
   onCheckUpdate,
@@ -450,8 +454,9 @@ export function SettingsCanvas({
 
   return (
     <div
-      role="region"
-      aria-label="设置"
+      role="dialog"
+      aria-modal="true"
+      aria-label="全局设置"
       data-testid="settings-canvas"
       className="relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--surface-paper)] text-foreground"
     >
@@ -466,12 +471,12 @@ export function SettingsCanvas({
             className="-ms-1 gap-1.5 text-muted-foreground hover:text-foreground"
           >
             <ArrowLeft aria-hidden="true" className="size-3.5" />
-            <span>返回</span>
+            <span>返回工作区</span>
           </Button>
           <span aria-hidden="true" className="h-4 w-px shrink-0 bg-border" />
           <h1 className="flex min-w-0 items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
             <Settings aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-            <span className="truncate">设置</span>
+            <span className="truncate">全局设置</span>
           </h1>
         </div>
 
@@ -908,13 +913,6 @@ export function SettingsCanvas({
                                         <span>刷新状态</span>
                                       </MenuItem>
                                     )}
-                                    <MenuItem
-                                      disabled={profile.connectionStatus === "identity_mismatch"}
-                                      onClick={() => onOpenWorkbench(profile, "aggregated")}
-                                    >
-                                      <ExternalLink aria-hidden="true" className="size-3.5" />
-                                      <span>打开原聚合视图</span>
-                                    </MenuItem>
                                     {canConfigureMobileExport && matchedSource && (
                                       <MenuItem
                                         onClick={() => onConfigureMobileExport(matchedSource)}
@@ -959,21 +957,6 @@ export function SettingsCanvas({
                                   onClick={() => setRebindTarget(profile)}
                                 >
                                   重新绑定
-                                </Button>
-                              </div>
-                            )}
-
-                            {matchedSource && matchedSource.status === "upgrade_required" && (
-                              <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-[var(--status-warning-soft)] px-4 py-2 text-xs text-[var(--status-warning-text)]">
-                                <span>
-                                  当前服务未声明 scope-local 能力，请点击「一键升级」或先使用原聚合视图。
-                                </span>
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  onClick={() => onOpenWorkbench(profile, "aggregated")}
-                                >
-                                  原聚合视图
                                 </Button>
                               </div>
                             )}
@@ -1153,7 +1136,7 @@ export function SettingsCanvas({
                       通用
                     </h2>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      调整外观主题、全局默认输出语言、窗口托盘行为与快捷键。
+                      调整外观主题、默认输出语言、窗口托盘、系统通知与版本更新。
                     </p>
                   </div>
 
@@ -1274,22 +1257,12 @@ export function SettingsCanvas({
                       </div>
                     </div>
                   </div>
-                </div>
-              )}
 
-              {/* ================================================================
-               * SECTION: 通知 (Native Desktop Notifications + App-Level Webhook)
-               * ================================================================ */}
-              {section === "notifications" && (
-                <div data-testid="settings-section-notifications" className="space-y-5">
-                  <div className="border-b border-border/70 pb-3.5">
-                    <h2 className="text-base font-semibold tracking-tight text-foreground">通知</h2>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      统一控制桌面端原生系统提醒与跨设备 Webhook 推送。
-                    </p>
-                  </div>
-
-                  <div className="overflow-hidden rounded-xl border border-border bg-[var(--surface-paper)] divide-y divide-border/70">
+                  {/* Notifications & Webhook (unified inside 通用 to match Web GlobalSettingsModal) */}
+                  <div
+                    data-testid="settings-section-notifications"
+                    className="overflow-hidden rounded-xl border border-border bg-[var(--surface-paper)] divide-y divide-border/70"
+                  >
                     {/* Native OS Notifications */}
                     <div className="flex items-center justify-between gap-4 px-4 py-3.5">
                       <div className="flex items-start gap-2.5">
@@ -1406,57 +1379,12 @@ export function SettingsCanvas({
                       )}
                     </div>
                   </div>
-                </div>
-              )}
 
-              {/* ================================================================
-               * SECTION: 消息渠道 (Desktop-hosted Cross-Device Feishu)
-               * ================================================================ */}
-              {section === "channels" && (
-                <DesktopFeishuSettingsSection
-                  sources={sources}
-                  onFeedback={onShowFeedback}
-                />
-              )}
-
-              {/* ================================================================
-               * SECTION: 模型与 CLI (Top-level, Device-scoped without workspace switch)
-               * ================================================================ */}
-              {section === "models" && (
-                <DesktopModelsSettingsSection
-                  sources={sources}
-                  activeProfileId={activeProfileId}
-                  onOpenDevices={() => onSelectSection("connections")}
-                  onFeedback={onShowFeedback}
-                />
-              )}
-
-              {/* ================================================================
-               * SECTION: MCP (App-level Global MCP Registry + Auto Sync)
-               * ================================================================ */}
-              {section === "mcp" && (
-                <DesktopMcpSettingsSection
-                  profiles={profiles}
-                  sources={sources}
-                  onFeedback={onShowFeedback}
-                />
-              )}
-
-              {/* ================================================================
-               * SECTION 3: 关于与更新
-               * ================================================================ */}
-              {section === "about" && (
-                <div data-testid="settings-section-about" className="space-y-5">
-                  <div className="border-b border-border/70 pb-3.5">
-                    <h2 className="text-base font-semibold tracking-tight text-foreground">
-                      关于与更新
-                    </h2>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      查看当前客户端版本并检查 Mangosteen Desktop 更新。
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-border bg-[var(--surface-paper)] p-5">
+                  {/* Version & Update (unified inside 通用 to match Web GlobalSettingsModal) */}
+                  <div
+                    data-testid="settings-section-about"
+                    className="rounded-xl border border-border bg-[var(--surface-paper)] p-5"
+                  >
                     <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                       <div className="flex items-center gap-3.5">
                         <BrandMark className="size-10 shrink-0" />
@@ -1534,6 +1462,140 @@ export function SettingsCanvas({
                   </div>
                 </div>
               )}
+
+              {/* ================================================================
+               * SECTION: 消息渠道 (Desktop-hosted Cross-Device Feishu)
+               * ================================================================ */}
+              {section === "channels" && (
+                <DesktopFeishuSettingsSection
+                  sources={sources}
+                  onFeedback={onShowFeedback}
+                />
+              )}
+
+              {/* ================================================================
+               * SECTION: CLI 与模型 (Top-level, Device-scoped without workspace switch)
+               * ================================================================ */}
+              {section === "models" && (
+                <DesktopModelsSettingsSection
+                  sources={sources}
+                  activeProfileId={activeProfileId}
+                  onOpenDevices={() => onSelectSection("connections")}
+                  onFeedback={onShowFeedback}
+                />
+              )}
+
+              {/* ================================================================
+               * SECTION: MCP (App-level Global MCP Registry + Auto Sync)
+               * ================================================================ */}
+              {section === "mcp" && (
+                <DesktopMcpSettingsSection
+                  profiles={profiles}
+                  sources={sources}
+                  onFeedback={onShowFeedback}
+                />
+              )}
+
+              {/* ================================================================
+               * SECTION: 项目 (Unified Projects Tab matching Web GlobalSettingsModal)
+               * ================================================================ */}
+              {section === "projects" && (() => {
+                const onlineSources = sources.filter((s) => s.status === "online" && !s.stale);
+                const targetProfileId =
+                  (activeProfileId && onlineSources.some((s) => s.profileId === activeProfileId)
+                    ? activeProfileId
+                    : onlineSources[0]?.profileId) ?? null;
+                const allProjects = onlineSources.flatMap((src) =>
+                  (src.projects ?? [])
+                    .filter((p) => !p.isGeneral && p.id !== "__general__")
+                    .map((project) => ({ source: src, project })),
+                );
+                return (
+                  <div data-testid="settings-section-projects" className="space-y-5">
+                    <div className="flex items-start justify-between gap-4 border-b border-border/70 pb-3.5">
+                      <div>
+                        <h2 className="text-base font-semibold tracking-tight text-foreground">项目</h2>
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          查看并管理已添加到工作空间的本地项目，快速打开项目级检查与配置。
+                        </p>
+                      </div>
+                      {targetProfileId && onAddProjectForDevice && (
+                        <Button
+                          size="sm"
+                          variant="default"
+                          data-testid="settings-add-project-btn"
+                          onClick={() => onAddProjectForDevice(targetProfileId)}
+                        >
+                          <FolderPlus aria-hidden="true" className="size-3.5" />
+                          <span>添加本地项目</span>
+                        </Button>
+                      )}
+                    </div>
+
+                    {allProjects.length === 0 ? (
+                      <Empty className="rounded-xl border border-dashed border-border bg-[var(--surface-sunken)]/35 py-10">
+                        <EmptyHeader>
+                          <EmptyMedia variant="icon">
+                            <FolderGit2 aria-hidden="true" className="size-4" />
+                          </EmptyMedia>
+                          <EmptyTitle>尚未添加本地项目</EmptyTitle>
+                          <EmptyDescription>
+                            添加一个 Git 仓库后，即可为每个任务自动创建独立 Worktree 并开启异步编码。
+                          </EmptyDescription>
+                        </EmptyHeader>
+                        {targetProfileId && onAddProjectForDevice && (
+                          <EmptyContent>
+                            <Button
+                              size="sm"
+                              onClick={() => onAddProjectForDevice(targetProfileId)}
+                            >
+                              <FolderPlus aria-hidden="true" className="size-3.5" />
+                              <span>添加本地项目</span>
+                            </Button>
+                          </EmptyContent>
+                        )}
+                      </Empty>
+                    ) : (
+                      <div className="overflow-hidden rounded-xl border border-border bg-[var(--surface-paper)] divide-y divide-border/70">
+                        {allProjects.map(({ source, project }) => (
+                          <div
+                            key={`${source.profileId}:${project.id}`}
+                            className="flex items-center justify-between gap-3 px-4 py-3"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                <FolderGit2 aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                                <span className="truncate text-sm font-medium text-foreground">
+                                  {project.name}
+                                </span>
+                                {onlineSources.length > 1 && (
+                                  <span className="rounded bg-[var(--surface-sunken)] px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                                    {source.name}
+                                  </span>
+                                )}
+                              </div>
+                              {project.root && (
+                                <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
+                                  {project.root}
+                                </p>
+                              )}
+                            </div>
+                            {onOpenProjectSettings && (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                onClick={() => onOpenProjectSettings(source, project.id)}
+                              >
+                                项目设置
+                              </Button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </ScrollArea>
         </div>

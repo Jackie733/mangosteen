@@ -86,7 +86,6 @@ export function AddDeviceDialog({
   const [wslDistro, setWslDistro] = useState("");
   const [wslName, setWslName] = useState("");
   const [wslPort, setWslPort] = useState("4318");
-  const [wslMigrateLegacy, setWslMigrateLegacy] = useState(true);
   const [wslEnableExport, setWslEnableExport] = useState(true);
   const [wslKeepalive, setWslKeepalive] = useState(false);
   const [wslJoin, setWslJoin] = useState(true);
@@ -103,7 +102,6 @@ export function AddDeviceDialog({
   const [sshName, setSshName] = useState("");
   const [sshPort, setSshPort] = useState("4318");
   const [sshUseTunnel, setSshUseTunnel] = useState(true);
-  const [sshMigrateLegacy, setSshMigrateLegacy] = useState(true);
   const [sshEnableExport, setSshEnableExport] = useState(true);
   const [sshJoin, setSshJoin] = useState(true);
   const [sshAdvOpen, setSshAdvOpen] = useState(false);
@@ -192,7 +190,7 @@ export function AddDeviceDialog({
         useTunnel: null,
         name: wslName.trim() || null,
         joinWorkspace: wslJoin,
-        migrateLegacyNode: wslMigrateLegacy,
+        migrateLegacyNode: false,
         enableMobileExport: wslEnableExport,
         allowInsecureLan: wslAllowInsecureLan,
         sshForward,
@@ -252,7 +250,7 @@ export function AddDeviceDialog({
         useTunnel: sshUseTunnel,
         name: sshName.trim() || null,
         joinWorkspace: sshJoin,
-        migrateLegacyNode: sshMigrateLegacy,
+        migrateLegacyNode: false,
         enableMobileExport: sshEnableExport,
         allowInsecureLan: sshAllowInsecureLan,
         sshForward,
@@ -505,13 +503,6 @@ export function AddDeviceDialog({
                   <div className="space-y-2 pt-1">
                     <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
                       <Checkbox
-                        checked={wslMigrateLegacy}
-                        onCheckedChange={(v) => setWslMigrateLegacy(Boolean(v))}
-                      />
-                      <span>自动从旧 mgs node 无损迁移并备份配置</span>
-                    </label>
-                    <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-                      <Checkbox
                         checked={wslJoin}
                         onCheckedChange={(v) => setWslJoin(Boolean(v))}
                       />
@@ -726,23 +717,16 @@ export function AddDeviceDialog({
                   ) : (
                     <ChevronRight aria-hidden="true" className="size-3.5" />
                   )}
-                  <span>高级选项（旧节点迁移与出站共享）</span>
+                  <span>高级选项（手机出站共享与 SSH 转发）</span>
                 </CollapsibleTrigger>
                 <CollapsiblePanel>
                   <div className="mt-2.5 space-y-2.5 rounded-lg border border-border bg-[var(--surface-sunken)]/50 p-3">
                     <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
                       <Checkbox
-                        checked={sshMigrateLegacy}
-                        onCheckedChange={(v) => setSshMigrateLegacy(Boolean(v))}
-                      />
-                      <span>自动从旧 mgs node 无损迁移</span>
-                    </label>
-                    <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-                      <Checkbox
                         checked={sshEnableExport}
                         onCheckedChange={(v) => setSshEnableExport(Boolean(v))}
                       />
-                      <span>保留并启用共享到手机入口</span>
+                      <span>启用共享到手机入口</span>
                     </label>
                     <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
                       <Checkbox

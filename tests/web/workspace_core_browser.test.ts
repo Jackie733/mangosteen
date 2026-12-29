@@ -312,6 +312,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
         .toEqual(["", "1", "+", "export const greeting = 'v7';"]);
       const patchContains = (text: string) =>
         page.waitForFunction((selector, value) => document.querySelector(selector)?.textContent?.includes(value), {}, patch, text);
+      await page.waitForSelector(`${nav} button[aria-label="a-binary.dat"]`, { visible: true, timeout: 10_000 });
       await page.click(`${nav} button[aria-label="a-binary.dat"]`);
       await patchContains("二进制文件");
       await page.click(`${nav} button[aria-label="b-omitted.txt"]`);
@@ -585,10 +586,11 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       );
 
       // Navigate to temp repoRoot and add it
-      await page.click('[data-testid="add-project-path"]');
-      await page.keyboard.down("Control");
-      await page.keyboard.press("KeyA");
-      await page.keyboard.up("Control");
+      await page.$eval('[data-testid="add-project-path"]', (el) => {
+        const input = el as HTMLInputElement;
+        input.focus();
+        input.select();
+      });
       await page.keyboard.press("Backspace");
       await page.type('[data-testid="add-project-path"]', repoRoot);
       await page.click('[data-testid="add-project-submit-btn"]');

@@ -145,6 +145,10 @@ export function DesktopMainApp() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeSession, setActiveSession] = useState<ActiveDeviceSession | null>(null);
   const [bootstrapped, setBootstrapped] = useState(false);
+  const [oobState, setOobState] = useState<{
+    state: "idle" | "bootstrapping" | "ready" | "error";
+    message?: string | null;
+  }>({ state: "idle", message: null });
 
   // Domain state from Tauri IPC
   const [desktopInfo, setDesktopInfo] = useState<DesktopInfo | null>(null);
@@ -659,15 +663,15 @@ export function DesktopMainApp() {
       return;
     }
     if (allSources.length === 0) {
-      setAddDialogState({
-        open: true,
-        tab: envInfo?.platform === "windows" ? "wsl" : "ssh",
+      setOobState({ state: "bootstrapping", message: "正在启动本机 Mangosteen 服务…" });
+      void desktopIpc.bootstrapLocalOob().catch((err) => {
+        setOobState({ state: "error", message: String(err) });
       });
     } else {
-      openSettings("connections");
-      showDesktopToast("暂无在线设备，请先重新连接或添加设备后再新建任务。", "warn");
+      void refreshWorkspace(null);
+      showDesktopToast("正在连接本机服务，请稍候…", "info");
     }
-  }, [envInfo?.platform, openDeviceWorkspace, openSettings]);
+  }, [openDeviceWorkspace, refreshWorkspace]);
 
   const handleNewGeneralChat = useCallback(() => {
     const cur = activeSessionRef.current;
@@ -751,7 +755,9 @@ export function DesktopMainApp() {
             ? "channels"
             : embeddedGlobalSettingsSection === "nodes"
               ? "connections"
-              : "general";
+              : embeddedGlobalSettingsSection === "workspace"
+                ? "projects"
+                : "general";
     openSettings(mapped);
   }, [embeddedGlobalSettingsOpen, embeddedGlobalSettingsSection, openSettings]);
 
@@ -830,6 +836,17 @@ export function DesktopMainApp() {
 
     const unsubs = [
       listenTauri("desktop:workspace-changed", scheduleWorkspaceRefresh),
+      listenTauri<{ state?: "bootstrapping" | "ready" | "error"; message?: string | null }>(
+        "desktop:oob-state",
+        (payload) => {
+          if (payload?.state) {
+            setOobState({ state: payload.state, message: payload.message ?? null });
+            if (payload.state === "ready") {
+              scheduleWorkspaceRefresh();
+            }
+          }
+        },
+      ),
       listenTauri<{ profileId: string; attentionCount: number; title?: string; body?: string }>(
         "desktop:automation-updated",
         ({ profileId, attentionCount, title, body }) => {
@@ -880,7 +897,7 @@ export function DesktopMainApp() {
       listenTauri<{ action?: string }>("desktop:menu-action", (payload) => {
         const action = payload?.action;
         if (action === "check-update") {
-          openSettingsRef.current("about");
+          openSettingsRef.current("general");
           void handleCheckUpdateRef.current();
         } else if (action === "open-settings") {
           openSettingsRef.current("general");
@@ -1867,6 +1884,22 @@ export function DesktopMainApp() {
                   setMobileExportModal({ source: s });
                 }}
                 onToggleWslKeepalive={(id, enabled) => void handleToggleWslKeepalive(id, enabled)}
+                onAddProjectForDevice={(profileId) =>
+                  openDeviceWorkspace({
+                    profileId,
+                    mode: "local",
+                    afterOpen: "add-project",
+                  })
+                }
+                onOpenProjectSettings={(source, projectId) =>
+                  openDeviceWorkspace({
+                    profileId: source.profileId,
+                    mode: "local",
+                    projectId,
+                    taskId: null,
+                    afterOpen: "project-settings",
+                  })
+                }
                 checkingUpdate={checkingUpdate}
                 updateResult={updateResult}
                 onCheckUpdate={() => void handleCheckUpdate()}
@@ -1879,7 +1912,54 @@ export function DesktopMainApp() {
                 seed={automationSeed}
                 onChanged={() => setAutomationSeed(null)}
               />
-            ) : null}
+            ) : (
+              <div
+                data-testid="desktop-oob-status"
+                className="flex h-full w-full flex-col items-center justify-center gap-4 px-6 text-center"
+              >
+                {oobState.state === "error" ? (
+                  <>
+                    <div className="text-sm font-semibold text-foreground">
+                      本机 Mangosteen 服务未能就绪
+                    </div>
+                    <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
+                      {oobState.message || "请检查默认本地端口是否被占用，然后点击重试。"}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="default"
+                        onClick={() => {
+                          setOobState({ state: "bootstrapping", message: "正在重新启动本机 Mangosteen 服务…" });
+                          void desktopIpc.bootstrapLocalOob().catch((err) => {
+                            setOobState({ state: "error", message: String(err) });
+                          });
+                        }}
+                      >
+                        重试启动本机服务
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => openSettings("connections")}
+                      >
+                        设备管理
+                      </Button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="size-6 animate-spin rounded-full border-2 border-border border-t-brand" />
+                    <div className="text-sm font-medium text-foreground">
+                      {oobState.message || "正在准备本机工作区…"}
+                    </div>
+                    <p className="max-w-sm text-xs text-muted-foreground">
+                      首次启动会自动启动本机服务并接入工作空间，无需手动配置。
+                    </p>
+                  </>
+                )}
+              </div>
+            )}
           </main>
         )}
       </div>

@@ -8,7 +8,7 @@ use crate::hub_watcher::{emit_workspace_changed_and_badge, spawn_profile_watcher
 use crate::keychain::{delete_hub_password, has_hub_password, load_hub_password, store_hub_password};
 use crate::profiles::{
     default_local_hub_port, default_local_profile_kind, default_local_profile_name, delete_profile,
-    find_profile_by_runtime_id, is_local_host_profile_kind, matches_ssh_profile,
+    find_profile_by_runtime_id, matches_ssh_profile,
     matches_wsl_profile, normalize_hub_url, profile_url_port, save_config, upsert_profile_with_meta,
     DesktopConfig, HubProfile, HubProfileKind, ProfileMetadataPatch,
 };
@@ -717,11 +717,9 @@ fn apply_bearer_and_origin(
     req
 }
 
-fn parse_route_mode(raw: Option<&str>) -> BridgeRouteMode {
-    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("aggregated" | "legacy") => BridgeRouteMode::Aggregated,
-        _ => BridgeRouteMode::Local,
-    }
+fn parse_route_mode(_raw: Option<&str>) -> BridgeRouteMode {
+    // Legacy aggregated mode removed: every desktop bridge route enforces local-scoped Runtime semantics.
+    BridgeRouteMode::Local
 }
 
 pub fn route_mode_str(mode: BridgeRouteMode) -> &'static str {
@@ -1138,16 +1136,14 @@ pub async fn ensure_profile_bridge_route_inner(
         if m.status == ConnectionStatus::IdentityMismatch {
             return Err("该设备存在身份校验冲突，已阻断打开，请先在连接管理重新绑定".to_string());
         }
-        if mode == BridgeRouteMode::Local && m.status == ConnectionStatus::UpgradeRequired {
-            return Err("该服务缺少 scope-local 能力，请升级或点击「打开原聚合视图」".to_string());
+        if m.status == ConnectionStatus::UpgradeRequired {
+            return Err("目标服务版本不兼容（缺少 scope-local 能力），请升级至最新 Mangosteen Hub".to_string());
         }
     }
 
-    let can_reuse_existing = meta.as_ref().is_none_or(|m| {
-        m.status == ConnectionStatus::Online
-            || (mode == BridgeRouteMode::Aggregated
-                && m.status == ConnectionStatus::UpgradeRequired)
-    });
+    let can_reuse_existing = meta
+        .as_ref()
+        .is_none_or(|m| m.status == ConnectionStatus::Online);
 
     let current_bearer = load_hub_password(&state.config_dir, &profile.id);
     let route_snap = if can_reuse_existing {
@@ -1177,7 +1173,7 @@ pub async fn ensure_profile_bridge_route_inner(
                 .unwrap_or_else(|| "访问密码无效，请先在连接管理更新密码".to_string()));
         }
 
-        let mut resolved_runtime_id = profile.runtime_id.clone().or(http_probe.runtime_id.clone());
+        let resolved_runtime_id;
 
         if mode == BridgeRouteMode::Local {
             let cfg_snap = state.config.lock().unwrap().clone();
@@ -1199,21 +1195,6 @@ pub async fn ensure_profile_bridge_route_inner(
                     }
                 }
                 IdentityCheckOutcome::UpgradeRequired(msg) => {
-                    // Register aggregated route so user can choose legacy single-server view.
-                    let gen = state.registry.current_generation(&profile.id).max(1);
-                    let _ = state
-                        .bridge
-                        .register_route(BridgeRouteRegistration {
-                            profile_id: profile.id.clone(),
-                            profile_name: profile.name.clone(),
-                            runtime_id: http_probe.runtime_id.clone(),
-                            generation: gen,
-                            mode: BridgeRouteMode::Aggregated,
-                            base_url: effective_url,
-                            bearer_token: bearer,
-                            fallback_port: profile.fallback_bridge_port,
-                        })
-                        .await;
                     return Err(msg);
                 }
                 IdentityCheckOutcome::DuplicateRuntime {
@@ -1244,23 +1225,8 @@ pub async fn ensure_profile_bridge_route_inner(
                     return Err(message);
                 }
             }
-        } else if let Err((observed_runtime_id, message)) =
-            check_aggregated_mode_bound_identity(&profile, &http_probe, cli_probe.as_ref())
-        {
-            let cur_gen = state.registry.current_generation(&profile.id);
-            state
-                .bridge
-                .revoke_profile(&profile.id, cur_gen.saturating_add(1));
-            state.registry.mark_identity_mismatch(
-                &profile.id,
-                cur_gen,
-                observed_runtime_id,
-                message.clone(),
-            );
-            if let Some(app) = notify_app {
-                emit_workspace_changed_and_badge(app);
-            }
-            return Err(message);
+        } else {
+            return Err("不再支持旧版聚合模式，请使用最新 Mangosteen Hub 直连".to_string());
         }
 
         let generation = state.registry.current_generation(&profile.id).max(1);
@@ -1546,15 +1512,7 @@ pub async fn desktop_delete_profile(
     require_bundled_origin(&window)?;
     let cfg_clone = {
         let mut cfg = state.config.lock().unwrap();
-        let deleting_local = cfg
-            .profiles
-            .iter()
-            .find(|p| p.id == id)
-            .is_some_and(|p| is_local_host_profile_kind(&p.kind));
         delete_profile(&mut cfg, &id)?;
-        if deleting_local {
-            cfg.dismissed_local_oob = true;
-        }
         save_config(&state.config_dir, &cfg)?;
         cfg.clone()
     };
@@ -1642,7 +1600,7 @@ pub async fn desktop_join_workspace(
     };
 
     let bearer = load_hub_password(&state.config_dir, &profile.id);
-    let (effective_url, http_probe, cli_probe) =
+    let (_effective_url, http_probe, cli_probe) =
         probe_profile_cli_and_http(&state, &profile, bearer.as_deref(), None).await?;
 
     if !http_probe.reachable {
@@ -1667,23 +1625,11 @@ pub async fn desktop_join_workspace(
         IdentityCheckOutcome::Verified(rt) => rt,
         IdentityCheckOutcome::UpgradeRequired(msg) => {
             let cur_gen = state.registry.current_generation(&profile.id);
-            let _ = state
-                .bridge
-                .register_route(BridgeRouteRegistration {
-                    profile_id: profile.id.clone(),
-                    profile_name: profile.name.clone(),
-                    runtime_id: http_probe.runtime_id.clone(),
-                    generation: cur_gen.max(1),
-                    mode: BridgeRouteMode::Aggregated,
-                    base_url: effective_url,
-                    bearer_token: bearer,
-                    fallback_port: profile.fallback_bridge_port,
-                })
-                .await;
+            state.bridge.revoke_profile(&profile.id, cur_gen.saturating_add(1));
             state.registry.mark_status(
                 &profile.id,
                 cur_gen,
-                ConnectionStatus::UpgradeRequired,
+                ConnectionStatus::Offline,
                 Some(msg.clone()),
                 http_probe.hub_version.clone(),
                 Some(http_probe.capabilities.clone()),
@@ -1995,11 +1941,13 @@ pub async fn desktop_connect_wsl_profile(
             false,
         ) {
             IdentityCheckOutcome::Verified(rt) => {
-                let mut cfg = state.config.lock().unwrap();
-                if let Some(p) = cfg.profiles.iter_mut().find(|p| p.id == saved_id) {
-                    p.runtime_id = Some(rt);
-                    p.include_in_workspace = true;
-                    save_config(&state.config_dir, &cfg)?;
+                {
+                    let mut cfg = state.config.lock().unwrap();
+                    if let Some(p) = cfg.profiles.iter_mut().find(|p| p.id == saved_id) {
+                        p.runtime_id = Some(rt);
+                        p.include_in_workspace = true;
+                        save_config(&state.config_dir, &cfg)?;
+                    }
                 }
                 spawn_profile_watcher(app.clone(), saved_id.clone());
             }
@@ -3178,11 +3126,13 @@ async fn finish_provision_hub(
                     cli_probe.as_ref(),
                     false,
                 ) {
-                    let mut cfg = state.config.lock().unwrap();
-                    if let Some(p) = cfg.profiles.iter_mut().find(|p| p.id == saved.id) {
-                        p.runtime_id = Some(rt);
-                        p.include_in_workspace = true;
-                        let _ = save_config(&state.config_dir, &cfg);
+                    {
+                        let mut cfg = state.config.lock().unwrap();
+                        if let Some(p) = cfg.profiles.iter_mut().find(|p| p.id == saved.id) {
+                            p.runtime_id = Some(rt);
+                            p.include_in_workspace = true;
+                            let _ = save_config(&state.config_dir, &cfg);
+                        }
                     }
                     spawn_profile_watcher(app.clone(), saved.id.clone());
                 }
@@ -3220,11 +3170,7 @@ pub async fn desktop_provision_local_hub(
     let local_name = default_local_profile_name().to_string();
     let provision = provision_local_mac_hub(&app, port).await?;
     let existing_id = {
-        let mut cfg = state.config.lock().unwrap();
-        if cfg.dismissed_local_oob {
-            cfg.dismissed_local_oob = false;
-            let _ = save_config(&state.config_dir, &cfg);
-        }
+        let cfg = state.config.lock().unwrap();
         cfg.profiles
             .iter()
             .find(|p| p.kind == local_kind && profile_url_port(&p.url) == port)
@@ -3250,18 +3196,31 @@ pub async fn desktop_provision_local_hub(
     .await
 }
 
-/// Out-of-the-box local Runtime bootstrap executed asynchronously on fresh Desktop launches
-/// (both Windows and macOS): when no profiles exist and the user hasn't dismissed local OOB,
-/// adopts an already-running local Runtime or seeds & starts the bundled binary offline.
+fn emit_oob_state(app: &AppHandle, status: &str, message: Option<String>) {
+    let _ = app.emit(
+        "desktop:oob-state",
+        serde_json::json!({
+            "state": status,
+            "message": message,
+        }),
+    );
+}
+
+/// Out-of-the-box local Runtime bootstrap executed automatically on fresh Desktop launches
+/// (both macOS and Windows) or on-demand retry: adopts a running modern local Runtime or
+/// offline-seeds & starts the bundled `mgs-seed` binary so the user lands directly in a ready workspace.
 pub async fn bootstrap_local_oob_on_startup(app: AppHandle) {
     let state = app.state::<DesktopAppState>();
     let should_run = {
         let cfg = state.config.lock().unwrap();
-        cfg.profiles.is_empty() && !cfg.dismissed_local_oob
+        cfg.profiles.is_empty()
     };
     if !should_run {
+        emit_oob_state(&app, "ready", None);
         return;
     }
+
+    emit_oob_state(&app, "bootstrapping", Some("正在启动本机 Mangosteen 服务…".to_string()));
 
     let port = default_local_hub_port();
     let target_url = format!("http://127.0.0.1:{port}");
@@ -3270,6 +3229,11 @@ pub async fn bootstrap_local_oob_on_startup(app: AppHandle) {
         bundled_seed_binary_path(&app).is_some() || find_local_mgs_binary().is_some();
 
     if !already_running && !has_seed_or_bin {
+        emit_oob_state(
+            &app,
+            "error",
+            Some("未找到内置或本机已安装的 mgs 服务二进制，请重新安装桌面端安装包。".to_string()),
+        );
         return;
     }
 
@@ -3277,29 +3241,46 @@ pub async fn bootstrap_local_oob_on_startup(app: AppHandle) {
     let provision = if already_running {
         match provision_local_mac_hub(&app, port).await {
             Ok(p) => p,
-            Err(_) => return,
+            Err(err) => {
+                emit_oob_state(&app, "error", Some(err));
+                return;
+            }
         }
     } else {
         // Offline-only OOB bootstrap: uses the bundled seed or local installed binary without
         // making unprompted GitHub network calls on startup.
         match provision_or_upgrade_local_runtime(&app, &opts, false).await {
             Ok(p) if p.ok && p.version.is_some() => p,
-            _ => return,
+            Ok(_) => {
+                emit_oob_state(
+                    &app,
+                    "error",
+                    Some(format!(
+                        "本机服务未能通过健康检查（127.0.0.1:{port}），请检查端口占用后重试。"
+                    )),
+                );
+                return;
+            }
+            Err(err) => {
+                emit_oob_state(&app, "error", Some(err));
+                return;
+            }
         }
     };
 
-    // Re-check that the user didn't add a profile or dismiss OOB while seeding was in progress.
+    // Re-check that the user didn't add a profile while seeding was in progress.
     let still_empty = {
         let cfg = state.config.lock().unwrap();
-        cfg.profiles.is_empty() && !cfg.dismissed_local_oob
+        cfg.profiles.is_empty()
     };
     if !still_empty {
+        emit_oob_state(&app, "ready", None);
         return;
     }
 
     let local_kind = default_local_profile_kind();
     let local_name = default_local_profile_name().to_string();
-    let _ = finish_provision_hub(
+    match finish_provision_hub(
         &app,
         &state,
         provision,
@@ -3316,7 +3297,21 @@ pub async fn bootstrap_local_oob_on_startup(app: AppHandle) {
         true,
         "自动接入本机 Hub 失败",
     )
-    .await;
+    .await
+    {
+        Ok(_) => emit_oob_state(&app, "ready", None),
+        Err(err) => emit_oob_state(&app, "error", Some(err)),
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_bootstrap_local_oob(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    require_bundled_origin(&window)?;
+    bootstrap_local_oob_on_startup(app).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -3649,11 +3644,13 @@ pub async fn desktop_migrate_device_runtime(
             false,
         ) {
             IdentityCheckOutcome::Verified(rt) => {
-                let mut cfg = state.config.lock().unwrap();
-                if let Some(p) = cfg.profiles.iter_mut().find(|p| p.id == saved.id) {
-                    p.runtime_id = Some(rt);
-                    p.include_in_workspace = true;
-                    save_config(&state.config_dir, &cfg)?;
+                {
+                    let mut cfg = state.config.lock().unwrap();
+                    if let Some(p) = cfg.profiles.iter_mut().find(|p| p.id == saved.id) {
+                        p.runtime_id = Some(rt);
+                        p.include_in_workspace = true;
+                        save_config(&state.config_dir, &cfg)?;
+                    }
                 }
                 spawn_profile_watcher(app.clone(), saved.id.clone());
             }
@@ -5180,7 +5177,7 @@ mod tests {
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "/api/hub/state?scope=local");
 
-        // Legacy server without `scope-local`: rejected in `Local` mode, allowed in `Aggregated` mode!
+        // Legacy server without `scope-local` is strictly rejected (no legacy aggregated fallback).
         assert!(ensure_profile_bridge_route_inner(
             &app_state,
             "hub-legacy",
@@ -5189,30 +5186,16 @@ mod tests {
         )
         .await
         .is_err());
-
-        let legacy_agg = ensure_profile_bridge_route_inner(
+        assert!(ensure_profile_bridge_route_inner(
             &app_state,
             "hub-legacy",
             BridgeRouteMode::Aggregated,
             None,
         )
         .await
-        .unwrap();
-        assert_eq!(legacy_agg.mode, "aggregated");
-        assert_eq!(
-            legacy_agg.api_base_url,
-            format!("http://127.0.0.1:{}/agg/hub-legacy", started_bridge.port)
-        );
-        let agg_resp = client
-            .get(format!("{}/api/hub/state", legacy_agg.api_base_url))
-            .header("Origin", "http://tauri.localhost")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(agg_resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(agg_resp.text().await.unwrap(), "/api/hub/state");
+        .is_err());
 
-        // Bound profile with mismatched runtimeId is rejected in BOTH Local and Aggregated modes!
+        // Bound profile with mismatched runtimeId is strictly rejected!
         // Reset hub-modern's runtime_id binding out of the way so duplicate-runtime doesn't mask mismatch.
         {
             let mut cfg_mut = app_state.config.lock().unwrap();
@@ -5230,14 +5213,6 @@ mod tests {
             app_state.registry.get_meta("hub-mismatch").unwrap().status,
             ConnectionStatus::IdentityMismatch
         );
-        assert!(ensure_profile_bridge_route_inner(
-            &app_state,
-            "hub-mismatch",
-            BridgeRouteMode::Aggregated,
-            None,
-        )
-        .await
-        .is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

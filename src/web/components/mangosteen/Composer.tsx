@@ -1421,8 +1421,8 @@ export function Composer({
               viewportProps={{
                 ref: slashMenuViewportRef,
                 className: mobile
-                  ? "max-h-[min(15rem,calc(var(--mobile-height,100dvh)-12rem))] p-1"
-                  : "max-h-60 p-1",
+                  ? "max-h-[min(15rem,calc(var(--mobile-height,100dvh)-12rem))] p-1.5"
+                  : "max-h-72 p-1.5",
               }}
               overscrollContain
             >

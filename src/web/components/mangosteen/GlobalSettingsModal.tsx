@@ -454,13 +454,13 @@ export function GlobalSettingsModal() {
       items: [
         {
           id: "general",
-          label: "常规",
+          label: "通用",
           icon: SlidersHorizontal,
           dirty: langDirty || notifDirty || terminalDirty,
         },
         ...(hub?.hubMode
           ? [
-              { id: "nodes" as const, label: "设备节点", icon: Server },
+              { id: "nodes" as const, label: "设备", icon: Server },
               { id: "channels" as const, label: "消息渠道", icon: MessageCircle, dirty: feishuDirty },
             ]
           : []),
