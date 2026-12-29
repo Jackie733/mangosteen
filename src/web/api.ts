@@ -52,6 +52,7 @@ import type {
   HubTerminalConfig,
 } from "../hub/types.ts";
 import { ApiError } from "./api_error.ts";
+import { isGatewayAuthResponse } from "./lib/gatewayAuth.ts";
 import { LOCAL_NODE_ID, resolveNodeIdForProject } from "./lib/nodeScope.ts";
 
 export type { NodeSummary, ProjectBranchItem, ProjectBranchesResponse };
@@ -389,7 +390,7 @@ export async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!res.ok) {
-    const gatewayAuth = res.status === 401 && res.headers.get("x-mgs-gateway-auth")?.toLowerCase() === "required";
+    const gatewayAuth = isGatewayAuthResponse(res);
     const errObj = (parsed as { error?: { code?: string; message?: string; details?: Record<string, unknown> } } | null)?.error;
     throw new ApiError(
       gatewayAuth

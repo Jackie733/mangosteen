@@ -1,7 +1,7 @@
 import { keepPreviousData, MutationCache, QueryCache, QueryClient, useQuery } from "@tanstack/react-query";
 import { api, type HubAttentionResponse, type HubStateResponse, type LiveRunInfo, type TaskDetailResponse } from "./api.ts";
 import { ApiError } from "./api_error.ts";
-import { gatewayAuthRequired, reloadForGatewayAuth } from "./lib/gatewayAuth.ts";
+import { gatewayAuthRequired, isGatewayAuthResponse, reloadForGatewayAuth } from "./lib/gatewayAuth.ts";
 import {
   buildAttentionNotification,
   buildElicitationNotification,
@@ -744,6 +744,146 @@ export const WS_HEARTBEAT_INTERVAL_MS = 25_000;
 export const WS_PONG_TIMEOUT_MS = 8_000;
 export const WS_RESUME_PROBE_TIMEOUT_MS = 2_500;
 export const WS_BACKOFF_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
+export const GATEWAY_KEEPALIVE_INTERVAL_MS = 180_000;
+
+export interface GatewayKeepaliveOptions {
+  intervalMs?: number;
+  fetchFn?: typeof fetch;
+  onGatewayAuthRequired?: () => void;
+  isVisible?: () => boolean;
+  isOnline?: () => boolean;
+  now?: () => number;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  doc?: Pick<Document, "addEventListener" | "removeEventListener" | "visibilityState"> | null;
+  win?: Pick<Window, "addEventListener" | "removeEventListener"> | null;
+}
+
+export async function sendGatewayKeepalivePing(
+  fetchFn?: typeof fetch,
+  onGatewayAuthRequired: () => void = reloadForGatewayAuth,
+): Promise<"ok" | "auth_required" | "error"> {
+  try {
+    const doFetch = fetchFn ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
+    const res = await doFetch("/api/auth/status", {
+      method: "GET",
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+    if (isGatewayAuthResponse(res)) {
+      onGatewayAuthRequired();
+      return "auth_required";
+    }
+    return "ok";
+  } catch {
+    // Swallow transient network errors silently; never spam toasts.
+    return "error";
+  }
+}
+
+/**
+ * Lightweight, battery-friendly foreground HTTP keepalive for reverse-proxy
+ * auth gateways (e.g. Nginx `auth_request` + Authelia, whose default 5-minute
+ * `inactivity` window is not refreshed by frames over an open WebSocket).
+ * Pauses timers while hidden or offline and resumes cleanly on foreground/online.
+ */
+export function startGatewayKeepalive(options: GatewayKeepaliveOptions = {}): () => void {
+  const intervalMs = options.intervalMs ?? GATEWAY_KEEPALIVE_INTERVAL_MS;
+  const onGatewayAuthRequired = options.onGatewayAuthRequired ?? reloadForGatewayAuth;
+  const now = options.now ?? (() => Date.now());
+  const setTimer = options.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const clearTimer = options.clearTimer ?? ((id: ReturnType<typeof setTimeout>) => clearTimeout(id));
+  const doc = options.doc !== undefined ? options.doc : typeof document !== "undefined" ? document : null;
+  const win = options.win !== undefined ? options.win : typeof window !== "undefined" ? window : null;
+
+  const isVisible = options.isVisible ?? (() => !doc || doc.visibilityState === "visible");
+  const isOnline = options.isOnline ?? (() => typeof navigator === "undefined" || navigator.onLine !== false);
+
+  let disposed = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let inFlight = false;
+  let lastPingAt = now();
+
+  const clearScheduled = () => {
+    if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+    }
+  };
+
+  const scheduleNext = () => {
+    clearScheduled();
+    if (disposed || inFlight || !isVisible() || !isOnline()) return;
+    const elapsed = Math.max(0, now() - lastPingAt);
+    const delay = Math.max(0, intervalMs - elapsed);
+    timer = setTimer(() => {
+      timer = null;
+      void tick();
+    }, delay);
+  };
+
+  const tick = async () => {
+    if (disposed || inFlight || !isVisible() || !isOnline()) return;
+    inFlight = true;
+    lastPingAt = now();
+    try {
+      await sendGatewayKeepalivePing(options.fetchFn, onGatewayAuthRequired);
+    } finally {
+      inFlight = false;
+      if (!disposed) {
+        scheduleNext();
+      }
+    }
+  };
+
+  const resume = () => {
+    if (disposed || inFlight || !isVisible() || !isOnline()) return;
+    if (now() - lastPingAt >= intervalMs) {
+      clearScheduled();
+      void tick();
+    } else {
+      scheduleNext();
+    }
+  };
+
+  const handleVisibilityChange = () => {
+    if (isVisible()) {
+      resume();
+    } else {
+      clearScheduled();
+    }
+  };
+
+  const handlePageShow = (event: Event) => {
+    if ((event as PageTransitionEvent).persisted) {
+      resume();
+    }
+  };
+
+  const handleOnline = () => {
+    resume();
+  };
+
+  const handleOffline = () => {
+    clearScheduled();
+  };
+
+  doc?.addEventListener("visibilitychange", handleVisibilityChange);
+  win?.addEventListener("pageshow", handlePageShow);
+  win?.addEventListener("online", handleOnline);
+  win?.addEventListener("offline", handleOffline);
+
+  scheduleNext();
+
+  return () => {
+    disposed = true;
+    clearScheduled();
+    doc?.removeEventListener("visibilitychange", handleVisibilityChange);
+    win?.removeEventListener("pageshow", handlePageShow);
+    win?.removeEventListener("online", handleOnline);
+    win?.removeEventListener("offline", handleOffline);
+  };
+}
 
 export function computeWsReconnectDelay(attempt: number, random: () => number = Math.random): number {
   const index = Math.min(Math.max(0, Math.floor(attempt)), WS_BACKOFF_DELAYS_MS.length - 1);
@@ -1244,9 +1384,12 @@ export function connectMangosteenWs(): () => void {
     window.addEventListener("offline", handleOffline);
   }
 
+  const stopGatewayKeepalive = startGatewayKeepalive();
+
   connect();
   return () => {
     closed = true;
+    stopGatewayKeepalive();
     diffRefresh.dispose();
     taskInvalidation.dispose();
     clearReconnectTimer();

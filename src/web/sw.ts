@@ -94,6 +94,15 @@ function isCacheableResponse(res: Response): boolean {
   return res.ok && res.type === "basic" && !res.redirected;
 }
 
+/**
+ * Gateway / SSO redirects (navigation requests use redirect:"manual" and resolve as
+ * type:"opaqueredirect") and 401/403 auth responses must always pass straight through
+ * without caching or falling back to a stale cached shell.
+ */
+function isGatewayAuthOrRedirectResponse(res: Response): boolean {
+  return res.type === "opaqueredirect" || res.status === 401 || res.status === 403;
+}
+
 function createOfflineResponse(request: Request): Response {
   if (request.mode === "navigate") {
     return new Response(
@@ -133,11 +142,18 @@ async function handleShellNetworkFirst(request: Request): Promise<Response> {
   const cacheKey = request.mode === "navigate" ? new Request("/") : request;
   try {
     const res = await fetch(request);
+    // Explicitly pass SSO / gateway auth redirects and 401/403 responses straight
+    // through without caching so a valid gateway 302 is never masked by cached "/".
+    if (isGatewayAuthOrRedirectResponse(res)) {
+      return res;
+    }
     if (isCacheableResponse(res)) {
       await cache.put(cacheKey, res.clone());
     }
     return res;
   } catch {
+    // Only fall back to cached App Shell on actual network failure (e.g. offline);
+    // navigation 302 redirects resolve above as opaqueredirect and never enter catch.
     const cached = (await cache.match(cacheKey)) ?? (request.mode === "navigate" ? await cache.match("/") : undefined);
     if (cached) return cached;
     return createOfflineResponse(request);

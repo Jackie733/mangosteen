@@ -302,3 +302,32 @@ Mangosteen 桌面端与移动端共用同一个主控服务（默认端口 `4318
    - 在服务环境中配置 `MANGOSTEEN_ALLOW_ORIGINS=https://mgs.example.com` 放行外网同源请求；
    - 如不希望在外网开放 Web 终端，在全局设置中将 `terminal.allowRemote` 保持关闭（`false`）；
    - 将飞书通知 `publicBaseUrl` 设为 `https://mgs.example.com`，即可从飞书消息直接点击打开手机端 `MobileShell` 对应任务。
+
+### Authelia 会话超时与移动端保活配置
+
+Authelia 默认会话参数为 `inactivity: '5m'`、`expiration: '1h'`，且 Nginx `auth_request` 仅在新建 HTTP 请求时触发，不会因已建立的 WebSocket `/ws` 流量刷新活跃计时。在手机端切后台、锁屏或长时间查看流式输出时，默认配置会导致每隔几分钟即触发网关过期重登。
+
+Mangosteen 前端已内置前台 HTTP 保活（页面可见且在线时每 `180s` 发送轻量 `GET /api/auth/status` 刷新网关活跃窗口，切后台或离线时自动暂停省电）以及并发 `401` 单次刷新防抖；但设备锁屏或挂起后的长期免重登仍需在 Authelia 侧调大会话有效期并配置持久化存储：
+
+```yaml
+session:
+  secret: "<至少 32 字节随机密钥>"
+  cookies:
+    - domain: "example.com"          # 配置根域名，确保认证子域与 mgs.example.com 共享 Cookie
+      authelia_url: "https://auth.example.com"
+      inactivity: "7d"               # 替代默认 5m，避免手机切后台/锁屏后几分钟即超时
+      expiration: "14d"              # 替代默认 1h
+      remember_me: "30d"             # 勾选 Remember Me 后的长效会话
+  redis:                             # 推荐 Redis 持久化会话（避免内存会话在重启后全部失效）
+    host: "127.0.0.1"
+    port: 6379
+
+storage:
+  local:
+    path: "/config/db.sqlite3"       # 持久化 SQLite 存储（或 PostgreSQL/MySQL）
+```
+
+移动端使用注意：
+
+- 登录 Authelia 时勾选 **Remember Me**，会话才会应用 `remember_me: '30d'`。
+- **iOS PWA Cookie 隔离**：iOS Safari 与「添加到主屏幕」的独立 PWA 各自拥有隔离的 Cookie 容器；首次添加到主屏幕启动时需在 PWA 内单独完成一次 Authelia 登录并勾选 Remember Me，此后即可独立持久保持会话。
