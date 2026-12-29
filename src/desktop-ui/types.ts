@@ -206,6 +206,7 @@ export interface WorkspaceSourceSnapshot {
   keepaliveStatus: WslKeepaliveStatus;
   projects: WorkspaceProjectSummary[];
   inbox: WorkspaceInboxSnapshot;
+  tasks?: WorkspaceInboxTaskItem[];
   elicitations: WorkspaceElicitationItem[];
 }
 
@@ -213,6 +214,7 @@ export interface WorkspaceSnapshot {
   sources: WorkspaceSourceSnapshot[];
   mergedAttention: WorkspaceInboxTaskItem[];
   mergedRunning: WorkspaceInboxTaskItem[];
+  mergedTasks?: WorkspaceInboxTaskItem[];
   mergedElicitations: WorkspaceElicitationItem[];
   unjoinedProfiles: HubProfileView[];
   activeProfileId?: string | null;
@@ -465,7 +467,7 @@ export interface AnswerElicitationResult {
 export type BridgeRouteMode = "local" | "aggregated";
 
 export interface NavigatePayload {
-  view?: "inbox" | "devices" | "settings" | "workspace" | string | null;
+  view?: "inbox" | "devices" | "settings" | "workspace" | "new-task" | string | null;
   settingsSection?: "connections" | "general" | "about" | string | null;
   profileId?: string | null;
   runtimeId?: string | null;

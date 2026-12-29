@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { GENERAL_WORKSPACE_ID } from "../../core/types.ts";
 import { api } from "../../web/api.ts";
+import {
+  DesktopComposerContext,
+  type DesktopComposerContextValue,
+  type DesktopComposerProjectOption,
+} from "../../web/components/mangosteen/DesktopComposerContext.tsx";
 import { isGlobalSearchShortcut } from "../../web/components/mangosteen/GlobalSearchDialog.tsx";
 import { MangosteenWorkspace } from "../../web/components/mangosteen/MangosteenWorkspace.tsx";
 import { requestCloseSettingsBeforeAction } from "../../web/components/mangosteen/SettingsDialogLayout.tsx";
@@ -62,12 +68,12 @@ import type {
 import { AddDeviceDialog, type AddDeviceTab } from "./AddDeviceDialog.tsx";
 import { AppTopBar } from "./AppTopBar.tsx";
 import { DesktopSidebar } from "./DesktopSidebar.tsx";
-import { DevicesView, type DeviceOpProgress } from "./DevicesView.tsx";
 import { EditDeviceDialog } from "./EditDeviceDialog.tsx";
 import { InboxView, type InboxFilterMode, type WorkspaceBannerState } from "./InboxView.tsx";
 import { MobileExportDialog } from "./MobileExportDialog.tsx";
 import {
   SettingsCanvas,
+  type DeviceOpProgress,
   type ManageLogState,
   type SettingsFeedback,
 } from "./SettingsCanvas.tsx";
@@ -91,12 +97,12 @@ interface OpenDeviceWorkspaceRequest {
   };
   afterOpen?: PostOpenAction;
   bypassUnsavedGuard?: boolean;
+  preserveDraftText?: string;
 }
 
 const OVERVIEW_STATE_KEY = "mgs.desktop.overview.state.v2";
 
 interface PersistedOverviewState {
-  activeView: "inbox" | "devices";
   sidebarOpen: boolean;
   inboxFilter: InboxFilterMode;
 }
@@ -104,11 +110,9 @@ interface PersistedOverviewState {
 function readPersistedOverviewState(): PersistedOverviewState {
   try {
     const raw = window.sessionStorage.getItem(OVERVIEW_STATE_KEY);
-    if (!raw) return { activeView: "inbox", sidebarOpen: true, inboxFilter: "all" };
-    const parsed = JSON.parse(raw) as Partial<PersistedOverviewState & { activeTab?: string }>;
-    const savedView = parsed.activeView ?? parsed.activeTab;
+    if (!raw) return { sidebarOpen: true, inboxFilter: "all" };
+    const parsed = JSON.parse(raw) as Partial<PersistedOverviewState>;
     return {
-      activeView: savedView === "devices" ? "devices" : "inbox",
       sidebarOpen: typeof parsed.sidebarOpen === "boolean" ? parsed.sidebarOpen : true,
       inboxFilter:
         parsed.inboxFilter === "attention" || parsed.inboxFilter === "running"
@@ -116,7 +120,7 @@ function readPersistedOverviewState(): PersistedOverviewState {
           : "all",
     };
   } catch {
-    return { activeView: "inbox", sidebarOpen: true, inboxFilter: "all" };
+    return { sidebarOpen: true, inboxFilter: "all" };
   }
 }
 
@@ -126,7 +130,7 @@ export function DesktopMainApp() {
   // Shell navigation state
   const initialOverview = useMemo(() => readPersistedOverviewState(), []);
   const [sidebarOpen, setSidebarOpen] = useState(initialOverview.sidebarOpen);
-  const [activeView, setActiveView] = useState<MainView>(initialOverview.activeView);
+  const [activeView, setActiveView] = useState<MainView>("inbox");
   const [inboxFilter, setInboxFilter] = useState<InboxFilterMode>(initialOverview.inboxFilter);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("connections");
@@ -251,15 +255,14 @@ export function DesktopMainApp() {
 
   useEffect(() => {
     try {
-      const persistedView = activeView === "devices" ? "devices" : "inbox";
       window.sessionStorage.setItem(
         OVERVIEW_STATE_KEY,
-        JSON.stringify({ activeView: persistedView, sidebarOpen, inboxFilter }),
+        JSON.stringify({ sidebarOpen, inboxFilter }),
       );
     } catch {
       // Ignore restricted sessionStorage
     }
-  }, [activeView, sidebarOpen, inboxFilter]);
+  }, [sidebarOpen, inboxFilter]);
 
   const sources = snapshot?.sources ?? [];
   sourcesRef.current = sources;
@@ -503,10 +506,26 @@ export function DesktopMainApp() {
             ? ui.selectedTaskId
             : null;
 
+      const prevProjectId = ui.activeProjectId;
+
       if (isDifferentDevice) {
         // Prevent any draft / unsaved-plan state from bleeding across devices.
         useDraftStore.setState({ draftsByKey: {} });
         ui.setHasUnsavedPlanEdit(false);
+      }
+
+      if (req.preserveDraftText !== undefined && targetTaskId === null) {
+        const nextDraftKey = `__new__:${targetProjectId ?? "__local__"}`;
+        if (!isDifferentDevice && prevProjectId !== targetProjectId) {
+          const prevDraftKey = `__new__:${prevProjectId ?? "__local__"}`;
+          const prevDraft = useDraftStore.getState().getDraft(prevDraftKey);
+          if (prevDraft.text === req.preserveDraftText) {
+            useDraftStore.getState().patchDraft(prevDraftKey, { text: "" });
+          }
+        }
+        if (req.preserveDraftText) {
+          useDraftStore.getState().patchDraft(nextDraftKey, { text: req.preserveDraftText });
+        }
       }
 
       switchActiveRuntimeTransport(
@@ -573,41 +592,6 @@ export function DesktopMainApp() {
     void executeOpenDeviceWorkspace({ ...pending.req, bypassUnsavedGuard: true });
   }, [executeOpenDeviceWorkspace, pendingSwitchConfirm]);
 
-  const applyNavigatePayload = useCallback(
-    (payload: NavigatePayload | null | undefined) => {
-      const cmd = resolveNavigatePayload(payload);
-      if (!cmd) return;
-      if (cmd.kind === "inbox") {
-        requestCloseSettingsBeforeAction(() => {
-          setSettingsOpen(false);
-          syncHash(false, settingsSection);
-          setActiveView("inbox");
-        });
-        return;
-      }
-      if (cmd.kind === "devices") {
-        requestCloseSettingsBeforeAction(() => {
-          setSettingsOpen(false);
-          syncHash(false, settingsSection);
-          setActiveView("devices");
-        });
-        return;
-      }
-      if (cmd.kind === "settings") {
-        openSettings(cmd.section);
-        return;
-      }
-      openDeviceWorkspace({
-        profileId: cmd.profileId,
-        mode: cmd.mode,
-        projectId: cmd.projectId,
-        taskId: cmd.taskId,
-        resolvedBridge: cmd.resolvedBridge,
-      });
-    },
-    [openDeviceWorkspace, openSettings, settingsSection, syncHash],
-  );
-
   const handleNewTask = useCallback(() => {
     const cur = activeSessionRef.current;
     const allSources = sourcesRef.current;
@@ -638,8 +622,79 @@ export function DesktopMainApp() {
       });
       return;
     }
-    void desktopIpc.openQuickbar().catch(() => {});
-  }, [openDeviceWorkspace]);
+    if (allSources.length === 0) {
+      setAddDialogState({
+        open: true,
+        tab: envInfo?.platform === "windows" ? "wsl" : "ssh",
+      });
+    } else {
+      openSettings("connections");
+      setSettingsFeedback({
+        text: "暂无在线设备，请先重新连接或添加设备后再新建任务。",
+        tone: "warn",
+      });
+    }
+  }, [envInfo?.platform, openDeviceWorkspace, openSettings]);
+
+  const handleNewGeneralChat = useCallback(() => {
+    const cur = activeSessionRef.current;
+    const allSources = sourcesRef.current;
+    const targetSource =
+      (cur
+        ? allSources.find(
+            (s) => s.profileId === cur.profileId && s.status === "online" && !s.stale,
+          )
+        : null) ?? allSources.find((s) => s.status === "online" && !s.stale);
+    if (!targetSource) {
+      openSettings("connections");
+      setSettingsFeedback({
+        text: "暂无在线设备，请先连接设备后再开始通用对话。",
+        tone: "warn",
+      });
+      return;
+    }
+    openDeviceWorkspace({
+      profileId: targetSource.profileId,
+      mode: "local",
+      projectId: GENERAL_WORKSPACE_ID,
+      taskId: null,
+      afterOpen: "focus-composer",
+    });
+  }, [openDeviceWorkspace, openSettings]);
+
+  const handleNewTaskRef = useRef(handleNewTask);
+  handleNewTaskRef.current = handleNewTask;
+
+  const applyNavigatePayload = useCallback(
+    (payload: NavigatePayload | null | undefined) => {
+      const cmd = resolveNavigatePayload(payload);
+      if (!cmd) return;
+      if (cmd.kind === "inbox") {
+        requestCloseSettingsBeforeAction(() => {
+          setSettingsOpen(false);
+          syncHash(false, settingsSection);
+          setActiveView("inbox");
+        });
+        return;
+      }
+      if (cmd.kind === "new-task") {
+        handleNewTaskRef.current();
+        return;
+      }
+      if (cmd.kind === "settings") {
+        openSettings(cmd.section);
+        return;
+      }
+      openDeviceWorkspace({
+        profileId: cmd.profileId,
+        mode: cmd.mode,
+        projectId: cmd.projectId,
+        taskId: cmd.taskId,
+        resolvedBridge: cmd.resolvedBridge,
+      });
+    },
+    [openDeviceWorkspace, openSettings, settingsSection, syncHash],
+  );
 
   const handleCheckUpdateRef = useRef(handleCheckUpdate);
   handleCheckUpdateRef.current = handleCheckUpdate;
@@ -651,8 +706,6 @@ export function DesktopMainApp() {
   refreshProfilesRef.current = refreshProfiles;
   const applyNavigatePayloadRef = useRef(applyNavigatePayload);
   applyNavigatePayloadRef.current = applyNavigatePayload;
-  const handleNewTaskRef = useRef(handleNewTask);
-  handleNewTaskRef.current = handleNewTask;
 
   // Initial hash sync + global shortcuts (strictly mount-only)
   useEffect(() => {
@@ -821,10 +874,11 @@ export function DesktopMainApp() {
     void Promise.all([
       desktopIpc.getInfo().catch(() => null),
       desktopIpc.listProfiles().catch(() => []),
+      desktopIpc.workspaceSnapshot().catch(() => null),
       desktopIpc.takeOverviewNotice().catch(() => null),
       desktopIpc.takePendingNavigation().catch(() => null),
       isWindowFullscreen(),
-    ]).then(([info, profs, notice, pendingNav, fs]) => {
+    ]).then(([info, profs, initialSnap, notice, pendingNav, fs]) => {
       if (info) {
         setDesktopInfo(info);
         setCloseToTray(Boolean(info.closeToTray));
@@ -834,14 +888,19 @@ export function DesktopMainApp() {
         }
       }
       setIsFullscreen(fs);
-      setProfiles(Array.isArray(profs) ? profs : []);
+      const nextProfs = Array.isArray(profs) ? profs : [];
+      profilesRef.current = nextProfs;
+      setProfiles(nextProfs);
+      if (initialSnap) {
+        sourcesRef.current = initialSnap.sources ?? [];
+        setSnapshot(initialSnap);
+      }
       if (notice) setDeeplinkNotice(notice);
       if (pendingNav) {
         applyNavigatePayloadRef.current(pendingNav);
       }
     });
 
-    void loadSnapshotRef.current();
     void desktopIpc
       .detectEnvironment()
       .then((env) => setEnvInfo(env))
@@ -906,16 +965,13 @@ export function DesktopMainApp() {
     [openDeviceWorkspace],
   );
 
-  const handleSelectView = useCallback(
-    (view: "inbox" | "devices") => {
-      requestCloseSettingsBeforeAction(() => {
-        setSettingsOpen(false);
-        syncHash(false, settingsSection);
-        setActiveView(view);
-      });
-    },
-    [settingsSection, syncHash],
-  );
+  const handleSelectAllTasks = useCallback(() => {
+    requestCloseSettingsBeforeAction(() => {
+      setSettingsOpen(false);
+      syncHash(false, settingsSection);
+      setActiveView("inbox");
+    });
+  }, [settingsSection, syncHash]);
 
   const handleTaskSelectedFromActiveDevice = useCallback(() => {
     requestCloseSettingsBeforeAction(() => {
@@ -1082,18 +1138,22 @@ export function DesktopMainApp() {
     async (profileId: string, enabled: boolean) => {
       if (inFlightKeepalive.has(profileId)) return;
       setInFlightKeepalive((prev) => new Set(prev).add(profileId));
+      const report = (text: string, tone: "ok" | "err") => {
+        if (settingsOpenRef.current) setSettingsFeedback({ text, tone });
+        else setWorkspaceBanner({ text, tone });
+      };
       try {
         const res = await desktopIpc.setWslKeepalive(profileId, enabled);
-        setWorkspaceBanner({
-          text: enabled
+        report(
+          enabled
             ? `已开启「登录后保持此 WSL 在线」${res?.keepaliveStatus?.taskName ? `（${res.keepaliveStatus.taskName}）` : ""}`
             : "已关闭「登录后保持此 WSL 在线」并移除登录任务。",
-          tone: "ok",
-        });
+          "ok",
+        );
         await loadSnapshot();
         await refreshProfiles();
       } catch (err) {
-        setWorkspaceBanner({ text: `切换 WSL 保活失败：${String(err)}`, tone: "err" });
+        report(`切换 WSL 保活失败：${String(err)}`, "err");
       } finally {
         setInFlightKeepalive((prev) => {
           const next = new Set(prev);
@@ -1129,6 +1189,10 @@ export function DesktopMainApp() {
 
       setInFlightMobileExport((prev) => new Set(prev).add(source.profileId));
       activeLogTargetRef.current = { kind: "device", profileId: source.profileId };
+      const report = (text: string, tone: "ok" | "err") => {
+        if (settingsOpenRef.current) setSettingsFeedback({ text, tone });
+        else setWorkspaceBanner({ text, tone });
+      };
       try {
         const res = await desktopIpc.setMobileExport({
           profileId: source.profileId,
@@ -1145,12 +1209,12 @@ export function DesktopMainApp() {
             prev.map((p) => (p.id === res.profile.id ? res.profile : p)),
           );
         }
-        setWorkspaceBanner({
-          text: nextEnabled
+        report(
+          nextEnabled
             ? `已开启「${source.name}」共享到手机入口${res?.mobileExportStatus?.nodeId ? `（节点 ${res.mobileExportStatus.nodeId}）` : ""}。`
             : `已关闭「${source.name}」共享到手机入口（已保留凭据，下次可一键重新开启）。`,
-          tone: "ok",
-        });
+          "ok",
+        );
       } catch (err) {
         const classified = classifyMigrationError(err);
         if (nextEnabled && (classified.isMissingClientConfig || classified.isInsecureLanBlock)) {
@@ -1160,10 +1224,7 @@ export function DesktopMainApp() {
             notice: `${classified.headline}：${classified.hint}`,
           });
         } else {
-          setWorkspaceBanner({
-            text: `${nextEnabled ? "开启" : "关闭"}共享失败：${classified.headline}`,
-            tone: "err",
-          });
+          report(`${nextEnabled ? "开启" : "关闭"}共享失败：${classified.headline}`, "err");
         }
       } finally {
         setInFlightMobileExport((prev) => {
@@ -1522,6 +1583,80 @@ export function DesktopMainApp() {
     }
   }, []);
 
+  const desktopComposerContextValue = useMemo<DesktopComposerContextValue>(() => {
+    const devices = sources.map((s) => ({
+      profileId: s.profileId,
+      profileName: s.name,
+      runtimeId: s.runtimeId ?? null,
+      online: s.status === "online" && !s.stale,
+    }));
+
+    const projectOptions: DesktopComposerProjectOption[] = [];
+    for (const s of sources) {
+      const sourceOnline = s.status === "online" && !s.stale;
+      const byId = new Map<string, DesktopComposerProjectOption>();
+      for (const p of s.projects) {
+        const isGen = Boolean(p.isGeneral || p.id === GENERAL_WORKSPACE_ID);
+        byId.set(p.id, {
+          profileId: s.profileId,
+          profileName: s.name,
+          runtimeId: s.runtimeId ?? null,
+          projectId: p.id,
+          projectName: isGen ? "通用对话" : p.name || p.id,
+          isGeneral: isGen,
+          online: sourceOnline && !p.stale && p.online !== false,
+          root: p.root || undefined,
+          isGitRepo: p.isGitRepo,
+        });
+      }
+      if (activeSession?.profileId === s.profileId && sourceOnline && activeHub?.hubMode) {
+        for (const p of activeHub.projects) {
+          if (p.nodeOnline === false) continue;
+          const prev = byId.get(p.id);
+          byId.set(p.id, {
+            profileId: s.profileId,
+            profileName: s.name,
+            runtimeId: s.runtimeId ?? null,
+            projectId: p.id,
+            projectName: p.name || p.id,
+            isGeneral: false,
+            online: true,
+            root: p.root || prev?.root,
+            isGitRepo: p.isGitRepo ?? prev?.isGitRepo,
+          });
+        }
+      }
+      for (const opt of byId.values()) {
+        projectOptions.push(opt);
+      }
+    }
+
+    return {
+      activeProfileId: activeSession?.profileId ?? null,
+      activeProfileName: activeSession?.deviceName ?? null,
+      devices,
+      projects: projectOptions,
+      onSelectTarget: (profileId, projectId, preserveDraftText) => {
+        openDeviceWorkspace({
+          profileId,
+          mode: "local",
+          projectId,
+          taskId: null,
+          preserveDraftText: preserveDraftText ?? "",
+          bypassUnsavedGuard: true,
+          afterOpen: "focus-composer",
+        });
+      },
+      onAddProjectForDevice: (profileId) => {
+        openDeviceWorkspace({
+          profileId,
+          mode: "local",
+          afterOpen: "add-project",
+        });
+      },
+    };
+  }, [activeHub, activeSession?.deviceName, activeSession?.profileId, openDeviceWorkspace, sources]);
+
   const showEmbeddedWorkspace = !settingsOpen && activeView === "workspace" && Boolean(activeSession);
 
   return (
@@ -1537,13 +1672,12 @@ export function DesktopMainApp() {
         platform={desktopInfo?.platform || "linux"}
         isFullscreen={isFullscreen}
         sidebarOpen={sidebarOpen}
-        quickBarShortcut={quickBarShortcut}
         onToggleSidebar={() => setSidebarOpen((open) => !open)}
-        onOpenQuickbar={() => void desktopIpc.openQuickbar().catch(() => {})}
-        onBrandClick={() => handleSelectView("inbox")}
+        onNewTask={handleNewTask}
+        onBrandClick={handleSelectAllTasks}
       />
 
-      {/* Persistent Left Multi-Device Sidebar + Right Joined Paper Card */}
+      {/* Persistent Left KISS Sidebar + Right Joined Paper Card */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <DesktopSidebar
           open={sidebarOpen}
@@ -1552,14 +1686,15 @@ export function DesktopMainApp() {
           activeSession={activeSession}
           sources={sources}
           unjoinedProfiles={unjoinedProfiles}
-          attentionCount={mergedInbox.attentionCount}
+          mergedInbox={mergedInbox}
           refreshing={refreshing}
           themeMode={themeMode}
           onSetThemeMode={setThemeMode}
           onNewTask={handleNewTask}
-          onSelectView={handleSelectView}
+          onNewGeneralChat={handleNewGeneralChat}
+          onSelectAllTasks={handleSelectAllTasks}
           onOpenSettings={(sec) => {
-            if (settingsOpen && (!sec || sec === settingsSection)) {
+            if (settingsOpen) {
               closeSettings();
             } else {
               openSettings(sec ?? "connections");
@@ -1576,20 +1711,7 @@ export function DesktopMainApp() {
             })
           }
           onRefreshAll={() => void refreshWorkspace(null)}
-          onAddProjectForDevice={(s) =>
-            openDeviceWorkspace({
-              profileId: s.profileId,
-              mode: "local",
-              afterOpen: "add-project",
-            })
-          }
-          onOpenDeviceSettings={(s) =>
-            openDeviceWorkspace({
-              profileId: s.profileId,
-              mode: "local",
-              afterOpen: "device-settings",
-            })
-          }
+          onOpenTask={handleOpenTask}
           onOpenProject={handleOpenProject}
           onQuickNewTaskInProject={(s, projectId) =>
             openDeviceWorkspace({
@@ -1611,9 +1733,11 @@ export function DesktopMainApp() {
           onTaskSelectedFromActiveDevice={handleTaskSelectedFromActiveDevice}
         />
 
-        {/* Right Joined Paper Card: either real MangosteenWorkspace in-place, or Desktop Inbox/Devices/Settings */}
+        {/* Right Joined Paper Card: either real MangosteenWorkspace in-place, or All-Tasks / Settings */}
         {showEmbeddedWorkspace ? (
-          <MangosteenWorkspace shellTier="expanded" />
+          <DesktopComposerContext.Provider value={desktopComposerContextValue}>
+            <MangosteenWorkspace shellTier="expanded" />
+          </DesktopComposerContext.Provider>
         ) : (
           <main className="mangosteen-workspace-desktop relative flex min-h-0 min-w-0 flex-1 flex-col">
             {settingsOpen ? (
@@ -1625,6 +1749,9 @@ export function DesktopMainApp() {
                 envInfo={envInfo}
                 profiles={profiles}
                 sources={sources}
+                activeProfileId={activeSession?.profileId ?? null}
+                refreshing={refreshing}
+                onRefreshAll={() => void refreshWorkspace(null)}
                 themeMode={themeMode}
                 onSetThemeMode={setThemeMode}
                 closeToTray={closeToTray}
@@ -1635,7 +1762,17 @@ export function DesktopMainApp() {
                 onDismissFeedback={() => setSettingsFeedback(null)}
                 manageLog={manageLog}
                 onDismissManageLog={() => setManageLog(null)}
+                deviceOps={deviceOps}
+                onDismissDeviceOp={(profileId) =>
+                  setDeviceOps((prev) => {
+                    const next = new Map(prev);
+                    next.delete(profileId);
+                    return next;
+                  })
+                }
                 inFlightUpgrades={inFlightUpgrades}
+                inFlightKeepalive={inFlightKeepalive}
+                inFlightMobileExport={inFlightMobileExport}
                 busyProfileId={busyProfileId}
                 onOpenAddDevice={(preset) =>
                   setAddDialogState({
@@ -1651,52 +1788,24 @@ export function DesktopMainApp() {
                 onRebindProfile={handleRebindProfile}
                 onDeleteProfile={handleDeleteProfile}
                 onOpenWorkbench={(p, mode) => handleOpenWorkbench(p, mode)}
+                onOpenDeviceSettings={(s) =>
+                  openDeviceWorkspace({
+                    profileId: s.profileId,
+                    mode: "local",
+                    afterOpen: "device-settings",
+                  })
+                }
                 onReconnectProfile={(id) => void refreshWorkspace(id)}
-                onConfigureMobileExport={(s) => {
-                  setModalLogs([]);
-                  setMobileExportModal({ source: s });
-                }}
-                checkingUpdate={checkingUpdate}
-                updateResult={updateResult}
-                onCheckUpdate={() => void handleCheckUpdate()}
-                onOpenExternalUrl={(url) => void desktopIpc.openExternalUrl(url).catch(() => {})}
-              />
-            ) : activeView === "devices" ? (
-              <DevicesView
-                sources={sources}
-                unjoinedProfiles={unjoinedProfiles}
-                banner={workspaceBanner}
-                onDismissBanner={() => setWorkspaceBanner(null)}
-                refreshing={refreshing}
-                inFlightUpgrades={inFlightUpgrades}
-                inFlightKeepalive={inFlightKeepalive}
-                inFlightMobileExport={inFlightMobileExport}
-                deviceOps={deviceOps}
-                onDismissDeviceOp={(profileId) =>
-                  setDeviceOps((prev) => {
-                    const next = new Map(prev);
-                    next.delete(profileId);
-                    return next;
-                  })
-                }
-                onRefreshAll={() => void refreshWorkspace(null)}
-                onRefreshDevice={(profileId) => void refreshWorkspace(profileId)}
-                onOpenAddDevice={() =>
-                  setAddDialogState({
-                    open: true,
-                    tab: envInfo?.platform === "windows" ? "wsl" : "ssh",
-                  })
-                }
-                onOpenWorkbench={(s, mode) => handleOpenWorkbench(s, mode)}
-                onUpgradeDevice={(id) => void handleUpgradeDevice(id, false)}
                 onToggleMobileExport={(s, enabled) => void handleToggleMobileExport(s, enabled)}
                 onConfigureMobileExport={(s) => {
                   setModalLogs([]);
                   setMobileExportModal({ source: s });
                 }}
                 onToggleWslKeepalive={(id, enabled) => void handleToggleWslKeepalive(id, enabled)}
-                onOpenSettingsConnections={() => openSettings("connections")}
-                onJoinUnjoined={(id) => void handleJoinProfile(id)}
+                checkingUpdate={checkingUpdate}
+                updateResult={updateResult}
+                onCheckUpdate={() => void handleCheckUpdate()}
+                onOpenExternalUrl={(url) => void desktopIpc.openExternalUrl(url).catch(() => {})}
               />
             ) : (
               <InboxView
@@ -1715,7 +1824,6 @@ export function DesktopMainApp() {
                   void handleAnswerElicitation(el, action, content)
                 }
                 onRefreshAll={() => void refreshWorkspace(null)}
-                onOpenDevices={() => handleSelectView("devices")}
                 onOpenSettingsConnections={() => openSettings("connections")}
                 onOpenAddDevice={() =>
                   setAddDialogState({
@@ -1723,7 +1831,7 @@ export function DesktopMainApp() {
                     tab: envInfo?.platform === "windows" ? "wsl" : "ssh",
                   })
                 }
-                onOpenQuickbar={() => void desktopIpc.openQuickbar().catch(() => {})}
+                onNewTask={handleNewTask}
               />
             )}
           </main>

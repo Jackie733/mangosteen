@@ -1,5 +1,5 @@
 import type { MouseEvent } from "react";
-import { Minus, PanelLeft, PanelLeftClose, Plus, Square, X, Zap } from "lucide-react";
+import { Minus, PanelLeft, PanelLeftClose, Plus, Square, X } from "lucide-react";
 import { BrandMark } from "../../web/components/BrandMark.tsx";
 import { Button } from "../../web/components/ui/button.tsx";
 import { cn } from "../../web/lib/utils.ts";
@@ -9,9 +9,8 @@ export interface AppTopBarProps {
   platform: string;
   isFullscreen: boolean;
   sidebarOpen: boolean;
-  quickBarShortcut?: string;
   onToggleSidebar: () => void;
-  onOpenQuickbar: () => void;
+  onNewTask: () => void;
   onBrandClick: () => void;
 }
 
@@ -19,9 +18,8 @@ export function AppTopBar({
   platform,
   isFullscreen,
   sidebarOpen,
-  quickBarShortcut,
   onToggleSidebar,
-  onOpenQuickbar,
+  onNewTask,
   onBrandClick,
 }: AppTopBarProps) {
   const isMac = platform === "macos";
@@ -81,11 +79,11 @@ export function AppTopBar({
           <Button
             size="icon-xs"
             variant="ghost"
-            title="新建任务（快速派发）"
+            title="新建任务"
             aria-label="新建任务"
             data-testid="topbar-quick-new-task-btn"
             className="text-muted-foreground hover:text-foreground"
-            onClick={onOpenQuickbar}
+            onClick={onNewTask}
           >
             <Plus aria-hidden="true" className="size-4" />
           </Button>
@@ -95,51 +93,38 @@ export function AppTopBar({
       {/* Middle: Completely empty frameless window drag region */}
       <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
 
-      {/* Right cluster ONLY: subtle QuickBar Zap icon + native-style window controls (non-macOS) */}
-      <div className="flex shrink-0 items-center gap-1.5">
-        <button
-          type="button"
-          data-testid="topbar-quickbar-btn"
-          aria-label="全局快速派发任务"
-          title={quickBarShortcut ? `快速派发任务（${quickBarShortcut}）` : "快速派发任务"}
-          onClick={onOpenQuickbar}
-          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-        >
-          <Zap aria-hidden="true" className="size-3.5 text-brand" />
-        </button>
-
-        {!isMac && (
-          <div data-testid="desktop-window-controls" className="flex shrink-0 items-center gap-0.5">
-            <button
-              type="button"
-              aria-label="最小化"
-              title="最小化"
-              className="inline-flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-              onClick={() => void windowControl("minimize")}
-            >
-              <Minus aria-hidden="true" className="size-3.5" />
-            </button>
-            <button
-              type="button"
-              aria-label="最大化或还原"
-              title="最大化或还原"
-              className="inline-flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-              onClick={() => void windowControl("toggleMaximize")}
-            >
-              <Square aria-hidden="true" className="size-3" />
-            </button>
-            <button
-              type="button"
-              aria-label="关闭窗口"
-              title="关闭窗口"
-              className="inline-flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/90 hover:text-white focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-              onClick={() => void windowControl("close")}
-            >
-              <X aria-hidden="true" className="size-3.5" />
-            </button>
-          </div>
-        )}
-      </div>
+      {/* Right cluster ONLY: native-style window controls (non-macOS) */}
+      {!isMac && (
+        <div data-testid="desktop-window-controls" className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            aria-label="最小化"
+            title="最小化"
+            className="inline-flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            onClick={() => void windowControl("minimize")}
+          >
+            <Minus aria-hidden="true" className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="最大化或还原"
+            title="最大化或还原"
+            className="inline-flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            onClick={() => void windowControl("toggleMaximize")}
+          >
+            <Square aria-hidden="true" className="size-3" />
+          </button>
+          <button
+            type="button"
+            aria-label="关闭窗口"
+            title="关闭窗口"
+            className="inline-flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/90 hover:text-white focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            onClick={() => void windowControl("close")}
+          >
+            <X aria-hidden="true" className="size-3.5" />
+          </button>
+        </div>
+      )}
     </header>
   );
 }

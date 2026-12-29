@@ -11,8 +11,8 @@ import {
   RefreshCw,
   Search,
   Server,
+  SquarePen,
   X,
-  Zap,
 } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../../web/components/ui/alert.tsx";
 import { Button } from "../../web/components/ui/button.tsx";
@@ -27,7 +27,6 @@ import {
 import { Input } from "../../web/components/ui/input.tsx";
 import { ScrollArea } from "../../web/components/ui/scroll-area.tsx";
 import { SegmentedControl, SegmentedControlItem } from "../../web/components/ui/segmented-control.tsx";
-import { cn } from "../../web/lib/utils.ts";
 import {
   connectionStatusMeta,
   extractQuickElicitationChoices,
@@ -80,10 +79,9 @@ export interface InboxViewProps {
     content: Record<string, unknown> | null,
   ) => void;
   onRefreshAll: () => void;
-  onOpenDevices: () => void;
   onOpenSettingsConnections: () => void;
   onOpenAddDevice: () => void;
-  onOpenQuickbar: () => void;
+  onNewTask: () => void;
 }
 
 function InboxTaskRow({
@@ -110,6 +108,7 @@ function InboxTaskRow({
   const elicitKey = activeElicitation ? makeElicitationKey(activeElicitation) : "";
   const isBusy = Boolean(elicitKey && inFlightElicits.has(elicitKey));
   const quick = activeElicitation ? extractQuickElicitationChoices(activeElicitation) : null;
+  const showStatusBadge = Boolean(activeElicitation) || meta.tone !== "muted";
 
   return (
     <div
@@ -121,16 +120,18 @@ function InboxTaskRow({
         onClick={onOpen}
         className="flex w-full cursor-pointer items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-accent/60 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
       >
-        <StatusDot tone={meta.tone} className="size-2" />
+        <StatusDot tone={activeElicitation ? "warn" : meta.tone} className="size-2" />
 
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <span className="truncate text-sm font-medium text-foreground">{item.title}</span>
-            <StatusBadge tone={activeElicitation ? "warn" : meta.tone}>
-              {activeElicitation
-                ? `等待确认${elicitations.length > 1 ? ` · ${elicitations.length}` : ""}`
-                : meta.label}
-            </StatusBadge>
+            {showStatusBadge && (
+              <StatusBadge tone={activeElicitation ? "warn" : meta.tone}>
+                {activeElicitation
+                  ? `等待确认${elicitations.length > 1 ? ` · ${elicitations.length}` : ""}`
+                  : meta.label}
+              </StatusBadge>
+            )}
           </div>
 
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
@@ -140,7 +141,7 @@ function InboxTaskRow({
             </span>
             <span className="inline-flex items-center gap-1 truncate">
               {item.isGeneral && <MessageSquare aria-hidden="true" className="size-3 shrink-0" />}
-              <span>{item.isGeneral ? "通用会话" : item.projectName}</span>
+              <span>{item.isGeneral ? "通用对话" : item.projectName}</span>
             </span>
             {item.task?.branch && !item.isGeneral && (
               <span className="hidden items-center gap-1 font-mono text-[11px] sm:inline-flex">
@@ -272,10 +273,9 @@ export function InboxView({
   onOpenTask,
   onAnswerElicitation,
   onRefreshAll,
-  onOpenDevices,
   onOpenSettingsConnections,
   onOpenAddDevice,
-  onOpenQuickbar,
+  onNewTask,
 }: InboxViewProps) {
   const [search, setSearch] = useState("");
 
@@ -308,6 +308,10 @@ export function InboxView({
     filter === "running" ? [] : mergedInbox.attention.filter(matchesQuery);
   const visibleRunning =
     filter === "attention" ? [] : mergedInbox.running.filter(matchesQuery);
+  const visibleOther =
+    filter === "all" ? mergedInbox.other.filter(matchesQuery) : [];
+
+  const visibleCount = visibleAttention.length + visibleRunning.length + visibleOther.length;
 
   // MAX-1 quiet conditional bar below the 48px Quiet Header
   const conditionalBar = (() => {
@@ -337,7 +341,7 @@ export function InboxView({
                     });
                   }}
                 >
-                  在 {c.profileName} 打开 {c.projectId === "__general__" ? "通用会话" : c.projectId}
+                  在 {c.profileName} 打开 {c.projectId === "__general__" ? "通用对话" : c.projectId}
                 </Button>
               ))}
             </AlertDescription>
@@ -407,8 +411,13 @@ export function InboxView({
             <Button size="xs" variant="ghost" onClick={onRefreshAll}>
               重试
             </Button>
-            <Button size="xs" variant="outline" onClick={onOpenDevices}>
-              查看设备
+            <Button
+              size="xs"
+              variant="outline"
+              data-testid="inbox-unreachable-settings-btn"
+              onClick={onOpenSettingsConnections}
+            >
+              设备与连接
             </Button>
           </div>
         </div>
@@ -419,21 +428,34 @@ export function InboxView({
   })();
 
   return (
-    <div data-testid="inbox-view" className="flex h-full min-h-0 flex-col bg-[var(--surface-paper)]">
+    <div
+      data-testid="inbox-view"
+      aria-label="全部任务"
+      className="flex h-full min-h-0 flex-col bg-[var(--surface-paper)]"
+    >
       {/* 48px Quiet Header */}
       <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border px-4">
         <div className="flex min-w-0 items-center gap-2.5">
-          <h1 className="text-sm font-semibold tracking-tight text-foreground">收件箱</h1>
+          <h1
+            data-testid="all-tasks-heading"
+            className="text-sm font-semibold tracking-tight text-foreground"
+          >
+            全部任务
+          </h1>
           {sources.length > 0 && (
-            <span className="hidden text-xs tabular-nums text-muted-foreground sm:inline">
-              {mergedInbox.attentionCount} 待处理 · {mergedInbox.runningCount} 运行中
+            <span
+              data-testid="all-tasks-summary"
+              className="hidden text-xs tabular-nums text-muted-foreground sm:inline"
+            >
+              共 {mergedInbox.totalCount} 项 · {mergedInbox.attentionCount} 待处理 ·{" "}
+              {mergedInbox.runningCount} 运行中
             </span>
           )}
         </div>
 
         {sources.length > 0 && (
           <div className="flex shrink-0 items-center gap-2">
-            <SegmentedControl size="sm" aria-label="收件箱筛选">
+            <SegmentedControl size="sm" aria-label="全部任务筛选">
               <SegmentedControlItem
                 data-testid="inbox-filter-all"
                 data-checked={filter === "all" ? "" : undefined}
@@ -491,7 +513,7 @@ export function InboxView({
                 </EmptyMedia>
                 <EmptyTitle>尚未添加设备</EmptyTitle>
                 <EmptyDescription>
-                  将本机 WSL2、远程 SSH 主机或已有 Mangosteen 服务加入工作空间，即可统一查看任务与审批。
+                  将本机 WSL2、远程 SSH 主机或已有 Mangosteen 服务加入工作空间，即可统一查看所有任务与审批。
                 </EmptyDescription>
               </EmptyHeader>
               <EmptyContent className="flex-row justify-center gap-2">
@@ -517,7 +539,7 @@ export function InboxView({
                 </EmptyTitle>
                 <EmptyDescription>
                   {connectingSources.length === sources.length
-                    ? "各设备正在并发恢复直连，任意设备上线后立即展示其收件箱。"
+                    ? "各设备正在并发恢复直连，任意设备上线后立即展示其任务。"
                     : sources
                         .map(
                           (s) =>
@@ -531,12 +553,12 @@ export function InboxView({
                   <RefreshCw aria-hidden="true" className="size-3.5" />
                   <span>重试连接</span>
                 </Button>
-                <Button size="sm" variant="outline" onClick={onOpenDevices}>
-                  查看设备状态
+                <Button size="sm" variant="outline" onClick={onOpenSettingsConnections}>
+                  设备与连接
                 </Button>
               </EmptyContent>
             </Empty>
-          ) : visibleAttention.length === 0 && visibleRunning.length === 0 ? (
+          ) : visibleCount === 0 ? (
             <Empty className="py-16" data-testid="inbox-empty-clear">
               <EmptyHeader>
                 <EmptyMedia variant="icon">
@@ -547,12 +569,12 @@ export function InboxView({
                   )}
                 </EmptyMedia>
                 <EmptyTitle>
-                  {filter === "all" && !query ? "无待处理项" : "当前筛选下没有匹配任务"}
+                  {filter === "all" && !query ? "暂无进行中的任务" : "当前筛选下没有匹配任务"}
                 </EmptyTitle>
                 <EmptyDescription>
                   {filter === "all" && !query
-                    ? "所有在线设备当前均无等待确认、检查失败或运行中的任务。"
-                    : "尝试清除筛选或搜索条件，或快速派发新任务。"}
+                    ? "所有在线设备当前均无打开的任务或会话，随时新建一个任务开始协作。"
+                    : "尝试清除筛选或搜索条件，或直接新建任务。"}
                 </EmptyDescription>
               </EmptyHeader>
               <EmptyContent className="flex-row justify-center gap-2">
@@ -568,16 +590,16 @@ export function InboxView({
                     清除筛选
                   </Button>
                 )}
-                <Button size="sm" variant="outline" onClick={onOpenQuickbar}>
-                  <Zap aria-hidden="true" className="size-3.5 text-brand" />
-                  <span>快速派发任务</span>
+                <Button size="sm" variant="outline" onClick={onNewTask}>
+                  <SquarePen aria-hidden="true" className="size-3.5 text-brand" />
+                  <span>新建任务</span>
                 </Button>
               </EmptyContent>
             </Empty>
           ) : (
             <div className="space-y-6">
               {visibleAttention.length > 0 && (
-                <section aria-label="待处理任务">
+                <section aria-label="待处理任务" data-testid="all-tasks-section-attention">
                   <div className="mb-2 flex items-center justify-between px-1">
                     <h2 className="text-xs font-medium text-muted-foreground">
                       待处理（{visibleAttention.length}）
@@ -610,7 +632,7 @@ export function InboxView({
               )}
 
               {visibleRunning.length > 0 && (
-                <section aria-label="运行中任务">
+                <section aria-label="运行中任务" data-testid="all-tasks-section-running">
                   <div className="mb-2 flex items-center justify-between px-1">
                     <h2 className="text-xs font-medium text-muted-foreground">
                       运行中（{visibleRunning.length}）
@@ -618,6 +640,39 @@ export function InboxView({
                   </div>
                   <div className="overflow-hidden rounded-xl border border-border bg-[var(--surface-paper)] divide-y divide-border/70">
                     {visibleRunning.map((item) => {
+                      const taskKey = makeTaskIdentityKey(item);
+                      const taskElicits = mergedInbox.elicitationsByTask.get(taskKey) ?? [];
+                      return (
+                        <InboxTaskRow
+                          key={taskKey}
+                          item={item}
+                          elicitations={taskElicits}
+                          inFlightElicits={inFlightElicits}
+                          onOpen={() =>
+                            onOpenTask({
+                              profileId: item.profileId,
+                              runtimeId: item.runtimeId,
+                              projectId: item.projectId,
+                              taskId: item.taskId,
+                            })
+                          }
+                          onAnswerElicitation={onAnswerElicitation}
+                        />
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {visibleOther.length > 0 && (
+                <section aria-label="其他任务与对话" data-testid="all-tasks-section-other">
+                  <div className="mb-2 flex items-center justify-between px-1">
+                    <h2 className="text-xs font-medium text-muted-foreground">
+                      其他会话（{visibleOther.length}）
+                    </h2>
+                  </div>
+                  <div className="overflow-hidden rounded-xl border border-border bg-[var(--surface-paper)] divide-y divide-border/70">
+                    {visibleOther.map((item) => {
                       const taskKey = makeTaskIdentityKey(item);
                       const taskElicits = mergedInbox.elicitationsByTask.get(taskKey) ?? [];
                       return (

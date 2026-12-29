@@ -355,6 +355,17 @@ export function startMockDeviceHub(spec: MockDeviceHubSpec): RunningMockDeviceHu
         return jsonResponse(req, { ok: true, configPath: "", agents: [] });
       }
 
+      if (url.pathname === "/api/fs/browse") {
+        const baseRoot = spec.projects[0]?.root ?? "/home/dev/code";
+        return jsonResponse(req, {
+          currentPath: url.searchParams.get("path") || baseRoot,
+          parentPath: "/home/dev",
+          isGitRepo: false,
+          mangosteenInitialized: false,
+          entries: [],
+        });
+      }
+
       const activateMatch = url.pathname.match(/^\/api\/hub\/projects\/([^/]+)\/activate$/);
       if (activateMatch && req.method === "POST") {
         activeProjectId = decodeURIComponent(activateMatch[1]!);

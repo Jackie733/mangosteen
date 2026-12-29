@@ -123,6 +123,7 @@ import { BranchWorkspacePicker } from "./BranchWorkspacePicker.tsx";
 import { ComposerHintLine, dispatchComposerLayoutSync } from "./composer/ComposerHintLine.tsx";
 import { ComposerDock } from "./ComposerDock.tsx";
 import { ComposerModelEffortPicker } from "./ComposerModelEffortPicker.tsx";
+import { useDesktopComposerContext } from "./DesktopComposerContext.tsx";
 import {
   detectApprovalRisk,
   dispatchFocusElicitationCard,
@@ -291,6 +292,7 @@ export function Composer({
   const rememberBranch = useLastBranchStore((s) => s.rememberBranch);
 
   const { data: hub } = useHubStateQuery();
+  const desktopCtx = useDesktopComposerContext();
   const { data: projectData } = useProjectQuery(projectId);
   const skills: DiscoveredSkill[] = projectData?.skills ?? [];
   const isGeneral = projectId === GENERAL_WORKSPACE_ID || projectData?.workspaceKind === "general";
@@ -356,6 +358,8 @@ export function Composer({
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [oraclePopoverOpen, setOraclePopoverOpen] = useState(false);
   const [projectSheetOpen, setProjectSheetOpen] = useState(false);
+  const [desktopProjectPopoverOpen, setDesktopProjectPopoverOpen] = useState(false);
+  const [desktopAddDevicePickerOpen, setDesktopAddDevicePickerOpen] = useState(false);
   const [projectQuery, setProjectQuery] = useState("");
   const [oracleQuery, setOracleQuery] = useState("");
   const [dismissedAsyncMsgIds, setDismissedAsyncMsgIds] = useState<ReadonlySet<string>>(new Set());
@@ -1283,6 +1287,49 @@ export function Composer({
     [mobile, oraclePopoverOpen, oracleOptions, oracleQuery],
   );
 
+  const desktopOnlineDevices = useMemo(
+    () => (desktopCtx ? desktopCtx.devices.filter((d) => d.online) : []),
+    [desktopCtx],
+  );
+  const desktopOnlineProjects = useMemo(
+    () => (desktopCtx ? desktopCtx.projects.filter((p) => p.online && !p.isGeneral) : []),
+    [desktopCtx],
+  );
+  const desktopFilteredProjectGroups = useMemo(() => {
+    if (!desktopCtx || !desktopProjectPopoverOpen) return [];
+    const q = projectQuery.trim().toLowerCase();
+    const filtered = q
+      ? desktopOnlineProjects.filter((p) =>
+          `${p.projectName} ${p.root ?? ""} ${p.profileName}`.toLowerCase().includes(q),
+        )
+      : desktopOnlineProjects;
+    const groups = new Map<string, { profileId: string; profileName: string; items: typeof filtered }>();
+    for (const proj of filtered) {
+      const existing = groups.get(proj.profileId);
+      if (existing) existing.items.push(proj);
+      else groups.set(proj.profileId, { profileId: proj.profileId, profileName: proj.profileName, items: [proj] });
+    }
+    return Array.from(groups.values());
+  }, [desktopCtx, desktopProjectPopoverOpen, desktopOnlineProjects, projectQuery]);
+  const desktopFilteredGeneralDevices = useMemo(() => {
+    if (!desktopCtx || !desktopProjectPopoverOpen) return [];
+    const q = projectQuery.trim().toLowerCase();
+    if (!q) return desktopOnlineDevices;
+    return desktopOnlineDevices.filter((d) =>
+      `通用对话 通用 会话 general ${d.profileName}`.toLowerCase().includes(q),
+    );
+  }, [desktopCtx, desktopProjectPopoverOpen, desktopOnlineDevices, projectQuery]);
+  const useDesktopCrossDevicePicker =
+    !mobile && !taskId && Boolean(desktopCtx) && desktopOnlineDevices.length > 0;
+  const desktopCurrentTargetLabel = useMemo(() => {
+    if (!useDesktopCrossDevicePicker || !desktopCtx) return null;
+    if (isGeneral) return "通用对话";
+    const matched = desktopCtx.projects.find(
+      (p) => p.profileId === desktopCtx.activeProfileId && p.projectId === projectId,
+    );
+    return matched?.projectName || projectName || "选择项目";
+  }, [useDesktopCrossDevicePicker, desktopCtx, isGeneral, projectId, projectName]);
+
   const showMobileWorkspaceBar =
     mobile && !taskId && (Boolean(projectName) || (!isGeneral && isGitProject));
 
@@ -1948,8 +1995,239 @@ export function Composer({
                 {uploading ? <Spinner className="size-3.5" /> : <Paperclip aria-hidden="true" className="size-3.5" />}
               </Button>
 
-              {/* Current Project / Directory Indicator (and Switcher in multi-project Hub new-task mode) */}
-              {projectName && (
+              {/* Current Project / Directory Indicator (Desktop cross-device Popover OR Web Hub Menu) */}
+              {useDesktopCrossDevicePicker && desktopCtx ? (
+                <Popover
+                  open={desktopProjectPopoverOpen}
+                  onOpenChange={(next) => {
+                    setDesktopProjectPopoverOpen(next);
+                    if (!next) {
+                      setProjectQuery("");
+                      setDesktopAddDevicePickerOpen(false);
+                    }
+                  }}
+                >
+                  <PopoverTrigger
+                    render={
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        data-testid="composer-project-btn"
+                        title={
+                          desktopCtx.activeProfileName
+                            ? `${desktopCurrentTargetLabel} · ${desktopCtx.activeProfileName}`
+                            : projectTooltip
+                        }
+                        className="max-w-[260px] text-muted-foreground hover:text-foreground"
+                      >
+                        <ProjectIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                        <span className="truncate font-medium text-foreground/90">
+                          {desktopCurrentTargetLabel}
+                        </span>
+                        {desktopOnlineDevices.length > 1 && desktopCtx.activeProfileName && (
+                          <span className="max-w-[100px] truncate text-muted-foreground/75">
+                            · {desktopCtx.activeProfileName}
+                          </span>
+                        )}
+                        <ChevronDown aria-hidden="true" className="size-3 shrink-0 opacity-70" />
+                      </Button>
+                    }
+                  />
+                  <PopoverPopup
+                    align="start"
+                    side="top"
+                    sideOffset={6}
+                    data-testid="desktop-composer-project-popover"
+                    className="w-[300px] overflow-hidden rounded-xl p-0"
+                    viewportClassName="p-0"
+                  >
+                    <div className="border-b border-border/70 px-2.5 py-2">
+                      <div className="flex items-center gap-1.5 rounded-lg border border-border/80 bg-background px-2 focus-within:border-brand focus-within:ring-2 focus-within:ring-brand-soft">
+                        <Search aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                        <input
+                          type="search"
+                          aria-label="搜索项目或设备"
+                          data-testid="desktop-composer-project-search"
+                          placeholder="搜索项目或设备…"
+                          value={projectQuery}
+                          onChange={(e) => setProjectQuery(e.target.value)}
+                          className="h-7 min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+                        />
+                        {projectQuery && (
+                          <button
+                            type="button"
+                            aria-label="清空搜索"
+                            onClick={() => setProjectQuery("")}
+                            className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground hover:text-foreground"
+                          >
+                            <X aria-hidden="true" className="size-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="max-h-72 overflow-y-auto p-1.5">
+                      {desktopFilteredGeneralDevices.length > 0 && (
+                        <div className="mb-1.5 space-y-0.5">
+                          <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                            通用对话
+                          </div>
+                          {desktopFilteredGeneralDevices.map((dev) => {
+                            const isCurrent =
+                              dev.profileId === desktopCtx.activeProfileId &&
+                              projectId === GENERAL_WORKSPACE_ID;
+                            return (
+                              <button
+                                key={`general:${dev.profileId}`}
+                                type="button"
+                                data-testid={`desktop-composer-target-${dev.profileId}-${GENERAL_WORKSPACE_ID}`}
+                                onClick={() => {
+                                  setDesktopProjectPopoverOpen(false);
+                                  setProjectQuery("");
+                                  if (isCurrent) return;
+                                  desktopCtx.onSelectTarget(dev.profileId, GENERAL_WORKSPACE_ID, draft.text);
+                                }}
+                                className={cn(
+                                  "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent",
+                                  isCurrent && "bg-accent/70 text-foreground",
+                                )}
+                              >
+                                <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                                <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                                  {desktopOnlineDevices.length > 1
+                                    ? `通用对话 · ${dev.profileName}`
+                                    : "通用对话"}
+                                </span>
+                                {isCurrent && <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {desktopFilteredProjectGroups.length > 0 && (
+                        <div className="space-y-1.5">
+                          {desktopFilteredProjectGroups.map((group) => (
+                            <div key={group.profileId} className="space-y-0.5">
+                              {desktopOnlineDevices.length > 1 && (
+                                <div className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground">
+                                  {group.profileName}
+                                </div>
+                              )}
+                              {group.items.map((proj) => {
+                                const isCurrent =
+                                  proj.profileId === desktopCtx.activeProfileId &&
+                                  proj.projectId === projectId;
+                                const RowIcon = proj.isGitRepo === false ? Folder : FolderGit2;
+                                return (
+                                  <button
+                                    key={`${proj.profileId}:${proj.projectId}`}
+                                    type="button"
+                                    data-testid={`desktop-composer-target-${proj.profileId}-${proj.projectId}`}
+                                    onClick={() => {
+                                      setDesktopProjectPopoverOpen(false);
+                                      setProjectQuery("");
+                                      if (isCurrent) return;
+                                      desktopCtx.onSelectTarget(proj.profileId, proj.projectId, draft.text);
+                                    }}
+                                    className={cn(
+                                      "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent",
+                                      isCurrent && "bg-accent/70 text-foreground",
+                                    )}
+                                  >
+                                    <RowIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                                    <div className="min-w-0 flex-1">
+                                      <div className="truncate font-medium text-foreground">
+                                        {proj.projectName}
+                                      </div>
+                                      {proj.root && (
+                                        <div
+                                          className="truncate font-mono text-[10px] text-muted-foreground"
+                                          title={proj.root}
+                                        >
+                                          {proj.root}
+                                        </div>
+                                      )}
+                                    </div>
+                                    {isCurrent && <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {desktopFilteredGeneralDevices.length === 0 && desktopFilteredProjectGroups.length === 0 && (
+                        <div className="py-5 text-center text-xs text-muted-foreground">
+                          未找到匹配的项目或设备
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="border-t border-border/70 p-1.5">
+                      {desktopOnlineDevices.length === 1 ? (
+                        <button
+                          type="button"
+                          data-testid="desktop-composer-add-project-btn"
+                          onClick={() => {
+                            const onlyDev = desktopOnlineDevices[0]!;
+                            setDesktopProjectPopoverOpen(false);
+                            setProjectQuery("");
+                            desktopCtx.onAddProjectForDevice(onlyDev.profileId);
+                          }}
+                          className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                        >
+                          <FolderPlus aria-hidden="true" className="size-3.5 shrink-0" />
+                          <span>+ 添加项目目录…</span>
+                        </button>
+                      ) : (
+                        <div className="space-y-0.5">
+                          <button
+                            type="button"
+                            data-testid="desktop-composer-add-project-btn"
+                            onClick={() => setDesktopAddDevicePickerOpen((v) => !v)}
+                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <FolderPlus aria-hidden="true" className="size-3.5 shrink-0" />
+                              <span>+ 添加项目目录…</span>
+                            </span>
+                            <ChevronDown
+                              aria-hidden="true"
+                              className={cn(
+                                "size-3 shrink-0 transition-transform",
+                                desktopAddDevicePickerOpen && "rotate-180",
+                              )}
+                            />
+                          </button>
+                          {desktopAddDevicePickerOpen && (
+                            <div className="space-y-0.5 pl-4">
+                              {desktopOnlineDevices.map((dev) => (
+                                <button
+                                  key={`add-proj:${dev.profileId}`}
+                                  type="button"
+                                  data-testid={`desktop-composer-add-project-${dev.profileId}`}
+                                  onClick={() => {
+                                    setDesktopProjectPopoverOpen(false);
+                                    setDesktopAddDevicePickerOpen(false);
+                                    setProjectQuery("");
+                                    desktopCtx.onAddProjectForDevice(dev.profileId);
+                                  }}
+                                  className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-xs text-foreground/85 transition-colors hover:bg-accent hover:text-foreground"
+                                >
+                                  <span className="truncate">添加项目到 {dev.profileName}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </PopoverPopup>
+                </Popover>
+              ) : projectName && (
                 canSwitchProject ? (
                   <Menu>
                     <MenuTrigger

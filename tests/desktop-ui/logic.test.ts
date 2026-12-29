@@ -9,6 +9,7 @@ import {
   extractQuickElicitationChoices,
   formatAnswerOutcome,
   formatProvisionSummary,
+  getDevicesWarningTone,
   getProfilePrimaryAction,
   getUndiscoveredWslDistros,
   isInsecurePlaintextLanUrl,
@@ -293,6 +294,73 @@ describe("desktop-ui logic", () => {
     expect(merged.attentionCount).toBe(2);
     expect(merged.attention.map((t) => t.profileId)).toEqual(["wsl-a", "ssh-b"]);
 
+    // Verify mergedTasks & source.tasks include ordinary open tasks & general chats while filtering offline & deduping
+    const withAllOpen = mergeOnlineWorkspaceInbox({
+      sources: [
+        {
+          ...onlineA,
+          tasks: [
+            onlineA.inbox.attention[0]!,
+            {
+              profileId: "wsl-a",
+              runtimeId: "rt-wsl",
+              profileName: "WSL Ubuntu",
+              projectId: "__general__",
+              projectName: "通用对话",
+              isGeneral: true,
+              taskId: "task-gen-1",
+              title: "General chat on WSL",
+              derivedStatus: "idle",
+              isRunning: false,
+              updatedAt: now - 500,
+            },
+          ],
+        },
+        onlineB,
+        {
+          ...offlineC,
+          tasks: [
+            {
+              profileId: "ssh-c",
+              runtimeId: "rt-offline",
+              profileName: "Offline Box",
+              projectId: "demo",
+              projectName: "demo",
+              isGeneral: false,
+              taskId: "task-offline-idle",
+              title: "Should be excluded",
+              derivedStatus: "idle",
+              isRunning: false,
+              updatedAt: now + 9999,
+            },
+          ],
+        },
+      ],
+      mergedTasks: [
+        {
+          profileId: "ssh-b",
+          runtimeId: "rt-ubuntu",
+          profileName: "Ubuntu Server",
+          projectId: "demo",
+          projectName: "demo",
+          isGeneral: false,
+          taskId: "task-idle-b",
+          title: "Idle open task on Ubuntu",
+          derivedStatus: "idle",
+          isRunning: false,
+          updatedAt: now - 200,
+        },
+      ],
+    });
+    expect(withAllOpen.attentionCount).toBe(2);
+    expect(withAllOpen.other.map((t) => t.taskId)).toEqual(["task-idle-b", "task-gen-1"]);
+    expect(withAllOpen.totalCount).toBe(4);
+    expect(withAllOpen.recentTasks.map((t) => t.taskId)).toEqual(["task-idle-b", "task-gen-1"]);
+
+    expect(getDevicesWarningTone([onlineA, onlineB])).toBeNull();
+    expect(getDevicesWarningTone([onlineA, makeSource({ status: "upgrade_required" })])).toBe("warn");
+    expect(getDevicesWarningTone([onlineA, offlineC])).toBe("err");
+
     const rows = buildWorkspaceProjectRows({
       sources: [
         makeSource({
@@ -379,7 +447,11 @@ describe("desktop-ui logic", () => {
 
   test("resolveNavigatePayload and pickDefaultDeviceProjectId handle unified in-place routes", () => {
     expect(resolveNavigatePayload({ view: "inbox" })).toEqual({ kind: "inbox" });
-    expect(resolveNavigatePayload({ view: "devices" })).toEqual({ kind: "devices" });
+    expect(resolveNavigatePayload({ view: "new-task" })).toEqual({ kind: "new-task" });
+    expect(resolveNavigatePayload({ view: "devices" })).toEqual({
+      kind: "settings",
+      section: "connections",
+    });
     expect(resolveNavigatePayload({ view: "settings", settingsSection: "general" })).toEqual({
       kind: "settings",
       section: "general",

@@ -19,8 +19,23 @@ import type {
 
 export type StatusTone = "ok" | "info" | "warn" | "err" | "muted";
 export type SettingsSection = "connections" | "general" | "about";
-export type MainViewTab = "inbox" | "devices";
-export type MainView = "inbox" | "devices" | "workspace";
+export type MainView = "inbox" | "workspace";
+export type DesktopSidebarMode = "timeline" | "projects";
+
+export function getDevicesWarningTone(
+  sources: readonly WorkspaceSourceSnapshot[],
+): "err" | "warn" | null {
+  let hasWarn = false;
+  for (const s of sources) {
+    if (s.status === "offline" || s.status === "identity_mismatch") {
+      return "err";
+    }
+    if (s.status === "upgrade_required" || s.status === "auth_required") {
+      hasWarn = true;
+    }
+  }
+  return hasWarn ? "warn" : null;
+}
 
 export const ATTENTION_PRIORITY: Record<string, number> = {
   needs_attention: 0,
@@ -820,12 +835,26 @@ export function compareWorkspaceInboxItems(
   return String(a.taskId || "").localeCompare(String(b.taskId || ""));
 }
 
+export function compareTasksByRecentDesc(
+  a: WorkspaceInboxTaskItem,
+  b: WorkspaceInboxTaskItem,
+): number {
+  const ua = Number(a.updatedAt ?? a.task?.updatedAt ?? 0);
+  const ub = Number(b.updatedAt ?? b.task?.updatedAt ?? 0);
+  if (ub !== ua) return ub - ua;
+  return makeTaskIdentityKey(a).localeCompare(makeTaskIdentityKey(b));
+}
+
 export interface MergedOnlineWorkspaceInbox {
   attention: WorkspaceInboxTaskItem[];
   running: WorkspaceInboxTaskItem[];
+  other: WorkspaceInboxTaskItem[];
   allActive: WorkspaceInboxTaskItem[];
+  allTasks: WorkspaceInboxTaskItem[];
+  recentTasks: WorkspaceInboxTaskItem[];
   attentionCount: number;
   runningCount: number;
+  totalCount: number;
   elicitations: WorkspaceElicitationItem[];
   elicitationsByTask: Map<string, WorkspaceElicitationItem[]>;
 }
@@ -846,6 +875,7 @@ export function mergeOnlineWorkspaceInbox(
 
   const attention: WorkspaceInboxTaskItem[] = [];
   const running: WorkspaceInboxTaskItem[] = [];
+  const other: WorkspaceInboxTaskItem[] = [];
   const seenTasks = new Set<string>();
   const elicitations: WorkspaceElicitationItem[] = [];
   const seenElicits = new Set<string>();
@@ -879,56 +909,82 @@ export function mergeOnlineWorkspaceInbox(
     item: WorkspaceInboxTaskItem | null | undefined,
     source: WorkspaceSourceSnapshot | undefined,
     sourceOrder: number,
-    bucketHint: "attention" | "running",
+    bucketHint: "attention" | "running" | "open",
   ) => {
     if (!item) return;
     const profileId = item.profileId || source?.profileId || "";
     if (sources.length > 0 && profileId && !onlineProfileIds.has(profileId)) return;
     const taskId = item.taskId || item.task?.id || item.id || "";
     if (!taskId) return;
+    const isGeneral = Boolean(item.isGeneral || item.projectId === "__general__");
+    const derivedStatus =
+      item.derivedStatus ||
+      item.task?.derivedStatus ||
+      (bucketHint === "running"
+        ? "running"
+        : bucketHint === "attention"
+          ? "needs_attention"
+          : "idle");
+    if (derivedStatus === "closed") return;
+
     const normalized: WorkspaceInboxTaskItem = {
       ...item,
       profileId,
       runtimeId: item.runtimeId ?? source?.runtimeId ?? null,
       profileName: item.profileName || source?.name || profileId || "未知设备",
       generation: item.generation ?? source?.generation ?? null,
+      projectId: item.projectId || (isGeneral ? "__general__" : ""),
+      isGeneral,
       taskId,
       title: item.title || item.task?.title || taskId,
-      projectName: item.projectName || (item.isGeneral ? "通用会话" : item.projectId || "未命名项目"),
+      projectName: item.projectName || (isGeneral ? "通用对话" : item.projectId || "未命名项目"),
       updatedAt: Number(item.updatedAt ?? item.task?.updatedAt ?? 0),
-      derivedStatus:
-        item.derivedStatus ||
-        item.task?.derivedStatus ||
-        (bucketHint === "running" ? "running" : "needs_attention"),
+      derivedStatus,
+      isRunning: Boolean(item.isRunning || derivedStatus === "running" || bucketHint === "running"),
       _sourceOrder: sourceOrder,
     };
     const key = makeTaskIdentityKey(normalized);
     if (seenTasks.has(key)) return;
     seenTasks.add(key);
 
-    if (bucketHint === "attention" || isAttentionStatus(normalized.derivedStatus)) {
+    const hasElicit =
+      (normalized.waitingElicitationCount ?? 0) > 0 || (elicitationsByTask.get(key)?.length ?? 0) > 0;
+
+    if (
+      bucketHint === "attention" ||
+      isAttentionStatus(normalized.derivedStatus) ||
+      hasElicit ||
+      Boolean(normalized.attentionReason)
+    ) {
       attention.push(normalized);
     } else if (bucketHint === "running" || normalized.isRunning || normalized.derivedStatus === "running") {
       running.push(normalized);
+    } else {
+      other.push(normalized);
     }
   };
 
+  // Pass 1: collect elicitations first so task bucketing sees live waitingElicitationCount.
   for (const source of sources) {
     if (!onlineProfileIds.has(source.profileId)) continue;
     const srcElicits = Array.isArray(source.elicitations) ? source.elicitations : [];
     for (const el of srcElicits) {
       addElicitation(el, source);
     }
-    const srcAtt = Array.isArray(source.inbox?.attention) ? source.inbox.attention : [];
-    srcAtt.forEach((item, idx) => addTaskItem(item, source, idx, "attention"));
-    const srcRun = Array.isArray(source.inbox?.running) ? source.inbox.running : [];
-    srcRun.forEach((item, idx) => addTaskItem(item, source, srcAtt.length + idx, "running"));
   }
-
   if (Array.isArray(snapshot?.mergedElicitations)) {
     for (const el of snapshot.mergedElicitations) {
       addElicitation(el, sourceByProfile.get(el.profileId));
     }
+  }
+
+  // Pass 2: collect attention & running items first so richer inbox metadata wins on dedup.
+  for (const source of sources) {
+    if (!onlineProfileIds.has(source.profileId)) continue;
+    const srcAtt = Array.isArray(source.inbox?.attention) ? source.inbox.attention : [];
+    srcAtt.forEach((item, idx) => addTaskItem(item, source, idx, "attention"));
+    const srcRun = Array.isArray(source.inbox?.running) ? source.inbox.running : [];
+    srcRun.forEach((item, idx) => addTaskItem(item, source, srcAtt.length + idx, "running"));
   }
   if (Array.isArray(snapshot?.mergedAttention)) {
     snapshot.mergedAttention.forEach((item, idx) => {
@@ -941,8 +997,23 @@ export function mergeOnlineWorkspaceInbox(
     });
   }
 
+  // Pass 3: collect all open tasks (project tasks + general conversations) from tasks & mergedTasks.
+  for (const source of sources) {
+    if (!onlineProfileIds.has(source.profileId)) continue;
+    const srcTasks = Array.isArray(source.tasks) ? source.tasks : [];
+    srcTasks.forEach((item, idx) => addTaskItem(item, source, idx, "open"));
+  }
+  if (Array.isArray(snapshot?.mergedTasks)) {
+    snapshot.mergedTasks.forEach((item, idx) => {
+      addTaskItem(item, sourceByProfile.get(item.profileId), idx, "open");
+    });
+  }
+
   attention.sort(compareWorkspaceInboxItems);
   running.sort(compareWorkspaceInboxItems);
+  other.sort(compareTasksByRecentDesc);
+  const recentTasks = [...running, ...other].sort(compareTasksByRecentDesc);
+  const allTasks = [...attention, ...running, ...other];
   elicitations.sort((a, b) => {
     const ca = Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0);
     if (ca !== 0) return ca;
@@ -952,9 +1023,13 @@ export function mergeOnlineWorkspaceInbox(
   return {
     attention,
     running,
+    other,
     allActive: [...attention, ...running],
+    allTasks,
+    recentTasks,
     attentionCount: attention.length,
     runningCount: running.length,
+    totalCount: allTasks.length,
     elicitations,
     elicitationsByTask,
   };
@@ -1048,7 +1123,7 @@ export function pickDefaultDeviceProjectId(
 
 export type ResolvedNavigateCommand =
   | { kind: "inbox" }
-  | { kind: "devices" }
+  | { kind: "new-task" }
   | { kind: "settings"; section: SettingsSection }
   | {
       kind: "workspace";
@@ -1069,7 +1144,8 @@ export function resolveNavigatePayload(
   if (!payload || typeof payload !== "object") return null;
   const view = payload.view?.trim().toLowerCase() ?? "";
   if (view === "inbox") return { kind: "inbox" };
-  if (view === "devices") return { kind: "devices" };
+  if (view === "new-task") return { kind: "new-task" };
+  if (view === "devices") return { kind: "settings", section: "connections" };
   if (view === "settings") {
     return { kind: "settings", section: normalizeSettingsSection(payload.settingsSection) };
   }

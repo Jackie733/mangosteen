@@ -2,10 +2,10 @@ import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
   ChevronDown,
   ChevronRight,
-  Cpu,
   Folder,
   FolderGit2,
   Inbox,
+  Loader2,
   MessageSquare,
   Monitor,
   Moon,
@@ -32,11 +32,6 @@ import {
 } from "../../web/components/ui/alert-dialog.tsx";
 import { Button } from "../../web/components/ui/button.tsx";
 import {
-  Collapsible,
-  CollapsiblePanel,
-  CollapsibleTrigger,
-} from "../../web/components/ui/collapsible.tsx";
-import {
   Menu,
   MenuPopup,
   MenuRadioGroup,
@@ -44,6 +39,7 @@ import {
   MenuTrigger,
 } from "../../web/components/ui/menu.tsx";
 import { ScrollArea } from "../../web/components/ui/scroll-area.tsx";
+import { SegmentedControl, SegmentedControlItem } from "../../web/components/ui/segmented-control.tsx";
 import { sortTasksForSidebar } from "../../web/lib/taskStatusIndicator.ts";
 import { getThemeModeLabel, type ThemeMode } from "../../web/lib/theme.ts";
 import { cn } from "../../web/lib/utils.ts";
@@ -55,17 +51,35 @@ import {
 } from "../../web/queries.ts";
 import { useUiStore } from "../../web/stores/uiStore.ts";
 import {
-  connectionStatusMeta,
+  compareTasksByRecentDesc,
+  compareWorkspaceInboxItems,
+  getDevicesWarningTone,
+  isAttentionStatus,
+  makeTaskIdentityKey,
+  taskStatusMeta,
+  type DesktopSidebarMode,
   type MainView,
+  type MergedOnlineWorkspaceInbox,
   type SettingsSection,
 } from "../logic.ts";
 import type {
   ActiveDeviceSession,
   HubProfileView,
+  WorkspaceInboxTaskItem,
   WorkspaceProjectSummary,
   WorkspaceSourceSnapshot,
 } from "../types.ts";
-import { StatusDot } from "./StatusPill.tsx";
+
+const SIDEBAR_MODE_KEY = "mgs.desktopSidebarMode";
+
+function readInitialSidebarMode(): DesktopSidebarMode {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_MODE_KEY);
+    return raw === "projects" ? "projects" : "timeline";
+  } catch {
+    return "timeline";
+  }
+}
 
 export interface DesktopSidebarProps {
   open: boolean;
@@ -74,29 +88,112 @@ export interface DesktopSidebarProps {
   activeSession: ActiveDeviceSession | null;
   sources: WorkspaceSourceSnapshot[];
   unjoinedProfiles: HubProfileView[];
-  attentionCount: number;
+  mergedInbox: MergedOnlineWorkspaceInbox;
   refreshing: boolean;
   themeMode: ThemeMode;
   onSetThemeMode: (mode: ThemeMode) => void;
   onNewTask: () => void;
-  onSelectView: (view: "inbox" | "devices") => void;
+  onNewGeneralChat: () => void;
+  onSelectAllTasks: () => void;
   onOpenSettings: (section?: SettingsSection) => void;
   onOpenGlobalSearch: () => void;
   onOpenAddDevice: () => void;
   onRefreshAll: () => void;
-  onAddProjectForDevice: (source: WorkspaceSourceSnapshot) => void;
-  onOpenDeviceSettings: (source: WorkspaceSourceSnapshot) => void;
+  onOpenTask: (target: {
+    profileId: string;
+    runtimeId?: string | null;
+    projectId?: string | null;
+    taskId?: string | null;
+  }) => void;
   onOpenProject: (source: WorkspaceSourceSnapshot, project: WorkspaceProjectSummary) => void;
   onQuickNewTaskInProject: (source: WorkspaceSourceSnapshot, projectId: string) => void;
   onOpenProjectSettings: (source: WorkspaceSourceSnapshot, projectId: string) => void;
   onTaskSelectedFromActiveDevice: () => void;
 }
 
-const GENERAL_PREVIEW_LIMIT = 5;
+function SidebarTaskStatusGlyph({ item }: { item: WorkspaceInboxTaskItem }) {
+  const isRunning = item.isRunning || item.derivedStatus === "running";
+  if (isRunning) {
+    return (
+      <span className="flex size-3.5 shrink-0 items-center justify-center" title="运行中">
+        <Loader2
+          aria-hidden="true"
+          className="size-3 animate-spin text-[var(--status-info-text)] motion-reduce:animate-none"
+        />
+      </span>
+    );
+  }
+  const hasWaiting = (item.waitingElicitationCount ?? 0) > 0;
+  const meta = taskStatusMeta(item.derivedStatus);
+  const dotClass =
+    hasWaiting || item.derivedStatus === "needs_attention" || item.derivedStatus === "review_concern"
+      ? "size-[6.5px] bg-[var(--status-warning-raw)] shadow-[0_0_0_2.5px_var(--status-warning-soft)]"
+      : item.derivedStatus === "checks_failed"
+        ? "size-[6.5px] bg-[var(--status-danger-raw)] shadow-[0_0_0_2.5px_var(--status-danger-soft)]"
+        : item.derivedStatus === "ready_to_deliver"
+          ? "size-[6.5px] bg-[var(--status-success-raw)]"
+          : Boolean(item.attentionReason)
+            ? "size-[6.5px] bg-[var(--status-danger-raw)] shadow-[0_0_0_2.5px_var(--status-danger-soft)]"
+            : "size-1.5 bg-muted-foreground/30";
+
+  return (
+    <span className="flex size-3.5 shrink-0 items-center justify-center" title={hasWaiting ? "等待确认" : meta.label}>
+      <span className={cn("rounded-full", dotClass)} />
+    </span>
+  );
+}
+
+function CrossDeviceTaskRow({
+  item,
+  selected,
+  rightTag,
+  testId,
+  onClick,
+}: {
+  item: WorkspaceInboxTaskItem;
+  selected: boolean;
+  rightTag?: string | null;
+  testId: string;
+  onClick: () => void;
+}) {
+  const tooltip = `${item.title}\n${item.isGeneral ? "通用对话" : item.projectName} · ${item.profileName}`;
+  return (
+    <button
+      type="button"
+      title={tooltip}
+      data-testid={testId}
+      data-selected={selected ? "true" : undefined}
+      aria-current={selected ? "page" : undefined}
+      onClick={onClick}
+      className={cn(
+        "relative flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        selected
+          ? "bg-accent text-foreground before:absolute before:inset-y-1.5 before:start-0 before:w-[2px] before:rounded-full before:bg-brand"
+          : "text-foreground/85 hover:bg-accent/70 hover:text-foreground",
+      )}
+    >
+      <SidebarTaskStatusGlyph item={item} />
+      <span
+        className={cn(
+          "min-w-0 flex-1 truncate text-[13px] leading-5",
+          selected ? "font-medium text-foreground" : "font-normal",
+        )}
+      >
+        {item.title}
+      </span>
+      {rightTag && (
+        <span className="max-w-[88px] shrink-0 truncate text-[11px] leading-none text-muted-foreground/75">
+          {rightTag}
+        </span>
+      )}
+    </button>
+  );
+}
 
 function ActiveDeviceProjectNode({
   source,
   proj,
+  showDeviceTag,
   activeView,
   settingsOpen,
   onOpenProject,
@@ -108,6 +205,7 @@ function ActiveDeviceProjectNode({
 }: {
   source: WorkspaceSourceSnapshot;
   proj: WorkspaceProjectSummary;
+  showDeviceTag: boolean;
   activeView: MainView;
   settingsOpen: boolean;
   onOpenProject: (source: WorkspaceSourceSnapshot, project: WorkspaceProjectSummary) => void;
@@ -121,18 +219,14 @@ function ActiveDeviceProjectNode({
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const syncTaskListUnread = useUiStore((s) => s.syncTaskListUnread);
 
-  const isGeneral = Boolean(proj.isGeneral || proj.id === GENERAL_WORKSPACE_ID);
   const isCurrentProject =
     !settingsOpen && activeView === "workspace" && activeProjectId === proj.id;
-  const label = isGeneral ? "通用会话" : proj.name || proj.id;
+  const label = proj.name || proj.id;
 
   const { data } = useTasksQuery(proj.id, "open", "", true);
   const items = useMemo(() => sortTasksForSidebar(data?.items ?? []), [data?.items]);
 
-  const { data: overlapData } = useWorktreeOverlapsQuery(
-    proj.id,
-    !isGeneral && items.length >= 2,
-  );
+  const { data: overlapData } = useWorktreeOverlapsQuery(proj.id, items.length >= 2);
   const overlapsByTask = overlapData?.overlaps ?? {};
 
   useEffect(() => {
@@ -144,9 +238,7 @@ function ActiveDeviceProjectNode({
   const [expanded, setExpanded] = useState(
     () => isCurrentProject || proj.openCount > 0 || proj.attentionCount > 0 || proj.runningCount > 0,
   );
-  const [expandedMoreGeneral, setExpandedMoreGeneral] = useState(false);
 
-  // Auto-expand when this project becomes the active project.
   useEffect(() => {
     if (isCurrentProject) {
       setExpanded(true);
@@ -154,26 +246,7 @@ function ActiveDeviceProjectNode({
   }, [isCurrentProject]);
 
   const hasTasks = items.length > 0;
-  const hasGeneralOverflow = isGeneral && items.length > GENERAL_PREVIEW_LIMIT;
-  const visibleItems =
-    hasGeneralOverflow && !expandedMoreGeneral
-      ? items.slice(0, GENERAL_PREVIEW_LIMIT)
-      : items;
-
-  const liveAttentionCount = data
-    ? items.filter(
-        (t) =>
-          t.derivedStatus === "needs_attention" ||
-          t.derivedStatus === "checks_failed" ||
-          t.derivedStatus === "review_concern",
-      ).length
-    : proj.attentionCount;
-  const liveRunningCount = data
-    ? items.filter((t) => t.isRunning || t.derivedStatus === "running").length
-    : proj.runningCount;
-  const liveOpenCount = data ? items.length : proj.openCount;
-
-  const tooltip = `${source.name} / ${label}${proj.root ? ` — ${proj.root}` : ""}`;
+  const tooltip = `${label} · ${source.name}${proj.root ? ` — ${proj.root}` : ""}`;
 
   return (
     <div className="space-y-0.5" data-testid={`sidebar-active-project-${source.profileId}-${proj.id}`}>
@@ -206,9 +279,7 @@ function ActiveDeviceProjectNode({
           </button>
         ) : (
           <span className="ml-1 inline-flex size-5 shrink-0 items-center justify-center">
-            {isGeneral ? (
-              <MessageSquare aria-hidden="true" className="size-3.5 text-muted-foreground" />
-            ) : proj.isGitRepo ? (
+            {proj.isGitRepo ? (
               <FolderGit2 aria-hidden="true" className="size-3.5 text-muted-foreground" />
             ) : (
               <Folder aria-hidden="true" className="size-3.5 text-muted-foreground" />
@@ -228,9 +299,7 @@ function ActiveDeviceProjectNode({
           className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-1.5 pr-1 text-left text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           {hasTasks &&
-            (isGeneral ? (
-              <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-            ) : proj.isGitRepo ? (
+            (proj.isGitRepo ? (
               <FolderGit2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
             ) : (
               <Folder aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
@@ -244,43 +313,30 @@ function ActiveDeviceProjectNode({
             {label}
           </span>
 
-          {/* Compact trailing count — hidden on hover when quick action buttons appear */}
-          <span className="inline-flex shrink-0 items-center gap-1 pr-1 group-hover:invisible group-focus-within:invisible">
-            {liveAttentionCount > 0 ? (
-              <span className="inline-flex items-center rounded-full bg-destructive/12 px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-destructive">
-                {liveAttentionCount}
-              </span>
-            ) : liveRunningCount > 0 ? (
-              <span className="inline-flex items-center rounded-full bg-brand-soft px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-brand">
-                {liveRunningCount}
-              </span>
-            ) : liveOpenCount > 0 ? (
-              <span className="text-[11px] font-normal tabular-nums text-muted-foreground/70">
-                {liveOpenCount}
-              </span>
-            ) : null}
-          </span>
+          {showDeviceTag && (
+            <span className="max-w-[78px] shrink-0 truncate pr-1 text-[11px] font-normal text-muted-foreground/70 group-hover:invisible group-focus-within:invisible">
+              {source.name}
+            </span>
+          )}
         </button>
 
-        {/* Hover quick actions: + quick new task & project settings */}
+        {/* Hover quick actions: project settings & + new task */}
         <div className="touch-visible pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
-          {!isGeneral && (
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="ghost"
-              title={`项目设置：${label}`}
-              aria-label={`项目设置：${label}`}
-              data-testid={`sidebar-project-settings-${proj.id}`}
-              className="size-6 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenProjectSettings(source, proj.id);
-              }}
-            >
-              <SlidersHorizontal aria-hidden="true" className="size-3" />
-            </Button>
-          )}
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            title={`项目设置：${label}`}
+            aria-label={`项目设置：${label}`}
+            data-testid={`sidebar-project-settings-${proj.id}`}
+            className="size-6 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenProjectSettings(source, proj.id);
+            }}
+          >
+            <SlidersHorizontal aria-hidden="true" className="size-3" />
+          </Button>
           <Button
             type="button"
             size="icon-xs"
@@ -313,282 +369,185 @@ function ActiveDeviceProjectNode({
             }
           }}
         >
-          {visibleItems.map((task) => (
+          {items.map((task) => (
             <TaskRow
               key={task.id}
               task={task}
               projectId={proj.id}
-              isGeneral={isGeneral}
+              isGeneral={false}
               overlaps={overlapsByTask[task.id]}
               onDirtyClosePrompt={onDirtyClosePrompt}
               onForceDeletePrompt={onForceDeletePrompt}
             />
           ))}
-
-          {hasGeneralOverflow && (
-            <button
-              type="button"
-              onClick={() => setExpandedMoreGeneral((prev) => !prev)}
-              className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
-            >
-              <span>
-                {expandedMoreGeneral
-                  ? `收起（共 ${items.length} 条）`
-                  : `展开其余 ${items.length - GENERAL_PREVIEW_LIMIT} 条`}
-              </span>
-            </button>
-          )}
         </div>
       )}
     </div>
   );
 }
 
-function SidebarDeviceTreeGroup({
+function SnapshotProjectNode({
   source,
-  isActiveDevice,
-  activeSession,
-  activeView,
-  settingsOpen,
-  onAddProjectForDevice,
-  onOpenDeviceSettings,
+  proj,
+  tasks,
+  showDeviceTag,
   onOpenProject,
-  onQuickNewTaskInProject,
+  onQuickNewTask,
   onOpenProjectSettings,
-  onTaskSelectedFromActiveDevice,
-  onDirtyClosePrompt,
-  onForceDeletePrompt,
+  onOpenTask,
 }: {
   source: WorkspaceSourceSnapshot;
-  isActiveDevice: boolean;
-  activeSession: ActiveDeviceSession | null;
-  activeView: MainView;
-  settingsOpen: boolean;
-  onAddProjectForDevice: (source: WorkspaceSourceSnapshot) => void;
-  onOpenDeviceSettings: (source: WorkspaceSourceSnapshot) => void;
+  proj: WorkspaceProjectSummary;
+  tasks: WorkspaceInboxTaskItem[];
+  showDeviceTag: boolean;
   onOpenProject: (source: WorkspaceSourceSnapshot, project: WorkspaceProjectSummary) => void;
-  onQuickNewTaskInProject: (source: WorkspaceSourceSnapshot, projectId: string) => void;
+  onQuickNewTask: (source: WorkspaceSourceSnapshot, projectId: string) => void;
   onOpenProjectSettings: (source: WorkspaceSourceSnapshot, projectId: string) => void;
-  onTaskSelectedFromActiveDevice: () => void;
-  onDirtyClosePrompt: (task: TaskSummary, projectId: string | null) => void;
-  onForceDeletePrompt: (task: TaskSummary, projectId: string | null) => void;
+  onOpenTask: DesktopSidebarProps["onOpenTask"];
 }) {
   const isOnline = source.status === "online" && !source.stale;
-  const [collapsed, setCollapsed] = useState(!isOnline && source.projects.length === 0);
-  const stMeta = connectionStatusMeta(source.status);
+  const isStale = !isOnline || Boolean(proj.stale) || proj.online === false;
+  const label = proj.name || proj.id;
+  const hasTasks = !isStale && tasks.length > 0;
+  const [expanded, setExpanded] = useState(() => hasTasks);
 
-  // When this device is active, also read live hub state so newly added/renamed projects appear immediately.
-  const { data: liveHub } = useHubStateQuery(isActiveDevice && isOnline);
-
-  // Auto-expand when this device becomes the active device.
   useEffect(() => {
-    if (isActiveDevice) {
-      setCollapsed(false);
-    }
-  }, [isActiveDevice]);
+    if (hasTasks) setExpanded(true);
+  }, [hasTasks]);
 
-  const sortedProjects = useMemo(() => {
-    const byId = new Map<string, WorkspaceProjectSummary>();
-    for (const p of source.projects) {
-      byId.set(p.id, p);
-    }
-    if (isActiveDevice && liveHub?.hubMode) {
-      if (liveHub.generalWorkspace && !byId.has(liveHub.generalWorkspace.id)) {
-        byId.set(liveHub.generalWorkspace.id, {
-          profileId: source.profileId,
-          runtimeId: source.runtimeId ?? null,
-          profileName: source.name,
-          id: liveHub.generalWorkspace.id,
-          name: liveHub.generalWorkspace.name || "通用会话",
-          root: "",
-          isGeneral: true,
-          initialized: true,
-          isGitRepo: false,
-          openCount: liveHub.generalWorkspace.openCount ?? 0,
-          attentionCount: liveHub.generalWorkspace.attentionCount ?? 0,
-          runningCount: liveHub.generalWorkspace.runningCount ?? 0,
-          online: true,
-          stale: false,
-        });
-      }
-      for (const p of liveHub.projects) {
-        if (p.nodeOnline === false) continue;
-        const existing = byId.get(p.id);
-        byId.set(p.id, {
-          profileId: source.profileId,
-          runtimeId: source.runtimeId ?? null,
-          profileName: source.name,
-          id: p.id,
-          name: p.name || p.id,
-          root: p.root || existing?.root || "",
-          isGeneral: false,
-          initialized: p.initialized ?? true,
-          isGitRepo: p.isGitRepo ?? existing?.isGitRepo ?? false,
-          openCount: p.openCount ?? existing?.openCount ?? 0,
-          attentionCount: p.attentionCount ?? existing?.attentionCount ?? 0,
-          runningCount: p.runningCount ?? existing?.runningCount ?? 0,
-          online: true,
-          stale: false,
-        });
-      }
-    }
-    return Array.from(byId.values()).sort((a, b) => {
-      const aGen = Boolean(a.isGeneral || a.id === GENERAL_WORKSPACE_ID);
-      const bGen = Boolean(b.isGeneral || b.id === GENERAL_WORKSPACE_ID);
-      if (aGen !== bGen) return aGen ? -1 : 1;
-      return (a.name || a.id).localeCompare(b.name || b.id, "zh-CN");
-    });
-  }, [isActiveDevice, liveHub, source.name, source.profileId, source.projects, source.runtimeId]);
+  const tooltip = isStale
+    ? `${label} · ${source.name}（已过期 · 设备离线不可写入）`
+    : `${label} · ${source.name}${proj.root ? ` — ${proj.root}` : ""}`;
 
-  const showActiveBadge = isActiveDevice && !settingsOpen && activeView === "workspace";
+  if (isStale) {
+    return (
+      <button
+        type="button"
+        disabled
+        title={tooltip}
+        data-testid={`sidebar-project-row-${source.profileId}-${proj.id}`}
+        data-stale="true"
+        className="flex h-8 w-full cursor-not-allowed items-center gap-2 rounded-lg px-2 text-left text-[13px] text-muted-foreground/55 opacity-65 outline-none"
+      >
+        {proj.isGitRepo ? (
+          <FolderGit2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/70" />
+        ) : (
+          <Folder aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/70" />
+        )}
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+        <span className="shrink-0 text-[10px] font-normal text-muted-foreground/75">
+          {showDeviceTag ? `${source.name} · 已过期` : "已过期"}
+        </span>
+      </button>
+    );
+  }
 
   return (
-    <Collapsible
-      open={!collapsed}
-      onOpenChange={(nextOpen) => setCollapsed(!nextOpen)}
-      data-testid={`sidebar-device-group-${source.profileId}`}
-      data-active-device={isActiveDevice ? "true" : undefined}
-      className="mb-1.5"
-    >
-      <div className="group flex items-center justify-between gap-1 px-4 py-1">
-        <CollapsibleTrigger
-          render={
-            <button
-              type="button"
-              title={`${source.name} · ${stMeta.label}${source.error ? `（${source.error}）` : ""}`}
-              className={cn(
-                "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-left text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                showActiveBadge
-                  ? "font-semibold text-foreground"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            />
-          }
-        >
-          {collapsed ? (
-            <ChevronRight aria-hidden="true" className="size-3 shrink-0 text-muted-foreground/75" />
-          ) : (
-            <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-muted-foreground/75" />
-          )}
-          <StatusDot tone={stMeta.tone} />
-          <span className="truncate">{source.name}</span>
-        </CollapsibleTrigger>
-
-        {isOnline && (
-          <div className="flex shrink-0 items-center gap-0.5">
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              title={`在 ${source.name} 添加项目`}
-              aria-label={`在 ${source.name} 添加项目`}
-              data-testid={`sidebar-device-add-project-${source.profileId}`}
-              className="touch-visible size-6 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
-              onClick={() => onAddProjectForDevice(source)}
-            >
-              <Plus aria-hidden="true" className="size-3.5" />
-            </Button>
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              title={`${source.name} 设备服务设置（模型 / Harness / MCP / 飞书）`}
-              aria-label={`${source.name} 设备服务设置`}
-              data-testid={`sidebar-device-settings-${source.profileId}`}
-              className="touch-visible size-6 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
-              onClick={() => onOpenDeviceSettings(source)}
-            >
-              <Settings aria-hidden="true" className="size-3.5" />
-            </Button>
-          </div>
+    <div className="space-y-0.5">
+      <div className="group relative flex h-8 items-center rounded-lg text-foreground/85 transition-colors hover:bg-accent/70 hover:text-foreground">
+        {hasTasks ? (
+          <button
+            type="button"
+            aria-label={expanded ? `折叠 ${label} 任务` : `展开 ${label} 任务`}
+            aria-expanded={expanded}
+            onClick={(e) => {
+              e.stopPropagation();
+              setExpanded((prev) => !prev);
+            }}
+            className="ml-1 inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground/75 transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          >
+            {expanded ? (
+              <ChevronDown aria-hidden="true" className="size-3" />
+            ) : (
+              <ChevronRight aria-hidden="true" className="size-3" />
+            )}
+          </button>
+        ) : (
+          <span className="ml-1 inline-flex size-5 shrink-0 items-center justify-center">
+            {proj.isGitRepo ? (
+              <FolderGit2 aria-hidden="true" className="size-3.5 text-muted-foreground" />
+            ) : (
+              <Folder aria-hidden="true" className="size-3.5 text-muted-foreground" />
+            )}
+          </span>
         )}
+
+        <button
+          type="button"
+          title={tooltip}
+          data-testid={`sidebar-project-row-${source.profileId}-${proj.id}`}
+          onClick={() => onOpenProject(source, proj)}
+          className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-1.5 pr-1 text-left text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {hasTasks &&
+            (proj.isGitRepo ? (
+              <FolderGit2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+            ) : (
+              <Folder aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+            ))}
+          <span className="min-w-0 flex-1 truncate">{label}</span>
+
+          {showDeviceTag && (
+            <span className="max-w-[78px] shrink-0 truncate pr-1 text-[11px] font-normal text-muted-foreground/70 group-hover:invisible group-focus-within:invisible">
+              {source.name}
+            </span>
+          )}
+        </button>
+
+        {/* Hover quick actions */}
+        <div className="touch-visible pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            title={`项目设置：${label}`}
+            aria-label={`项目设置：${label}`}
+            className="size-6 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenProjectSettings(source, proj.id);
+            }}
+          >
+            <SlidersHorizontal aria-hidden="true" className="size-3" />
+          </Button>
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            title={`在 ${label} 新建任务`}
+            aria-label={`在 ${label} 新建任务`}
+            className="size-6 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+            onClick={(e) => {
+              e.stopPropagation();
+              onQuickNewTask(source, proj.id);
+            }}
+          >
+            <Plus aria-hidden="true" className="size-3.5" />
+          </Button>
+        </div>
       </div>
 
-      <CollapsiblePanel>
-        {sortedProjects.length === 0 ? (
-          <div className="py-1 pl-7 pr-3 text-xs text-muted-foreground/65">
-            {isOnline ? "暂无项目" : stMeta.label}
-          </div>
-        ) : isActiveDevice && isOnline && activeSession ? (
-          <div
-            key={`${activeSession.profileId}:${activeSession.generation}`}
-            className="ml-3 mr-2 space-y-0.5 border-l border-border/60 pl-1"
-          >
-            {sortedProjects.map((proj) => (
-              <ActiveDeviceProjectNode
-                key={proj.id}
-                source={source}
-                proj={proj}
-                activeView={activeView}
-                settingsOpen={settingsOpen}
-                onOpenProject={onOpenProject}
-                onQuickNewTask={onQuickNewTaskInProject}
-                onOpenProjectSettings={onOpenProjectSettings}
-                onTaskSelected={onTaskSelectedFromActiveDevice}
-                onDirtyClosePrompt={onDirtyClosePrompt}
-                onForceDeletePrompt={onForceDeletePrompt}
-              />
-            ))}
-          </div>
-        ) : (
-          <div className="ml-3 mr-2 space-y-0.5 border-l border-border/60 pl-1.5">
-            {sortedProjects.map((proj) => {
-              const isGeneral = Boolean(proj.isGeneral || proj.id === GENERAL_WORKSPACE_ID);
-              const isStale = !isOnline || Boolean(proj.stale) || proj.online === false;
-              const label = isGeneral ? "通用会话" : proj.name || proj.id;
-              const tooltip = isStale
-                ? `${source.name} / ${label}（已过期 · 设备离线不可写入）`
-                : `${source.name} / ${label}${proj.root ? ` — ${proj.root}` : ""}`;
-
-              return (
-                <button
-                  key={`${source.profileId}:${proj.id}`}
-                  type="button"
-                  disabled={isStale}
-                  title={tooltip}
-                  data-testid={`sidebar-project-row-${source.profileId}-${proj.id}`}
-                  data-stale={isStale ? "true" : undefined}
-                  onClick={() => {
-                    if (!isStale) onOpenProject(source, proj);
-                  }}
-                  className={cn(
-                    "flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-[13px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    isStale
-                      ? "cursor-not-allowed text-muted-foreground/55 opacity-65"
-                      : "cursor-pointer text-foreground/85 hover:bg-accent hover:text-foreground",
-                  )}
-                >
-                  {isGeneral ? (
-                    <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                  ) : proj.isGitRepo ? (
-                    <FolderGit2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                  ) : (
-                    <Folder aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                  )}
-                  <span className="min-w-0 flex-1 truncate">{label}</span>
-
-                  {isStale ? (
-                    <span className="shrink-0 text-[10px] font-normal text-muted-foreground/75">
-                      已过期
-                    </span>
-                  ) : proj.attentionCount > 0 ? (
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-destructive/12 px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-destructive">
-                      {proj.attentionCount}
-                    </span>
-                  ) : proj.runningCount > 0 ? (
-                    <span className="inline-flex shrink-0 items-center rounded-full bg-brand-soft px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-brand">
-                      {proj.runningCount}
-                    </span>
-                  ) : proj.openCount > 0 ? (
-                    <span className="shrink-0 text-[11px] font-normal tabular-nums text-muted-foreground/70">
-                      {proj.openCount}
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </CollapsiblePanel>
-    </Collapsible>
+      {expanded && hasTasks && (
+        <div className="ml-3 space-y-0.5 border-l border-border/50 pl-1.5">
+          {tasks.map((task) => (
+            <CrossDeviceTaskRow
+              key={makeTaskIdentityKey(task)}
+              item={task}
+              selected={false}
+              testId={`sidebar-project-task-${source.profileId}-${task.taskId}`}
+              onClick={() =>
+                onOpenTask({
+                  profileId: task.profileId,
+                  runtimeId: task.runtimeId,
+                  projectId: task.projectId,
+                  taskId: task.taskId,
+                })
+              }
+            />
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -599,23 +558,25 @@ export function DesktopSidebar({
   activeSession,
   sources,
   unjoinedProfiles,
-  attentionCount,
+  mergedInbox,
   refreshing,
   themeMode,
   onSetThemeMode,
   onNewTask,
-  onSelectView,
+  onNewGeneralChat,
+  onSelectAllTasks,
   onOpenSettings,
   onOpenGlobalSearch,
   onOpenAddDevice,
   onRefreshAll,
-  onAddProjectForDevice,
-  onOpenDeviceSettings,
+  onOpenTask,
   onOpenProject,
   onQuickNewTaskInProject,
   onOpenProjectSettings,
   onTaskSelectedFromActiveDevice,
 }: DesktopSidebarProps) {
+  const [mode, setMode] = useState<DesktopSidebarMode>(() => readInitialSidebarMode());
+  const [generalExpanded, setGeneralExpanded] = useState(true);
   const [dirtyCloseTarget, setDirtyCloseTarget] = useState<{
     task: TaskSummary;
     projectId: string | null;
@@ -625,11 +586,198 @@ export function DesktopSidebar({
     projectId: string | null;
   } | null>(null);
 
-  const onlineCount = sources.filter((s) => s.status === "online" && !s.stale).length;
-  const hasUnreachable = sources.some(
-    (s) => (s.status !== "online" || s.stale) && s.status !== "connecting",
+  const activeProjectId = useUiStore((s) => s.activeProjectId);
+  const selectedTaskId = useUiStore((s) => s.selectedTaskId);
+  const { data: liveHub } = useHubStateQuery(Boolean(activeSession));
+  const { data: liveActiveProjectTasks } = useTasksQuery(
+    activeProjectId,
+    "open",
+    "",
+    Boolean(activeSession && activeProjectId),
   );
+
+  const handleModeChange = (next: DesktopSidebarMode) => {
+    setMode(next);
+    try {
+      window.localStorage.setItem(SIDEBAR_MODE_KEY, next);
+    } catch {
+      // Ignore restricted storage
+    }
+  };
+
+  const onlineSources = useMemo(
+    () => sources.filter((s) => s.status === "online" && !s.stale),
+    [sources],
+  );
+  const onlineDeviceCount = onlineSources.length;
+  const hasMultipleOnlineDevices = onlineDeviceCount > 1;
+  const hasMultipleJoinedDevices = sources.length > 1;
+  const deviceWarningTone = useMemo(() => getDevicesWarningTone(sources), [sources]);
   const searchShortcutHint = getGlobalSearchShortcutHint();
+
+  // Combine snapshot merged tasks with live active device tasks (graceful fallback + instant updates).
+  const unifiedTasks = useMemo(() => {
+    const byKey = new Map<string, WorkspaceInboxTaskItem>();
+    for (const t of mergedInbox.allTasks) {
+      byKey.set(makeTaskIdentityKey(t), t);
+    }
+
+    if (activeSession) {
+      const activeSource = sources.find((s) => s.profileId === activeSession.profileId);
+      const isActiveOnline = !activeSource || (activeSource.status === "online" && !activeSource.stale);
+      if (isActiveOnline) {
+        const pushLiveTask = (
+          task: Pick<
+            TaskSummary,
+            "id" | "title" | "status" | "derivedStatus" | "isRunning" | "updatedAt" | "attentionReason" | "waitingElicitationCount" | "branch" | "diffStats"
+          >,
+          projId: string,
+          projName: string,
+          isGeneral: boolean,
+        ) => {
+          if (task.status === "closed" || task.derivedStatus === "closed") return;
+          const item: WorkspaceInboxTaskItem = {
+            profileId: activeSession.profileId,
+            runtimeId: activeSession.runtimeId,
+            profileName: activeSession.deviceName,
+            generation: activeSession.generation,
+            projectId: projId,
+            projectName: isGeneral ? "通用对话" : projName,
+            isGeneral,
+            taskId: task.id,
+            title: task.title || task.id,
+            derivedStatus: task.derivedStatus || (task.isRunning ? "running" : "idle"),
+            isRunning: Boolean(task.isRunning || task.derivedStatus === "running"),
+            updatedAt: Number(task.updatedAt ?? 0),
+            attentionReason: task.attentionReason ?? null,
+            waitingElicitationCount: task.waitingElicitationCount ?? 0,
+            task: {
+              id: task.id,
+              title: task.title,
+              branch: task.branch ?? undefined,
+              derivedStatus: task.derivedStatus,
+              updatedAt: task.updatedAt,
+              diffStats: task.diffStats,
+            },
+          };
+          const key = makeTaskIdentityKey(item);
+          if (!byKey.has(key)) {
+            byKey.set(key, item);
+          }
+        };
+
+        if (liveHub?.hubMode) {
+          for (const t of liveHub.generalWorkspace?.openTasks ?? []) {
+            pushLiveTask(t, GENERAL_WORKSPACE_ID, "通用对话", true);
+          }
+          for (const p of liveHub.projects ?? []) {
+            if (p.nodeOnline === false) continue;
+            for (const t of p.openTasks ?? []) {
+              pushLiveTask(t, p.id, p.name || p.id, false);
+            }
+          }
+        }
+        if (activeProjectId && liveActiveProjectTasks?.items) {
+          const isGen = activeProjectId === GENERAL_WORKSPACE_ID;
+          const matchedProj =
+            liveHub?.projects.find((p) => p.id === activeProjectId) ??
+            activeSource?.projects.find((p) => p.id === activeProjectId);
+          const projName = isGen ? "通用对话" : matchedProj?.name || activeProjectId;
+          for (const t of liveActiveProjectTasks.items) {
+            pushLiveTask(t, activeProjectId, projName, isGen);
+          }
+        }
+      }
+    }
+
+    const attention: WorkspaceInboxTaskItem[] = [];
+    const recent: WorkspaceInboxTaskItem[] = [];
+    const general: WorkspaceInboxTaskItem[] = [];
+    const byProject = new Map<string, WorkspaceInboxTaskItem[]>();
+
+    for (const item of byKey.values()) {
+      const isAtt =
+        isAttentionStatus(item.derivedStatus) ||
+        (item.waitingElicitationCount ?? 0) > 0 ||
+        Boolean(item.attentionReason);
+      if (isAtt) attention.push(item);
+      else recent.push(item);
+
+      if (item.isGeneral || item.projectId === GENERAL_WORKSPACE_ID) {
+        general.push(item);
+      } else {
+        const pk = `${item.profileId}::${item.projectId}`;
+        const bucket = byProject.get(pk);
+        if (bucket) bucket.push(item);
+        else byProject.set(pk, [item]);
+      }
+    }
+
+    attention.sort(compareWorkspaceInboxItems);
+    recent.sort(compareTasksByRecentDesc);
+    general.sort(compareTasksByRecentDesc);
+    for (const list of byProject.values()) {
+      list.sort(compareTasksByRecentDesc);
+    }
+
+    return { attention, recent, general, byProject };
+  }, [activeProjectId, activeSession, liveActiveProjectTasks?.items, liveHub, mergedInbox.allTasks, sources]);
+
+  // Flat list of non-general projects across ALL joined devices (no device folder wrapper!)
+  const flatProjects = useMemo(() => {
+    const entries: Array<{
+      source: WorkspaceSourceSnapshot;
+      proj: WorkspaceProjectSummary;
+      isActiveDevice: boolean;
+      isStale: boolean;
+    }> = [];
+
+    for (const source of sources) {
+      const isOnline = source.status === "online" && !source.stale;
+      const isActiveDevice = activeSession?.profileId === source.profileId;
+      const byId = new Map<string, WorkspaceProjectSummary>();
+
+      for (const p of source.projects) {
+        if (p.isGeneral || p.id === GENERAL_WORKSPACE_ID) continue;
+        byId.set(p.id, p);
+      }
+      if (isActiveDevice && isOnline && liveHub?.hubMode) {
+        for (const p of liveHub.projects) {
+          if (p.nodeOnline === false) continue;
+          const existing = byId.get(p.id);
+          byId.set(p.id, {
+            profileId: source.profileId,
+            runtimeId: source.runtimeId ?? null,
+            profileName: source.name,
+            id: p.id,
+            name: p.name || p.id,
+            root: p.root || existing?.root || "",
+            isGeneral: false,
+            initialized: p.initialized ?? true,
+            isGitRepo: p.isGitRepo ?? existing?.isGitRepo ?? false,
+            openCount: p.openCount ?? existing?.openCount ?? 0,
+            attentionCount: p.attentionCount ?? existing?.attentionCount ?? 0,
+            runningCount: p.runningCount ?? existing?.runningCount ?? 0,
+            online: true,
+            stale: false,
+          });
+        }
+      }
+
+      for (const proj of byId.values()) {
+        const isStale = !isOnline || Boolean(proj.stale) || proj.online === false;
+        entries.push({ source, proj, isActiveDevice, isStale });
+      }
+    }
+
+    entries.sort((a, b) => {
+      if (a.isStale !== b.isStale) return a.isStale ? 1 : -1;
+      const cmpName = (a.proj.name || a.proj.id).localeCompare(b.proj.name || b.proj.id, "zh-CN");
+      if (cmpName !== 0) return cmpName;
+      return a.source.name.localeCompare(b.source.name, "zh-CN");
+    });
+    return entries;
+  }, [activeSession?.profileId, liveHub, sources]);
 
   const finishDirtyClose = async (discardWorktree: boolean) => {
     const target = dirtyCloseTarget;
@@ -670,6 +818,15 @@ export function DesktopSidebar({
     }
   };
 
+  const isTaskSelected = (item: WorkspaceInboxTaskItem) =>
+    !settingsOpen &&
+    activeView === "workspace" &&
+    activeSession?.profileId === item.profileId &&
+    activeProjectId === item.projectId &&
+    selectedTaskId === item.taskId;
+
+  const isAllTasksActive = !settingsOpen && activeView === "inbox";
+
   return (
     <aside
       id="mgs-desktop-sidebar"
@@ -677,12 +834,13 @@ export function DesktopSidebar({
       data-testid="desktop-sidebar"
       data-side="left"
       data-open={open ? "true" : "false"}
+      data-sidebar-mode={mode}
       aria-hidden={!open}
       className="mangosteen-panel h-full"
       style={{ "--mangosteen-panel-size": "260px" } as CSSProperties}
     >
       <div className="mangosteen-panel-inner">
-        {/* Top Flat Actions on --surface-navigator (16px One Content Edge) */}
+        {/* Top 2 Flat Actions ONLY (16px One Content Edge) */}
         <div className="shrink-0 space-y-0.5 px-2 pt-2 pb-2">
           <button
             type="button"
@@ -697,11 +855,11 @@ export function DesktopSidebar({
           <button
             type="button"
             data-testid="sidebar-nav-inbox"
-            aria-current={!settingsOpen && activeView === "inbox" ? "page" : undefined}
-            onClick={() => onSelectView("inbox")}
+            aria-current={isAllTasksActive ? "page" : undefined}
+            onClick={onSelectAllTasks}
             className={cn(
               "relative flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-[13px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              !settingsOpen && activeView === "inbox"
+              isAllTasksActive
                 ? "bg-accent text-foreground before:absolute before:inset-y-1.5 before:start-0 before:w-[2px] before:rounded-full before:bg-brand"
                 : "text-foreground/80 hover:bg-accent hover:text-foreground",
             )}
@@ -710,54 +868,48 @@ export function DesktopSidebar({
               aria-hidden="true"
               className={cn(
                 "size-3.5 shrink-0",
-                !settingsOpen && activeView === "inbox" ? "text-brand" : "text-muted-foreground",
+                isAllTasksActive ? "text-brand" : "text-muted-foreground",
               )}
             />
-            <span className="min-w-0 flex-1 truncate text-left">收件箱</span>
-            {attentionCount > 0 && (
+            <span className="min-w-0 flex-1 truncate text-left">全部任务</span>
+            {unifiedTasks.attention.length > 0 && (
               <span
                 data-testid="sidebar-inbox-count"
                 className="inline-flex shrink-0 items-center rounded-full bg-destructive/12 px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-destructive"
               >
-                {attentionCount}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            data-testid="sidebar-nav-devices"
-            aria-current={!settingsOpen && activeView === "devices" ? "page" : undefined}
-            onClick={() => onSelectView("devices")}
-            className={cn(
-              "relative flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-[13px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              !settingsOpen && activeView === "devices"
-                ? "bg-accent text-foreground before:absolute before:inset-y-1.5 before:start-0 before:w-[2px] before:rounded-full before:bg-brand"
-                : "text-foreground/80 hover:bg-accent hover:text-foreground",
-            )}
-          >
-            <Cpu
-              aria-hidden="true"
-              className={cn(
-                "size-3.5 shrink-0",
-                !settingsOpen && activeView === "devices" ? "text-brand" : "text-muted-foreground",
-              )}
-            />
-            <span className="min-w-0 flex-1 truncate text-left">设备</span>
-            {sources.length > 0 && (
-              <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-normal tabular-nums text-muted-foreground">
-                {hasUnreachable && <StatusDot tone="warn" />}
-                <span>
-                  {onlineCount}/{sources.length}
-                </span>
+                {unifiedTasks.attention.length}
               </span>
             )}
           </button>
         </div>
 
-        {/* Scrollable Middle: Multi-Device -> Project -> Task Tree */}
+        {/* Compact 2-way Mode Toggle: 时间流 (default) | 按项目 */}
+        {sources.length > 0 && (
+          <div className="shrink-0 px-3 pb-2">
+            <SegmentedControl size="sm" aria-label="侧边栏视图模式" className="grid w-full grid-cols-2">
+              <SegmentedControlItem
+                data-testid="sidebar-mode-timeline"
+                data-checked={mode === "timeline" ? "" : undefined}
+                onClick={() => handleModeChange("timeline")}
+                className="justify-center"
+              >
+                时间流
+              </SegmentedControlItem>
+              <SegmentedControlItem
+                data-testid="sidebar-mode-projects"
+                data-checked={mode === "projects" ? "" : undefined}
+                onClick={() => handleModeChange("projects")}
+                className="justify-center"
+              >
+                按项目
+              </SegmentedControlItem>
+            </SegmentedControl>
+          </div>
+        )}
+
+        {/* Scrollable Middle */}
         <ScrollArea className="min-h-0 flex-1">
-          <div className="pb-4 pt-1">
+          <div className="pb-4 pt-0.5">
             {sources.length === 0 ? (
               <div className="px-4 py-6 text-center">
                 <p className="text-xs text-muted-foreground">尚未加入工作空间设备</p>
@@ -772,25 +924,195 @@ export function DesktopSidebar({
                   <span>添加设备</span>
                 </Button>
               </div>
+            ) : mode === "timeline" ? (
+              /* MODE A: 时间流 (Thread-First, flat, zero 3-level nesting) */
+              <div data-testid="sidebar-timeline-view" className="space-y-3 px-2">
+                {unifiedTasks.attention.length > 0 && (
+                  <section aria-label="待处理" data-testid="sidebar-timeline-attention" className="space-y-0.5">
+                    <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                      待处理 ({unifiedTasks.attention.length})
+                    </div>
+                    {unifiedTasks.attention.map((item) => {
+                      const baseTag = item.isGeneral ? "对话" : item.projectName;
+                      const rightTag = hasMultipleOnlineDevices
+                        ? `${baseTag} · ${item.profileName}`
+                        : baseTag;
+                      return (
+                        <CrossDeviceTaskRow
+                          key={makeTaskIdentityKey(item)}
+                          item={item}
+                          selected={isTaskSelected(item)}
+                          rightTag={rightTag}
+                          testId={`sidebar-timeline-task-${item.profileId}-${item.taskId}`}
+                          onClick={() =>
+                            onOpenTask({
+                              profileId: item.profileId,
+                              runtimeId: item.runtimeId,
+                              projectId: item.projectId,
+                              taskId: item.taskId,
+                            })
+                          }
+                        />
+                      );
+                    })}
+                  </section>
+                )}
+
+                <section aria-label="最近会话" data-testid="sidebar-timeline-recent" className="space-y-0.5">
+                  <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                    最近会话
+                  </div>
+                  {unifiedTasks.recent.length === 0 ? (
+                    <div className="px-2 py-3 text-xs text-muted-foreground/70">
+                      {unifiedTasks.attention.length > 0 ? "暂无其他进行中会话" : "暂无进行中的会话"}
+                    </div>
+                  ) : (
+                    unifiedTasks.recent.map((item) => {
+                      const baseTag = item.isGeneral ? "对话" : item.projectName;
+                      const rightTag = hasMultipleOnlineDevices
+                        ? `${baseTag} · ${item.profileName}`
+                        : baseTag;
+                      return (
+                        <CrossDeviceTaskRow
+                          key={makeTaskIdentityKey(item)}
+                          item={item}
+                          selected={isTaskSelected(item)}
+                          rightTag={rightTag}
+                          testId={`sidebar-timeline-task-${item.profileId}-${item.taskId}`}
+                          onClick={() =>
+                            onOpenTask({
+                              profileId: item.profileId,
+                              runtimeId: item.runtimeId,
+                              projectId: item.projectId,
+                              taskId: item.taskId,
+                            })
+                          }
+                        />
+                      );
+                    })
+                  )}
+                </section>
+              </div>
             ) : (
-              sources.map((source) => (
-                <SidebarDeviceTreeGroup
-                  key={source.profileId}
-                  source={source}
-                  isActiveDevice={activeSession?.profileId === source.profileId}
-                  activeSession={activeSession}
-                  activeView={activeView}
-                  settingsOpen={settingsOpen}
-                  onAddProjectForDevice={onAddProjectForDevice}
-                  onOpenDeviceSettings={onOpenDeviceSettings}
-                  onOpenProject={onOpenProject}
-                  onQuickNewTaskInProject={onQuickNewTaskInProject}
-                  onOpenProjectSettings={onOpenProjectSettings}
-                  onTaskSelectedFromActiveDevice={onTaskSelectedFromActiveDevice}
-                  onDirtyClosePrompt={(task, projectId) => setDirtyCloseTarget({ task, projectId })}
-                  onForceDeletePrompt={(task, projectId) => setForceDeleteTarget({ task, projectId })}
-                />
-              ))
+              /* MODE B: 按项目 (Flat 2-level: merged 通用对话 + flat project list without device folder!) */
+              <div data-testid="sidebar-projects-view" className="space-y-1.5 px-2">
+                {/* Merged 通用对话 group across ALL online devices */}
+                <div data-testid="sidebar-projects-general-group" className="space-y-0.5">
+                  <div className="group relative flex h-8 items-center rounded-lg text-foreground/85 transition-colors hover:bg-accent/70 hover:text-foreground">
+                    <button
+                      type="button"
+                      aria-label={generalExpanded ? "折叠通用对话" : "展开通用对话"}
+                      aria-expanded={generalExpanded}
+                      onClick={() => setGeneralExpanded((prev) => !prev)}
+                      className="ml-1 inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground/75 transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    >
+                      {generalExpanded ? (
+                        <ChevronDown aria-hidden="true" className="size-3" />
+                      ) : (
+                        <ChevronRight aria-hidden="true" className="size-3" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="sidebar-general-header-btn"
+                      onClick={() => setGeneralExpanded((prev) => !prev)}
+                      className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-1.5 pr-1 text-left text-[13px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 flex-1 truncate">通用对话</span>
+                      {unifiedTasks.general.length > 0 && (
+                        <span className="shrink-0 pr-1 text-[11px] font-normal tabular-nums text-muted-foreground/70 group-hover:invisible group-focus-within:invisible">
+                          {unifiedTasks.general.length}
+                        </span>
+                      )}
+                    </button>
+                    <div className="touch-visible pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        title="新建通用对话"
+                        aria-label="新建通用对话"
+                        data-testid="sidebar-general-new-btn"
+                        disabled={onlineDeviceCount === 0}
+                        className="size-6 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setGeneralExpanded(true);
+                          onNewGeneralChat();
+                        }}
+                      >
+                        <Plus aria-hidden="true" className="size-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+
+                  {generalExpanded && unifiedTasks.general.length > 0 && (
+                    <div className="ml-3 space-y-0.5 border-l border-border/50 pl-1.5">
+                      {unifiedTasks.general.map((item) => (
+                        <CrossDeviceTaskRow
+                          key={makeTaskIdentityKey(item)}
+                          item={item}
+                          selected={isTaskSelected(item)}
+                          rightTag={hasMultipleOnlineDevices ? item.profileName : null}
+                          testId={`sidebar-general-task-${item.profileId}-${item.taskId}`}
+                          onClick={() =>
+                            onOpenTask({
+                              profileId: item.profileId,
+                              runtimeId: item.runtimeId,
+                              projectId: GENERAL_WORKSPACE_ID,
+                              taskId: item.taskId,
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Flat projects across ALL devices (NO extra device folder level!) */}
+                <div className="space-y-0.5 pt-1" data-testid="sidebar-projects-flat-list">
+                  {flatProjects.length === 0 ? (
+                    <div className="px-2 py-2 text-xs text-muted-foreground/70">暂无项目目录</div>
+                  ) : (
+                    flatProjects.map(({ source, proj, isActiveDevice, isStale }) => {
+                      const projectKey = `${source.profileId}::${proj.id}`;
+                      const projectTasks = unifiedTasks.byProject.get(projectKey) ?? [];
+                      if (isActiveDevice && !isStale && activeSession) {
+                        return (
+                          <ActiveDeviceProjectNode
+                            key={`${activeSession.profileId}:${activeSession.generation}:${proj.id}`}
+                            source={source}
+                            proj={proj}
+                            showDeviceTag={hasMultipleJoinedDevices}
+                            activeView={activeView}
+                            settingsOpen={settingsOpen}
+                            onOpenProject={onOpenProject}
+                            onQuickNewTask={onQuickNewTaskInProject}
+                            onOpenProjectSettings={onOpenProjectSettings}
+                            onTaskSelected={onTaskSelectedFromActiveDevice}
+                            onDirtyClosePrompt={(task, projectId) => setDirtyCloseTarget({ task, projectId })}
+                            onForceDeletePrompt={(task, projectId) => setForceDeleteTarget({ task, projectId })}
+                          />
+                        );
+                      }
+                      return (
+                        <SnapshotProjectNode
+                          key={projectKey}
+                          source={source}
+                          proj={proj}
+                          tasks={projectTasks}
+                          showDeviceTag={hasMultipleJoinedDevices}
+                          onOpenProject={onOpenProject}
+                          onQuickNewTask={onQuickNewTaskInProject}
+                          onOpenProjectSettings={onOpenProjectSettings}
+                          onOpenTask={onOpenTask}
+                        />
+                      );
+                    })
+                  )}
+                </div>
+              </div>
             )}
 
             {unjoinedProfiles.length > 0 && (
@@ -809,23 +1131,40 @@ export function DesktopSidebar({
           </div>
         </ScrollArea>
 
-        {/* Bottom Footer Bar: Desktop Settings, Global Search, Refresh & Theme */}
+        {/* Bottom Footer Bar: Desktop Settings (with subtle device status dot), Global Search, Refresh & Theme */}
         <div className="flex shrink-0 items-center justify-between border-t border-border/60 px-3 py-2">
           <div className="flex items-center gap-1">
             <Button
               size="icon-xs"
               variant="ghost"
-              title="桌面设置"
+              title={
+                deviceWarningTone
+                  ? "设置 · 设备与连接（有设备需要关注）"
+                  : "设置 · 设备与连接"
+              }
               aria-label="桌面设置"
               aria-pressed={settingsOpen}
               data-testid="sidebar-settings-btn"
               className={cn(
-                "text-muted-foreground hover:text-foreground",
+                "relative text-muted-foreground hover:text-foreground",
                 settingsOpen && "bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand",
               )}
-              onClick={() => onOpenSettings()}
+              onClick={() => onOpenSettings("connections")}
             >
               <Settings aria-hidden="true" className="size-4" />
+              {deviceWarningTone && (
+                <span
+                  aria-hidden="true"
+                  data-testid="sidebar-settings-status-dot"
+                  data-tone={deviceWarningTone}
+                  className={cn(
+                    "absolute top-0.5 right-0.5 size-1.5 rounded-full ring-2 ring-[var(--surface-navigator)]",
+                    deviceWarningTone === "err"
+                      ? "bg-[var(--status-danger-raw)]"
+                      : "bg-[var(--status-warning-raw)]",
+                  )}
+                />
+              )}
             </Button>
 
             <Button

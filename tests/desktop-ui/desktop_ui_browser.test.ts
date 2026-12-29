@@ -163,6 +163,94 @@ function buildMockFixtures() {
         attentionCount: 1,
         runningCount: 1,
       },
+      tasks: [
+        {
+          profileId: "wsl-ubuntu",
+          runtimeId: "11111111-1111-1111-1111-111111111111",
+          profileName: "本机 WSL (Ubuntu)",
+          generation: 3,
+          projectId: "mangosteen",
+          projectName: "mangosteen",
+          isGeneral: false,
+          taskId: "task-desktop01",
+          title: "重构桌面端内置 UI 为 React 19 + coss UI",
+          derivedStatus: "needs_attention",
+          isRunning: false,
+          updatedAt: now - 120_000,
+          attentionReason: "等待确认执行数据库迁移命令",
+          waitingElicitationCount: 1,
+          task: {
+            id: "task-desktop01",
+            title: "重构桌面端内置 UI 为 React 19 + coss UI",
+            branch: "feat/desktop-react-ui",
+            diffStats: { filesChanged: 14, additions: 842, deletions: 310 },
+          },
+        },
+        {
+          profileId: "wsl-ubuntu",
+          runtimeId: "11111111-1111-1111-1111-111111111111",
+          profileName: "本机 WSL (Ubuntu)",
+          generation: 3,
+          projectId: "mangosteen",
+          projectName: "mangosteen",
+          isGeneral: false,
+          taskId: "task-build02",
+          title: "运行全量 Chromium E2E 回归套件",
+          derivedStatus: "running",
+          isRunning: true,
+          updatedAt: now - 45_000,
+          attentionReason: null,
+          waitingElicitationCount: 0,
+          task: {
+            id: "task-build02",
+            title: "运行全量 Chromium E2E 回归套件",
+            branch: "feat/desktop-react-ui",
+            diffStats: { filesChanged: 4, additions: 120, deletions: 18 },
+          },
+        },
+        {
+          profileId: "wsl-ubuntu",
+          runtimeId: "11111111-1111-1111-1111-111111111111",
+          profileName: "本机 WSL (Ubuntu)",
+          generation: 3,
+          projectId: "demo",
+          projectName: "demo",
+          isGeneral: false,
+          taskId: "task-wsl-demo1",
+          title: "优化本地 WSL 并发缓存索引",
+          derivedStatus: "idle",
+          isRunning: false,
+          updatedAt: now - 60_000,
+          attentionReason: null,
+          waitingElicitationCount: 0,
+          task: {
+            id: "task-wsl-demo1",
+            title: "优化本地 WSL 并发缓存索引",
+            branch: "feat/wsl-cache-index",
+            diffStats: { filesChanged: 3, additions: 96, deletions: 14 },
+          },
+        },
+        {
+          profileId: "wsl-ubuntu",
+          runtimeId: "11111111-1111-1111-1111-111111111111",
+          profileName: "本机 WSL (Ubuntu)",
+          generation: 3,
+          projectId: "__general__",
+          projectName: "通用对话",
+          isGeneral: true,
+          taskId: "task-gen-wsl1",
+          title: "整理本周桌面端发布清单",
+          derivedStatus: "idle",
+          isRunning: false,
+          updatedAt: now - 80_000,
+          attentionReason: null,
+          waitingElicitationCount: 0,
+          task: {
+            id: "task-gen-wsl1",
+            title: "整理本周桌面端发布清单",
+          },
+        },
+      ],
       elicitations: [
         {
           profileId: "wsl-ubuntu",
@@ -268,6 +356,50 @@ function buildMockFixtures() {
         attentionCount: 1,
         runningCount: 0,
       },
+      tasks: [
+        {
+          profileId: "ssh-ubuntu",
+          runtimeId: "22222222-2222-2222-2222-222222222222",
+          profileName: "Ubuntu 构建机",
+          generation: 2,
+          projectId: "demo",
+          projectName: "demo",
+          isGeneral: false,
+          taskId: "task-ci09",
+          title: "修复 ARM64 交叉编译缓存命中率",
+          derivedStatus: "ready_to_deliver",
+          isRunning: false,
+          updatedAt: now - 300_000,
+          attentionReason: "全部检查通过，可合并交付",
+          waitingElicitationCount: 0,
+          task: {
+            id: "task-ci09",
+            title: "修复 ARM64 交叉编译缓存命中率",
+            branch: "fix/arm64-cache",
+            diffStats: { filesChanged: 2, additions: 45, deletions: 12 },
+          },
+        },
+        {
+          profileId: "ssh-ubuntu",
+          runtimeId: "22222222-2222-2222-2222-222222222222",
+          profileName: "Ubuntu 构建机",
+          generation: 2,
+          projectId: "__general__",
+          projectName: "通用对话",
+          isGeneral: true,
+          taskId: "task-gen-ssh1",
+          title: "排查构建机磁盘占用",
+          derivedStatus: "idle",
+          isRunning: false,
+          updatedAt: now - 95_000,
+          attentionReason: null,
+          waitingElicitationCount: 0,
+          task: {
+            id: "task-gen-ssh1",
+            title: "排查构建机磁盘占用",
+          },
+        },
+      ],
       elicitations: [],
     },
     {
@@ -447,6 +579,7 @@ function buildMockFixtures() {
     sources,
     mergedAttention: [sources[0]!.inbox.attention[0]!, sources[1]!.inbox.attention[0]!],
     mergedRunning: [sources[0]!.inbox.running[0]!],
+    mergedTasks: [...(sources[0]!.tasks ?? []), ...(sources[1]!.tasks ?? [])],
     mergedElicitations: [sources[0]!.elicitations[0]!],
     unjoinedProfiles: [profiles[3]!, profiles[4]!],
     activeProfileId: "wsl-ubuntu",
@@ -868,7 +1001,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
     expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth);
   }
 
-  test("Main window: calm 40px topbar, persistent sidebar, Inbox, Devices 4-status, Settings & Dialogs (Light + Dark)", async () => {
+  test("Main window: KISS topbar (no Zap), 时间流 & 按项目 sidebar, 全部任务, Merged Settings (Devices + 4-status) & Dialogs (Light + Dark)", async () => {
     const { page, consoleErrors, pageErrors } = await openPage(
       "/",
       { width: 1440, height: 900 },
@@ -878,32 +1011,71 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await page.waitForSelector('[data-testid="inbox-view"]');
       await page.waitForSelector('[data-testid="inbox-row-wsl-ubuntu-task-desktop01"]');
 
-      // 1. Verify ultra-calm 40px topbar with ZERO legacy clutter
+      // 1. Verify ultra-calm 40px topbar with ZERO Zap QuickBar button and ZERO legacy clutter
       const topbarCheck = await page.evaluate(() => {
         const el = document.querySelector('[data-testid="app-topbar"]')!;
         const rect = el.getBoundingClientRect();
         const text = (el.textContent || "").trim();
-        return { height: Math.round(rect.height), text };
+        return {
+          height: Math.round(rect.height),
+          text,
+          hasQuickbarBtn: Boolean(document.querySelector('[data-testid="topbar-quickbar-btn"]')),
+        };
       });
       expect(topbarCheck.height).toBe(40);
       expect(topbarCheck.text).toBe("Mangosteen");
+      expect(topbarCheck.hasQuickbarBtn).toBe(false);
       expect(topbarCheck.text).not.toContain("Desktop v");
       expect(topbarCheck.text).not.toContain("连接管理");
       expect(topbarCheck.text).not.toContain("检查更新");
 
-      // 2. Verify sidebar device -> project tree & stale disabled project
-      const staleDisabled = await page.$eval(
-        '[data-testid="sidebar-project-row-ssh-legacy-ml-train"]',
-        (el) => (el as HTMLButtonElement).disabled && el.getAttribute("data-stale") === "true",
+      // 2. Verify KISS sidebar: NO 设备 nav item, subtle status dot on bottom-left 设置 gear,
+      //    default 时间流 mode showing 待处理 + 最近会话 across both online devices!
+      expect(await page.$('[data-testid="sidebar-nav-devices"]')).toBeNull();
+      const settingsDotTone = await page.$eval(
+        '[data-testid="sidebar-settings-status-dot"]',
+        (el) => el.getAttribute("data-tone"),
       );
-      expect(staleDisabled).toBe(true);
+      expect(settingsDotTone).toBe("warn");
+
+      const sidebarInitialMode = await page.$eval(
+        '[data-testid="desktop-sidebar"]',
+        (el) => el.getAttribute("data-sidebar-mode"),
+      );
+      expect(sidebarInitialMode).toBe("timeline");
+      await page.waitForSelector('[data-testid="sidebar-timeline-attention"]');
+      await page.waitForSelector('[data-testid="sidebar-timeline-recent"]');
+      await page.waitForSelector('[data-testid="sidebar-timeline-task-wsl-ubuntu-task-wsl-demo1"]');
+      await page.waitForSelector('[data-testid="sidebar-timeline-task-wsl-ubuntu-task-gen-wsl1"]');
+      await page.waitForSelector('[data-testid="sidebar-timeline-task-ssh-ubuntu-task-gen-ssh1"]');
+
+      // 3. Verify 全部任务 heading & all 3 sections (待处理 / 运行中 / 其他会话) + filters
+      const allTasksHeading = await page.$eval(
+        '[data-testid="all-tasks-heading"]',
+        (el) => (el.textContent || "").trim(),
+      );
+      expect(allTasksHeading).toBe("全部任务");
+      await page.waitForSelector('[data-testid="all-tasks-section-attention"]');
+      await page.waitForSelector('[data-testid="all-tasks-section-running"]');
+      await page.waitForSelector('[data-testid="all-tasks-section-other"]');
+      await page.waitForSelector('[data-testid="inbox-row-wsl-ubuntu-task-wsl-demo1"]');
 
       await assertCleanLayout(page, consoleErrors, pageErrors);
       if (CAPTURE_DIR) {
-        await page.screenshot({ path: path.join(CAPTURE_DIR, "01-inbox-light.png") });
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "01-all-tasks-timeline-light.png") });
       }
 
-      // 3. Test inline elicitation conflict feedback ("已处理，已刷新")
+      // Verify 待处理 & 运行中 filters
+      await page.click('[data-testid="inbox-filter-attention"]');
+      expect(await page.$('[data-testid="all-tasks-section-other"]')).toBeNull();
+      expect(await page.$('[data-testid="all-tasks-section-running"]')).toBeNull();
+      await page.click('[data-testid="inbox-filter-running"]');
+      expect(await page.$('[data-testid="all-tasks-section-attention"]')).toBeNull();
+      expect(await page.$('[data-testid="all-tasks-section-running"]')).not.toBeNull();
+      await page.click('[data-testid="inbox-filter-all"]');
+      await page.waitForSelector('[data-testid="all-tasks-section-other"]');
+
+      // 4. Test inline elicitation conflict feedback ("已处理，已刷新")
       await page.click('[data-testid="elicit-accept-elicit-01"]');
       await page.waitForSelector('[data-testid="inbox-feedback-bar"]');
       const feedbackText = await page.$eval(
@@ -912,7 +1084,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       );
       expect(feedbackText).toContain("已处理，已刷新");
 
-      // 4. Switch to Dark Theme via Sidebar theme menu and capture Inbox Dark
+      // 5. Switch to Dark Theme via Sidebar theme menu and capture All-Tasks Dark
       await page.click('[data-testid="sidebar-theme-btn"]');
       await page.waitForSelector('[data-testid="sidebar-theme-dark"]');
       await page.click('[data-testid="sidebar-theme-dark"]');
@@ -923,7 +1095,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       expect(darkAttr).toEqual({ theme: "dark", hasDarkClass: true });
       if (CAPTURE_DIR) {
         await waitForTransitions(page);
-        await page.screenshot({ path: path.join(CAPTURE_DIR, "02-inbox-dark.png") });
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "02-all-tasks-timeline-dark.png") });
       }
 
       // Switch back to Light theme
@@ -932,9 +1104,42 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await page.click('[data-testid="sidebar-theme-light"]');
       await waitForTransitions(page);
 
-      // 5. Switch to Devices view and inspect 4 independent statuses + MobileExportDialog security gate
-      await page.click('[data-testid="sidebar-nav-devices"]');
-      await page.waitForSelector('[data-testid="devices-view"]');
+      // 6. Switch Sidebar to 按项目 mode: verify merged 通用对话 + flat project list (NO device folder wrapper!) + persistence
+      await page.click('[data-testid="sidebar-mode-projects"]');
+      await page.waitForSelector('[data-testid="sidebar-projects-view"]');
+      expect(await page.evaluate(() => window.localStorage.getItem("mgs.desktopSidebarMode"))).toBe("projects");
+      expect(await page.$$('[data-testid^="sidebar-device-group-"]')).toHaveLength(0);
+      await page.waitForSelector('[data-testid="sidebar-projects-general-group"]');
+      await page.waitForSelector('[data-testid="sidebar-general-task-wsl-ubuntu-task-gen-wsl1"]');
+      await page.waitForSelector('[data-testid="sidebar-general-task-ssh-ubuntu-task-gen-ssh1"]');
+
+      const staleDisabled = await page.$eval(
+        '[data-testid="sidebar-project-row-ssh-legacy-ml-train"]',
+        (el) => (el as HTMLButtonElement).disabled && el.getAttribute("data-stale") === "true",
+      );
+      expect(staleDisabled).toBe(true);
+
+      if (CAPTURE_DIR) {
+        await waitForTransitions(page);
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "03-sidebar-projects-mode-light.png") });
+      }
+
+      // Switch back to 时间流 mode
+      await page.click('[data-testid="sidebar-mode-timeline"]');
+      await page.waitForSelector('[data-testid="sidebar-timeline-view"]');
+
+      // 7. Open Merged In-Canvas Settings -> 设备与连接 via bottom-left gear button (sidebar stays visible!)
+      await page.click('[data-testid="sidebar-settings-btn"]');
+      await page.waitForSelector('[data-testid="settings-canvas"]');
+      await page.waitForSelector('[data-testid="settings-section-connections"]');
+      const sidebarStillVisible = await page.$eval(
+        '[data-testid="desktop-sidebar"]',
+        (el) => el.getAttribute("data-open") === "true" && el.getBoundingClientRect().width >= 240,
+      );
+      expect(sidebarStillVisible).toBe(true);
+
+      // Verify 4 independent statuses & switches right inside Settings -> 设备与连接!
+      await page.waitForSelector('[data-testid="device-status-grid-wsl-ubuntu"]');
       const gridText = await page.$eval(
         '[data-testid="device-status-grid-wsl-ubuntu"]',
         (el) => el.textContent || "",
@@ -942,12 +1147,15 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       expect(gridText).toContain("1. 本机服务");
       expect(gridText).toContain("2. 桌面直连");
       expect(gridText).toContain("3. 共享到手机入口");
-      expect(gridText).toContain("4. 保活");
-      if (CAPTURE_DIR) {
-        await page.screenshot({ path: path.join(CAPTURE_DIR, "03-devices-light.png") });
-      }
+      expect(gridText).toContain("4. WSL 登录后保持在线");
 
-      // Open MobileExportDialog and verify 127.evil.com triggers insecure LAN gate & disables submit
+      // Toggle WSL keepalive switch inline inside Settings -> 设备与连接
+      await page.click('[data-testid="device-keepalive-switch-wsl-ubuntu"]');
+      await page.waitForSelector('[data-testid="settings-feedback-alert"]');
+
+      // Expand Ubuntu 构建机 to access its MobileExportDialog & verify 127.evil.com security gate
+      await page.click('[data-testid="profile-expand-ssh-ubuntu"]');
+      await page.waitForSelector('[data-testid="device-export-config-btn-ssh-ubuntu"]');
       await page.click('[data-testid="device-export-config-btn-ssh-ubuntu"]');
       await page.waitForSelector('[data-testid="mobile-export-dialog"]');
       await page.type('[data-testid="me-hub-url-input"]', "http://127.evil.com:4318");
@@ -959,15 +1167,8 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       expect(submitDisabled).toBe(true);
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => !document.querySelector('[data-testid="mobile-export-dialog"]'));
-
-      // 6. Open In-Canvas Settings via bottom-left gear button (sidebar stays visible!)
-      await page.click('[data-testid="sidebar-settings-btn"]');
-      await page.waitForSelector('[data-testid="settings-canvas"]');
-      const sidebarStillVisible = await page.$eval(
-        '[data-testid="desktop-sidebar"]',
-        (el) => el.getAttribute("data-open") === "true" && el.getBoundingClientRect().width >= 240,
-      );
-      expect(sidebarStillVisible).toBe(true);
+      // Collapse ssh-ubuntu back so screenshot stays crisp
+      await page.click('[data-testid="profile-expand-ssh-ubuntu"]');
 
       // Verify live log panel is HIDDEN when idle
       const logVisible = await page.$('[data-testid="settings-live-log-panel"]');
@@ -996,6 +1197,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       expect(wslDiscoveryText).not.toContain("Ubuntu");
 
       if (CAPTURE_DIR) {
+        await waitForTransitions(page);
         await page.screenshot({ path: path.join(CAPTURE_DIR, "04-settings-connections-light.png") });
       }
 
@@ -1012,38 +1214,26 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await page.click('[data-testid="sidebar-theme-light"]');
       await waitForTransitions(page);
 
-      // 7. Verify Rebind AlertDialog opens on identity_mismatch profile
+      // 8. Verify Rebind AlertDialog opens on identity_mismatch profile
       await page.click('[data-testid="profile-action-manual-mismatch"]');
       await page.waitForSelector('[data-testid="rebind-confirm-dialog"]');
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => !document.querySelector('[data-testid="rebind-confirm-dialog"]'));
 
-      // 8. Open Add / Migrate Device Dialog
+      // 9. Open Add / Migrate Device Dialog
       await page.click('[data-testid="settings-add-device-btn"]');
       await page.waitForSelector('[data-testid="add-device-dialog"]');
-      if (CAPTURE_DIR) {
-        await waitForTransitions(page);
-        await page.screenshot({ path: path.join(CAPTURE_DIR, "06-add-device-dialog-light.png") });
-      }
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => !document.querySelector('[data-testid="add-device-dialog"]'));
 
-      // 9. Settings -> 通用与外观 & 关于与更新 (wait for nav transition before screenshots!)
+      // 10. Settings -> 通用与外观 & 关于与更新
       await page.click('[data-testid="settings-nav-general"]');
       await page.waitForSelector('[data-testid="settings-section-general"]');
-      await waitForTransitions(page);
-      if (CAPTURE_DIR) {
-        await page.screenshot({ path: path.join(CAPTURE_DIR, "07-settings-general-light.png") });
-      }
 
       await page.click('[data-testid="settings-nav-about"]');
       await page.waitForSelector('[data-testid="settings-section-about"]');
       const aboutVer = await page.$eval('[data-testid="about-version"]', (el) => el.textContent);
       expect(aboutVer).toBe("v1.1.0");
-      await waitForTransitions(page);
-      if (CAPTURE_DIR) {
-        await page.screenshot({ path: path.join(CAPTURE_DIR, "08-settings-about-light.png") });
-      }
 
       // Exercise Check Update + sidebar gear toggle-close behavior
       await page.click('[data-testid="about-check-update-btn"]');
@@ -1065,19 +1255,15 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
         items.find((el) => el.textContent?.includes("编辑"))?.click();
       });
       await page.waitForSelector('[data-testid="edit-device-dialog"]');
-      // Check "加入工作空间" checkbox inside EditDeviceDialog and save
       await page.click('[data-testid="edit-device-dialog"] [data-slot="checkbox"]');
       await page.click('[data-testid="edit-profile-save-btn"]');
       await page.waitForFunction(() => !document.querySelector('[data-testid="edit-device-dialog"]'));
 
-      // 10. Escape closes Settings and returns to workspace
+      // 11. Escape closes Settings and returns to workspace
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => !document.querySelector('[data-testid="settings-canvas"]'));
 
       // Verify IPC invariants:
-      // - desktop_set_badge_count was NEVER invoked
-      // - desktop_detect_environment was invoked STRICTLY ONCE across all Settings toggles & Check Update
-      // - editing an unjoined profile kept includeInWorkspace:false on save and delegated join to desktop_join_workspace
       const ipcCalls = await page.evaluate(
         () =>
           ((window as unknown as { __TAURI_CALLS__: Array<{ cmd: string; args: Record<string, unknown> | null }> })
@@ -1086,6 +1272,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       const calledCmds = ipcCalls.map((c) => c.cmd);
       expect(calledCmds).not.toContain("desktop_set_badge_count");
       expect(calledCmds.filter((c) => c === "desktop_detect_environment").length).toBe(1);
+      expect(calledCmds).toContain("desktop_set_wsl_keepalive");
       const saveCall = ipcCalls.find((c) => c.cmd === "desktop_save_profile");
       expect((saveCall?.args?.input as { includeInWorkspace?: boolean } | undefined)?.includeInWorkspace).toBe(false);
       expect(calledCmds).toContain("desktop_join_workspace");
@@ -1339,6 +1526,30 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
     ubuntu116Source.inbox.attention[0]!.projectName = "workbench";
     ubuntu116Source.inbox.attention[0]!.taskId = "task-wb-116";
     ubuntu116Source.inbox.attention[0]!.title = "统一桌面单应用架构：零跳转工作台集成";
+    ubuntu116Source.tasks = [
+      ubuntu116Source.inbox.attention[0]!,
+      {
+        profileId: "ubuntu-116",
+        runtimeId: "22222222-2222-2222-2222-222222222222",
+        profileName: "Ubuntu 116",
+        generation: 4,
+        projectId: "__general__",
+        projectName: "通用对话",
+        isGeneral: true,
+        taskId: "task-gen-116",
+        title: "排查 Ubuntu 116 构建缓存",
+        derivedStatus: "idle",
+        isRunning: false,
+        updatedAt: Date.now() - 95_000,
+        attentionReason: null,
+        waitingElicitationCount: 0,
+        task: { id: "task-gen-116", title: "排查 Ubuntu 116 构建缓存" },
+      },
+    ];
+    fixtures.snapshot.mergedTasks = [
+      ...(fixtures.snapshot.sources[0]!.tasks ?? []),
+      ...ubuntu116Source.tasks,
+    ];
     fixtures.profiles[1]!.id = "ubuntu-116";
     fixtures.profiles[1]!.name = "Ubuntu 116";
 
@@ -1386,9 +1597,13 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       expect(devWsl.activeWsCount()).toBe(0);
       expect(devUbuntu116.activeWsCount()).toBe(0);
 
-      // 1. Click Ubuntu 116 -> workbench in the left multi-device sidebar
-      await page.click('[data-testid="sidebar-project-row-ubuntu-116-workbench"]');
-      await page.waitForSelector('[data-testid="task-select-btn-task-wb-116"]');
+      // 1. Click Ubuntu 116 task directly in the default 时间流 sidebar!
+      await page.waitForSelector('[data-testid="sidebar-timeline-task-ubuntu-116-task-wb-116"]');
+      await page.click('[data-testid="sidebar-timeline-task-ubuntu-116-task-wb-116"]');
+      await page.waitForFunction(() =>
+        (document.body.innerText || "").includes("已完成零跳转单应用桌面集成"),
+      );
+      await page.waitForSelector("#mgs-composer-input");
 
       // Verify ZERO page reload and MangosteenWorkspace mounted in-place
       const afterUbuntuClick = await page.evaluate(() => ({
@@ -1404,15 +1619,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       expect(afterUbuntuClick.hasWorkspace).toBe(true);
       expect(afterUbuntuClick.activeProfile).toBe("ubuntu-116");
 
-      // Click task-wb-116 in the sidebar -> real conversation renders in-place
-      await page.click('[data-testid="task-select-btn-task-wb-116"]');
-      await page.waitForFunction(() =>
-        (document.body.innerText || "").includes("已完成零跳转单应用桌面集成"),
-      );
-      await page.waitForSelector("#mgs-composer-input");
-
       // Wait for real WS on Ubuntu 116 to connect with scope=local
-      await page.waitForFunction(() => true);
       const waitForWs = async (hub: RunningMockDeviceHub) => {
         const deadline = Date.now() + 4000;
         while (Date.now() < deadline && hub.activeWsCount() === 0) {
@@ -1463,13 +1670,13 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
 
       if (CAPTURE_DIR) {
         await waitForTransitions(page);
-        await page.screenshot({ path: path.join(CAPTURE_DIR, "unified-workspace-ubuntu116-light.png") });
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "07-unified-workspace-light.png") });
         // Capture Dark theme of unified workspace with live conversation + Composer
         await page.click('[data-testid="sidebar-theme-btn"]');
         await page.waitForSelector('[data-testid="sidebar-theme-dark"]');
         await page.click('[data-testid="sidebar-theme-dark"]');
         await waitForTransitions(page);
-        await page.screenshot({ path: path.join(CAPTURE_DIR, "unified-workspace-ubuntu116-dark.png") });
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "08-unified-workspace-dark.png") });
         // Switch back to Light theme
         await page.click('[data-testid="sidebar-theme-btn"]');
         await page.waitForSelector('[data-testid="sidebar-theme-light"]');
@@ -1486,29 +1693,67 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
         at: Date.now(),
       });
 
-      // 2. Click 本机 WSL -> demo directly in the SAME sidebar -> instant in-place switch, zero state bleed!
-      await page.click('[data-testid="sidebar-project-row-wsl-ubuntu-demo"]');
-      await page.waitForSelector('[data-testid="task-select-btn-task-wsl-demo1"]');
+      // 2. Click 新建任务 -> opens New Task Composer directly on Ubuntu 116 -> workbench (ZERO QuickBar popup!)
+      await page.click('[data-testid="sidebar-new-task-btn"]');
+      await page.waitForSelector('[data-testid="composer-project-btn"]');
+      const draftMsg = "请分析本地 WSL demo 项目的缓存性能瓶颈";
+      await page.click("#mgs-composer-input");
+      await page.type("#mgs-composer-input", draftMsg);
 
-      const afterWslSwitch = await page.evaluate(() => ({
-        stamp: (window as unknown as { __MGS_PAGE_STAMP__?: string }).__MGS_PAGE_STAMP__,
-        activeProfile: document.querySelector("[data-active-profile]")?.getAttribute("data-active-profile"),
-        hasOldUbuntuText: document.body.innerText.includes("已完成零跳转单应用桌面集成"),
-        hasOldStreamText: document.body.innerText.includes("Ubuntu 116 增量输出"),
-      }));
-      expect(afterWslSwitch.stamp).toBe("unified-single-app");
-      expect(afterWslSwitch.activeProfile).toBe("wsl-ubuntu");
-      expect(afterWslSwitch.hasOldUbuntuText).toBe(false);
-      expect(afterWslSwitch.hasOldStreamText).toBe(false);
+      // Open cross-device project selector inside Composer & switch from Ubuntu 116 -> workbench to 本机 WSL -> demo
+      await page.click('[data-testid="composer-project-btn"]');
+      await page.waitForSelector('[data-testid="desktop-composer-project-popover"]');
+      await page.waitForSelector('[data-testid="desktop-composer-target-wsl-ubuntu-__general__"]');
+      await page.waitForSelector('[data-testid="desktop-composer-target-ubuntu-116-__general__"]');
+      await page.waitForSelector('[data-testid="desktop-composer-target-wsl-ubuntu-demo"]');
 
-      // Open task-wsl-demo1 and verify live WS streaming on 本机 WSL
-      await page.click('[data-testid="task-select-btn-task-wsl-demo1"]');
-      await page.waitForFunction(() =>
-        (document.body.innerText || "").includes("scanWorkspaceTree"),
+      if (CAPTURE_DIR) {
+        await waitForTransitions(page);
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "06-composer-cross-device-popover-light.png") });
+      }
+
+      await page.click('[data-testid="desktop-composer-target-wsl-ubuntu-demo"]');
+      await page.waitForFunction(
+        () =>
+          document.querySelector("[data-active-profile]")?.getAttribute("data-active-profile") ===
+          "wsl-ubuntu",
       );
       await waitForWs(devWsl);
       expect(devWsl.wsUrls.some((u) => u.includes("scope=local"))).toBe(true);
-      // Old Ubuntu 116 WS must have closed cleanly
+
+      // Verify typed draft text was PRESERVED across the cross-device switch without any unsaved-draft alert!
+      const preservedValue = await page.$eval(
+        "#mgs-composer-input",
+        (el) => (el as HTMLTextAreaElement).value,
+      );
+      expect(preservedValue).toBe(draftMsg);
+      expect(await page.$('[data-testid="device-switch-unsaved-dialog"]')).toBeNull();
+
+      // Verify "+ 添加项目目录…" inside Composer popover opens AddProjectModal!
+      await page.click('[data-testid="composer-project-btn"]');
+      await page.waitForSelector('[data-testid="desktop-composer-add-project-btn"]');
+      await page.click('[data-testid="desktop-composer-add-project-btn"]');
+      await page.waitForSelector('[data-testid="desktop-composer-add-project-wsl-ubuntu"]');
+      await page.click('[data-testid="desktop-composer-add-project-wsl-ubuntu"]');
+      await page.waitForSelector('[data-testid="add-project-modal"]');
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('[data-testid="add-project-modal"]'));
+
+      // Clear draft so switching via sidebar can test live WSL task cleanly
+      await page.evaluate(() => {
+        const el = document.getElementById("mgs-composer-input") as HTMLTextAreaElement | null;
+        if (el) {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set;
+          setter?.call(el, "");
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      });
+
+      // 3. Click 本机 WSL task in sidebar -> live WS streaming on WSL, old Ubuntu 116 WS closed!
+      await page.click('[data-testid="sidebar-timeline-task-wsl-ubuntu-task-wsl-demo1"]');
+      await page.waitForFunction(() =>
+        (document.body.innerText || "").includes("scanWorkspaceTree"),
+      );
       const closeDeadline = Date.now() + 3000;
       while (Date.now() < closeDeadline && devUbuntu116.activeWsCount() > 0) {
         await new Promise((r) => setTimeout(r, 40));
@@ -1547,12 +1792,6 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await page.waitForFunction(() =>
         (document.body.innerText || "").includes("本机 WSL 实时增量流已成功接入单应用工作台！"),
       );
-
-      if (CAPTURE_DIR) {
-        await waitForTransitions(page);
-        await page.screenshot({ path: path.join(CAPTURE_DIR, "unified-workspace-wsl-light.png") });
-      }
-
       devWsl.broadcast({
         type: "run.ended",
         projectId: "demo",
@@ -1561,21 +1800,33 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
         at: Date.now(),
       });
 
-      // 3. Test Device Hub Settings in-canvas inside the Joined Paper Card
+      // 4. Test desktop:navigate { view: "new-task" } (from global Ctrl+Shift+M shortcut!)
       await page.evaluate(() => {
-        document.querySelector<HTMLButtonElement>('[data-testid="sidebar-device-settings-wsl-ubuntu"]')?.click();
+        (
+          window as unknown as {
+            __EMIT_TAURI_EVENT__: (name: string, payload: unknown) => void;
+          }
+        ).__EMIT_TAURI_EVENT__("desktop:navigate", { view: "new-task" });
       });
+      await page.waitForSelector('[data-testid="composer-project-btn"]');
+
+      // 5. Test Device Service Settings (模型 / MCP / 飞书) accessible from Settings -> 设备与连接!
+      await page.click('[data-testid="sidebar-settings-btn"]');
+      await page.waitForSelector('[data-testid="settings-canvas"]');
+      await page.waitForSelector('[data-testid="device-service-settings-btn-wsl-ubuntu"]');
+      await page.click('[data-testid="device-service-settings-btn-wsl-ubuntu"]');
       await page.waitForSelector('#mgs-workspace-canvas-host [data-layout="in-canvas"]');
       await page.keyboard.press("Escape");
       await page.waitForFunction(
         () => !document.querySelector('#mgs-workspace-canvas-host [data-layout="in-canvas"]'),
       );
 
-      // 4. Test Unsaved Draft Guard when switching to a DIFFERENT device
+      // 6. Test Unsaved Draft Guard when clicking a DIFFERENT device's task in the sidebar
+      await page.click('[data-testid="sidebar-timeline-task-wsl-ubuntu-task-wsl-demo1"]');
       await page.waitForSelector("#mgs-composer-input");
       await page.click("#mgs-composer-input");
       await page.type("#mgs-composer-input", "未发送的草稿内容");
-      await page.click('[data-testid="sidebar-project-row-ubuntu-116-workbench"]');
+      await page.click('[data-testid="sidebar-timeline-task-ubuntu-116-task-wb-116"]');
       await page.waitForSelector('[data-testid="device-switch-unsaved-dialog"]');
       await page.click('[data-testid="device-switch-confirm-btn"]');
       await page.waitForFunction(
@@ -1584,28 +1835,16 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
           "ubuntu-116",
       );
 
-      // 5. Switch cleanly across 收件箱, 设备, and 桌面设置 -> zero page jumps, zero 返回工作空间!
+      // 7. Switch cleanly across 全部任务 and 桌面设置 -> zero page jumps, zero 返回工作空间, zero openQuickbar!
       await page.click('[data-testid="sidebar-nav-inbox"]');
       await page.waitForSelector('[data-testid="inbox-view"]');
-      expect(await page.evaluate(() => document.body.innerText.includes("返回工作空间"))).toBe(false);
-      if (CAPTURE_DIR) {
-        await waitForTransitions(page);
-        await page.screenshot({ path: path.join(CAPTURE_DIR, "unified-inbox-light.png") });
-      }
-
-      await page.click('[data-testid="sidebar-nav-devices"]');
-      await page.waitForSelector('[data-testid="devices-view"]');
       expect(await page.evaluate(() => document.body.innerText.includes("返回工作空间"))).toBe(false);
 
       await page.click('[data-testid="sidebar-settings-btn"]');
       await page.waitForSelector('[data-testid="settings-canvas"]');
       expect(await page.evaluate(() => document.body.innerText.includes("返回工作空间"))).toBe(false);
-      if (CAPTURE_DIR) {
-        await waitForTransitions(page);
-        await page.screenshot({ path: path.join(CAPTURE_DIR, "unified-settings-light.png") });
-      }
 
-      // Close settings -> verify ZERO page reload & zero desktop_open_workspace / desktop_focus_task jumps
+      // Close settings -> verify ZERO page reload & zero desktop_open_workspace / desktop_open_quickbar jumps
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => !document.querySelector('[data-testid="settings-canvas"]'));
 
@@ -1619,7 +1858,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       expect(finalAudit.cmds).toContain("desktop_ensure_profile_bridge");
       expect(finalAudit.cmds).toContain("desktop_take_pending_navigation");
       expect(finalAudit.cmds).not.toContain("desktop_open_workspace");
-      expect(finalAudit.cmds).not.toContain("desktop_focus_task");
+      expect(finalAudit.cmds).not.toContain("desktop_open_quickbar");
       expect(finalAudit.cmds).not.toContain("desktop_set_badge_count");
 
       await assertCleanLayout(page, consoleErrors, pageErrors);
