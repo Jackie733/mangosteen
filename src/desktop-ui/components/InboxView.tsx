@@ -61,6 +61,8 @@ export interface InboxViewProps {
   sources: WorkspaceSourceSnapshot[];
   unjoinedProfiles: HubProfileView[];
   mergedInbox: MergedOnlineWorkspaceInbox;
+  filter: InboxFilterMode;
+  onFilterChange: (next: InboxFilterMode) => void;
   deeplinkNotice: DeeplinkNotice | null;
   banner: WorkspaceBannerState | null;
   inFlightElicits: ReadonlySet<string>;
@@ -260,6 +262,8 @@ export function InboxView({
   sources,
   unjoinedProfiles,
   mergedInbox,
+  filter,
+  onFilterChange,
   deeplinkNotice,
   banner,
   inFlightElicits,
@@ -273,7 +277,6 @@ export function InboxView({
   onOpenAddDevice,
   onOpenQuickbar,
 }: InboxViewProps) {
-  const [filter, setFilter] = useState<InboxFilterMode>("all");
   const [search, setSearch] = useState("");
 
   const onlineSources = useMemo(
@@ -434,21 +437,21 @@ export function InboxView({
               <SegmentedControlItem
                 data-testid="inbox-filter-all"
                 data-checked={filter === "all" ? "" : undefined}
-                onClick={() => setFilter("all")}
+                onClick={() => onFilterChange("all")}
               >
                 全部
               </SegmentedControlItem>
               <SegmentedControlItem
                 data-testid="inbox-filter-attention"
                 data-checked={filter === "attention" ? "" : undefined}
-                onClick={() => setFilter("attention")}
+                onClick={() => onFilterChange("attention")}
               >
                 待处理
               </SegmentedControlItem>
               <SegmentedControlItem
                 data-testid="inbox-filter-running"
                 data-checked={filter === "running" ? "" : undefined}
-                onClick={() => setFilter("running")}
+                onClick={() => onFilterChange("running")}
               >
                 运行中
               </SegmentedControlItem>
@@ -558,7 +561,7 @@ export function InboxView({
                     size="sm"
                     variant="outline"
                     onClick={() => {
-                      setFilter("all");
+                      onFilterChange("all");
                       setSearch("");
                     }}
                   >

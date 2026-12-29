@@ -45,6 +45,7 @@ import {
   type ProvisionSummaryView,
 } from "../logic.ts";
 import type { HubProfileView, WorkspaceSourceSnapshot } from "../types.ts";
+import type { WorkspaceBannerState } from "./InboxView.tsx";
 import { StatusBadge, StatusDot, toneToTextClass } from "./StatusPill.tsx";
 
 export interface DeviceOpProgress {
@@ -59,6 +60,8 @@ export interface DeviceOpProgress {
 export interface DevicesViewProps {
   sources: WorkspaceSourceSnapshot[];
   unjoinedProfiles: HubProfileView[];
+  banner: WorkspaceBannerState | null;
+  onDismissBanner: () => void;
   refreshing: boolean;
   inFlightUpgrades: ReadonlySet<string>;
   inFlightKeepalive: ReadonlySet<string>;
@@ -164,6 +167,8 @@ function DeviceInlineOpLog({
 export function DevicesView({
   sources,
   unjoinedProfiles,
+  banner,
+  onDismissBanner,
   refreshing,
   inFlightUpgrades,
   inFlightKeepalive,
@@ -221,6 +226,35 @@ export function DevicesView({
           </Button>
         </div>
       </header>
+
+      {/* MAX-1 Feedback Banner */}
+      {banner && (
+        <Alert
+          variant={
+            banner.tone === "err"
+              ? "error"
+              : banner.tone === "warn"
+                ? "warning"
+                : banner.tone === "ok"
+                  ? "success"
+                  : "info"
+          }
+          data-testid="devices-feedback-bar"
+          className="rounded-none border-x-0 border-t-0"
+        >
+          <AlertTitle className="text-xs">{banner.text}</AlertTitle>
+          <AlertAction>
+            {banner.actionLabel && banner.onAction && (
+              <Button size="xs" variant="outline" onClick={banner.onAction}>
+                {banner.actionLabel}
+              </Button>
+            )}
+            <Button size="icon-xs" variant="ghost" aria-label="关闭" onClick={onDismissBanner}>
+              <X aria-hidden="true" className="size-3.5" />
+            </Button>
+          </AlertAction>
+        </Alert>
+      )}
 
       <ScrollArea className="min-h-0 flex-1">
         <div className="mx-auto w-full max-w-4xl space-y-4 px-6 py-5">
@@ -561,48 +595,51 @@ export function DevicesView({
                 {unjoinedProfiles.map((p) => {
                   const badge = profileStatusBadgeMeta(p);
                   const action = getProfilePrimaryAction(p);
+                  const op = deviceOps.get(p.id);
                   return (
-                    <div
-                      key={p.id}
-                      className="flex items-center justify-between gap-3 px-4 py-2.5"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="truncate text-sm font-medium text-foreground">
-                            {p.name}
-                          </span>
-                          <Badge size="sm" variant="secondary">
-                            {profileKindLabel(p)}
-                          </Badge>
-                          <StatusBadge tone={badge.tone}>{badge.label}</StatusBadge>
+                    <div key={p.id} data-testid={`unjoined-device-row-${p.id}`}>
+                      <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-sm font-medium text-foreground">
+                              {p.name}
+                            </span>
+                            <Badge size="sm" variant="secondary">
+                              {profileKindLabel(p)}
+                            </Badge>
+                            <StatusBadge tone={badge.tone}>{badge.label}</StatusBadge>
+                          </div>
+                          <p className="truncate font-mono text-xs text-muted-foreground">{p.url}</p>
                         </div>
-                        <p className="truncate font-mono text-xs text-muted-foreground">{p.url}</p>
+                        {action === "upgrade" ? (
+                          <Button
+                            size="sm"
+                            variant="default"
+                            loading={inFlightUpgrades.has(p.id)}
+                            onClick={() => onUpgradeDevice(p.id)}
+                          >
+                            一键升级
+                          </Button>
+                        ) : action === "rebind" ? (
+                          <Button
+                            size="sm"
+                            variant="destructive-outline"
+                            onClick={onOpenSettingsConnections}
+                          >
+                            去重新绑定
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => onJoinUnjoined(p.id)}
+                          >
+                            加入工作空间
+                          </Button>
+                        )}
                       </div>
-                      {action === "upgrade" ? (
-                        <Button
-                          size="sm"
-                          variant="default"
-                          loading={inFlightUpgrades.has(p.id)}
-                          onClick={() => onUpgradeDevice(p.id)}
-                        >
-                          一键升级
-                        </Button>
-                      ) : action === "rebind" ? (
-                        <Button
-                          size="sm"
-                          variant="destructive-outline"
-                          onClick={onOpenSettingsConnections}
-                        >
-                          去重新绑定
-                        </Button>
-                      ) : (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => onJoinUnjoined(p.id)}
-                        >
-                          加入工作空间
-                        </Button>
+                      {op && (
+                        <DeviceInlineOpLog op={op} onDismiss={() => onDismissDeviceOp(p.id)} />
                       )}
                     </div>
                   );

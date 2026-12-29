@@ -676,6 +676,14 @@ async function injectMockTauri(
                   profiles: fixturesData.profiles,
                   snapshot: fixturesData.snapshot,
                 };
+              case "desktop_save_profile":
+                return fixturesData.profiles;
+              case "desktop_join_workspace":
+                return {
+                  profile: fixturesData.profiles[4],
+                  profiles: fixturesData.profiles,
+                  snapshot: fixturesData.snapshot,
+                };
               case "desktop_set_wsl_keepalive":
                 return {
                   profile: fixturesData.profiles[0],
@@ -920,6 +928,13 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       const logVisible = await page.$('[data-testid="settings-live-log-panel"]');
       expect(logVisible).toBeNull();
 
+      // Verify StatusBadge forwards data-testid cleanly
+      const legacyStatusBadge = await page.$eval(
+        '[data-testid="profile-status-badge-ssh-legacy"]',
+        (el) => (el.textContent || "").trim(),
+      );
+      expect(legacyStatusBadge).toBe("需升级");
+
       // Verify upgrade_required profile shows "一键升级" (data-action="upgrade"), NEVER "加入工作空间"
       const legacyAction = await page.$eval('[data-testid="profile-action-ssh-legacy"]', (el) => ({
         action: el.getAttribute("data-action"),
@@ -968,9 +983,10 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => !document.querySelector('[data-testid="add-device-dialog"]'));
 
-      // 9. Settings -> 通用与外观 & 关于与更新
+      // 9. Settings -> 通用与外观 & 关于与更新 (wait for nav transition before screenshots!)
       await page.click('[data-testid="settings-nav-general"]');
       await page.waitForSelector('[data-testid="settings-section-general"]');
+      await waitForTransitions(page);
       if (CAPTURE_DIR) {
         await page.screenshot({ path: path.join(CAPTURE_DIR, "07-settings-general-light.png") });
       }
@@ -979,27 +995,61 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await page.waitForSelector('[data-testid="settings-section-about"]');
       const aboutVer = await page.$eval('[data-testid="about-version"]', (el) => el.textContent);
       expect(aboutVer).toBe("v1.1.0");
+      await waitForTransitions(page);
       if (CAPTURE_DIR) {
         await page.screenshot({ path: path.join(CAPTURE_DIR, "08-settings-about-light.png") });
       }
+
+      // Exercise Check Update + sidebar gear toggle-close behavior
+      await page.click('[data-testid="about-check-update-btn"]');
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="settings-section-about"]')?.textContent || "").includes("已是最新版本"),
+      );
+
+      // Clicking bottom-left Settings gear while on "about" should toggle Settings closed
+      await page.click('[data-testid="sidebar-settings-btn"]');
+      await page.waitForFunction(() => !document.querySelector('[data-testid="settings-canvas"]'));
+
+      // Re-open Settings to test Edit unjoined profile -> never bypasses desktop_join_workspace
+      await page.click('[data-testid="sidebar-settings-btn"]');
+      await page.waitForSelector('[data-testid="settings-canvas"]');
+      await page.click('[data-testid="profile-more-manual-unjoined"]');
+      await page.waitForSelector('[data-slot="menu-popup"]');
+      await page.evaluate(() => {
+        const items = Array.from(document.querySelectorAll<HTMLElement>('[data-slot="menu-item"]'));
+        items.find((el) => el.textContent?.includes("编辑"))?.click();
+      });
+      await page.waitForSelector('[data-testid="edit-device-dialog"]');
+      // Check "加入工作空间" checkbox inside EditDeviceDialog and save
+      await page.click('[data-testid="edit-device-dialog"] [data-slot="checkbox"]');
+      await page.click('[data-testid="edit-profile-save-btn"]');
+      await page.waitForFunction(() => !document.querySelector('[data-testid="edit-device-dialog"]'));
 
       // 10. Escape closes Settings and returns to workspace
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => !document.querySelector('[data-testid="settings-canvas"]'));
 
-      // Verify desktop_set_badge_count was NEVER invoked
-      const calledCmds = await page.evaluate(() =>
-        ((window as unknown as { __TAURI_CALLS__: Array<{ cmd: string }> }).__TAURI_CALLS__ || []).map(
-          (c) => c.cmd,
-        ),
+      // Verify IPC invariants:
+      // - desktop_set_badge_count was NEVER invoked
+      // - desktop_detect_environment was invoked STRICTLY ONCE across all Settings toggles & Check Update
+      // - editing an unjoined profile kept includeInWorkspace:false on save and delegated join to desktop_join_workspace
+      const ipcCalls = await page.evaluate(
+        () =>
+          ((window as unknown as { __TAURI_CALLS__: Array<{ cmd: string; args: Record<string, unknown> | null }> })
+            .__TAURI_CALLS__ || []),
       );
+      const calledCmds = ipcCalls.map((c) => c.cmd);
       expect(calledCmds).not.toContain("desktop_set_badge_count");
+      expect(calledCmds.filter((c) => c === "desktop_detect_environment").length).toBe(1);
+      const saveCall = ipcCalls.find((c) => c.cmd === "desktop_save_profile");
+      expect((saveCall?.args?.input as { includeInWorkspace?: boolean } | undefined)?.includeInWorkspace).toBe(false);
+      expect(calledCmds).toContain("desktop_join_workspace");
 
       await assertCleanLayout(page, consoleErrors, pageErrors);
     } finally {
       await page.close();
     }
-  });
+  }, 30_000);
 
   test("Quickbar: explicit device/project selection, offline disabled, timeout draft preservation", async () => {
     const { page, consoleErrors, pageErrors } = await openPage(
@@ -1009,6 +1059,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
     );
     try {
       await page.waitForSelector('[data-testid="qb-project-select"]');
+      await page.waitForSelector('[data-testid="qb-hub-badge"]');
 
       // Must start unselected (explicit selection enforced)
       const initialVal = await page.$eval(
@@ -1061,7 +1112,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
     } finally {
       await page.close();
     }
-  });
+  }, 30_000);
 
   test("Tray: device badges, inline elicitation conflict, unreachable vs empty separation, zero badge override", async () => {
     const { page, consoleErrors, pageErrors } = await openPage(
@@ -1071,6 +1122,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
     );
     try {
       await page.waitForSelector('[data-testid="tray-elicit-elicit-01"]');
+      await page.waitForSelector('[data-testid="tray-online-badge"]');
       const elicitText = await page.$eval(
         '[data-testid="tray-elicit-elicit-01"]',
         (el) => el.textContent || "",
@@ -1119,5 +1171,5 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
     } finally {
       await unreachable.page.close();
     }
-  });
+  }, 30_000);
 });

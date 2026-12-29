@@ -68,20 +68,16 @@ export function StatusBadge({
   children,
   className,
   size = "sm",
-  title,
-}: {
+  ...props
+}: Omit<BadgeProps, "variant"> & {
   tone: StatusTone;
-  children: React.ReactNode;
-  className?: string;
-  size?: BadgeProps["size"];
-  title?: string;
 }): React.ReactElement {
   return (
     <Badge
       variant={toneToBadgeVariant(tone)}
       size={size}
-      title={title}
       className={cn("font-medium", className)}
+      {...props}
     >
       {children}
     </Badge>

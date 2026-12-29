@@ -32,7 +32,7 @@ import { AppTopBar } from "./AppTopBar.tsx";
 import { DesktopSidebar } from "./DesktopSidebar.tsx";
 import { DevicesView, type DeviceOpProgress } from "./DevicesView.tsx";
 import { EditDeviceDialog } from "./EditDeviceDialog.tsx";
-import { InboxView, type WorkspaceBannerState } from "./InboxView.tsx";
+import { InboxView, type InboxFilterMode, type WorkspaceBannerState } from "./InboxView.tsx";
 import { MobileExportDialog } from "./MobileExportDialog.tsx";
 import {
   SettingsCanvas,
@@ -45,12 +45,40 @@ type ActiveLogTarget =
   | { kind: "device"; profileId: string }
   | { kind: "modal"; profileId: string };
 
+const OVERVIEW_STATE_KEY = "mgs.desktop.overview.state.v2";
+
+interface PersistedOverviewState {
+  activeTab: MainViewTab;
+  sidebarOpen: boolean;
+  inboxFilter: InboxFilterMode;
+}
+
+function readPersistedOverviewState(): PersistedOverviewState {
+  try {
+    const raw = window.sessionStorage.getItem(OVERVIEW_STATE_KEY);
+    if (!raw) return { activeTab: "inbox", sidebarOpen: true, inboxFilter: "all" };
+    const parsed = JSON.parse(raw) as Partial<PersistedOverviewState>;
+    return {
+      activeTab: parsed.activeTab === "devices" ? "devices" : "inbox",
+      sidebarOpen: typeof parsed.sidebarOpen === "boolean" ? parsed.sidebarOpen : true,
+      inboxFilter:
+        parsed.inboxFilter === "attention" || parsed.inboxFilter === "running"
+          ? parsed.inboxFilter
+          : "all",
+    };
+  } catch {
+    return { activeTab: "inbox", sidebarOpen: true, inboxFilter: "all" };
+  }
+}
+
 export function DesktopMainApp() {
   const { mode: themeMode, setMode: setThemeMode } = useDesktopTheme();
 
-  // Shell navigation state
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [activeTab, setActiveTab] = useState<MainViewTab>("inbox");
+  // Shell navigation state (persisted across desktop_open_overview reloads)
+  const initialOverview = useMemo(() => readPersistedOverviewState(), []);
+  const [sidebarOpen, setSidebarOpen] = useState(initialOverview.sidebarOpen);
+  const [activeTab, setActiveTab] = useState<MainViewTab>(initialOverview.activeTab);
+  const [inboxFilter, setInboxFilter] = useState<InboxFilterMode>(initialOverview.inboxFilter);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("connections");
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -98,6 +126,19 @@ export function DesktopMainApp() {
   const prevSettingsTriggerRef = useRef<HTMLElement | null>(null);
   const snapshotInFlightRef = useRef(false);
   const snapshotPendingRef = useRef(false);
+  const settingsOpenRef = useRef(settingsOpen);
+  settingsOpenRef.current = settingsOpen;
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(
+        OVERVIEW_STATE_KEY,
+        JSON.stringify({ activeTab, sidebarOpen, inboxFilter }),
+      );
+    } catch {
+      // Ignore restricted sessionStorage
+    }
+  }, [activeTab, sidebarOpen, inboxFilter]);
 
   const sources = snapshot?.sources ?? [];
   const unjoinedProfiles = useMemo(
@@ -127,14 +168,14 @@ export function DesktopMainApp() {
 
   const openSettings = useCallback(
     (section: SettingsSection = "connections") => {
-      if (!settingsOpen && document.activeElement instanceof HTMLElement) {
+      if (!settingsOpenRef.current && document.activeElement instanceof HTMLElement) {
         prevSettingsTriggerRef.current = document.activeElement;
       }
       setSettingsSection(section);
       setSettingsOpen(true);
       syncHash(true, section);
     },
-    [settingsOpen, syncHash],
+    [syncHash],
   );
 
   const closeSettings = useCallback(() => {
@@ -222,7 +263,16 @@ export function DesktopMainApp() {
     }
   }, [checkingUpdate, desktopInfo?.version]);
 
-  // Initial bootstrap + Tauri event listeners + hashchange
+  const handleCheckUpdateRef = useRef(handleCheckUpdate);
+  handleCheckUpdateRef.current = handleCheckUpdate;
+  const openSettingsRef = useRef(openSettings);
+  openSettingsRef.current = openSettings;
+  const loadSnapshotRef = useRef(loadSnapshot);
+  loadSnapshotRef.current = loadSnapshot;
+  const refreshProfilesRef = useRef(refreshProfiles);
+  refreshProfilesRef.current = refreshProfiles;
+
+  // Initial hash sync + global shortcuts (strictly mount-only)
   useEffect(() => {
     const manualLauncher = window.sessionStorage.getItem("mgs_desktop_manual_launcher") === "1";
     window.sessionStorage.removeItem("mgs_desktop_manual_launcher");
@@ -247,7 +297,7 @@ export function DesktopMainApp() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === ",") {
         e.preventDefault();
-        openSettings("general");
+        openSettingsRef.current("general");
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -256,8 +306,9 @@ export function DesktopMainApp() {
       window.removeEventListener("hashchange", onHashChange);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [openSettings]);
+  }, []);
 
+  // Tauri IPC event listeners + one-time bootstrap (strictly mount-only, never re-runs on state changes)
   useEffect(() => {
     if (!hasTauriIpc()) {
       setWorkspaceBanner({
@@ -269,8 +320,8 @@ export function DesktopMainApp() {
 
     const unsubs = [
       listenTauri("desktop:workspace-changed", () => {
-        void loadSnapshot();
-        void refreshProfiles();
+        void loadSnapshotRef.current();
+        void refreshProfilesRef.current();
       }),
       listenTauri<DeeplinkNotice>("desktop:deeplink-notice", (notice) => {
         if (!notice) return;
@@ -308,10 +359,12 @@ export function DesktopMainApp() {
       }),
       listenTauri<{ action?: string }>("desktop:menu-action", (payload) => {
         if (payload?.action === "check-update") {
-          openSettings("about");
-          void handleCheckUpdate();
+          openSettingsRef.current("about");
+          void handleCheckUpdateRef.current();
         } else if (payload?.action === "open-settings") {
-          openSettings("general");
+          openSettingsRef.current("general");
+        } else if (payload?.action === "new-task") {
+          void desktopIpc.openQuickbar().catch(() => {});
         }
       }),
     ];
@@ -335,7 +388,7 @@ export function DesktopMainApp() {
       if (notice) setDeeplinkNotice(notice);
     });
 
-    void loadSnapshot();
+    void loadSnapshotRef.current();
     void desktopIpc
       .detectEnvironment()
       .then((env) => setEnvInfo(env))
@@ -344,7 +397,7 @@ export function DesktopMainApp() {
     return () => {
       for (const unsub of unsubs) unsub();
     };
-  }, [handleCheckUpdate, loadSnapshot, openSettings, refreshProfiles]);
+  }, []);
 
   // ========================================================================
   // Actions
@@ -678,17 +731,18 @@ export function DesktopMainApp() {
 
   const handleJoinProfile = useCallback(
     async (profileId: string) => {
+      const report = (text: string, tone: "ok" | "err") => {
+        if (settingsOpenRef.current) setSettingsFeedback({ text, tone });
+        else setWorkspaceBanner({ text, tone });
+      };
       setBusyProfileId(profileId);
       try {
         const res = await desktopIpc.joinWorkspace(profileId);
         if (Array.isArray(res?.profiles)) setProfiles(res.profiles);
         if (res?.snapshot) setSnapshot(res.snapshot);
-        setSettingsFeedback({
-          text: `已将「${res?.profile?.name || profileId}」加入工作空间。`,
-          tone: "ok",
-        });
+        report(`已将「${res?.profile?.name || profileId}」加入工作空间。`, "ok");
       } catch (err) {
-        setSettingsFeedback({ text: String(err), tone: "err" });
+        report(String(err), "err");
         await refreshProfiles();
         await loadSnapshot();
       } finally {
@@ -931,6 +985,8 @@ export function DesktopMainApp() {
     }) => {
       setDialogBusy(true);
       try {
+        // Keep existing includeInWorkspace flag on save so desktop_join_workspace /
+        // desktop_leave_workspace remain the sole authority for identity & scope-local checks.
         const nextProfiles = await desktopIpc.saveProfile({
           id: input.profile.id,
           name: input.name,
@@ -943,7 +999,7 @@ export function DesktopMainApp() {
           sshTarget: input.profile.sshTarget ?? null,
           sshRemotePort: input.profile.sshRemotePort ?? null,
           useSshTunnel: input.profile.useSshTunnel,
-          includeInWorkspace: input.includeInWorkspace,
+          includeInWorkspace: input.profile.includeInWorkspace,
         });
         setProfiles(nextProfiles);
         if (input.includeInWorkspace && !input.profile.includeInWorkspace) {
@@ -1088,6 +1144,8 @@ export function DesktopMainApp() {
             <DevicesView
               sources={sources}
               unjoinedProfiles={unjoinedProfiles}
+              banner={workspaceBanner}
+              onDismissBanner={() => setWorkspaceBanner(null)}
               refreshing={refreshing}
               inFlightUpgrades={inFlightUpgrades}
               inFlightKeepalive={inFlightKeepalive}
@@ -1124,6 +1182,8 @@ export function DesktopMainApp() {
               sources={sources}
               unjoinedProfiles={unjoinedProfiles}
               mergedInbox={mergedInbox}
+              filter={inboxFilter}
+              onFilterChange={setInboxFilter}
               deeplinkNotice={deeplinkNotice}
               banner={workspaceBanner}
               inFlightElicits={inFlightElicits}

@@ -355,7 +355,7 @@ export function DesktopSidebar({
                 "text-muted-foreground hover:text-foreground",
                 settingsOpen && "bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand",
               )}
-              onClick={() => onOpenSettings("connections")}
+              onClick={() => onOpenSettings()}
             >
               <Settings aria-hidden="true" className="size-4" />
             </Button>
