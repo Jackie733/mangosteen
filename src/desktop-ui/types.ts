@@ -53,6 +53,7 @@ export interface DesktopInfo {
   workspaceMode: boolean;
   badgeManagedByDesktop: boolean;
   nativeWatcherNotifications: boolean;
+  desktopNotificationsEnabled?: boolean;
   closeToTray: boolean;
   preferredEditor?: string | null;
   quickBarShortcut: string;
@@ -468,7 +469,17 @@ export type BridgeRouteMode = "local" | "aggregated";
 
 export interface NavigatePayload {
   view?: "inbox" | "devices" | "settings" | "workspace" | "new-task" | string | null;
-  settingsSection?: "connections" | "general" | "about" | string | null;
+  settingsSection?:
+    | "general"
+    | "notifications"
+    | "channels"
+    | "models"
+    | "mcp"
+    | "connections"
+    | "devices"
+    | "about"
+    | string
+    | null;
   profileId?: string | null;
   runtimeId?: string | null;
   generation?: number | null;
@@ -494,4 +505,118 @@ export interface ActiveDeviceSession {
   mode: BridgeRouteMode;
   apiBaseUrl: string;
   deviceName: string;
+}
+
+export interface DesktopAppPreferencesView {
+  notificationsEnabled: boolean;
+  outputLanguage: "auto" | "zh-CN" | "en" | string;
+  outputLanguageConfigured: boolean;
+  webhookEnabled: boolean;
+  webhookUrl: string;
+  publicBaseUrl: string;
+  webhookConfigured: boolean;
+}
+
+export interface UpdateAppPreferencesInput {
+  notificationsEnabled?: boolean;
+  outputLanguage?: "auto" | "zh-CN" | "en";
+  webhookEnabled?: boolean;
+  webhookUrl?: string;
+  publicBaseUrl?: string;
+}
+
+export interface AppSyncReport {
+  syncedCount: number;
+  failedProfiles: string[];
+}
+
+export interface UpdateAppPreferencesResponse {
+  preferences: DesktopAppPreferencesView;
+  sync: AppSyncReport;
+}
+
+export interface WebhookTestResult {
+  ok: boolean;
+  status?: number | null;
+}
+
+export interface SanitizedDesktopMcpServer {
+  id: string;
+  name: string;
+  transport: "stdio" | "http";
+  enabled: boolean;
+  command?: string | null;
+  args: string[];
+  cwd?: string | null;
+  envKeys: string[];
+  url?: string | null;
+  headerKeys: string[];
+  scope?: "all" | "selected";
+  targetProfileIds: string[];
+}
+
+export interface DesktopMcpListResponse {
+  managed: boolean;
+  servers: SanitizedDesktopMcpServer[];
+  sync?: AppSyncReport | null;
+}
+
+export interface UpsertDesktopMcpServerInput {
+  id: string;
+  name: string;
+  transport: "stdio" | "http";
+  enabled: boolean;
+  command?: string | null;
+  args?: string[];
+  cwd?: string | null;
+  env?: Record<string, string>;
+  removeEnvKeys?: string[];
+  url?: string | null;
+  headers?: Record<string, string>;
+  removeHeaderKeys?: string[];
+  scope?: "all" | "selected";
+  targetProfileIds?: string[];
+}
+
+export type DesktopFeishuConnectionState =
+  | "disabled"
+  | "incomplete"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "failed";
+
+export interface DesktopFeishuDefaultTarget {
+  profileId: string;
+  projectId: string;
+}
+
+export interface DesktopFeishuFocusView {
+  profileId?: string | null;
+  profileName?: string | null;
+  projectId: string;
+  taskId: string;
+  title: string;
+}
+
+export interface DesktopFeishuSettingsView {
+  enabled: boolean;
+  appId: string;
+  openId: string;
+  defaultTarget?: DesktopFeishuDefaultTarget | null;
+  secretSet: boolean;
+  state: DesktopFeishuConnectionState;
+  error?: string | null;
+  connectedAt?: number | null;
+  focus?: DesktopFeishuFocusView | null;
+  conflictDevices?: string[];
+}
+
+export interface UpdateDesktopFeishuInput {
+  enabled?: boolean;
+  appId?: string;
+  openId?: string;
+  defaultTarget?: DesktopFeishuDefaultTarget | null;
+  appSecret?: string;
+  clearSecret?: boolean;
 }

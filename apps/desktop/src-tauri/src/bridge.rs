@@ -113,6 +113,8 @@ pub struct BridgeState {
     pub direct_client: reqwest::Client,
     pub bridge_port: u16,
     pub strategy: BridgeRoutingStrategy,
+    internal_token: Arc<String>,
+    feishu_context: Arc<RwLock<serde_json::Value>>,
 }
 
 #[derive(Clone)]
@@ -725,6 +727,25 @@ impl BridgeState {
         Ok((entry.snapshot, rx))
     }
 
+    pub fn internal_token(&self) -> &str {
+        self.internal_token.as_str()
+    }
+
+    pub fn set_feishu_context(&self, val: serde_json::Value) {
+        *self.feishu_context.write().unwrap() = val;
+    }
+
+    pub fn get_feishu_context(&self) -> serde_json::Value {
+        self.feishu_context.read().unwrap().clone()
+    }
+
+    pub fn is_internal_authorized(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get("x-mangosteen-internal-token")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|tok| !tok.is_empty() && tok.trim() == self.internal_token.as_str())
+    }
+
     /// Validates `Host` + bundled `Origin` for path-routed `/p/<profileId>/...` and `/agg/<profileId>/...`.
     /// Returns `Ok(Some(matched_origin))` for trusted bundled origins, `Ok(None)` for allowed no-Origin GET/HEAD,
     /// or `Err(StatusCode::FORBIDDEN)` for any untrusted `Host`, non-bundled `Origin`, or mutating request without `Origin`.
@@ -743,6 +764,10 @@ impl BridgeState {
         };
         if req_port != listener_port || (req_host != "127.0.0.1" && req_host != "localhost") {
             return Err(StatusCode::FORBIDDEN);
+        }
+
+        if self.is_internal_authorized(headers) {
+            return Ok(None);
         }
 
         match headers.get("origin") {
@@ -859,6 +884,7 @@ fn is_stripped_request_header(name: &str) -> bool {
             | "cookie"
             | "authorization"
             | "x-mangosteen-generation"
+            | "x-mangosteen-internal-token"
     )
 }
 
@@ -1328,6 +1354,12 @@ async fn bridge_dispatch_handler(State(ctx): State<ListenerContext>, req: Reques
         .to_string();
 
     if !ctx.is_fallback_listener {
+        if parts.uri.path() == "/__desktop/feishu-context" && parts.method == Method::GET {
+            if !ctx.state.is_internal_authorized(&parts.headers) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            return axum::Json(ctx.state.get_feishu_context()).into_response();
+        }
         if let Some(parsed) = parse_path_routed_uri(&raw_pq) {
             let cors_origin = match ctx.state.validate_path_request_origin(
                 &parts.method,
@@ -1466,6 +1498,8 @@ pub async fn start_local_bridge(
         direct_client,
         bridge_port: port,
         strategy,
+        internal_token: Arc::new(uuid::Uuid::new_v4().to_string()),
+        feishu_context: Arc::new(RwLock::new(serde_json::json!({ "devices": [] }))),
     };
 
     let ctx = ListenerContext {

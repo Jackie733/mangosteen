@@ -171,6 +171,7 @@ pub struct DesktopInfo {
     pub workspace_mode: bool,
     pub badge_managed_by_desktop: bool,
     pub native_watcher_notifications: bool,
+    pub desktop_notifications_enabled: bool,
     pub close_to_tray: bool,
     pub preferred_editor: Option<String>,
     pub quick_bar_shortcut: String,
@@ -1414,6 +1415,7 @@ pub async fn desktop_get_info(
         workspace_mode: has_joined,
         badge_managed_by_desktop: has_joined,
         native_watcher_notifications,
+        desktop_notifications_enabled: cfg.desktop_notifications_enabled,
         close_to_tray: cfg.close_to_tray,
         preferred_editor: cfg.preferred_editor.clone(),
         quick_bar_shortcut: cfg.quick_bar_shortcut.clone(),
@@ -4080,6 +4082,311 @@ pub async fn desktop_check_update(
     Ok(check_desktop_update().await)
 }
 
+async fn sync_app_settings_to_all_online_state(
+    state: &DesktopAppState,
+) -> crate::app_settings::AppSyncReport {
+    let cfg = state.config.lock().unwrap().clone();
+    let mcp_file = crate::app_settings::load_desktop_mcp(&state.config_dir);
+    let mut targets = Vec::new();
+    for p in cfg.profiles.iter().filter(|p| p.include_in_workspace) {
+        if let Some(route) = state.bridge.route_for(&p.id, BridgeRouteMode::Local) {
+            targets.push((p.id.clone(), p.name.clone(), route.base_url, route.bearer_token));
+        }
+    }
+    let mut report = crate::app_settings::AppSyncReport::default();
+    let mut join_set = tokio::task::JoinSet::new();
+    for (pid, pname, base_url, bearer) in targets {
+        let client = state.bridge.client.clone();
+        let cfg_c = cfg.clone();
+        let mcp_c = mcp_file.clone();
+        join_set.spawn(async move {
+            let res = crate::app_settings::sync_app_settings_to_profile(
+                &client,
+                &base_url,
+                bearer.as_deref(),
+                &pid,
+                &cfg_c,
+                &mcp_c,
+            )
+            .await;
+            (pid, pname, res)
+        });
+    }
+    let mut ownership_updates: Vec<(String, Vec<String>)> = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok((pid, _, Ok(owned_opt))) => {
+                report.synced_count += 1;
+                if let Some(owned) = owned_opt {
+                    ownership_updates.push((pid, owned));
+                }
+            }
+            Ok((_, pname, Err(_))) => report.failed_profiles.push(pname),
+            Err(_) => {}
+        }
+    }
+    if !ownership_updates.is_empty() {
+        let _guard = state.config.lock().unwrap();
+        let mut live_mcp = crate::app_settings::load_desktop_mcp(&state.config_dir);
+        for (pid, owned) in ownership_updates {
+            if owned.is_empty() {
+                live_mcp.managed_by_profile.remove(&pid);
+            } else {
+                live_mcp.managed_by_profile.insert(pid, owned);
+            }
+        }
+        let _ = crate::app_settings::save_desktop_mcp(&state.config_dir, &live_mcp);
+    }
+    report
+}
+
+#[tauri::command]
+pub fn desktop_get_app_preferences(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<crate::app_settings::DesktopAppPreferencesView, String> {
+    require_bundled_origin(&window)?;
+    let cfg = state.config.lock().unwrap();
+    Ok(crate::app_settings::build_app_preferences_view(&cfg))
+}
+
+#[tauri::command]
+pub async fn desktop_update_app_preferences(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    input: crate::app_settings::UpdateAppPreferencesInput,
+) -> Result<crate::app_settings::UpdateAppPreferencesResponse, String> {
+    require_bundled_origin(&window)?;
+    let should_sync = input.output_language.is_some()
+        || input.webhook_enabled.is_some()
+        || input.webhook_url.is_some()
+        || input.public_base_url.is_some();
+    let view = {
+        let mut cfg = state.config.lock().unwrap();
+        crate::app_settings::apply_preferences_update(&mut cfg, input)?;
+        save_config(&state.config_dir, &cfg)?;
+        crate::app_settings::build_app_preferences_view(&cfg)
+    };
+    let sync = if should_sync {
+        sync_app_settings_to_all_online_state(&state).await
+    } else {
+        crate::app_settings::AppSyncReport::default()
+    };
+    Ok(crate::app_settings::UpdateAppPreferencesResponse {
+        preferences: view,
+        sync,
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_test_webhook(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    webhook_url: String,
+    public_base_url: Option<String>,
+) -> Result<crate::app_settings::WebhookTestResult, String> {
+    require_bundled_origin(&window)?;
+    crate::app_settings::send_test_webhook(
+        &state.bridge.direct_client,
+        &webhook_url,
+        public_base_url.as_deref().unwrap_or(""),
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn desktop_list_mcp_servers(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<crate::app_settings::DesktopMcpListResponse, String> {
+    require_bundled_origin(&window)?;
+    let file = crate::app_settings::load_desktop_mcp(&state.config_dir);
+    Ok(crate::app_settings::DesktopMcpListResponse {
+        managed: file.managed,
+        servers: file
+            .servers
+            .iter()
+            .map(crate::app_settings::sanitize_mcp_server)
+            .collect(),
+        sync: None,
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_upsert_mcp_server(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    input: crate::app_settings::UpsertDesktopMcpServerInput,
+) -> Result<crate::app_settings::DesktopMcpListResponse, String> {
+    require_bundled_origin(&window)?;
+    let (managed, servers) = {
+        let _guard = state.config.lock().unwrap();
+        let mut file = crate::app_settings::load_desktop_mcp(&state.config_dir);
+        crate::app_settings::upsert_desktop_mcp(&mut file, input)?;
+        crate::app_settings::save_desktop_mcp(&state.config_dir, &file)?;
+        (
+            file.managed,
+            file.servers
+                .iter()
+                .map(crate::app_settings::sanitize_mcp_server)
+                .collect(),
+        )
+    };
+    let sync = sync_app_settings_to_all_online_state(&state).await;
+    Ok(crate::app_settings::DesktopMcpListResponse {
+        managed,
+        servers,
+        sync: Some(sync),
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_delete_mcp_server(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    id: String,
+) -> Result<crate::app_settings::DesktopMcpListResponse, String> {
+    require_bundled_origin(&window)?;
+    let (managed, servers) = {
+        let _guard = state.config.lock().unwrap();
+        let mut file = crate::app_settings::load_desktop_mcp(&state.config_dir);
+        crate::app_settings::delete_desktop_mcp(&mut file, id.trim());
+        crate::app_settings::save_desktop_mcp(&state.config_dir, &file)?;
+        (
+            file.managed,
+            file.servers
+                .iter()
+                .map(crate::app_settings::sanitize_mcp_server)
+                .collect(),
+        )
+    };
+    let sync = sync_app_settings_to_all_online_state(&state).await;
+    Ok(crate::app_settings::DesktopMcpListResponse {
+        managed,
+        servers,
+        sync: Some(sync),
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_test_mcp_server(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    id: String,
+    profile_id: String,
+) -> Result<serde_json::Value, String> {
+    require_bundled_origin(&window)?;
+    let route = state
+        .bridge
+        .route_for(profile_id.trim(), BridgeRouteMode::Local)
+        .ok_or_else(|| "目标设备当前未在线，无法测试 MCP 连通性".to_string())?;
+    let cfg = state.config.lock().unwrap().clone();
+    let mcp_file = crate::app_settings::load_desktop_mcp(&state.config_dir);
+    if let Some(owned) = crate::app_settings::sync_app_settings_to_profile(
+        &state.bridge.client,
+        &route.base_url,
+        route.bearer_token.as_deref(),
+        profile_id.trim(),
+        &cfg,
+        &mcp_file,
+    )
+    .await?
+    {
+        let _guard = state.config.lock().unwrap();
+        let mut live_mcp = crate::app_settings::load_desktop_mcp(&state.config_dir);
+        if owned.is_empty() {
+            live_mcp.managed_by_profile.remove(profile_id.trim());
+        } else {
+            live_mcp
+                .managed_by_profile
+                .insert(profile_id.trim().to_string(), owned);
+        }
+        let _ = crate::app_settings::save_desktop_mcp(&state.config_dir, &live_mcp);
+    }
+
+    let url = format!(
+        "{}/api/hub/mcp/{}/test",
+        route.base_url.trim_end_matches('/'),
+        id.trim()
+    );
+    let mut req = state
+        .bridge
+        .client
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(20));
+    if let Some(tok) = route.bearer_token.as_deref().filter(|t| !t.trim().is_empty()) {
+        req = req.header("Authorization", format!("Bearer {}", tok.trim()));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("MCP 连通性测试请求失败: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .json::<serde_json::Value>()
+        .await
+        .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": format!("HTTP {}", status.as_u16()) }));
+    if !status.is_success() {
+        let msg = body
+            .get("error")
+            .and_then(|e| e.get("message").or(Some(e)))
+            .and_then(|v| v.as_str())
+            .unwrap_or("MCP 测试失败");
+        return Err(msg.to_string());
+    }
+    Ok(body)
+}
+
+#[tauri::command]
+pub async fn desktop_sync_app_settings(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<crate::app_settings::AppSyncReport, String> {
+    require_bundled_origin(&window)?;
+    Ok(sync_app_settings_to_all_online_state(&state).await)
+}
+
+#[tauri::command]
+pub fn desktop_get_feishu_settings(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<crate::feishu_daemon::DesktopFeishuSettingsView, String> {
+    require_bundled_origin(&window)?;
+    Ok(state.feishu_manager.build_view(&state))
+}
+
+#[tauri::command]
+pub async fn desktop_update_feishu_settings(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    input: crate::feishu_daemon::UpdateDesktopFeishuInput,
+) -> Result<crate::feishu_daemon::DesktopFeishuSettingsView, String> {
+    require_bundled_origin(&window)?;
+    crate::feishu_daemon::update_feishu_config_and_reconcile(&app, &state, input).await
+}
+
+#[tauri::command]
+pub async fn desktop_test_feishu(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<serde_json::Value, String> {
+    require_bundled_origin(&window)?;
+    state.feishu_manager.send_test().await?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command]
+pub async fn desktop_clear_feishu_focus(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    task_id: String,
+) -> Result<crate::feishu_daemon::DesktopFeishuSettingsView, String> {
+    require_bundled_origin(&window)?;
+    state.feishu_manager.clear_focus(task_id.trim()).await?;
+    Ok(state.feishu_manager.build_view(&state))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4727,6 +5034,7 @@ mod tests {
             bridge_port: started_bridge.port,
             registry: Arc::new(ConnectionRegistry::default()),
             ssh_tunnel: Arc::new(SshTunnelManager::default()),
+            feishu_manager: crate::feishu_daemon::DesktopFeishuManager::default(),
             pending_deeplink: Mutex::new(None),
             pending_navigation: Mutex::new(None),
             pending_overview_notice: Mutex::new(None),

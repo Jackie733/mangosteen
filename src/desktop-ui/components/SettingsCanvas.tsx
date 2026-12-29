@@ -3,23 +3,29 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowUpRight,
+  Bell,
   ChevronDown,
   ChevronRight,
+  Cpu,
   ExternalLink,
   Globe,
   Info,
   Laptop,
   LogOut,
+  MessageCircle,
   MoreHorizontal,
   Pencil,
+  Plug,
   Plus,
   RefreshCw,
+  Send,
   Server,
   Settings,
   SlidersHorizontal,
   Smartphone,
   Terminal,
   Trash2,
+  Webhook,
   X,
 } from "lucide-react";
 import { BrandMark } from "../../web/components/BrandMark.tsx";
@@ -45,9 +51,11 @@ import {
   EmptyTitle,
 } from "../../web/components/ui/empty.tsx";
 import { Input } from "../../web/components/ui/input.tsx";
+import { Label } from "../../web/components/ui/label.tsx";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../../web/components/ui/menu.tsx";
 import { ScrollArea } from "../../web/components/ui/scroll-area.tsx";
 import { SegmentedControl, SegmentedControlItem } from "../../web/components/ui/segmented-control.tsx";
+import { SimpleSelect } from "../../web/components/ui/select.tsx";
 import { Switch } from "../../web/components/ui/switch.tsx";
 import {
   directStatusMeta,
@@ -65,12 +73,18 @@ import {
   type StatusTone,
 } from "../logic.ts";
 import type {
+  DesktopAppPreferencesView,
   DesktopEnvironmentInfo,
   DesktopInfo,
   DesktopUpdateCheckResult,
   HubProfileView,
+  UpdateAppPreferencesInput,
   WorkspaceSourceSnapshot,
 } from "../types.ts";
+import { DesktopFeishuSettingsSection } from "./settings/DesktopFeishuSettingsSection.tsx";
+import { DesktopMcpSettingsSection } from "./settings/DesktopMcpSettingsSection.tsx";
+import { DesktopModelsSettingsSection } from "./settings/DesktopModelsSettingsSection.tsx";
+import { DeviceOperationalControls } from "./settings/DeviceOperationalControls.tsx";
 import { StatusBadge, StatusDot, toneToTextClass } from "./StatusPill.tsx";
 
 export interface SettingsFeedback {
@@ -111,7 +125,11 @@ export interface SettingsCanvasProps {
   onToggleCloseToTray: (enabled: boolean) => void;
   quickBarShortcut: string;
   onSaveShortcut: (shortcut: string) => Promise<void>;
+  appPreferences: DesktopAppPreferencesView;
+  onUpdateAppPreferences: (input: UpdateAppPreferencesInput) => Promise<void>;
+  onTestWebhook: (args: { webhookUrl: string; publicBaseUrl?: string }) => Promise<void>;
   feedback: SettingsFeedback | null;
+  onShowFeedback: (text: string, tone: StatusTone) => void;
   onDismissFeedback: () => void;
   manageLog: ManageLogState | null;
   onDismissManageLog: () => void;
@@ -129,7 +147,6 @@ export interface SettingsCanvasProps {
   onRebindProfile: (profileId: string) => Promise<void>;
   onDeleteProfile: (profileId: string) => Promise<void>;
   onOpenWorkbench: (profile: HubProfileView, mode: "local" | "aggregated") => void;
-  onOpenDeviceSettings: (source: WorkspaceSourceSnapshot) => void;
   onReconnectProfile: (profileId: string) => void;
   onToggleMobileExport: (source: WorkspaceSourceSnapshot, nextEnabled: boolean) => void;
   onConfigureMobileExport: (source: WorkspaceSourceSnapshot) => void;
@@ -225,8 +242,12 @@ function DeviceInlineOpLog({
 }
 
 const NAV_ITEMS: Array<{ id: SettingsSection; label: string; icon: typeof Server }> = [
-  { id: "connections", label: "设备与连接", icon: Server },
-  { id: "general", label: "通用与外观", icon: SlidersHorizontal },
+  { id: "general", label: "通用", icon: SlidersHorizontal },
+  { id: "notifications", label: "通知", icon: Bell },
+  { id: "channels", label: "消息渠道", icon: MessageCircle },
+  { id: "models", label: "模型与 CLI", icon: Cpu },
+  { id: "mcp", label: "MCP", icon: Plug },
+  { id: "connections", label: "设备", icon: Server },
   { id: "about", label: "关于与更新", icon: Info },
 ];
 
@@ -247,7 +268,11 @@ export function SettingsCanvas({
   onToggleCloseToTray,
   quickBarShortcut,
   onSaveShortcut,
+  appPreferences,
+  onUpdateAppPreferences,
+  onTestWebhook,
   feedback,
+  onShowFeedback,
   onDismissFeedback,
   manageLog,
   onDismissManageLog,
@@ -265,7 +290,6 @@ export function SettingsCanvas({
   onRebindProfile,
   onDeleteProfile,
   onOpenWorkbench,
-  onOpenDeviceSettings,
   onReconnectProfile,
   onToggleMobileExport,
   onConfigureMobileExport,
@@ -277,6 +301,12 @@ export function SettingsCanvas({
 }: SettingsCanvasProps) {
   const [shortcutDraft, setShortcutDraft] = useState(quickBarShortcut);
   const [savingShortcut, setSavingShortcut] = useState(false);
+  const [savingLanguage, setSavingLanguage] = useState(false);
+  const [webhookEnabledDraft, setWebhookEnabledDraft] = useState(appPreferences.webhookEnabled);
+  const [webhookUrlDraft, setWebhookUrlDraft] = useState(appPreferences.webhookUrl);
+  const [publicBaseUrlDraft, setPublicBaseUrlDraft] = useState(appPreferences.publicBaseUrl);
+  const [savingWebhook, setSavingWebhook] = useState(false);
+  const [testingWebhook, setTestingWebhook] = useState(false);
   const [rebindTarget, setRebindTarget] = useState<HubProfileView | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<HubProfileView | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -318,6 +348,12 @@ export function SettingsCanvas({
   }, [quickBarShortcut]);
 
   useEffect(() => {
+    setWebhookEnabledDraft(appPreferences.webhookEnabled);
+    setWebhookUrlDraft(appPreferences.webhookUrl);
+    setPublicBaseUrlDraft(appPreferences.publicBaseUrl);
+  }, [appPreferences.webhookEnabled, appPreferences.webhookUrl, appPreferences.publicBaseUrl]);
+
+  useEffect(() => {
     if (manageLog?.running) {
       setLogExpanded(true);
     }
@@ -354,6 +390,48 @@ export function SettingsCanvas({
       await onSaveShortcut(clean);
     } finally {
       setSavingShortcut(false);
+    }
+  };
+
+  const handleChangeOutputLanguage = async (next: "auto" | "zh-CN" | "en") => {
+    if (savingLanguage) return;
+    setSavingLanguage(true);
+    try {
+      await onUpdateAppPreferences({ outputLanguage: next });
+    } finally {
+      setSavingLanguage(false);
+    }
+  };
+
+  const webhookDirty =
+    webhookEnabledDraft !== appPreferences.webhookEnabled ||
+    webhookUrlDraft.trim() !== appPreferences.webhookUrl ||
+    publicBaseUrlDraft.trim().replace(/\/+$/, "") !== appPreferences.publicBaseUrl;
+
+  const handleSaveWebhook = async () => {
+    if (savingWebhook) return;
+    setSavingWebhook(true);
+    try {
+      await onUpdateAppPreferences({
+        webhookEnabled: webhookEnabledDraft,
+        webhookUrl: webhookUrlDraft.trim(),
+        publicBaseUrl: publicBaseUrlDraft.trim(),
+      });
+    } finally {
+      setSavingWebhook(false);
+    }
+  };
+
+  const handleTestWebhook = async () => {
+    if (!webhookUrlDraft.trim() || testingWebhook) return;
+    setTestingWebhook(true);
+    try {
+      await onTestWebhook({
+        webhookUrl: webhookUrlDraft.trim(),
+        publicBaseUrl: publicBaseUrlDraft.trim() || undefined,
+      });
+    } finally {
+      setTestingWebhook(false);
     }
   };
 
@@ -458,8 +536,36 @@ export function SettingsCanvas({
         <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--surface-paper)]">
           <ScrollArea className="min-h-0 flex-1">
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-6 py-6 lg:px-8">
+              {/* Quiet global feedback banner shared across all flat settings sections */}
+              {feedback && (
+                <Alert
+                  variant={
+                    feedback.tone === "err"
+                      ? "error"
+                      : feedback.tone === "warn"
+                        ? "warning"
+                        : feedback.tone === "ok"
+                          ? "success"
+                          : "info"
+                  }
+                  data-testid="settings-feedback-alert"
+                >
+                  <AlertTitle className="text-xs">{feedback.text}</AlertTitle>
+                  <AlertAction>
+                    <Button
+                      size="icon-xs"
+                      variant="ghost"
+                      aria-label="关闭提示"
+                      onClick={onDismissFeedback}
+                    >
+                      <X aria-hidden="true" className="size-3.5" />
+                    </Button>
+                  </AlertAction>
+                </Alert>
+              )}
+
               {/* ================================================================
-               * SECTION 1: 设备与连接 (Unified Device + Status + Service Control)
+               * SECTION: 设备 (Device Connections, Service Ops & Security Boundary)
                * ================================================================ */}
               {section === "connections" && (
                 <div data-testid="settings-section-connections" className="space-y-5">
@@ -467,7 +573,7 @@ export function SettingsCanvas({
                     <div>
                       <div className="flex items-center gap-2.5">
                         <h2 className="text-base font-semibold tracking-tight text-foreground">
-                          设备与连接
+                          设备
                         </h2>
                         {sources.length > 0 && (
                           <span className="text-xs tabular-nums text-muted-foreground">
@@ -476,7 +582,7 @@ export function SettingsCanvas({
                         )}
                       </div>
                       <p className="mt-0.5 text-xs text-muted-foreground">
-                        统一管理本机 WSL2、远程 SSH 主机与已有服务的运行状态、直连、手机共享与 WSL 保活。
+                        统一管理本机 WSL2、远程 SSH 主机与已有服务的运行状态、直连、升级重启、手机共享与终端安全。
                       </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
@@ -505,34 +611,6 @@ export function SettingsCanvas({
                       </Button>
                     </div>
                   </div>
-
-                  {/* Optional quiet feedback banner */}
-                  {feedback && (
-                    <Alert
-                      variant={
-                        feedback.tone === "err"
-                          ? "error"
-                          : feedback.tone === "warn"
-                            ? "warning"
-                            : feedback.tone === "ok"
-                              ? "success"
-                              : "info"
-                      }
-                      data-testid="settings-feedback-alert"
-                    >
-                      <AlertTitle className="text-xs">{feedback.text}</AlertTitle>
-                      <AlertAction>
-                        <Button
-                          size="icon-xs"
-                          variant="ghost"
-                          aria-label="关闭提示"
-                          onClick={onDismissFeedback}
-                        >
-                          <X aria-hidden="true" className="size-3.5" />
-                        </Button>
-                      </AlertAction>
-                    </Alert>
-                  )}
 
                   {/* ONE quiet WSL discovery suggestion ONLY when Windows detects unsaved distro(s) */}
                   {undiscoveredWsl.length > 0 && (
@@ -837,18 +915,6 @@ export function SettingsCanvas({
                                     <MoreHorizontal aria-hidden="true" className="size-4" />
                                   </MenuTrigger>
                                   <MenuPopup align="end">
-                                    {isJoinedOnline && matchedSource && (
-                                      <>
-                                        <MenuItem
-                                          data-testid={`profile-device-settings-${profile.id}`}
-                                          onClick={() => onOpenDeviceSettings(matchedSource)}
-                                        >
-                                          <SlidersHorizontal aria-hidden="true" className="size-3.5" />
-                                          <span>服务设置（模型 / MCP / 飞书）</span>
-                                        </MenuItem>
-                                        <MenuSeparator />
-                                      </>
-                                    )}
                                     {matchedSource && (
                                       <MenuItem onClick={() => onReconnectProfile(profile.id)}>
                                         <RefreshCw aria-hidden="true" className="size-3.5" />
@@ -1074,20 +1140,11 @@ export function SettingsCanvas({
                                 </div>
 
                                 {isJoinedOnline && (
-                                  <div className="flex items-center justify-between gap-3 border-t border-border/60 px-4 py-2">
-                                    <span className="text-xs text-muted-foreground">
-                                      配置此设备的 AI 模型、Harness、MCP 服务器与飞书机器人
-                                    </span>
-                                    <Button
-                                      size="xs"
-                                      variant="outline"
-                                      data-testid={`device-service-settings-btn-${profile.id}`}
-                                      onClick={() => onOpenDeviceSettings(matchedSource)}
-                                    >
-                                      <SlidersHorizontal aria-hidden="true" className="size-3" />
-                                      <span>服务设置</span>
-                                    </Button>
-                                  </div>
+                                  <DeviceOperationalControls
+                                    source={matchedSource}
+                                    onFeedback={onShowFeedback}
+                                    onAfterRestart={() => onReconnectProfile(profile.id)}
+                                  />
                                 )}
                               </div>
                             )}
@@ -1100,36 +1157,18 @@ export function SettingsCanvas({
               )}
 
               {/* ================================================================
-               * SECTION 2: 通用与外观
+               * SECTION: 通用 (Appearance, Output Language, Tray & Shortcut)
                * ================================================================ */}
               {section === "general" && (
                 <div data-testid="settings-section-general" className="space-y-5">
                   <div className="border-b border-border/70 pb-3.5">
                     <h2 className="text-base font-semibold tracking-tight text-foreground">
-                      通用与外观
+                      通用
                     </h2>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      调整桌面端主题、窗口关闭行为与全局新建任务快捷键。
+                      调整外观主题、全局默认输出语言、窗口托盘行为与快捷键。
                     </p>
                   </div>
-
-                  {feedback && (
-                    <Alert
-                      variant={feedback.tone === "err" ? "error" : feedback.tone === "ok" ? "success" : "info"}
-                    >
-                      <AlertTitle className="text-xs">{feedback.text}</AlertTitle>
-                      <AlertAction>
-                        <Button
-                          size="icon-xs"
-                          variant="ghost"
-                          aria-label="关闭"
-                          onClick={onDismissFeedback}
-                        >
-                          <X aria-hidden="true" className="size-3.5" />
-                        </Button>
-                      </AlertAction>
-                    </Alert>
-                  )}
 
                   <div className="overflow-hidden rounded-xl border border-border bg-[var(--surface-paper)] divide-y divide-border/70">
                     {/* Appearance Theme */}
@@ -1163,6 +1202,38 @@ export function SettingsCanvas({
                           深色
                         </SegmentedControlItem>
                       </SegmentedControl>
+                    </div>
+
+                    {/* Global Default Output Language */}
+                    <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="flex items-start gap-2.5">
+                        <Globe aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                        <div>
+                          <div className="text-sm font-medium text-foreground">默认输出语言</div>
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            应用级偏好，修改后自动同步至所有在线设备。
+                          </p>
+                        </div>
+                      </div>
+                      <div className="w-full shrink-0 sm:w-48">
+                        <SimpleSelect
+                          id="desktop-output-language"
+                          data-testid="settings-output-language-select"
+                          size="sm"
+                          disabled={savingLanguage}
+                          value={appPreferences.outputLanguage || "auto"}
+                          onValueChange={(v) => {
+                            if (v === "auto" || v === "zh-CN" || v === "en") {
+                              void handleChangeOutputLanguage(v);
+                            }
+                          }}
+                          options={[
+                            { value: "zh-CN", label: "简体中文" },
+                            { value: "en", label: "English" },
+                            { value: "auto", label: "跟随用户输入" },
+                          ]}
+                        />
+                      </div>
                     </div>
 
                     {/* Close to Tray */}
@@ -1217,6 +1288,171 @@ export function SettingsCanvas({
                     </div>
                   </div>
                 </div>
+              )}
+
+              {/* ================================================================
+               * SECTION: 通知 (Native Desktop Notifications + App-Level Webhook)
+               * ================================================================ */}
+              {section === "notifications" && (
+                <div data-testid="settings-section-notifications" className="space-y-5">
+                  <div className="border-b border-border/70 pb-3.5">
+                    <h2 className="text-base font-semibold tracking-tight text-foreground">通知</h2>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      统一控制桌面端原生系统提醒与跨设备 Webhook 推送。
+                    </p>
+                  </div>
+
+                  <div className="overflow-hidden rounded-xl border border-border bg-[var(--surface-paper)] divide-y divide-border/70">
+                    {/* Native OS Notifications */}
+                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                      <div className="flex items-start gap-2.5">
+                        <Bell aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                        <div>
+                          <div className="text-sm font-medium text-foreground">桌面原生系统提醒</div>
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            窗口处于后台或最小化到托盘时，通过系统通知提醒待审批、任务完成与异常。
+                          </p>
+                        </div>
+                      </div>
+                      <Switch
+                        checked={appPreferences.notificationsEnabled}
+                        aria-label="桌面原生系统提醒"
+                        data-testid="settings-notifications-switch"
+                        onCheckedChange={(v) =>
+                          void onUpdateAppPreferences({ notificationsEnabled: Boolean(v) })
+                        }
+                      />
+                    </div>
+
+                    {/* App-Level Webhook Push */}
+                    <div className="space-y-3 px-4 py-4" data-testid="settings-webhook-section">
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="flex items-start gap-2.5">
+                          <Webhook aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                          <div>
+                            <div className="text-sm font-medium text-foreground">Webhook 推送</div>
+                            <p className="mt-0.5 text-xs text-muted-foreground">
+                              配置一次自动同步至所有在线设备（支持飞书 / 钉钉 / 企业微信 / 通用 Webhook）。
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {webhookEnabledDraft && (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={!webhookUrlDraft.trim() || testingWebhook}
+                              loading={testingWebhook}
+                              data-testid="settings-webhook-test-btn"
+                              onClick={() => void handleTestWebhook()}
+                            >
+                              <Send aria-hidden="true" className="size-3" />
+                              <span>测试推送</span>
+                            </Button>
+                          )}
+                          <Switch
+                            checked={webhookEnabledDraft}
+                            aria-label="启用 Webhook 推送"
+                            data-testid="settings-webhook-switch"
+                            onCheckedChange={(v) => setWebhookEnabledDraft(Boolean(v))}
+                          />
+                        </div>
+                      </div>
+
+                      {webhookEnabledDraft && (
+                        <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <Label htmlFor="desktop-webhook-url" className="text-xs text-muted-foreground">
+                              Webhook URL
+                            </Label>
+                            <Input
+                              id="desktop-webhook-url"
+                              data-testid="settings-webhook-url-input"
+                              size="sm"
+                              value={webhookUrlDraft}
+                              onChange={(e) => setWebhookUrlDraft(e.target.value)}
+                              placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                              className="font-mono text-xs"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="desktop-public-base-url" className="text-xs text-muted-foreground">
+                              外部访问地址（可选）
+                            </Label>
+                            <Input
+                              id="desktop-public-base-url"
+                              data-testid="settings-webhook-public-url-input"
+                              size="sm"
+                              value={publicBaseUrlDraft}
+                              onChange={(e) => setPublicBaseUrlDraft(e.target.value)}
+                              placeholder="mangosteen://open 或 http://192.168.1.10:4318"
+                              className="font-mono text-xs"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {webhookDirty && (
+                        <div className="flex justify-end gap-2 pt-1">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={savingWebhook}
+                            onClick={() => {
+                              setWebhookEnabledDraft(appPreferences.webhookEnabled);
+                              setWebhookUrlDraft(appPreferences.webhookUrl);
+                              setPublicBaseUrlDraft(appPreferences.publicBaseUrl);
+                            }}
+                          >
+                            放弃
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="default"
+                            loading={savingWebhook}
+                            data-testid="settings-webhook-save-btn"
+                            onClick={() => void handleSaveWebhook()}
+                          >
+                            保存并同步
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ================================================================
+               * SECTION: 消息渠道 (Desktop-hosted Cross-Device Feishu)
+               * ================================================================ */}
+              {section === "channels" && (
+                <DesktopFeishuSettingsSection
+                  sources={sources}
+                  onFeedback={onShowFeedback}
+                />
+              )}
+
+              {/* ================================================================
+               * SECTION: 模型与 CLI (Top-level, Device-scoped without workspace switch)
+               * ================================================================ */}
+              {section === "models" && (
+                <DesktopModelsSettingsSection
+                  sources={sources}
+                  activeProfileId={activeProfileId}
+                  onOpenDevices={() => onSelectSection("connections")}
+                  onFeedback={onShowFeedback}
+                />
+              )}
+
+              {/* ================================================================
+               * SECTION: MCP (App-level Global MCP Registry + Auto Sync)
+               * ================================================================ */}
+              {section === "mcp" && (
+                <DesktopMcpSettingsSection
+                  profiles={profiles}
+                  sources={sources}
+                  onFeedback={onShowFeedback}
+                />
               )}
 
               {/* ================================================================

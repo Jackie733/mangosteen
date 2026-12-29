@@ -116,6 +116,7 @@ pub fn emit_workspace_changed_and_badge(app: &AppHandle) {
             let _ = app.emit_to("main", "desktop:workspace-changed", ());
         }
     }
+    state.feishu_manager.notify_devices_changed(&state);
 }
 
 /// Pure WS event -> native OS notification mapper (always prefixed with device name).
@@ -870,6 +871,9 @@ pub fn spawn_profile_watcher(app: AppHandle, profile_id: String) -> u64 {
             let mut refresh_in_flight: Option<RefreshFut> = Some(make_refresh());
             let mut refresh_pending = false;
             let mut pause_for_auth_or_mismatch = false;
+            let app_settings_synced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let app_settings_syncing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let feishu_conflict_checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
             loop {
                 tokio::select! {
@@ -899,6 +903,75 @@ pub fn spawn_profile_watcher(app: AppHandle, profile_id: String) -> u64 {
                             Ok(update) => {
                                 if state.registry.apply_online_snapshot(&profile.id, generation, update) {
                                     emit_workspace_changed_and_badge(&app);
+
+                                    // Sync Desktop app-level preferences & MCP; retry on subsequent snapshots if a prior attempt failed.
+                                    if !app_settings_synced.load(std::sync::atomic::Ordering::Acquire)
+                                        && !app_settings_syncing.swap(true, std::sync::atomic::Ordering::AcqRel)
+                                    {
+                                        let cfg_snap = state.config.lock().unwrap().clone();
+                                        let mcp_snap = crate::app_settings::load_desktop_mcp(&state.config_dir);
+                                        if cfg_snap.output_language.is_some()
+                                            || cfg_snap.webhook.is_some()
+                                            || mcp_snap.managed
+                                        {
+                                            let sync_client = state.bridge.client.clone();
+                                            let sync_url = effective_url.clone();
+                                            let sync_bearer = bearer.clone();
+                                            let sync_pid = profile.id.clone();
+                                            let app_c = app.clone();
+                                            let synced_flag = app_settings_synced.clone();
+                                            let syncing_flag = app_settings_syncing.clone();
+                                            tauri::async_runtime::spawn(async move {
+                                                let res = crate::app_settings::sync_app_settings_to_profile(
+                                                    &sync_client,
+                                                    &sync_url,
+                                                    sync_bearer.as_deref(),
+                                                    &sync_pid,
+                                                    &cfg_snap,
+                                                    &mcp_snap,
+                                                )
+                                                .await;
+                                                if let Ok(owned_opt) = res {
+                                                    if let Some(owned) = owned_opt {
+                                                        let st = app_c.state::<DesktopAppState>();
+                                                        let _guard = st.config.lock().unwrap();
+                                                        let mut live_mcp = crate::app_settings::load_desktop_mcp(&st.config_dir);
+                                                        if owned.is_empty() {
+                                                            live_mcp.managed_by_profile.remove(&sync_pid);
+                                                        } else {
+                                                            live_mcp.managed_by_profile.insert(sync_pid, owned);
+                                                        }
+                                                        let _ = crate::app_settings::save_desktop_mcp(&st.config_dir, &live_mcp);
+                                                    }
+                                                    synced_flag.store(true, std::sync::atomic::Ordering::Release);
+                                                }
+                                                syncing_flag.store(false, std::sync::atomic::Ordering::Release);
+                                            });
+                                        } else {
+                                            app_settings_synced.store(true, std::sync::atomic::Ordering::Release);
+                                            app_settings_syncing.store(false, std::sync::atomic::Ordering::Release);
+                                        }
+                                    }
+
+                                    // Prevent late-connecting devices from running a duplicate Hub Feishu bot with the same App ID.
+                                    if !feishu_conflict_checked.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                        let feishu_cfg = state.config.lock().unwrap().feishu.clone();
+                                        if feishu_cfg.enabled && !feishu_cfg.app_id.trim().is_empty() {
+                                            let sync_client = state.bridge.client.clone();
+                                            let sync_url = effective_url.clone();
+                                            let sync_bearer = bearer.clone();
+                                            let app_id = feishu_cfg.app_id;
+                                            tauri::async_runtime::spawn(async move {
+                                                let _ = crate::feishu_daemon::disable_conflicting_feishu_on_profile(
+                                                    &sync_client,
+                                                    &sync_url,
+                                                    sync_bearer.as_deref(),
+                                                    &app_id,
+                                                )
+                                                .await;
+                                            });
+                                        }
+                                    }
                                 }
                             }
                             Err((true, auth_err)) => {

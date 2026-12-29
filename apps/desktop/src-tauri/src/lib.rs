@@ -1,7 +1,9 @@
+pub mod app_settings;
 pub mod bridge;
 pub mod commands;
 pub mod deeplink;
 pub mod editors;
+pub mod feishu_daemon;
 pub mod hub_watcher;
 pub mod keychain;
 pub mod menu;
@@ -40,6 +42,7 @@ pub struct DesktopAppState {
     pub bridge_port: u16,
     pub registry: Arc<ConnectionRegistry>,
     pub ssh_tunnel: Arc<SshTunnelManager>,
+    pub feishu_manager: feishu_daemon::DesktopFeishuManager,
     pub pending_deeplink: Mutex<Option<DeepLinkTarget>>,
     pub pending_navigation: Mutex<Option<NavigatePayload>>,
     pub pending_overview_notice: Mutex<Option<DeeplinkNotice>>,
@@ -181,6 +184,7 @@ pub fn run() {
         bridge_port: started_bridge.port,
         registry: Arc::new(ConnectionRegistry::default()),
         ssh_tunnel: Arc::new(SshTunnelManager::default()),
+        feishu_manager: feishu_daemon::DesktopFeishuManager::default(),
         pending_deeplink: Mutex::new(None),
         pending_navigation: Mutex::new(None),
         pending_overview_notice: Mutex::new(None),
@@ -274,6 +278,20 @@ pub fn run() {
             commands::desktop_upgrade_device_runtime,
             commands::desktop_set_mobile_export,
             commands::desktop_check_update,
+            // Unified App-Level Settings & Cross-Device Sync
+            commands::desktop_get_app_preferences,
+            commands::desktop_update_app_preferences,
+            commands::desktop_test_webhook,
+            commands::desktop_list_mcp_servers,
+            commands::desktop_upsert_mcp_server,
+            commands::desktop_delete_mcp_server,
+            commands::desktop_test_mcp_server,
+            commands::desktop_sync_app_settings,
+            // Desktop-Hosted Cross-Device Feishu Channel
+            commands::desktop_get_feishu_settings,
+            commands::desktop_update_feishu_settings,
+            commands::desktop_test_feishu,
+            commands::desktop_clear_feishu_focus,
         ])
         .on_menu_event(|app_handle, event| {
             #[cfg(target_os = "macos")]
@@ -344,6 +362,16 @@ pub fn run() {
             // Unjoined legacy profiles are never auto-dialed on startup.
             spawn_joined_watchers(&handle);
 
+            // Auto-start desktop-hosted cross-device Feishu channel if previously enabled.
+            let feishu_handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mgr = feishu_handle
+                    .state::<DesktopAppState>()
+                    .feishu_manager
+                    .clone();
+                let _ = mgr.reconcile(&feishu_handle).await;
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -389,6 +417,7 @@ pub fn run() {
             }
             if let tauri::RunEvent::Exit = event {
                 let state = app_handle.state::<DesktopAppState>();
+                state.feishu_manager.stop(&state.config_dir);
                 state.registry.stop_all_watchers();
                 state.ssh_tunnel.stop_all();
             }

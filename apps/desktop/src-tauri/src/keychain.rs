@@ -223,6 +223,38 @@ pub fn delete_hub_password(config_dir: &Path, profile_id: &str) -> Result<(), St
     })
 }
 
+fn named_secret_id(name: &str) -> Result<String, String> {
+    let clean = name.trim();
+    if clean.is_empty()
+        || clean.len() > 48
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("无效的凭据名称".to_string());
+    }
+    Ok(format!("app_{clean}"))
+}
+
+pub fn store_named_secret(config_dir: &Path, name: &str, secret: &str) -> Result<(), String> {
+    let id = named_secret_id(name)?;
+    store_hub_password(config_dir, &id, secret)
+}
+
+pub fn load_named_secret(config_dir: &Path, name: &str) -> Option<String> {
+    let id = named_secret_id(name).ok()?;
+    load_hub_password(config_dir, &id)
+}
+
+pub fn has_named_secret(config_dir: &Path, name: &str) -> bool {
+    load_named_secret(config_dir, name).is_some()
+}
+
+pub fn delete_named_secret(config_dir: &Path, name: &str) -> Result<(), String> {
+    let id = named_secret_id(name)?;
+    delete_hub_password(config_dir, &id)
+}
+
 #[cfg(test)]
 pub(crate) fn delete_hub_password_for_test(
     config_dir: &Path,

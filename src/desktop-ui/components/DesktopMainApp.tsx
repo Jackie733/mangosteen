@@ -53,6 +53,7 @@ import type {
   BridgeRouteMode,
   ConnectWslProfileInput,
   DeeplinkNotice,
+  DesktopAppPreferencesView,
   DesktopEnvironmentInfo,
   DesktopInfo,
   DesktopUpdateCheckResult,
@@ -60,6 +61,7 @@ import type {
   MigrateDeviceRuntimeInput,
   NavigatePayload,
   SetMobileExportInput,
+  UpdateAppPreferencesInput,
   WorkspaceElicitationItem,
   WorkspaceProjectSummary,
   WorkspaceSnapshot,
@@ -83,7 +85,7 @@ type ActiveLogTarget =
   | { kind: "device"; profileId: string }
   | { kind: "modal"; profileId: string };
 
-type PostOpenAction = "add-project" | "device-settings" | "project-settings" | "focus-composer";
+type PostOpenAction = "add-project" | "project-settings" | "focus-composer";
 
 interface OpenDeviceWorkspaceRequest {
   profileId: string;
@@ -145,6 +147,15 @@ export function DesktopMainApp() {
   const [deeplinkNotice, setDeeplinkNotice] = useState<DeeplinkNotice | null>(null);
   const [closeToTray, setCloseToTray] = useState(true);
   const [quickBarShortcut, setQuickBarShortcut] = useState("CommandOrControl+Shift+M");
+  const [appPreferences, setAppPreferences] = useState<DesktopAppPreferencesView>({
+    notificationsEnabled: true,
+    outputLanguage: "auto",
+    outputLanguageConfigured: false,
+    webhookEnabled: false,
+    webhookUrl: "",
+    publicBaseUrl: "",
+    webhookConfigured: false,
+  });
 
   // Transient UI feedback & async locks
   const [refreshing, setRefreshing] = useState(false);
@@ -212,6 +223,8 @@ export function DesktopMainApp() {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const taskSelectionVersion = useUiStore((s) => s.taskSelectionVersion);
+  const embeddedGlobalSettingsOpen = useUiStore((s) => s.globalSettingsOpen);
+  const embeddedGlobalSettingsSection = useUiStore((s) => s.globalSettingsSection);
   const { data: activeHub } = useHubStateQuery(Boolean(activeSession));
 
   // If a task is selected via GlobalSearchDialog or AttentionQueueDialog while on another view,
@@ -563,8 +576,6 @@ export function DesktopMainApp() {
 
       if (req.afterOpen === "add-project") {
         useUiStore.getState().setAddProjectOpen(true);
-      } else if (req.afterOpen === "device-settings") {
-        useUiStore.getState().setGlobalSettingsOpen(true, "general");
       } else if (req.afterOpen === "project-settings" && targetProjectId) {
         useUiStore.getState().setSettingsOpen(true, targetProjectId, "checks");
       } else if (req.afterOpen === "focus-composer") {
@@ -706,6 +717,24 @@ export function DesktopMainApp() {
   refreshProfilesRef.current = refreshProfiles;
   const applyNavigatePayloadRef = useRef(applyNavigatePayload);
   applyNavigatePayloadRef.current = applyNavigatePayload;
+
+  // Redirect any in-workspace "Global Settings" triggers (e.g. Composer "管理模型" or Cmd+K)
+  // straight into the unified Desktop SettingsCanvas so legacy GlobalSettingsModal never nests.
+  useEffect(() => {
+    if (!embeddedGlobalSettingsOpen) return;
+    useUiStore.getState().setGlobalSettingsOpen(false);
+    const mapped: SettingsSection =
+      embeddedGlobalSettingsSection === "cli"
+        ? "models"
+        : embeddedGlobalSettingsSection === "mcp"
+          ? "mcp"
+          : embeddedGlobalSettingsSection === "channels"
+            ? "channels"
+            : embeddedGlobalSettingsSection === "nodes"
+              ? "connections"
+              : "general";
+    openSettings(mapped);
+  }, [embeddedGlobalSettingsOpen, embeddedGlobalSettingsSection, openSettings]);
 
   // Initial hash sync + global shortcuts (strictly mount-only)
   useEffect(() => {
@@ -877,8 +906,9 @@ export function DesktopMainApp() {
       desktopIpc.workspaceSnapshot().catch(() => null),
       desktopIpc.takeOverviewNotice().catch(() => null),
       desktopIpc.takePendingNavigation().catch(() => null),
+      desktopIpc.getAppPreferences().catch(() => null),
       isWindowFullscreen(),
-    ]).then(([info, profs, initialSnap, notice, pendingNav, fs]) => {
+    ]).then(([info, profs, initialSnap, notice, pendingNav, prefs, fs]) => {
       if (info) {
         setDesktopInfo(info);
         setCloseToTray(Boolean(info.closeToTray));
@@ -886,6 +916,14 @@ export function DesktopMainApp() {
         if (info.platform) {
           document.documentElement.dataset.desktopOs = info.platform;
         }
+      }
+      if (prefs) {
+        setAppPreferences(prefs);
+      } else if (typeof info?.desktopNotificationsEnabled === "boolean") {
+        setAppPreferences((prev) => ({
+          ...prev,
+          notificationsEnabled: info.desktopNotificationsEnabled!,
+        }));
       }
       setIsFullscreen(fs);
       const nextProfs = Array.isArray(profs) ? profs : [];
@@ -1583,6 +1621,79 @@ export function DesktopMainApp() {
     }
   }, []);
 
+  const handleShowSettingsFeedback = useCallback(
+    (text: string, tone: "ok" | "info" | "warn" | "err" | "muted") => {
+      setSettingsFeedback({ text, tone });
+    },
+    [],
+  );
+
+  const handleUpdateAppPreferences = useCallback(async (input: UpdateAppPreferencesInput) => {
+    try {
+      const res = await desktopIpc.updateAppPreferences(input);
+      // Merge ONLY fields submitted by this request so an in-flight sync never reverts a newer toggle.
+      setAppPreferences((prev) => ({
+        ...prev,
+        ...(input.notificationsEnabled !== undefined
+          ? { notificationsEnabled: res.preferences.notificationsEnabled }
+          : {}),
+        ...(input.outputLanguage !== undefined
+          ? {
+              outputLanguage: res.preferences.outputLanguage,
+              outputLanguageConfigured: res.preferences.outputLanguageConfigured,
+            }
+          : {}),
+        ...(input.webhookEnabled !== undefined ||
+        input.webhookUrl !== undefined ||
+        input.publicBaseUrl !== undefined
+          ? {
+              webhookEnabled: res.preferences.webhookEnabled,
+              webhookUrl: res.preferences.webhookUrl,
+              publicBaseUrl: res.preferences.publicBaseUrl,
+              webhookConfigured: res.preferences.webhookConfigured,
+            }
+          : {}),
+      }));
+      if (input.notificationsEnabled !== undefined && input.outputLanguage === undefined && input.webhookEnabled === undefined) {
+        setSettingsFeedback({
+          text: res.preferences.notificationsEnabled
+            ? "已开启桌面原生系统提醒。"
+            : "已关闭桌面原生系统提醒。",
+          tone: "ok",
+        });
+      } else if (res.sync.failedProfiles.length > 0) {
+        setSettingsFeedback({
+          text: `应用设置已保存（已同步 ${res.sync.syncedCount} 台设备，同步失败：${res.sync.failedProfiles.join("、")}）`,
+          tone: "warn",
+        });
+      } else if (res.sync.syncedCount > 0) {
+        setSettingsFeedback({
+          text: `应用设置已保存，并自动同步至 ${res.sync.syncedCount} 台在线设备。`,
+          tone: "ok",
+        });
+      } else {
+        setSettingsFeedback({
+          text: "应用设置已保存，设备上线后将自动同步。",
+          tone: "ok",
+        });
+      }
+    } catch (err) {
+      setSettingsFeedback({ text: String(err), tone: "err" });
+    }
+  }, []);
+
+  const handleTestWebhook = useCallback(
+    async (args: { webhookUrl: string; publicBaseUrl?: string }) => {
+      try {
+        await desktopIpc.testWebhook(args);
+        setSettingsFeedback({ text: "测试推送已发送成功。", tone: "ok" });
+      } catch (err) {
+        setSettingsFeedback({ text: String(err), tone: "err" });
+      }
+    },
+    [],
+  );
+
   const desktopComposerContextValue = useMemo<DesktopComposerContextValue>(() => {
     const devices = sources.map((s) => ({
       profileId: s.profileId,
@@ -1758,7 +1869,11 @@ export function DesktopMainApp() {
                 onToggleCloseToTray={(enabled) => void handleToggleCloseToTray(enabled)}
                 quickBarShortcut={quickBarShortcut}
                 onSaveShortcut={handleSaveShortcut}
+                appPreferences={appPreferences}
+                onUpdateAppPreferences={handleUpdateAppPreferences}
+                onTestWebhook={handleTestWebhook}
                 feedback={settingsFeedback}
+                onShowFeedback={handleShowSettingsFeedback}
                 onDismissFeedback={() => setSettingsFeedback(null)}
                 manageLog={manageLog}
                 onDismissManageLog={() => setManageLog(null)}
@@ -1788,13 +1903,6 @@ export function DesktopMainApp() {
                 onRebindProfile={handleRebindProfile}
                 onDeleteProfile={handleDeleteProfile}
                 onOpenWorkbench={(p, mode) => handleOpenWorkbench(p, mode)}
-                onOpenDeviceSettings={(s) =>
-                  openDeviceWorkspace({
-                    profileId: s.profileId,
-                    mode: "local",
-                    afterOpen: "device-settings",
-                  })
-                }
                 onReconnectProfile={(id) => void refreshWorkspace(id)}
                 onToggleMobileExport={(s, enabled) => void handleToggleMobileExport(s, enabled)}
                 onConfigureMobileExport={(s) => {
@@ -1838,10 +1946,10 @@ export function DesktopMainApp() {
         )}
       </div>
 
-      {/* Shared Workspace Dialogs (AddProjectModal, GlobalSearchDialog, Device GlobalSettingsModal, ProjectSettingsModal) */}
+      {/* Shared Workspace Dialogs (AddProjectModal, GlobalSearchDialog, ProjectSettingsModal; legacy GlobalSettingsModal disabled in Desktop) */}
       {activeSession && (
         <>
-          <WorkspaceDialogsHost />
+          <WorkspaceDialogsHost hideGlobalSettings />
           <ShortcutCheatSheet />
         </>
       )}

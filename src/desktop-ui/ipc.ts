@@ -1,10 +1,14 @@
 import type {
   AnswerElicitationInput,
   AnswerElicitationResult,
+  AppSyncReport,
   ConnectWslProfileInput,
   DeeplinkNotice,
+  DesktopAppPreferencesView,
   DesktopEnvironmentInfo,
+  DesktopFeishuSettingsView,
   DesktopInfo,
+  DesktopMcpListResponse,
   DesktopUpdateCheckResult,
   DeviceRuntimeProvisionResponse,
   EnsureProfileBridgeResult,
@@ -23,6 +27,11 @@ import type {
   SetMobileExportResponse,
   SetWslKeepaliveResponse,
   TraySnapshot,
+  UpdateAppPreferencesInput,
+  UpdateAppPreferencesResponse,
+  UpdateDesktopFeishuInput,
+  UpsertDesktopMcpServerInput,
+  WebhookTestResult,
   WorkspaceSnapshot,
 } from "./types.ts";
 
@@ -206,4 +215,35 @@ export const desktopIpc = {
   setMobileExport: (input: SetMobileExportInput) =>
     invokeTauri<SetMobileExportResponse>("desktop_set_mobile_export", { input }),
   checkUpdate: () => invokeTauri<DesktopUpdateCheckResult>("desktop_check_update"),
+  // Unified App-Level Settings & Cross-Device Sync
+  setNotificationsEnabled: (enabled: boolean) =>
+    invokeTauri<boolean>("desktop_set_notifications_enabled", { enabled }),
+  getAppPreferences: () =>
+    invokeTauri<DesktopAppPreferencesView>("desktop_get_app_preferences"),
+  updateAppPreferences: (input: UpdateAppPreferencesInput) =>
+    invokeTauri<UpdateAppPreferencesResponse>("desktop_update_app_preferences", { input }),
+  testWebhook: (args: { webhookUrl: string; publicBaseUrl?: string }) =>
+    invokeTauri<WebhookTestResult>("desktop_test_webhook", {
+      webhookUrl: args.webhookUrl,
+      publicBaseUrl: args.publicBaseUrl ?? null,
+    }),
+  listMcpServers: () => invokeTauri<DesktopMcpListResponse>("desktop_list_mcp_servers"),
+  upsertMcpServer: (input: UpsertDesktopMcpServerInput) =>
+    invokeTauri<DesktopMcpListResponse>("desktop_upsert_mcp_server", { input }),
+  deleteMcpServer: (id: string) =>
+    invokeTauri<DesktopMcpListResponse>("desktop_delete_mcp_server", { id }),
+  testMcpServer: (id: string, profileId: string) =>
+    invokeTauri<{ ok: boolean; latencyMs?: number; toolsCount?: number; error?: string }>(
+      "desktop_test_mcp_server",
+      { id, profileId },
+    ),
+  syncAppSettings: () => invokeTauri<AppSyncReport>("desktop_sync_app_settings"),
+  // Desktop-hosted Cross-Device Feishu Channel
+  getFeishuSettings: () =>
+    invokeTauri<DesktopFeishuSettingsView>("desktop_get_feishu_settings"),
+  updateFeishuSettings: (input: UpdateDesktopFeishuInput) =>
+    invokeTauri<DesktopFeishuSettingsView>("desktop_update_feishu_settings", { input }),
+  testFeishu: () => invokeTauri<{ ok: boolean }>("desktop_test_feishu"),
+  clearFeishuFocus: (taskId: string) =>
+    invokeTauri<DesktopFeishuSettingsView>("desktop_clear_feishu_focus", { taskId }),
 };

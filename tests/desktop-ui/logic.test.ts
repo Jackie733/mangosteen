@@ -160,9 +160,33 @@ describe("desktop-ui logic", () => {
       settingsOpen: true,
       settingsSection: "connections",
     });
+    expect(parseHashRoute("#settings/devices")).toEqual({
+      settingsOpen: true,
+      settingsSection: "connections",
+    });
     expect(parseHashRoute("#settings/general")).toEqual({
       settingsOpen: true,
       settingsSection: "general",
+    });
+    expect(parseHashRoute("#settings/notifications")).toEqual({
+      settingsOpen: true,
+      settingsSection: "notifications",
+    });
+    expect(parseHashRoute("#settings/channels")).toEqual({
+      settingsOpen: true,
+      settingsSection: "channels",
+    });
+    expect(parseHashRoute("#settings/models")).toEqual({
+      settingsOpen: true,
+      settingsSection: "models",
+    });
+    expect(parseHashRoute("#settings/cli")).toEqual({
+      settingsOpen: true,
+      settingsSection: "models",
+    });
+    expect(parseHashRoute("#settings/mcp")).toEqual({
+      settingsOpen: true,
+      settingsSection: "mcp",
     });
     expect(parseHashRoute("#settings/about")).toEqual({
       settingsOpen: true,

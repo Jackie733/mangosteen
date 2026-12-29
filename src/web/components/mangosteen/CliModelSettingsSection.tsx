@@ -142,6 +142,7 @@ export function CliModelSettingsSection({
   onClearCooldown,
   refreshingCli = false,
   onRefreshCli,
+  acpClient,
 }: {
   nodeId?: string;
   harnesses: HarnessInfo[];
@@ -152,6 +153,7 @@ export function CliModelSettingsSection({
   onClearCooldown: () => void;
   refreshingCli?: boolean;
   onRefreshCli?: () => void;
+  acpClient?: Pick<typeof api, "getAcpAgents" | "testAcpAgent">;
 }) {
   const favorites = useModelFavoritesStore((s) => s.favorites);
   const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
@@ -907,12 +909,19 @@ export function CliModelSettingsSection({
       <Separator />
 
       {/* Custom ACP Agents (~/.mangosteen-hub/acp.json) */}
-      <CustomAcpAgentsCard nodeId={nodeId} />
+      <CustomAcpAgentsCard nodeId={nodeId} acpClient={acpClient} />
     </div>
   );
 }
 
-function CustomAcpAgentsCard({ nodeId }: { nodeId?: string }) {
+function CustomAcpAgentsCard({
+  nodeId,
+  acpClient,
+}: {
+  nodeId?: string;
+  acpClient?: Pick<typeof api, "getAcpAgents" | "testAcpAgent">;
+}) {
+  const client = acpClient ?? api;
   const showToast = useUiStore((s) => s.showToast);
   const [data, setData] = useState<AcpAgentsResponse | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -922,7 +931,7 @@ function CustomAcpAgentsCard({ nodeId }: { nodeId?: string }) {
     let cancelled = false;
     setData(null);
     setTestResults({});
-    api
+    client
       .getAcpAgents(nodeId)
       .then((res) => {
         if (!cancelled) setData(res);
@@ -933,12 +942,12 @@ function CustomAcpAgentsCard({ nodeId }: { nodeId?: string }) {
     return () => {
       cancelled = true;
     };
-  }, [nodeId]);
+  }, [client, nodeId]);
 
   const handleTest = async (agentId: string) => {
     setTestingId(agentId);
     try {
-      const res = await api.testAcpAgent(agentId, nodeId);
+      const res = await client.testAcpAgent(agentId, nodeId);
       const detail = res.ok
         ? `握手成功 (${res.latencyMs}ms)`
         : res.error || "握手失败";

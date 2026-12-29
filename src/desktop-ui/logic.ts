@@ -18,7 +18,14 @@ import type {
 } from "./types.ts";
 
 export type StatusTone = "ok" | "info" | "warn" | "err" | "muted";
-export type SettingsSection = "connections" | "general" | "about";
+export type SettingsSection =
+  | "general"
+  | "notifications"
+  | "channels"
+  | "models"
+  | "mcp"
+  | "connections"
+  | "about";
 export type MainView = "inbox" | "workspace";
 export type DesktopSidebarMode = "timeline" | "projects";
 
@@ -163,11 +170,23 @@ export function parseHashRoute(hash: string): {
   settingsSection: SettingsSection;
 } {
   const clean = hash.replace(/^#/, "").trim().toLowerCase();
-  if (clean === "manage" || clean === "settings" || clean === "settings/connections") {
+  if (clean === "manage" || clean === "settings" || clean === "settings/connections" || clean === "settings/devices") {
     return { settingsOpen: true, settingsSection: "connections" };
   }
   if (clean === "settings/general") {
     return { settingsOpen: true, settingsSection: "general" };
+  }
+  if (clean === "settings/notifications") {
+    return { settingsOpen: true, settingsSection: "notifications" };
+  }
+  if (clean === "settings/channels") {
+    return { settingsOpen: true, settingsSection: "channels" };
+  }
+  if (clean === "settings/models" || clean === "settings/cli") {
+    return { settingsOpen: true, settingsSection: "models" };
+  }
+  if (clean === "settings/mcp") {
+    return { settingsOpen: true, settingsSection: "mcp" };
   }
   if (clean === "settings/about") {
     return { settingsOpen: true, settingsSection: "about" };
@@ -1097,6 +1116,10 @@ export function buildWorkspaceProjectRows(
 export function normalizeSettingsSection(raw: string | null | undefined): SettingsSection {
   const clean = raw?.trim().toLowerCase();
   if (clean === "general") return "general";
+  if (clean === "notifications") return "notifications";
+  if (clean === "channels") return "channels";
+  if (clean === "models" || clean === "cli") return "models";
+  if (clean === "mcp") return "mcp";
   if (clean === "about") return "about";
   return "connections";
 }

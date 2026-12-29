@@ -62,6 +62,39 @@ pub struct HubProfile {
     pub updated_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopWebhookConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub public_base_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopFeishuDefaultTarget {
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub project_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopFeishuConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub open_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_target: Option<DesktopFeishuDefaultTarget>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopConfig {
@@ -80,6 +113,15 @@ pub struct DesktopConfig {
     pub node_wsl_map: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub desktop_notifications_enabled: bool,
+    /// App-level default output language (`"auto" | "zh-CN" | "en"`). `None` until configured in Desktop Settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_language: Option<String>,
+    /// App-level webhook notification settings. `None` until configured in Desktop Settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<DesktopWebhookConfig>,
+    /// App-level desktop-hosted Feishu channel config (secret stored in OS keychain).
+    #[serde(default)]
+    pub feishu: DesktopFeishuConfig,
 }
 
 fn now_ms() -> u64 {
@@ -214,6 +256,9 @@ impl Default for DesktopConfig {
             quick_bar_shortcut: default_quick_bar_shortcut(),
             node_wsl_map: BTreeMap::new(),
             desktop_notifications_enabled: true,
+            output_language: None,
+            webhook: None,
+            feishu: DesktopFeishuConfig::default(),
         }
     }
 }

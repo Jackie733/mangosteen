@@ -78,6 +78,7 @@ export interface ChannelWorkspace {
   nodeId?: string;
   nodeName?: string;
   online?: boolean;
+  isGeneral?: boolean;
 }
 
 export interface ChannelModelOption {
@@ -242,7 +243,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
   const workspaceOfRef = (ref: TaskRef) => workspaceOf(ref.root, ref.nodeId);
   const workspaceById = (id: string) => workspaces().find((ws) => ws.id === id);
   const isGeneralWorkspace = (ws: ChannelWorkspace | undefined): boolean =>
-    Boolean(ws && ws.id === deps.general.id && normalizeTaskRefNodeId(ws.nodeId) === "local");
+    Boolean(ws && (ws.isGeneral || (ws.id === deps.general.id && normalizeTaskRefNodeId(ws.nodeId) === "local")));
   const workspaceLabel = (ws: ChannelWorkspace): string => {
     const node = normalizeTaskRefNodeId(ws.nodeId);
     const base = node !== "local" ? `[${ws.nodeName || node}] ${ws.name}` : ws.name;

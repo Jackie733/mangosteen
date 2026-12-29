@@ -871,6 +871,103 @@ async function injectMockTauri(
                     distro: "Ubuntu",
                   },
                 };
+              case "desktop_get_app_preferences":
+                return (window as unknown as { __APP_PREFS__?: unknown }).__APP_PREFS__ ?? {
+                  notificationsEnabled: true,
+                  outputLanguage: "auto",
+                  outputLanguageConfigured: false,
+                  webhookEnabled: false,
+                  webhookUrl: "",
+                  publicBaseUrl: "",
+                  webhookConfigured: false,
+                };
+              case "desktop_update_app_preferences": {
+                const inp = (args?.input ?? {}) as Record<string, unknown>;
+                const prev = ((window as unknown as { __APP_PREFS__?: Record<string, unknown> }).__APP_PREFS__ ?? {
+                  notificationsEnabled: true,
+                  outputLanguage: "auto",
+                  outputLanguageConfigured: false,
+                  webhookEnabled: false,
+                  webhookUrl: "",
+                  publicBaseUrl: "",
+                  webhookConfigured: false,
+                });
+                const next = {
+                  ...prev,
+                  ...(inp.notificationsEnabled !== undefined ? { notificationsEnabled: Boolean(inp.notificationsEnabled) } : {}),
+                  ...(inp.outputLanguage !== undefined ? { outputLanguage: String(inp.outputLanguage), outputLanguageConfigured: true } : {}),
+                  ...(inp.webhookEnabled !== undefined ? { webhookEnabled: Boolean(inp.webhookEnabled), webhookConfigured: true } : {}),
+                  ...(inp.webhookUrl !== undefined ? { webhookUrl: String(inp.webhookUrl), webhookConfigured: true } : {}),
+                  ...(inp.publicBaseUrl !== undefined ? { publicBaseUrl: String(inp.publicBaseUrl), webhookConfigured: true } : {}),
+                };
+                (window as unknown as { __APP_PREFS__?: unknown }).__APP_PREFS__ = next;
+                return { preferences: next, sync: { syncedCount: 2, failedProfiles: [] } };
+              }
+              case "desktop_test_webhook":
+                return { ok: true, status: 200 };
+              case "desktop_list_mcp_servers":
+                return {
+                  managed: true,
+                  servers: (window as unknown as { __APP_MCPS__?: unknown[] }).__APP_MCPS__ ?? [],
+                };
+              case "desktop_upsert_mcp_server": {
+                const inp = (args?.input ?? {}) as Record<string, unknown>;
+                const prev = ((window as unknown as { __APP_MCPS__?: Array<Record<string, unknown>> }).__APP_MCPS__ ?? []);
+                const item = {
+                  id: String(inp.id || ""),
+                  name: String(inp.name || ""),
+                  transport: String(inp.transport || "stdio"),
+                  enabled: inp.enabled !== false,
+                  command: inp.command ?? null,
+                  args: Array.isArray(inp.args) ? inp.args : [],
+                  cwd: inp.cwd ?? null,
+                  envKeys: Object.keys((inp.env ?? {}) as Record<string, string>),
+                  url: inp.url ?? null,
+                  headerKeys: Object.keys((inp.headers ?? {}) as Record<string, string>),
+                  targetProfileIds: Array.isArray(inp.targetProfileIds) ? inp.targetProfileIds : [],
+                };
+                const next = [...prev.filter((s) => s.id !== item.id), item];
+                (window as unknown as { __APP_MCPS__?: unknown }).__APP_MCPS__ = next;
+                return { managed: true, servers: next, sync: { syncedCount: 2, failedProfiles: [] } };
+              }
+              case "desktop_delete_mcp_server": {
+                const prev = ((window as unknown as { __APP_MCPS__?: Array<Record<string, unknown>> }).__APP_MCPS__ ?? []);
+                const next = prev.filter((s) => s.id !== String(args?.id || ""));
+                (window as unknown as { __APP_MCPS__?: unknown }).__APP_MCPS__ = next;
+                return { managed: true, servers: next, sync: { syncedCount: 2, failedProfiles: [] } };
+              }
+              case "desktop_get_feishu_settings":
+                return (window as unknown as { __APP_FEISHU__?: unknown }).__APP_FEISHU__ ?? {
+                  enabled: false,
+                  appId: "",
+                  openId: "",
+                  defaultTarget: null,
+                  secretSet: false,
+                  state: "disabled",
+                  error: null,
+                  connectedAt: null,
+                  focus: null,
+                  conflictDevices: [],
+                };
+              case "desktop_update_feishu_settings": {
+                const inp = (args?.input ?? {}) as Record<string, unknown>;
+                const next = {
+                  enabled: Boolean(inp.enabled),
+                  appId: String(inp.appId || ""),
+                  openId: String(inp.openId || ""),
+                  defaultTarget: inp.defaultTarget ?? null,
+                  secretSet: Boolean(inp.appSecret),
+                  state: inp.enabled ? "connected" : "disabled",
+                  error: null,
+                  connectedAt: inp.enabled ? Date.now() : null,
+                  focus: null,
+                  conflictDevices: [],
+                };
+                (window as unknown as { __APP_FEISHU__?: unknown }).__APP_FEISHU__ = next;
+                return next;
+              }
+              case "desktop_test_feishu":
+                return { ok: true };
               default:
                 return null;
             }
@@ -1810,16 +1907,58 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       });
       await page.waitForSelector('[data-testid="composer-project-btn"]');
 
-      // 5. Test Device Service Settings (模型 / MCP / 飞书) accessible from Settings -> 设备与连接!
+      // 5. Verify Unified Flat 7-Section Settings (NO nested GlobalSettingsModal, NO 设备节点!)
       await page.click('[data-testid="sidebar-settings-btn"]');
       await page.waitForSelector('[data-testid="settings-canvas"]');
-      await page.waitForSelector('[data-testid="device-service-settings-btn-wsl-ubuntu"]');
-      await page.click('[data-testid="device-service-settings-btn-wsl-ubuntu"]');
-      await page.waitForSelector('#mgs-workspace-canvas-host [data-layout="in-canvas"]');
-      await page.keyboard.press("Escape");
-      await page.waitForFunction(
-        () => !document.querySelector('#mgs-workspace-canvas-host [data-layout="in-canvas"]'),
+      // Old nested "服务设置" button must be completely gone from Devices section
+      expect(await page.$('[data-testid="device-service-settings-btn-wsl-ubuntu"]')).toBeNull();
+      // Device operational controls (remote terminal toggle + restart button) live inline in Devices
+      await page.waitForSelector('[data-testid="device-ops-strip-wsl-ubuntu"]');
+
+      // Verify all 7 top-level flat navigation items exist and legacy "设备节点" does not
+      const navIds = await page.$$eval('[data-testid="settings-nav"] [data-testid^="settings-nav-"]', (els) =>
+        els.map((el) => el.getAttribute("data-testid")),
       );
+      expect(navIds).toEqual([
+        "settings-nav-general",
+        "settings-nav-notifications",
+        "settings-nav-channels",
+        "settings-nav-models",
+        "settings-nav-mcp",
+        "settings-nav-connections",
+        "settings-nav-about",
+      ]);
+
+      // Verify 通知 (native notifications + app-level webhook)
+      await page.click('[data-testid="settings-nav-notifications"]');
+      await page.waitForSelector('[data-testid="settings-section-notifications"]');
+      await page.waitForSelector('[data-testid="settings-notifications-switch"]');
+      await page.waitForSelector('[data-testid="settings-webhook-switch"]');
+
+      // Verify 消息渠道 (desktop-hosted cross-device Feishu)
+      await page.click('[data-testid="settings-nav-channels"]');
+      await page.waitForSelector('[data-testid="settings-section-channels"]');
+      await page.waitForSelector('[data-testid="desktop-feishu-enabled-switch"]');
+
+      // Verify 模型与 CLI (flat top-level with device switcher, NEVER opens nested GlobalSettingsModal!)
+      await page.click('[data-testid="settings-nav-models"]');
+      await page.waitForSelector('[data-testid="settings-section-models"]');
+      await page.waitForSelector('[data-testid="models-device-switcher"]');
+      expect(await page.$('[data-testid="global-settings-modal"]')).toBeNull();
+
+      // Verify MCP (app-level global MCP registry)
+      await page.click('[data-testid="settings-nav-mcp"]');
+      await page.waitForSelector('[data-testid="settings-section-mcp"]');
+      await page.click('[data-testid="desktop-mcp-add-btn"]');
+      await page.waitForSelector('[data-testid="desktop-mcp-editor"]');
+      await page.type('[data-testid="desktop-mcp-id-input"]', "demo-mcp");
+      await page.type('[data-testid="desktop-mcp-name-input"]', "Demo MCP");
+      await page.type('[data-testid="desktop-mcp-command-input"]', "npx");
+      await page.click('[data-testid="desktop-mcp-save-btn"]');
+      await page.waitForSelector('[data-testid="desktop-mcp-row-demo-mcp"]');
+
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('[data-testid="settings-canvas"]'));
 
       // 6. Test Unsaved Draft Guard when clicking a DIFFERENT device's task in the sidebar
       await page.click('[data-testid="sidebar-timeline-task-wsl-ubuntu-task-wsl-demo1"]');

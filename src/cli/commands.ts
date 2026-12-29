@@ -1268,6 +1268,11 @@ export async function executeCliCommand(
       throw new MangosteenError("invalid_input", nodeUsage);
     }
 
+    case "desktop-feishu": {
+      const { runDesktopFeishuDaemon } = await import("../hub/channels/desktop_feishu_daemon.ts");
+      return await runDesktopFeishuDaemon();
+    }
+
     default:
       throw new MangosteenError("invalid_input", `未知命令: ${command}（运行 mgs --help 查看可用命令）`);
   }
