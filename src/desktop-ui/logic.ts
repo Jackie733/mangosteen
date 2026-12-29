@@ -1,5 +1,6 @@
 import type {
   AnswerElicitationResult,
+  BridgeRouteMode,
   ConnectionStatus,
   DesktopEnvironmentInfo,
   DeviceRuntimeProvisionResponse,
@@ -7,6 +8,7 @@ import type {
   HubProfileView,
   LocalServiceStatus,
   MobileExportStatus,
+  NavigatePayload,
   SshForwardInput,
   WorkspaceElicitationItem,
   WorkspaceInboxTaskItem,
@@ -18,6 +20,7 @@ import type {
 export type StatusTone = "ok" | "info" | "warn" | "err" | "muted";
 export type SettingsSection = "connections" | "general" | "about";
 export type MainViewTab = "inbox" | "devices";
+export type MainView = "inbox" | "devices" | "workspace";
 
 export const ATTENTION_PRIORITY: Record<string, number> = {
   needs_attention: 0,
@@ -1014,4 +1017,86 @@ export function buildWorkspaceProjectRows(
     return String(a.profileName).localeCompare(String(b.profileName), "zh-CN");
   });
   return rows;
+}
+
+export function normalizeSettingsSection(raw: string | null | undefined): SettingsSection {
+  const clean = raw?.trim().toLowerCase();
+  if (clean === "general") return "general";
+  if (clean === "about") return "about";
+  return "connections";
+}
+
+export function normalizeRouteMode(raw: string | null | undefined): BridgeRouteMode {
+  const clean = raw?.trim().toLowerCase();
+  return clean === "aggregated" || clean === "legacy" ? "aggregated" : "local";
+}
+
+export function pickDefaultDeviceProjectId(
+  source: Pick<WorkspaceSourceSnapshot, "projects"> | null | undefined,
+  preferredProjectId?: string | null,
+): string | null {
+  const projects = Array.isArray(source?.projects) ? source.projects : [];
+  if (preferredProjectId) {
+    return preferredProjectId;
+  }
+  const firstRepo = projects.find((p) => !p.isGeneral && p.id !== "__general__" && !p.stale && p.online !== false);
+  if (firstRepo) return firstRepo.id;
+  const general = projects.find((p) => (p.isGeneral || p.id === "__general__") && !p.stale && p.online !== false);
+  if (general) return general.id;
+  return projects[0]?.id ?? null;
+}
+
+export type ResolvedNavigateCommand =
+  | { kind: "inbox" }
+  | { kind: "devices" }
+  | { kind: "settings"; section: SettingsSection }
+  | {
+      kind: "workspace";
+      profileId: string;
+      mode: BridgeRouteMode;
+      projectId: string | null;
+      taskId: string | null;
+      resolvedBridge?: {
+        runtimeId: string | null;
+        generation: number;
+        apiBaseUrl: string;
+      };
+    };
+
+export function resolveNavigatePayload(
+  payload: NavigatePayload | null | undefined,
+): ResolvedNavigateCommand | null {
+  if (!payload || typeof payload !== "object") return null;
+  const view = payload.view?.trim().toLowerCase() ?? "";
+  if (view === "inbox") return { kind: "inbox" };
+  if (view === "devices") return { kind: "devices" };
+  if (view === "settings") {
+    return { kind: "settings", section: normalizeSettingsSection(payload.settingsSection) };
+  }
+  const profileId = payload.profileId?.trim() || "";
+  if (view === "workspace" || profileId) {
+    if (!profileId) return null;
+    const apiBaseUrl = payload.apiBaseUrl?.trim() || "";
+    const generation =
+      typeof payload.generation === "number" && Number.isFinite(payload.generation)
+        ? payload.generation
+        : 1;
+    return {
+      kind: "workspace",
+      profileId,
+      mode: normalizeRouteMode(payload.mode),
+      projectId: payload.project?.trim() || null,
+      taskId: payload.task?.trim() || null,
+      ...(apiBaseUrl
+        ? {
+            resolvedBridge: {
+              runtimeId: payload.runtimeId?.trim() || null,
+              generation,
+              apiBaseUrl,
+            },
+          }
+        : {}),
+    };
+  }
+  return null;
 }

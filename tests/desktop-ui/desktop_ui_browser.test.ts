@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type { Browser, Page } from "puppeteer-core";
 import { buildDesktopUi } from "../../scripts/build-desktop-ui.ts";
 import { resolveTestBrowser } from "../web/browser_env.ts";
+import { startMockDeviceHub, type RunningMockDeviceHub } from "./mock_device_hub.ts";
 
 const ROOT = path.resolve(import.meta.dir, "../..");
 const DIST_DIR = path.join(ROOT, "apps", "desktop", "dist");
@@ -542,6 +543,7 @@ function buildMockFixtures() {
     version: "1.1.0",
     platform: "windows",
     arch: "x86_64",
+    bridgeBaseUrl: "http://127.0.0.1:4319",
     bridgeUrl: "http://127.0.0.1:4319",
     bridgePort: 4319,
     activeProfileId: "wsl-ubuntu",
@@ -583,6 +585,11 @@ async function injectMockTauri(
     answerMode?: "ok" | "conflict" | "timeout";
     dispatchMode?: "ok" | "timeout";
     trayMode?: "normal" | "unreachable" | "clear";
+    bridgeRoutes?: Record<
+      string,
+      { apiBaseUrl: string; runtimeId: string; generation: number; error?: string }
+    >;
+    pendingNavigation?: Record<string, unknown> | null;
   },
 ) {
   await page.evaluateOnNewDocument(
@@ -596,6 +603,18 @@ async function injectMockTauri(
 
       const fixturesData = payload.fixtures;
       const listeners = new Map<string, Array<(ev: { payload: unknown }) => void>>();
+      let pendingNav = payload.pendingNavigation ?? null;
+
+      (
+        window as unknown as {
+          __EMIT_TAURI_EVENT__: (name: string, evPayload: unknown) => void;
+        }
+      ).__EMIT_TAURI_EVENT__ = (name: string, evPayload: unknown) => {
+        const list = listeners.get(name) ?? [];
+        for (const fn of list) {
+          fn({ payload: evPayload });
+        }
+      };
 
       (window as unknown as { __TAURI__: unknown }).__TAURI__ = {
         core: {
@@ -613,6 +632,30 @@ async function injectMockTauri(
                 return fixturesData.snapshot;
               case "desktop_take_overview_notice":
                 return null;
+              case "desktop_take_pending_navigation": {
+                const taken = pendingNav;
+                pendingNav = null;
+                return taken;
+              }
+              case "desktop_ensure_profile_bridge": {
+                const profileId = String(args?.profileId ?? "");
+                const mode = String(args?.mode ?? "local");
+                const route = payload.bridgeRoutes?.[profileId];
+                if (!route) {
+                  throw new Error(`未找到目标 Hub 配置: ${profileId}`);
+                }
+                if (route.error) {
+                  throw new Error(route.error);
+                }
+                return {
+                  profileId,
+                  runtimeId: route.runtimeId,
+                  generation: route.generation,
+                  mode,
+                  apiBaseUrl: route.apiBaseUrl,
+                  status: "online",
+                };
+              }
               case "desktop_quick_list_projects":
                 return fixturesData.quickProjects;
               case "desktop_quick_dispatch_task":
@@ -730,6 +773,8 @@ async function injectMockTauri(
       answerMode: options?.answerMode ?? "ok",
       dispatchMode: options?.dispatchMode ?? "ok",
       trayMode: options?.trayMode ?? "normal",
+      bridgeRoutes: options?.bridgeRoutes ?? null,
+      pendingNavigation: options?.pendingNavigation ?? null,
     },
   );
 }
@@ -1172,4 +1217,416 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await unreachable.page.close();
     }
   }, 30_000);
+
+  test("Unified Single-App Desktop: 2-device real HTTP+WS live streaming, zero-jump switching, zero state bleed & screenshots", async () => {
+    const devWsl: RunningMockDeviceHub = startMockDeviceHub({
+      profileId: "wsl-ubuntu",
+      runtimeId: "11111111-1111-1111-1111-111111111111",
+      deviceName: "本机 WSL (Ubuntu)",
+      generation: 3,
+      projects: [
+        {
+          id: "mangosteen",
+          name: "mangosteen",
+          root: "/home/dev/code/mangosteen",
+          tasks: [
+            {
+              id: "task-desktop01",
+              title: "重构桌面端内置 UI 为 React 19 + coss UI",
+              branch: "feat/desktop-react-ui",
+              baseBranch: "main",
+              userPrompt: "请把桌面内置 UI 重构为统一单应用壳体。",
+              assistantReply: "已完成单应用壳体与 Joined Paper Card 布局迁移，并补齐了无跳转切换与脏状态守卫。",
+              diffStats: { filesChanged: 14, additions: 842, deletions: 310 },
+            },
+          ],
+        },
+        {
+          id: "demo",
+          name: "demo",
+          root: "/home/dev/code/demo",
+          tasks: [
+            {
+              id: "task-wsl-demo1",
+              title: "优化本地 WSL 并发缓存索引",
+              branch: "feat/wsl-cache-index",
+              baseBranch: "main",
+              userPrompt: "帮我检查 `demo` 仓库在 WSL2 下扫描大目录的性能瓶颈。",
+              assistantReply:
+                "已定位到 `scanWorkspaceTree` 中的串行 stat 调用，改为分批并行读取后扫描耗时从 480ms 降至 62ms。",
+              diffStats: { filesChanged: 3, additions: 96, deletions: 14 },
+            },
+          ],
+        },
+      ],
+    });
+
+    const devUbuntu116: RunningMockDeviceHub = startMockDeviceHub({
+      profileId: "ubuntu-116",
+      runtimeId: "22222222-2222-2222-2222-222222222222",
+      deviceName: "Ubuntu 116",
+      generation: 4,
+      projects: [
+        {
+          id: "workbench",
+          name: "workbench",
+          root: "/srv/code/workbench",
+          tasks: [
+            {
+              id: "task-wb-116",
+              title: "统一桌面单应用架构：零跳转工作台集成",
+              branch: "feat/unified-desktop-shell",
+              baseBranch: "main",
+              userPrompt:
+                "请在同一个 Tauri 桌面窗口内直接嵌入 `MangosteenWorkspace`，切换设备时零跳转、零白闪且实时流式同步。",
+              assistantReply: [
+                "### 已完成零跳转单应用桌面集成",
+                "",
+                "- 通过 `desktop_ensure_profile_bridge` 获取设备路径路由 `http://127.0.0.1:<port>/p/<profileId>`",
+                "- 调用 `switchActiveRuntimeTransport` 原子清空旧设备缓存并切换实时 WebSocket 频道",
+                "- 左侧常驻多设备 → 项目 → 任务树，右侧 Joined Paper Card 直接承载完整对话、Composer、Diff 与终端",
+              ].join("\n"),
+              diffStats: { filesChanged: 8, additions: 412, deletions: 64 },
+            },
+          ],
+        },
+      ],
+    });
+
+    const fixtures = buildMockFixtures();
+    // Point Device B to "Ubuntu 116" with project "workbench" matching the E2E spec
+    const ubuntu116Source = fixtures.snapshot.sources[1]!;
+    ubuntu116Source.profileId = "ubuntu-116";
+    ubuntu116Source.name = "Ubuntu 116";
+    ubuntu116Source.generation = 4;
+    ubuntu116Source.projects = [
+      {
+        profileId: "ubuntu-116",
+        runtimeId: "22222222-2222-2222-2222-222222222222",
+        profileName: "Ubuntu 116",
+        id: "__general__",
+        name: "通用会话",
+        root: "",
+        isGeneral: true,
+        initialized: true,
+        isGitRepo: false,
+        openCount: 0,
+        attentionCount: 0,
+        runningCount: 0,
+        online: true,
+        stale: false,
+      },
+      {
+        profileId: "ubuntu-116",
+        runtimeId: "22222222-2222-2222-2222-222222222222",
+        profileName: "Ubuntu 116",
+        id: "workbench",
+        name: "workbench",
+        root: "/srv/code/workbench",
+        isGeneral: false,
+        initialized: true,
+        isGitRepo: true,
+        openCount: 1,
+        attentionCount: 1,
+        runningCount: 0,
+        online: true,
+        stale: false,
+      },
+    ];
+    ubuntu116Source.inbox.attention[0]!.profileId = "ubuntu-116";
+    ubuntu116Source.inbox.attention[0]!.profileName = "Ubuntu 116";
+    ubuntu116Source.inbox.attention[0]!.projectId = "workbench";
+    ubuntu116Source.inbox.attention[0]!.projectName = "workbench";
+    ubuntu116Source.inbox.attention[0]!.taskId = "task-wb-116";
+    ubuntu116Source.inbox.attention[0]!.title = "统一桌面单应用架构：零跳转工作台集成";
+    fixtures.profiles[1]!.id = "ubuntu-116";
+    fixtures.profiles[1]!.name = "Ubuntu 116";
+
+    expect(browser, "Chromium must be available to run 2-device E2E").not.toBeNull();
+    const page = await browser!.newPage();
+    await page.setViewport({ width: 1440, height: 900 });
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    try {
+      await injectMockTauri(page, fixtures, {
+        theme: "light",
+        bridgeRoutes: {
+          "wsl-ubuntu": {
+            apiBaseUrl: devWsl.url,
+            runtimeId: "11111111-1111-1111-1111-111111111111",
+            generation: 3,
+          },
+          "ubuntu-116": {
+            apiBaseUrl: devUbuntu116.url,
+            runtimeId: "22222222-2222-2222-2222-222222222222",
+            generation: 4,
+          },
+          "ssh-legacy": {
+            apiBaseUrl: "",
+            runtimeId: "33333333-3333-3333-3333-333333333333",
+            generation: 1,
+            error: "该服务缺少 scope-local 能力，请升级或点击「打开原聚合视图」",
+          },
+        },
+      });
+      await page.goto(`${baseUrl}/`, { waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="inbox-view"]');
+
+      // Stamp the JS page instance to prove ZERO page reloads occur throughout the entire flow.
+      const initialLocation = await page.evaluate(() => {
+        (window as unknown as { __MGS_PAGE_STAMP__: string }).__MGS_PAGE_STAMP__ = "unified-single-app";
+        return { origin: window.location.origin, pathname: window.location.pathname };
+      });
+      // No device selected yet -> zero WebSocket connections opened.
+      expect(devWsl.activeWsCount()).toBe(0);
+      expect(devUbuntu116.activeWsCount()).toBe(0);
+
+      // 1. Click Ubuntu 116 -> workbench in the left multi-device sidebar
+      await page.click('[data-testid="sidebar-project-row-ubuntu-116-workbench"]');
+      await page.waitForSelector('[data-testid="task-select-btn-task-wb-116"]');
+
+      // Verify ZERO page reload and MangosteenWorkspace mounted in-place
+      const afterUbuntuClick = await page.evaluate(() => ({
+        stamp: (window as unknown as { __MGS_PAGE_STAMP__?: string }).__MGS_PAGE_STAMP__,
+        origin: window.location.origin,
+        pathname: window.location.pathname,
+        hasWorkspace: Boolean(document.querySelector(".mangosteen-workspace-desktop")),
+        activeProfile: document.querySelector("[data-active-profile]")?.getAttribute("data-active-profile"),
+      }));
+      expect(afterUbuntuClick.stamp).toBe("unified-single-app");
+      expect(afterUbuntuClick.origin).toBe(initialLocation.origin);
+      expect(afterUbuntuClick.pathname).toBe(initialLocation.pathname);
+      expect(afterUbuntuClick.hasWorkspace).toBe(true);
+      expect(afterUbuntuClick.activeProfile).toBe("ubuntu-116");
+
+      // Click task-wb-116 in the sidebar -> real conversation renders in-place
+      await page.click('[data-testid="task-select-btn-task-wb-116"]');
+      await page.waitForFunction(() =>
+        (document.body.innerText || "").includes("已完成零跳转单应用桌面集成"),
+      );
+      await page.waitForSelector("#mgs-composer-input");
+
+      // Wait for real WS on Ubuntu 116 to connect with scope=local
+      await page.waitForFunction(() => true);
+      const waitForWs = async (hub: RunningMockDeviceHub) => {
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline && hub.activeWsCount() === 0) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        expect(hub.activeWsCount()).toBeGreaterThan(0);
+      };
+      await waitForWs(devUbuntu116);
+      expect(devUbuntu116.wsUrls.some((u) => u.includes("scope=local"))).toBe(true);
+
+      // Stream live run.started + run.delta over Ubuntu 116 WebSocket
+      const run116Id = "run-live-116";
+      devUbuntu116.broadcast({
+        type: "run.started",
+        projectId: "workbench",
+        taskId: "task-wb-116",
+        run: {
+          id: run116Id,
+          taskId: "task-wb-116",
+          projectId: "workbench",
+          root: "/srv/code/workbench",
+          action: "turn",
+          harness: "codex",
+          model: "gpt-5.4",
+          status: "running",
+          startedAt: Date.now(),
+          endedAt: null,
+          exitCode: null,
+          durationMs: 0,
+          waitingElicitationCount: 0,
+        },
+        at: Date.now(),
+      });
+      devUbuntu116.broadcast({
+        type: "run.delta",
+        runId: run116Id,
+        kind: "text",
+        text: "正在通过本地路径桥接实时流式同步 Ubuntu 116 增量输出...",
+        at: Date.now(),
+      });
+      await page.waitForFunction(() =>
+        (document.body.innerText || "").includes("正在通过本地路径桥接实时流式同步 Ubuntu 116 增量输出..."),
+      );
+
+      // Verify zero "返回工作空间" text and clean layout
+      expect(await page.evaluate(() => document.body.innerText.includes("返回工作空间"))).toBe(false);
+      await assertCleanLayout(page, consoleErrors, pageErrors);
+
+      if (CAPTURE_DIR) {
+        await waitForTransitions(page);
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "unified-workspace-ubuntu116-light.png") });
+        // Capture Dark theme of unified workspace with live conversation + Composer
+        await page.click('[data-testid="sidebar-theme-btn"]');
+        await page.waitForSelector('[data-testid="sidebar-theme-dark"]');
+        await page.click('[data-testid="sidebar-theme-dark"]');
+        await waitForTransitions(page);
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "unified-workspace-ubuntu116-dark.png") });
+        // Switch back to Light theme
+        await page.click('[data-testid="sidebar-theme-btn"]');
+        await page.waitForSelector('[data-testid="sidebar-theme-light"]');
+        await page.click('[data-testid="sidebar-theme-light"]');
+        await waitForTransitions(page);
+      }
+
+      // End live run on Ubuntu 116
+      devUbuntu116.broadcast({
+        type: "run.ended",
+        projectId: "workbench",
+        taskId: "task-wb-116",
+        run: { id: run116Id, action: "turn", status: "succeeded" },
+        at: Date.now(),
+      });
+
+      // 2. Click 本机 WSL -> demo directly in the SAME sidebar -> instant in-place switch, zero state bleed!
+      await page.click('[data-testid="sidebar-project-row-wsl-ubuntu-demo"]');
+      await page.waitForSelector('[data-testid="task-select-btn-task-wsl-demo1"]');
+
+      const afterWslSwitch = await page.evaluate(() => ({
+        stamp: (window as unknown as { __MGS_PAGE_STAMP__?: string }).__MGS_PAGE_STAMP__,
+        activeProfile: document.querySelector("[data-active-profile]")?.getAttribute("data-active-profile"),
+        hasOldUbuntuText: document.body.innerText.includes("已完成零跳转单应用桌面集成"),
+        hasOldStreamText: document.body.innerText.includes("Ubuntu 116 增量输出"),
+      }));
+      expect(afterWslSwitch.stamp).toBe("unified-single-app");
+      expect(afterWslSwitch.activeProfile).toBe("wsl-ubuntu");
+      expect(afterWslSwitch.hasOldUbuntuText).toBe(false);
+      expect(afterWslSwitch.hasOldStreamText).toBe(false);
+
+      // Open task-wsl-demo1 and verify live WS streaming on 本机 WSL
+      await page.click('[data-testid="task-select-btn-task-wsl-demo1"]');
+      await page.waitForFunction(() =>
+        (document.body.innerText || "").includes("scanWorkspaceTree"),
+      );
+      await waitForWs(devWsl);
+      expect(devWsl.wsUrls.some((u) => u.includes("scope=local"))).toBe(true);
+      // Old Ubuntu 116 WS must have closed cleanly
+      const closeDeadline = Date.now() + 3000;
+      while (Date.now() < closeDeadline && devUbuntu116.activeWsCount() > 0) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      expect(devUbuntu116.activeWsCount()).toBe(0);
+
+      const runWslId = "run-live-wsl";
+      devWsl.broadcast({
+        type: "run.started",
+        projectId: "demo",
+        taskId: "task-wsl-demo1",
+        run: {
+          id: runWslId,
+          taskId: "task-wsl-demo1",
+          projectId: "demo",
+          root: "/home/dev/code/demo",
+          action: "turn",
+          harness: "codex",
+          model: "gpt-5.4",
+          status: "running",
+          startedAt: Date.now(),
+          endedAt: null,
+          exitCode: null,
+          durationMs: 0,
+          waitingElicitationCount: 0,
+        },
+        at: Date.now(),
+      });
+      devWsl.broadcast({
+        type: "run.delta",
+        runId: runWslId,
+        kind: "text",
+        text: "本机 WSL 实时增量流已成功接入单应用工作台！",
+        at: Date.now(),
+      });
+      await page.waitForFunction(() =>
+        (document.body.innerText || "").includes("本机 WSL 实时增量流已成功接入单应用工作台！"),
+      );
+
+      if (CAPTURE_DIR) {
+        await waitForTransitions(page);
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "unified-workspace-wsl-light.png") });
+      }
+
+      devWsl.broadcast({
+        type: "run.ended",
+        projectId: "demo",
+        taskId: "task-wsl-demo1",
+        run: { id: runWslId, action: "turn", status: "succeeded" },
+        at: Date.now(),
+      });
+
+      // 3. Test Device Hub Settings in-canvas inside the Joined Paper Card
+      await page.evaluate(() => {
+        document.querySelector<HTMLButtonElement>('[data-testid="sidebar-device-settings-wsl-ubuntu"]')?.click();
+      });
+      await page.waitForSelector('#mgs-workspace-canvas-host [data-layout="in-canvas"]');
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(
+        () => !document.querySelector('#mgs-workspace-canvas-host [data-layout="in-canvas"]'),
+      );
+
+      // 4. Test Unsaved Draft Guard when switching to a DIFFERENT device
+      await page.waitForSelector("#mgs-composer-input");
+      await page.click("#mgs-composer-input");
+      await page.type("#mgs-composer-input", "未发送的草稿内容");
+      await page.click('[data-testid="sidebar-project-row-ubuntu-116-workbench"]');
+      await page.waitForSelector('[data-testid="device-switch-unsaved-dialog"]');
+      await page.click('[data-testid="device-switch-confirm-btn"]');
+      await page.waitForFunction(
+        () =>
+          document.querySelector("[data-active-profile]")?.getAttribute("data-active-profile") ===
+          "ubuntu-116",
+      );
+
+      // 5. Switch cleanly across 收件箱, 设备, and 桌面设置 -> zero page jumps, zero 返回工作空间!
+      await page.click('[data-testid="sidebar-nav-inbox"]');
+      await page.waitForSelector('[data-testid="inbox-view"]');
+      expect(await page.evaluate(() => document.body.innerText.includes("返回工作空间"))).toBe(false);
+      if (CAPTURE_DIR) {
+        await waitForTransitions(page);
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "unified-inbox-light.png") });
+      }
+
+      await page.click('[data-testid="sidebar-nav-devices"]');
+      await page.waitForSelector('[data-testid="devices-view"]');
+      expect(await page.evaluate(() => document.body.innerText.includes("返回工作空间"))).toBe(false);
+
+      await page.click('[data-testid="sidebar-settings-btn"]');
+      await page.waitForSelector('[data-testid="settings-canvas"]');
+      expect(await page.evaluate(() => document.body.innerText.includes("返回工作空间"))).toBe(false);
+      if (CAPTURE_DIR) {
+        await waitForTransitions(page);
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "unified-settings-light.png") });
+      }
+
+      // Close settings -> verify ZERO page reload & zero desktop_open_workspace / desktop_focus_task jumps
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('[data-testid="settings-canvas"]'));
+
+      const finalAudit = await page.evaluate(() => ({
+        stamp: (window as unknown as { __MGS_PAGE_STAMP__?: string }).__MGS_PAGE_STAMP__,
+        cmds: (
+          (window as unknown as { __TAURI_CALLS__: Array<{ cmd: string }> }).__TAURI_CALLS__ || []
+        ).map((c) => c.cmd),
+      }));
+      expect(finalAudit.stamp).toBe("unified-single-app");
+      expect(finalAudit.cmds).toContain("desktop_ensure_profile_bridge");
+      expect(finalAudit.cmds).toContain("desktop_take_pending_navigation");
+      expect(finalAudit.cmds).not.toContain("desktop_open_workspace");
+      expect(finalAudit.cmds).not.toContain("desktop_focus_task");
+      expect(finalAudit.cmds).not.toContain("desktop_set_badge_count");
+
+      await assertCleanLayout(page, consoleErrors, pageErrors);
+    } finally {
+      await page.close();
+      devWsl.stop();
+      devUbuntu116.stop();
+    }
+  }, 45_000);
 });

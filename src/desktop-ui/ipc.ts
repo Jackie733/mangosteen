@@ -7,11 +7,13 @@ import type {
   DesktopInfo,
   DesktopUpdateCheckResult,
   DeviceRuntimeProvisionResponse,
+  EnsureProfileBridgeResult,
   HubProbeResult,
   HubProfileView,
   JoinWorkspaceResponse,
   LeaveWorkspaceResponse,
   MigrateDeviceRuntimeInput,
+  NavigatePayload,
   ProvisionHubResponse,
   QuickDispatchInput,
   QuickDispatchResult,
@@ -143,6 +145,16 @@ export const desktopIpc = {
     invokeTauri<SetWslKeepaliveResponse>("desktop_set_wsl_keepalive", { profileId, enabled }),
   connectWslProfile: (input: ConnectWslProfileInput) =>
     invokeTauri<JoinWorkspaceResponse>("desktop_connect_wsl_profile", { input }),
+  ensureProfileBridge: (args: {
+    profileId: string;
+    mode?: "local" | "aggregated" | null;
+  }) =>
+    invokeTauri<EnsureProfileBridgeResult>("desktop_ensure_profile_bridge", {
+      profileId: args.profileId,
+      mode: args.mode ?? "local",
+    }),
+  takePendingNavigation: () =>
+    invokeTauri<NavigatePayload | null>("desktop_take_pending_navigation"),
   openOverview: () => invokeTauri<void>("desktop_open_overview"),
   openLauncher: () => invokeTauri<void>("desktop_open_launcher"),
   openWorkspace: (args: {

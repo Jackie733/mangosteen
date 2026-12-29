@@ -1,60 +1,52 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect } from "react";
 import {
   applyResolvedThemeToDom,
-  persistTheme,
   readStoredTheme,
-  resolveTheme,
   resolveThemeFromStorageEvent,
   subscribeSystemTheme,
   type ResolvedTheme,
   type ThemeMode,
 } from "../../web/lib/theme.ts";
+import { useUiStore } from "../../web/stores/uiStore.ts";
 
 export function useDesktopTheme(): {
   mode: ThemeMode;
   resolved: ResolvedTheme;
   setMode: (next: ThemeMode) => void;
 } {
-  const [mode, setModeState] = useState<ThemeMode>(() => readStoredTheme());
-  const [resolved, setResolved] = useState<ResolvedTheme>(() => resolveTheme(readStoredTheme()));
-
-  const applyMode = useCallback((nextMode: ThemeMode) => {
-    const nextResolved = resolveTheme(nextMode);
-    setModeState(nextMode);
-    setResolved(nextResolved);
-    applyResolvedThemeToDom(nextResolved, nextMode);
-  }, []);
+  const mode = useUiStore((s) => s.theme);
+  const resolved = useUiStore((s) => s.resolvedTheme);
+  const setStoreTheme = useUiStore((s) => s.setTheme);
 
   const setMode = useCallback(
     (nextMode: ThemeMode) => {
-      persistTheme(nextMode);
-      applyMode(nextMode);
+      setStoreTheme(nextMode);
     },
-    [applyMode],
+    [setStoreTheme],
   );
 
   useEffect(() => {
-    applyMode(readStoredTheme());
-  }, [applyMode]);
+    setStoreTheme(readStoredTheme());
+  }, [setStoreTheme]);
 
   useEffect(() => {
     const unsubSystem = subscribeSystemTheme((sysTheme) => {
       if (readStoredTheme() === "system") {
-        setResolved(sysTheme);
         applyResolvedThemeToDom(sysTheme, "system");
+        useUiStore.setState({ resolvedTheme: sysTheme });
       }
     });
 
     const onStorage = (event: StorageEvent) => {
       const next = resolveThemeFromStorageEvent(event);
-      if (next) applyMode(next);
+      if (next) setStoreTheme(next);
     };
     window.addEventListener("storage", onStorage);
     return () => {
       unsubSystem();
       window.removeEventListener("storage", onStorage);
     };
-  }, [applyMode]);
+  }, [setStoreTheme]);
 
   return { mode, resolved, setMode };
 }

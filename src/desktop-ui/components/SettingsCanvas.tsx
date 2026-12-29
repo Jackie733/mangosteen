@@ -254,7 +254,7 @@ export function SettingsCanvas({
             className="-ms-1 gap-1.5 text-muted-foreground hover:text-foreground"
           >
             <ArrowLeft aria-hidden="true" className="size-3.5" />
-            <span>返回工作空间</span>
+            <span>返回</span>
           </Button>
           <span aria-hidden="true" className="h-4 w-px shrink-0 bg-border" />
           <h1 className="flex min-w-0 items-center gap-2 text-sm font-semibold tracking-tight text-foreground">

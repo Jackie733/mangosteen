@@ -25,6 +25,8 @@ export interface HubProfileView {
   includeInWorkspace: boolean;
   wslKeepaliveEnabled: boolean;
   bridgeHost: string;
+  apiBaseUrl?: string;
+  aggregatedApiBaseUrl?: string;
   connectionStatus: ConnectionStatus;
   lastSeenAt?: number | null;
   lastError?: string | null;
@@ -36,6 +38,7 @@ export interface DesktopInfo {
   version: string;
   platform: string;
   arch: string;
+  bridgeBaseUrl?: string;
   bridgeUrl: string;
   bridgePort: number;
   activeProfileId?: string | null;
@@ -195,6 +198,8 @@ export interface WorkspaceSourceSnapshot {
   capabilities: string[];
   bridgeUrl?: string | null;
   legacyAggregatedUrl?: string | null;
+  apiBaseUrl?: string;
+  aggregatedApiBaseUrl?: string;
   localServiceStatus: LocalServiceStatus;
   directStatus: DirectConnectionStatus;
   mobileExportStatus: MobileExportStatus;
@@ -455,4 +460,36 @@ export interface AnswerElicitationResult {
   conflict: boolean;
   unknownOutcome: boolean;
   message?: string | null;
+}
+
+export type BridgeRouteMode = "local" | "aggregated";
+
+export interface NavigatePayload {
+  view?: "inbox" | "devices" | "settings" | "workspace" | string | null;
+  settingsSection?: "connections" | "general" | "about" | string | null;
+  profileId?: string | null;
+  runtimeId?: string | null;
+  generation?: number | null;
+  mode?: BridgeRouteMode | string | null;
+  apiBaseUrl?: string | null;
+  project?: string | null;
+  task?: string | null;
+}
+
+export interface EnsureProfileBridgeResult {
+  profileId: string;
+  runtimeId?: string | null;
+  generation: number;
+  mode: BridgeRouteMode | string;
+  apiBaseUrl: string;
+  status: ConnectionStatus;
+}
+
+export interface ActiveDeviceSession {
+  profileId: string;
+  runtimeId: string | null;
+  generation: number;
+  mode: BridgeRouteMode;
+  apiBaseUrl: string;
+  deviceName: string;
 }

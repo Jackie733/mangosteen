@@ -1,6 +1,32 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { desktopIpc, hasTauriIpc, isWindowFullscreen, listenTauri } from "../ipc.ts";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api } from "../../web/api.ts";
+import { isGlobalSearchShortcut } from "../../web/components/mangosteen/GlobalSearchDialog.tsx";
+import { MangosteenWorkspace } from "../../web/components/mangosteen/MangosteenWorkspace.tsx";
+import { requestCloseSettingsBeforeAction } from "../../web/components/mangosteen/SettingsDialogLayout.tsx";
+import { ShortcutCheatSheet } from "../../web/components/mangosteen/ShortcutCheatSheet.tsx";
+import WorkspaceDialogsHost from "../../web/components/mangosteen/WorkspaceDialogsHost.tsx";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../../web/components/ui/alert-dialog.tsx";
+import { Button } from "../../web/components/ui/button.tsx";
+import { focusComposerInput } from "../../web/lib/quickNewTask.ts";
+import {
+  connectMangosteenWs,
+  qk,
+  queryClient,
+  switchActiveRuntimeTransport,
+  useHubStateQuery,
+} from "../../web/queries.ts";
+import { hasUnsentDraftContent, useDraftStore } from "../../web/stores/draftStore.ts";
+import { useUiStore } from "../../web/stores/uiStore.ts";
 import { useDesktopTheme } from "../hooks/useDesktopTheme.ts";
+import { desktopIpc, hasTauriIpc, isWindowFullscreen, listenTauri, windowControl } from "../ipc.ts";
 import {
   classifyMigrationError,
   formatAnswerOutcome,
@@ -9,11 +35,16 @@ import {
   isMobileExportConfigured,
   makeElicitationKey,
   mergeOnlineWorkspaceInbox,
+  normalizeRouteMode,
   parseHashRoute,
-  type MainViewTab,
+  pickDefaultDeviceProjectId,
+  resolveNavigatePayload,
+  type MainView,
   type SettingsSection,
 } from "../logic.ts";
 import type {
+  ActiveDeviceSession,
+  BridgeRouteMode,
   ConnectWslProfileInput,
   DeeplinkNotice,
   DesktopEnvironmentInfo,
@@ -21,6 +52,7 @@ import type {
   DesktopUpdateCheckResult,
   HubProfileView,
   MigrateDeviceRuntimeInput,
+  NavigatePayload,
   SetMobileExportInput,
   WorkspaceElicitationItem,
   WorkspaceProjectSummary,
@@ -45,10 +77,26 @@ type ActiveLogTarget =
   | { kind: "device"; profileId: string }
   | { kind: "modal"; profileId: string };
 
+type PostOpenAction = "add-project" | "device-settings" | "project-settings" | "focus-composer";
+
+interface OpenDeviceWorkspaceRequest {
+  profileId: string;
+  mode?: BridgeRouteMode;
+  projectId?: string | null;
+  taskId?: string | null;
+  resolvedBridge?: {
+    runtimeId: string | null;
+    generation: number;
+    apiBaseUrl: string;
+  };
+  afterOpen?: PostOpenAction;
+  bypassUnsavedGuard?: boolean;
+}
+
 const OVERVIEW_STATE_KEY = "mgs.desktop.overview.state.v2";
 
 interface PersistedOverviewState {
-  activeTab: MainViewTab;
+  activeView: "inbox" | "devices";
   sidebarOpen: boolean;
   inboxFilter: InboxFilterMode;
 }
@@ -56,10 +104,11 @@ interface PersistedOverviewState {
 function readPersistedOverviewState(): PersistedOverviewState {
   try {
     const raw = window.sessionStorage.getItem(OVERVIEW_STATE_KEY);
-    if (!raw) return { activeTab: "inbox", sidebarOpen: true, inboxFilter: "all" };
-    const parsed = JSON.parse(raw) as Partial<PersistedOverviewState>;
+    if (!raw) return { activeView: "inbox", sidebarOpen: true, inboxFilter: "all" };
+    const parsed = JSON.parse(raw) as Partial<PersistedOverviewState & { activeTab?: string }>;
+    const savedView = parsed.activeView ?? parsed.activeTab;
     return {
-      activeTab: parsed.activeTab === "devices" ? "devices" : "inbox",
+      activeView: savedView === "devices" ? "devices" : "inbox",
       sidebarOpen: typeof parsed.sidebarOpen === "boolean" ? parsed.sidebarOpen : true,
       inboxFilter:
         parsed.inboxFilter === "attention" || parsed.inboxFilter === "running"
@@ -67,21 +116,22 @@ function readPersistedOverviewState(): PersistedOverviewState {
           : "all",
     };
   } catch {
-    return { activeTab: "inbox", sidebarOpen: true, inboxFilter: "all" };
+    return { activeView: "inbox", sidebarOpen: true, inboxFilter: "all" };
   }
 }
 
 export function DesktopMainApp() {
   const { mode: themeMode, setMode: setThemeMode } = useDesktopTheme();
 
-  // Shell navigation state (persisted across desktop_open_overview reloads)
+  // Shell navigation state
   const initialOverview = useMemo(() => readPersistedOverviewState(), []);
   const [sidebarOpen, setSidebarOpen] = useState(initialOverview.sidebarOpen);
-  const [activeTab, setActiveTab] = useState<MainViewTab>(initialOverview.activeTab);
+  const [activeView, setActiveView] = useState<MainView>(initialOverview.activeView);
   const [inboxFilter, setInboxFilter] = useState<InboxFilterMode>(initialOverview.inboxFilter);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("connections");
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [activeSession, setActiveSession] = useState<ActiveDeviceSession | null>(null);
 
   // Domain state from Tauri IPC
   const [desktopInfo, setDesktopInfo] = useState<DesktopInfo | null>(null);
@@ -117,6 +167,12 @@ export function DesktopMainApp() {
     notice?: string;
   } | null>(null);
   const [modalLogs, setModalLogs] = useState<string[]>([]);
+  const [pendingSwitchConfirm, setPendingSwitchConfirm] = useState<{
+    req: OpenDeviceWorkspaceRequest;
+    hasPlanEdit: boolean;
+    hasDraft: boolean;
+    targetDeviceName: string;
+  } | null>(null);
 
   // Update check state
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -126,26 +182,105 @@ export function DesktopMainApp() {
   const prevSettingsTriggerRef = useRef<HTMLElement | null>(null);
   const snapshotInFlightRef = useRef(false);
   const snapshotPendingRef = useRef(false);
+  const openSeqRef = useRef(0);
   const settingsOpenRef = useRef(settingsOpen);
   settingsOpenRef.current = settingsOpen;
+  const activeSessionRef = useRef(activeSession);
+  activeSessionRef.current = activeSession;
+  const sourcesRef = useRef<WorkspaceSourceSnapshot[]>([]);
+  const profilesRef = useRef<HubProfileView[]>([]);
+
+  // Establish expanded shell tier on root for embedded MangosteenWorkspace CSS rules.
+  useLayoutEffect(() => {
+    document.documentElement.dataset.shellTier = "expanded";
+  }, []);
+
+  // Keep embedded workspace uiStore sidebarOpen in sync with DesktopMainApp sidebarOpen.
+  useEffect(() => {
+    useUiStore.getState().setSidebarOpen(sidebarOpen, { restoreFocus: false });
+  }, [sidebarOpen]);
+
+  // App-level live WebSocket connection — waits until runtimeTransport.apiBaseUrl is set
+  // (never connects to ws://tauri.localhost/ws when idle) and switches cleanly across devices.
+  useEffect(() => connectMangosteenWs({ waitForBaseUrl: true }), []);
+
+  // Hydrate default project for the active device once its /api/hub/state loads.
+  const activeProjectId = useUiStore((s) => s.activeProjectId);
+  const selectedTaskId = useUiStore((s) => s.selectedTaskId);
+  const taskSelectionVersion = useUiStore((s) => s.taskSelectionVersion);
+  const { data: activeHub } = useHubStateQuery(Boolean(activeSession));
+
+  // If a task is selected via GlobalSearchDialog or AttentionQueueDialog while on another view,
+  // jump cleanly in-place back to the embedded workspace.
+  const prevTaskSelectionVersionRef = useRef(taskSelectionVersion);
+  useEffect(() => {
+    if (taskSelectionVersion === prevTaskSelectionVersionRef.current) return;
+    prevTaskSelectionVersionRef.current = taskSelectionVersion;
+    if (!activeSession) return;
+    if (activeView !== "workspace" || settingsOpenRef.current) {
+      setSettingsOpen(false);
+      setActiveView("workspace");
+    }
+  }, [taskSelectionVersion, activeSession, activeView]);
+  useEffect(() => {
+    if (!activeSession || !activeHub) return;
+    const ui = useUiStore.getState();
+    if (!activeHub.hubMode) {
+      if (activeProjectId !== null) {
+        ui.selectTask(null, null, { history: "none" });
+      }
+      return;
+    }
+    const generalId = activeHub.generalWorkspace?.id ?? null;
+    const isValidTarget = (id: string | null) =>
+      Boolean(id && ((generalId && id === generalId) || activeHub.projects.some((p) => p.id === id)));
+    if (isValidTarget(activeProjectId)) return;
+    const fallbackProjectId =
+      (isValidTarget(activeHub.activeProjectId) ? activeHub.activeProjectId : null) ??
+      activeHub.projects[0]?.id ??
+      generalId ??
+      null;
+    if (activeProjectId !== null) {
+      ui.selectTask(null, fallbackProjectId, { history: "none" });
+    } else if (fallbackProjectId) {
+      ui.setActiveProjectId(fallbackProjectId, { history: "none" });
+    } else if (selectedTaskId !== null) {
+      ui.selectTask(null, null, { history: "none" });
+    }
+  }, [activeSession, activeHub, activeProjectId, selectedTaskId]);
 
   useEffect(() => {
     try {
+      const persistedView = activeView === "devices" ? "devices" : "inbox";
       window.sessionStorage.setItem(
         OVERVIEW_STATE_KEY,
-        JSON.stringify({ activeTab, sidebarOpen, inboxFilter }),
+        JSON.stringify({ activeView: persistedView, sidebarOpen, inboxFilter }),
       );
     } catch {
       // Ignore restricted sessionStorage
     }
-  }, [activeTab, sidebarOpen, inboxFilter]);
+  }, [activeView, sidebarOpen, inboxFilter]);
 
   const sources = snapshot?.sources ?? [];
+  sourcesRef.current = sources;
+  profilesRef.current = profiles;
+
   const unjoinedProfiles = useMemo(
     () => snapshot?.unjoinedProfiles ?? profiles.filter((p) => !p.includeInWorkspace),
     [snapshot, profiles],
   );
   const mergedInbox = useMemo(() => mergeOnlineWorkspaceInbox(snapshot), [snapshot]);
+
+  // Keep activeSession.deviceName synced if user renames a profile.
+  useEffect(() => {
+    if (!activeSession) return;
+    const matched =
+      sources.find((s) => s.profileId === activeSession.profileId)?.name ??
+      profiles.find((p) => p.id === activeSession.profileId)?.name;
+    if (matched && matched !== activeSession.deviceName) {
+      setActiveSession((prev) => (prev ? { ...prev, deviceName: matched } : prev));
+    }
+  }, [activeSession, profiles, sources]);
 
   const syncHash = useCallback((open: boolean, section: SettingsSection) => {
     const desired = !open
@@ -168,12 +303,14 @@ export function DesktopMainApp() {
 
   const openSettings = useCallback(
     (section: SettingsSection = "connections") => {
-      if (!settingsOpenRef.current && document.activeElement instanceof HTMLElement) {
-        prevSettingsTriggerRef.current = document.activeElement;
-      }
-      setSettingsSection(section);
-      setSettingsOpen(true);
-      syncHash(true, section);
+      requestCloseSettingsBeforeAction(() => {
+        if (!settingsOpenRef.current && document.activeElement instanceof HTMLElement) {
+          prevSettingsTriggerRef.current = document.activeElement;
+        }
+        setSettingsSection(section);
+        setSettingsOpen(true);
+        syncHash(true, section);
+      });
     },
     [syncHash],
   );
@@ -237,6 +374,9 @@ export function DesktopMainApp() {
         const next = await desktopIpc.refreshWorkspace(profileId ?? null);
         setSnapshot(next);
         await refreshProfiles();
+        if (activeSessionRef.current) {
+          void queryClient.invalidateQueries({ queryKey: qk.hub });
+        }
       } catch (err) {
         setWorkspaceBanner({ text: `刷新设备状态失败：${String(err)}`, tone: "err" });
       } finally {
@@ -254,7 +394,7 @@ export function DesktopMainApp() {
       setUpdateResult(res);
     } catch (err) {
       setUpdateResult({
-        currentVersion: desktopInfo?.version || "1.1.0",
+        currentVersion: desktopInfo?.version || "1.2.0",
         updateAvailable: false,
         error: `检查桌面端更新失败：${String(err)}`,
       });
@@ -262,6 +402,244 @@ export function DesktopMainApp() {
       setCheckingUpdate(false);
     }
   }, [checkingUpdate, desktopInfo?.version]);
+
+  // ========================================================================
+  // Zero-Jump In-Place Device Workspace Opening Flow
+  // ========================================================================
+
+  const reportOpenError = useCallback((message: string) => {
+    const clean = message.replace(/^Error:\s*/i, "").trim() || "无法打开设备工作台";
+    if (settingsOpenRef.current) {
+      setSettingsFeedback({ text: clean, tone: "err" });
+    } else {
+      setWorkspaceBanner({ text: clean, tone: "err" });
+    }
+    useUiStore.getState().showToast(clean, "error");
+  }, []);
+
+  const executeOpenDeviceWorkspace = useCallback(
+    async (req: OpenDeviceWorkspaceRequest) => {
+      const mode: BridgeRouteMode = req.mode ?? "local";
+      const prevSession = activeSessionRef.current;
+      const isDifferentDevice =
+        !prevSession || prevSession.profileId !== req.profileId || prevSession.mode !== mode;
+
+      const source = sourcesRef.current.find((s) => s.profileId === req.profileId) ?? null;
+      const profile = profilesRef.current.find((p) => p.id === req.profileId) ?? null;
+      const deviceName = source?.name || profile?.name || req.profileId;
+
+      if (isDifferentDevice && prevSession && !req.bypassUnsavedGuard) {
+        const hasPlanEdit = useUiStore.getState().hasUnsavedPlanEdit;
+        const hasDraft = Object.values(useDraftStore.getState().draftsByKey).some(
+          hasUnsentDraftContent,
+        );
+        if (hasPlanEdit || hasDraft) {
+          setPendingSwitchConfirm({
+            req,
+            hasPlanEdit,
+            hasDraft,
+            targetDeviceName: deviceName,
+          });
+          return;
+        }
+      }
+
+      const seq = ++openSeqRef.current;
+
+      let bridgeMeta: {
+        profileId: string;
+        runtimeId: string | null;
+        generation: number;
+        mode: BridgeRouteMode;
+        apiBaseUrl: string;
+      };
+
+      if (req.resolvedBridge?.apiBaseUrl) {
+        bridgeMeta = {
+          profileId: req.profileId,
+          runtimeId: req.resolvedBridge.runtimeId,
+          generation: req.resolvedBridge.generation,
+          mode,
+          apiBaseUrl: req.resolvedBridge.apiBaseUrl,
+        };
+      } else {
+        try {
+          const ensured = await desktopIpc.ensureProfileBridge({
+            profileId: req.profileId,
+            mode,
+          });
+          if (seq !== openSeqRef.current) return;
+          bridgeMeta = {
+            profileId: ensured.profileId || req.profileId,
+            runtimeId: ensured.runtimeId ?? source?.runtimeId ?? profile?.runtimeId ?? null,
+            generation: ensured.generation ?? source?.generation ?? 1,
+            mode: normalizeRouteMode(ensured.mode),
+            apiBaseUrl: ensured.apiBaseUrl,
+          };
+        } catch (err) {
+          if (seq !== openSeqRef.current) return;
+          reportOpenError(String(err));
+          return;
+        }
+      }
+
+      if (seq !== openSeqRef.current) return;
+      if (!bridgeMeta.apiBaseUrl) {
+        reportOpenError("目标设备未返回有效的本地桥接地址。");
+        return;
+      }
+
+      const ui = useUiStore.getState();
+      const targetProjectId =
+        req.projectId !== undefined && req.projectId !== null
+          ? req.projectId
+          : !isDifferentDevice && ui.activeProjectId
+            ? ui.activeProjectId
+            : pickDefaultDeviceProjectId(source);
+      const targetTaskId =
+        req.taskId !== undefined
+          ? req.taskId
+          : !isDifferentDevice
+            ? ui.selectedTaskId
+            : null;
+
+      if (isDifferentDevice) {
+        // Prevent any draft / unsaved-plan state from bleeding across devices.
+        useDraftStore.setState({ draftsByKey: {} });
+        ui.setHasUnsavedPlanEdit(false);
+      }
+
+      switchActiveRuntimeTransport(
+        {
+          apiBaseUrl: bridgeMeta.apiBaseUrl,
+          profileId: bridgeMeta.profileId,
+          runtimeId: bridgeMeta.runtimeId,
+          generation: bridgeMeta.generation,
+          scopeLocal: bridgeMeta.mode === "local",
+        },
+        { projectId: targetProjectId, taskId: targetTaskId },
+      );
+
+      // `switchActiveRuntimeTransport` returns early without calling `selectTask` when staying on
+      // the same device/generation, so explicitly apply selection + clear single-device inbox here.
+      const liveUi = useUiStore.getState();
+      liveUi.setDesktopInboxOpen(false);
+      liveUi.selectTask(targetTaskId, targetProjectId, { history: "none" });
+      if (!isDifferentDevice && targetProjectId) {
+        void api.activateHubProject(targetProjectId).catch(() => {});
+      }
+
+      setActiveSession({
+        profileId: bridgeMeta.profileId,
+        runtimeId: bridgeMeta.runtimeId,
+        generation: bridgeMeta.generation,
+        mode: bridgeMeta.mode,
+        apiBaseUrl: bridgeMeta.apiBaseUrl,
+        deviceName,
+      });
+      setActiveView("workspace");
+      setSettingsOpen(false);
+      syncHash(false, settingsSection);
+      setWorkspaceBanner(null);
+
+      if (req.afterOpen === "add-project") {
+        useUiStore.getState().setAddProjectOpen(true);
+      } else if (req.afterOpen === "device-settings") {
+        useUiStore.getState().setGlobalSettingsOpen(true, "general");
+      } else if (req.afterOpen === "project-settings" && targetProjectId) {
+        useUiStore.getState().setSettingsOpen(true, targetProjectId, "checks");
+      } else if (req.afterOpen === "focus-composer") {
+        requestAnimationFrame(() => focusComposerInput());
+      }
+    },
+    [reportOpenError, settingsSection, syncHash],
+  );
+
+  const openDeviceWorkspace = useCallback(
+    (req: OpenDeviceWorkspaceRequest) => {
+      requestCloseSettingsBeforeAction(() => {
+        void executeOpenDeviceWorkspace(req);
+      });
+    },
+    [executeOpenDeviceWorkspace],
+  );
+
+  const handleConfirmSwitchDevice = useCallback(() => {
+    const pending = pendingSwitchConfirm;
+    if (!pending) return;
+    setPendingSwitchConfirm(null);
+    useDraftStore.setState({ draftsByKey: {} });
+    useUiStore.getState().setHasUnsavedPlanEdit(false);
+    void executeOpenDeviceWorkspace({ ...pending.req, bypassUnsavedGuard: true });
+  }, [executeOpenDeviceWorkspace, pendingSwitchConfirm]);
+
+  const applyNavigatePayload = useCallback(
+    (payload: NavigatePayload | null | undefined) => {
+      const cmd = resolveNavigatePayload(payload);
+      if (!cmd) return;
+      if (cmd.kind === "inbox") {
+        requestCloseSettingsBeforeAction(() => {
+          setSettingsOpen(false);
+          syncHash(false, settingsSection);
+          setActiveView("inbox");
+        });
+        return;
+      }
+      if (cmd.kind === "devices") {
+        requestCloseSettingsBeforeAction(() => {
+          setSettingsOpen(false);
+          syncHash(false, settingsSection);
+          setActiveView("devices");
+        });
+        return;
+      }
+      if (cmd.kind === "settings") {
+        openSettings(cmd.section);
+        return;
+      }
+      openDeviceWorkspace({
+        profileId: cmd.profileId,
+        mode: cmd.mode,
+        projectId: cmd.projectId,
+        taskId: cmd.taskId,
+        resolvedBridge: cmd.resolvedBridge,
+      });
+    },
+    [openDeviceWorkspace, openSettings, settingsSection, syncHash],
+  );
+
+  const handleNewTask = useCallback(() => {
+    const cur = activeSessionRef.current;
+    const allSources = sourcesRef.current;
+    if (cur) {
+      const curSource = allSources.find((s) => s.profileId === cur.profileId);
+      if (!curSource || (curSource.status === "online" && !curSource.stale)) {
+        const ui = useUiStore.getState();
+        const targetProjectId =
+          ui.activeProjectId ?? pickDefaultDeviceProjectId(curSource);
+        openDeviceWorkspace({
+          profileId: cur.profileId,
+          mode: cur.mode,
+          projectId: targetProjectId,
+          taskId: null,
+          afterOpen: "focus-composer",
+        });
+        return;
+      }
+    }
+    const firstOnline = allSources.find((s) => s.status === "online" && !s.stale);
+    if (firstOnline) {
+      openDeviceWorkspace({
+        profileId: firstOnline.profileId,
+        mode: "local",
+        projectId: pickDefaultDeviceProjectId(firstOnline),
+        taskId: null,
+        afterOpen: "focus-composer",
+      });
+      return;
+    }
+    void desktopIpc.openQuickbar().catch(() => {});
+  }, [openDeviceWorkspace]);
 
   const handleCheckUpdateRef = useRef(handleCheckUpdate);
   handleCheckUpdateRef.current = handleCheckUpdate;
@@ -271,6 +649,10 @@ export function DesktopMainApp() {
   loadSnapshotRef.current = loadSnapshot;
   const refreshProfilesRef = useRef(refreshProfiles);
   refreshProfilesRef.current = refreshProfiles;
+  const applyNavigatePayloadRef = useRef(applyNavigatePayload);
+  applyNavigatePayloadRef.current = applyNavigatePayload;
+  const handleNewTaskRef = useRef(handleNewTask);
+  handleNewTaskRef.current = handleNewTask;
 
   // Initial hash sync + global shortcuts (strictly mount-only)
   useEffect(() => {
@@ -298,6 +680,32 @@ export function DesktopMainApp() {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === ",") {
         e.preventDefault();
         openSettingsRef.current("general");
+        return;
+      }
+      if (isGlobalSearchShortcut(e) && activeSessionRef.current) {
+        const ui = useUiStore.getState();
+        if (ui.searchDialogOpen) {
+          e.preventDefault();
+          ui.setSearchDialogOpen(false);
+          return;
+        }
+        if (settingsOpenRef.current || ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen) {
+          return;
+        }
+        if (document.querySelector('[role="dialog"]:not([data-drawer]), [role="alertdialog"]')) {
+          return;
+        }
+        e.preventDefault();
+        ui.setSearchDialogOpen(true);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.code === "KeyI") {
+        const ui = useUiStore.getState();
+        if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen || ui.searchDialogOpen) {
+          return;
+        }
+        e.preventDefault();
+        applyNavigatePayloadRef.current({ view: "inbox" });
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -308,7 +716,7 @@ export function DesktopMainApp() {
     };
   }, []);
 
-  // Tauri IPC event listeners + one-time bootstrap (strictly mount-only, never re-runs on state changes)
+  // Tauri IPC event listeners + one-time bootstrap (strictly mount-only)
   useEffect(() => {
     if (!hasTauriIpc()) {
       setWorkspaceBanner({
@@ -323,11 +731,16 @@ export function DesktopMainApp() {
         void loadSnapshotRef.current();
         void refreshProfilesRef.current();
       }),
+      listenTauri<NavigatePayload>("desktop:navigate", (payload) => {
+        applyNavigatePayloadRef.current(payload);
+      }),
       listenTauri<DeeplinkNotice>("desktop:deeplink-notice", (notice) => {
         if (!notice) return;
         setDeeplinkNotice(notice);
-        setSettingsOpen(false);
-        setActiveTab("inbox");
+        requestCloseSettingsBeforeAction(() => {
+          setSettingsOpen(false);
+          setActiveView("inbox");
+        });
       }),
       listenTauri<{ line?: string }>("desktop:provision-log", (payload) => {
         const line = payload?.line;
@@ -358,13 +771,40 @@ export function DesktopMainApp() {
         setIsFullscreen(Boolean(payload?.fullscreen));
       }),
       listenTauri<{ action?: string }>("desktop:menu-action", (payload) => {
-        if (payload?.action === "check-update") {
+        const action = payload?.action;
+        if (action === "check-update") {
           openSettingsRef.current("about");
           void handleCheckUpdateRef.current();
-        } else if (payload?.action === "open-settings") {
+        } else if (action === "open-settings") {
           openSettingsRef.current("general");
-        } else if (payload?.action === "new-task") {
-          void desktopIpc.openQuickbar().catch(() => {});
+        } else if (action === "new-task") {
+          handleNewTaskRef.current();
+        } else if (action === "global-search") {
+          if (!activeSessionRef.current) return;
+          const ui = useUiStore.getState();
+          if (ui.searchDialogOpen) {
+            ui.setSearchDialogOpen(false);
+            return;
+          }
+          if (settingsOpenRef.current || ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen) {
+            return;
+          }
+          ui.setSearchDialogOpen(true);
+        } else if (action === "close-or-hide") {
+          const ui = useUiStore.getState();
+          if (ui.searchDialogOpen) {
+            ui.setSearchDialogOpen(false);
+            return;
+          }
+          if (ui.rightPanelOpen) {
+            ui.setRightPanelOpen(false);
+            return;
+          }
+          if (settingsOpenRef.current) {
+            setSettingsOpen(false);
+            return;
+          }
+          void windowControl("close");
         }
       }),
     ];
@@ -373,8 +813,9 @@ export function DesktopMainApp() {
       desktopIpc.getInfo().catch(() => null),
       desktopIpc.listProfiles().catch(() => []),
       desktopIpc.takeOverviewNotice().catch(() => null),
+      desktopIpc.takePendingNavigation().catch(() => null),
       isWindowFullscreen(),
-    ]).then(([info, profs, notice, fs]) => {
+    ]).then(([info, profs, notice, pendingNav, fs]) => {
       if (info) {
         setDesktopInfo(info);
         setCloseToTray(Boolean(info.closeToTray));
@@ -386,6 +827,9 @@ export function DesktopMainApp() {
       setIsFullscreen(fs);
       setProfiles(Array.isArray(profs) ? profs : []);
       if (notice) setDeeplinkNotice(notice);
+      if (pendingNav) {
+        applyNavigatePayloadRef.current(pendingNav);
+      }
     });
 
     void loadSnapshotRef.current();
@@ -404,54 +848,70 @@ export function DesktopMainApp() {
   // ========================================================================
 
   const handleOpenTask = useCallback(
-    async (target: {
+    (target: {
       profileId: string;
       runtimeId?: string | null;
       projectId?: string | null;
       taskId?: string | null;
     }) => {
-      try {
-        await desktopIpc.focusTask(target);
-      } catch (err) {
-        setWorkspaceBanner({ text: String(err), tone: "err" });
-      }
+      openDeviceWorkspace({
+        profileId: target.profileId,
+        mode: "local",
+        projectId: target.projectId ?? null,
+        taskId: target.taskId ?? null,
+      });
     },
-    [],
+    [openDeviceWorkspace],
   );
 
   const handleOpenProject = useCallback(
     (source: WorkspaceSourceSnapshot, project: WorkspaceProjectSummary) => {
-      void handleOpenTask({
+      openDeviceWorkspace({
         profileId: source.profileId,
-        runtimeId: project.runtimeId ?? source.runtimeId ?? null,
+        mode: "local",
         projectId: project.id,
         taskId: null,
       });
     },
-    [handleOpenTask],
+    [openDeviceWorkspace],
   );
 
   const handleOpenWorkbench = useCallback(
-    async (
+    (
       target: { profileId?: string; id?: string; runtimeId?: string | null },
-      mode: "local" | "aggregated" = "local",
+      mode: BridgeRouteMode = "local",
     ) => {
       const profileId = target.profileId ?? target.id;
       if (!profileId) return;
-      try {
-        await desktopIpc.openWorkspace({
-          route: "/",
-          profileId,
-          runtimeId: target.runtimeId ?? null,
-          mode,
-        });
-      } catch (err) {
-        if (settingsOpen) setSettingsFeedback({ text: String(err), tone: "err" });
-        else setWorkspaceBanner({ text: String(err), tone: "err" });
-      }
+      openDeviceWorkspace({
+        profileId,
+        mode,
+        projectId: null,
+        taskId: null,
+      });
     },
-    [settingsOpen],
+    [openDeviceWorkspace],
   );
+
+  const handleSelectView = useCallback(
+    (view: "inbox" | "devices") => {
+      requestCloseSettingsBeforeAction(() => {
+        setSettingsOpen(false);
+        syncHash(false, settingsSection);
+        setActiveView(view);
+      });
+    },
+    [settingsSection, syncHash],
+  );
+
+  const handleTaskSelectedFromActiveDevice = useCallback(() => {
+    requestCloseSettingsBeforeAction(() => {
+      useUiStore.getState().setDesktopInboxOpen(false);
+      setSettingsOpen(false);
+      syncHash(false, settingsSection);
+      setActiveView("workspace");
+    });
+  }, [settingsSection, syncHash]);
 
   const handleAnswerElicitation = useCallback(
     async (
@@ -758,6 +1218,12 @@ export function DesktopMainApp() {
       const res = await desktopIpc.leaveWorkspace(profileId);
       if (Array.isArray(res?.profiles)) setProfiles(res.profiles);
       if (res?.snapshot) setSnapshot(res.snapshot);
+      if (activeSessionRef.current?.profileId === profileId) {
+        activeSessionRef.current = null;
+        setActiveSession(null);
+        switchActiveRuntimeTransport(null);
+        setActiveView("inbox");
+      }
       setSettingsFeedback({ text: "已将该设备移出工作空间。", tone: "ok" });
     } catch (err) {
       setSettingsFeedback({ text: String(err), tone: "err" });
@@ -781,6 +1247,12 @@ export function DesktopMainApp() {
       const targetName = profiles.find((p) => p.id === profileId)?.name || profileId;
       const next = await desktopIpc.deleteProfile(profileId);
       setProfiles(next);
+      if (activeSessionRef.current?.profileId === profileId) {
+        activeSessionRef.current = null;
+        setActiveSession(null);
+        switchActiveRuntimeTransport(null);
+        setActiveView("inbox");
+      }
       await loadSnapshot();
       setSettingsFeedback({ text: `已删除连接「${targetName}」。`, tone: "ok" });
     },
@@ -1037,9 +1509,14 @@ export function DesktopMainApp() {
     }
   }, []);
 
+  const showEmbeddedWorkspace = !settingsOpen && activeView === "workspace" && Boolean(activeSession);
+
   return (
     <div
+      data-shell-tier="expanded"
       data-sidebar-open={sidebarOpen ? "true" : "false"}
+      data-active-view={settingsOpen ? "settings" : activeView}
+      data-active-profile={activeSession?.profileId ?? ""}
       className="flex h-dvh w-screen flex-col overflow-hidden bg-[var(--surface-navigator)] text-foreground"
     >
       {/* Ultra-Calm 40px TopBar */}
@@ -1050,37 +1527,34 @@ export function DesktopMainApp() {
         quickBarShortcut={quickBarShortcut}
         onToggleSidebar={() => setSidebarOpen((open) => !open)}
         onOpenQuickbar={() => void desktopIpc.openQuickbar().catch(() => {})}
-        onBrandClick={() => {
-          setSettingsOpen(false);
-          syncHash(false, settingsSection);
-          setActiveTab("inbox");
-        }}
+        onBrandClick={() => handleSelectView("inbox")}
       />
 
-      {/* Persistent Left Sidebar + Right Joined Paper Card */}
+      {/* Persistent Left Multi-Device Sidebar + Right Joined Paper Card */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <DesktopSidebar
           open={sidebarOpen}
-          activeTab={activeTab}
+          activeView={activeView}
           settingsOpen={settingsOpen}
+          activeSession={activeSession}
           sources={sources}
           unjoinedProfiles={unjoinedProfiles}
           attentionCount={mergedInbox.attentionCount}
           refreshing={refreshing}
           themeMode={themeMode}
           onSetThemeMode={setThemeMode}
-          onOpenQuickbar={() => void desktopIpc.openQuickbar().catch(() => {})}
-          onSelectTab={(tab) => {
-            setSettingsOpen(false);
-            syncHash(false, settingsSection);
-            setActiveTab(tab);
-          }}
+          onNewTask={handleNewTask}
+          onSelectView={handleSelectView}
           onOpenSettings={(sec) => {
             if (settingsOpen && (!sec || sec === settingsSection)) {
               closeSettings();
             } else {
               openSettings(sec ?? "connections");
             }
+          }}
+          onOpenGlobalSearch={() => {
+            if (!activeSession) return;
+            useUiStore.getState().setSearchDialogOpen(true);
           }}
           onOpenAddDevice={() =>
             setAddDialogState({
@@ -1089,124 +1563,211 @@ export function DesktopMainApp() {
             })
           }
           onRefreshAll={() => void refreshWorkspace(null)}
-          onOpenDeviceWorkbench={(s) => void handleOpenWorkbench(s, "local")}
+          onAddProjectForDevice={(s) =>
+            openDeviceWorkspace({
+              profileId: s.profileId,
+              mode: "local",
+              afterOpen: "add-project",
+            })
+          }
+          onOpenDeviceSettings={(s) =>
+            openDeviceWorkspace({
+              profileId: s.profileId,
+              mode: "local",
+              afterOpen: "device-settings",
+            })
+          }
           onOpenProject={handleOpenProject}
+          onQuickNewTaskInProject={(s, projectId) =>
+            openDeviceWorkspace({
+              profileId: s.profileId,
+              mode: "local",
+              projectId,
+              taskId: null,
+              afterOpen: "focus-composer",
+            })
+          }
+          onOpenProjectSettings={(s, projectId) =>
+            openDeviceWorkspace({
+              profileId: s.profileId,
+              mode: "local",
+              projectId,
+              afterOpen: "project-settings",
+            })
+          }
+          onTaskSelectedFromActiveDevice={handleTaskSelectedFromActiveDevice}
         />
 
-        {/* Right Joined Paper Card (exact Craft-Agent style via .mangosteen-workspace-desktop) */}
-        <main className="mangosteen-workspace-desktop relative flex min-h-0 min-w-0 flex-1 flex-col">
-          {settingsOpen ? (
-            <SettingsCanvas
-              section={settingsSection}
-              onSelectSection={selectSettingsSection}
-              onClose={closeSettings}
-              desktopInfo={desktopInfo}
-              envInfo={envInfo}
-              profiles={profiles}
-              sources={sources}
-              themeMode={themeMode}
-              onSetThemeMode={setThemeMode}
-              closeToTray={closeToTray}
-              onToggleCloseToTray={(enabled) => void handleToggleCloseToTray(enabled)}
-              quickBarShortcut={quickBarShortcut}
-              onSaveShortcut={handleSaveShortcut}
-              feedback={settingsFeedback}
-              onDismissFeedback={() => setSettingsFeedback(null)}
-              manageLog={manageLog}
-              onDismissManageLog={() => setManageLog(null)}
-              inFlightUpgrades={inFlightUpgrades}
-              busyProfileId={busyProfileId}
-              onOpenAddDevice={(preset) =>
-                setAddDialogState({
-                  open: true,
-                  tab: preset?.tab ?? (envInfo?.platform === "windows" ? "wsl" : "ssh"),
-                  distro: preset?.distro,
-                })
-              }
-              onEditProfile={(p) => setEditProfile(p)}
-              onJoinProfile={(id) => void handleJoinProfile(id)}
-              onLeaveProfile={(id) => void handleLeaveProfile(id)}
-              onUpgradeProfile={(id) => void handleUpgradeDevice(id, true)}
-              onRebindProfile={handleRebindProfile}
-              onDeleteProfile={handleDeleteProfile}
-              onOpenWorkbench={(p, mode) => void handleOpenWorkbench(p, mode)}
-              onReconnectProfile={(id) => void refreshWorkspace(id)}
-              onConfigureMobileExport={(s) => {
-                setModalLogs([]);
-                setMobileExportModal({ source: s });
-              }}
-              checkingUpdate={checkingUpdate}
-              updateResult={updateResult}
-              onCheckUpdate={() => void handleCheckUpdate()}
-              onOpenExternalUrl={(url) => void desktopIpc.openExternalUrl(url).catch(() => {})}
-            />
-          ) : activeTab === "devices" ? (
-            <DevicesView
-              sources={sources}
-              unjoinedProfiles={unjoinedProfiles}
-              banner={workspaceBanner}
-              onDismissBanner={() => setWorkspaceBanner(null)}
-              refreshing={refreshing}
-              inFlightUpgrades={inFlightUpgrades}
-              inFlightKeepalive={inFlightKeepalive}
-              inFlightMobileExport={inFlightMobileExport}
-              deviceOps={deviceOps}
-              onDismissDeviceOp={(profileId) =>
-                setDeviceOps((prev) => {
-                  const next = new Map(prev);
-                  next.delete(profileId);
-                  return next;
-                })
-              }
-              onRefreshAll={() => void refreshWorkspace(null)}
-              onRefreshDevice={(profileId) => void refreshWorkspace(profileId)}
-              onOpenAddDevice={() =>
-                setAddDialogState({
-                  open: true,
-                  tab: envInfo?.platform === "windows" ? "wsl" : "ssh",
-                })
-              }
-              onOpenWorkbench={(s, mode) => void handleOpenWorkbench(s, mode)}
-              onUpgradeDevice={(id) => void handleUpgradeDevice(id, false)}
-              onToggleMobileExport={(s, enabled) => void handleToggleMobileExport(s, enabled)}
-              onConfigureMobileExport={(s) => {
-                setModalLogs([]);
-                setMobileExportModal({ source: s });
-              }}
-              onToggleWslKeepalive={(id, enabled) => void handleToggleWslKeepalive(id, enabled)}
-              onOpenSettingsConnections={() => openSettings("connections")}
-              onJoinUnjoined={(id) => void handleJoinProfile(id)}
-            />
-          ) : (
-            <InboxView
-              sources={sources}
-              unjoinedProfiles={unjoinedProfiles}
-              mergedInbox={mergedInbox}
-              filter={inboxFilter}
-              onFilterChange={setInboxFilter}
-              deeplinkNotice={deeplinkNotice}
-              banner={workspaceBanner}
-              inFlightElicits={inFlightElicits}
-              onDismissDeeplink={() => setDeeplinkNotice(null)}
-              onDismissBanner={() => setWorkspaceBanner(null)}
-              onOpenTask={(target) => void handleOpenTask(target)}
-              onAnswerElicitation={(el, action, content) =>
-                void handleAnswerElicitation(el, action, content)
-              }
-              onRefreshAll={() => void refreshWorkspace(null)}
-              onOpenDevices={() => setActiveTab("devices")}
-              onOpenSettingsConnections={() => openSettings("connections")}
-              onOpenAddDevice={() =>
-                setAddDialogState({
-                  open: true,
-                  tab: envInfo?.platform === "windows" ? "wsl" : "ssh",
-                })
-              }
-              onOpenQuickbar={() => void desktopIpc.openQuickbar().catch(() => {})}
-            />
-          )}
-        </main>
+        {/* Right Joined Paper Card: either real MangosteenWorkspace in-place, or Desktop Inbox/Devices/Settings */}
+        {showEmbeddedWorkspace ? (
+          <MangosteenWorkspace shellTier="expanded" />
+        ) : (
+          <main className="mangosteen-workspace-desktop relative flex min-h-0 min-w-0 flex-1 flex-col">
+            {settingsOpen ? (
+              <SettingsCanvas
+                section={settingsSection}
+                onSelectSection={selectSettingsSection}
+                onClose={closeSettings}
+                desktopInfo={desktopInfo}
+                envInfo={envInfo}
+                profiles={profiles}
+                sources={sources}
+                themeMode={themeMode}
+                onSetThemeMode={setThemeMode}
+                closeToTray={closeToTray}
+                onToggleCloseToTray={(enabled) => void handleToggleCloseToTray(enabled)}
+                quickBarShortcut={quickBarShortcut}
+                onSaveShortcut={handleSaveShortcut}
+                feedback={settingsFeedback}
+                onDismissFeedback={() => setSettingsFeedback(null)}
+                manageLog={manageLog}
+                onDismissManageLog={() => setManageLog(null)}
+                inFlightUpgrades={inFlightUpgrades}
+                busyProfileId={busyProfileId}
+                onOpenAddDevice={(preset) =>
+                  setAddDialogState({
+                    open: true,
+                    tab: preset?.tab ?? (envInfo?.platform === "windows" ? "wsl" : "ssh"),
+                    distro: preset?.distro,
+                  })
+                }
+                onEditProfile={(p) => setEditProfile(p)}
+                onJoinProfile={(id) => void handleJoinProfile(id)}
+                onLeaveProfile={(id) => void handleLeaveProfile(id)}
+                onUpgradeProfile={(id) => void handleUpgradeDevice(id, true)}
+                onRebindProfile={handleRebindProfile}
+                onDeleteProfile={handleDeleteProfile}
+                onOpenWorkbench={(p, mode) => handleOpenWorkbench(p, mode)}
+                onReconnectProfile={(id) => void refreshWorkspace(id)}
+                onConfigureMobileExport={(s) => {
+                  setModalLogs([]);
+                  setMobileExportModal({ source: s });
+                }}
+                checkingUpdate={checkingUpdate}
+                updateResult={updateResult}
+                onCheckUpdate={() => void handleCheckUpdate()}
+                onOpenExternalUrl={(url) => void desktopIpc.openExternalUrl(url).catch(() => {})}
+              />
+            ) : activeView === "devices" ? (
+              <DevicesView
+                sources={sources}
+                unjoinedProfiles={unjoinedProfiles}
+                banner={workspaceBanner}
+                onDismissBanner={() => setWorkspaceBanner(null)}
+                refreshing={refreshing}
+                inFlightUpgrades={inFlightUpgrades}
+                inFlightKeepalive={inFlightKeepalive}
+                inFlightMobileExport={inFlightMobileExport}
+                deviceOps={deviceOps}
+                onDismissDeviceOp={(profileId) =>
+                  setDeviceOps((prev) => {
+                    const next = new Map(prev);
+                    next.delete(profileId);
+                    return next;
+                  })
+                }
+                onRefreshAll={() => void refreshWorkspace(null)}
+                onRefreshDevice={(profileId) => void refreshWorkspace(profileId)}
+                onOpenAddDevice={() =>
+                  setAddDialogState({
+                    open: true,
+                    tab: envInfo?.platform === "windows" ? "wsl" : "ssh",
+                  })
+                }
+                onOpenWorkbench={(s, mode) => handleOpenWorkbench(s, mode)}
+                onUpgradeDevice={(id) => void handleUpgradeDevice(id, false)}
+                onToggleMobileExport={(s, enabled) => void handleToggleMobileExport(s, enabled)}
+                onConfigureMobileExport={(s) => {
+                  setModalLogs([]);
+                  setMobileExportModal({ source: s });
+                }}
+                onToggleWslKeepalive={(id, enabled) => void handleToggleWslKeepalive(id, enabled)}
+                onOpenSettingsConnections={() => openSettings("connections")}
+                onJoinUnjoined={(id) => void handleJoinProfile(id)}
+              />
+            ) : (
+              <InboxView
+                sources={sources}
+                unjoinedProfiles={unjoinedProfiles}
+                mergedInbox={mergedInbox}
+                filter={inboxFilter}
+                onFilterChange={setInboxFilter}
+                deeplinkNotice={deeplinkNotice}
+                banner={workspaceBanner}
+                inFlightElicits={inFlightElicits}
+                onDismissDeeplink={() => setDeeplinkNotice(null)}
+                onDismissBanner={() => setWorkspaceBanner(null)}
+                onOpenTask={handleOpenTask}
+                onAnswerElicitation={(el, action, content) =>
+                  void handleAnswerElicitation(el, action, content)
+                }
+                onRefreshAll={() => void refreshWorkspace(null)}
+                onOpenDevices={() => handleSelectView("devices")}
+                onOpenSettingsConnections={() => openSettings("connections")}
+                onOpenAddDevice={() =>
+                  setAddDialogState({
+                    open: true,
+                    tab: envInfo?.platform === "windows" ? "wsl" : "ssh",
+                  })
+                }
+                onOpenQuickbar={() => void desktopIpc.openQuickbar().catch(() => {})}
+              />
+            )}
+          </main>
+        )}
       </div>
+
+      {/* Shared Workspace Dialogs (AddProjectModal, GlobalSearchDialog, Device GlobalSettingsModal, ProjectSettingsModal) */}
+      {activeSession && (
+        <>
+          <WorkspaceDialogsHost />
+          <ShortcutCheatSheet />
+        </>
+      )}
+
+      {/* Unsaved Draft / Plan Edit Guard when switching to a DIFFERENT device */}
+      <AlertDialog
+        open={Boolean(pendingSwitchConfirm)}
+        onOpenChange={(next) => {
+          if (!next) setPendingSwitchConfirm(null);
+        }}
+      >
+        <AlertDialogPopup data-testid="device-switch-unsaved-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              放弃未保存内容并切换到「{pendingSwitchConfirm?.targetDeviceName}」？
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {pendingSwitchConfirm?.hasPlanEdit && pendingSwitchConfirm?.hasDraft
+                ? "当前设备有未保存的计划编辑与未发送的输入草稿，切换设备后这些内容将会丢失。"
+                : pendingSwitchConfirm?.hasPlanEdit
+                  ? "当前设备有未保存的计划文档编辑，切换设备后这些修改将会丢失。"
+                  : "当前设备有未发送的输入草稿，切换设备后该草稿将会丢失。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  data-testid="device-switch-stay-btn"
+                />
+              }
+            >
+              继续编辑
+            </AlertDialogClose>
+            <Button
+              type="button"
+              variant="destructive"
+              data-testid="device-switch-confirm-btn"
+              onClick={handleConfirmSwitchDevice}
+            >
+              放弃并切换
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
 
       {/* Focused Add / Migrate Device Dialog */}
       <AddDeviceDialog

@@ -17,7 +17,11 @@ import {
   localServiceMeta,
   mergeOnlineWorkspaceInbox,
   mobileExportMeta,
+  normalizeRouteMode,
+  normalizeSettingsSection,
   parseHashRoute,
+  pickDefaultDeviceProjectId,
+  resolveNavigatePayload,
 } from "../../src/desktop-ui/logic.ts";
 import type {
   DesktopEnvironmentInfo,
@@ -373,7 +377,83 @@ describe("desktop-ui logic", () => {
     ).toEqual({ simple: false });
   });
 
-  test("static guard: src/desktop-ui never calls desktop_set_badge_count and has zero magic z-index >= 100", () => {
+  test("resolveNavigatePayload and pickDefaultDeviceProjectId handle unified in-place routes", () => {
+    expect(resolveNavigatePayload({ view: "inbox" })).toEqual({ kind: "inbox" });
+    expect(resolveNavigatePayload({ view: "devices" })).toEqual({ kind: "devices" });
+    expect(resolveNavigatePayload({ view: "settings", settingsSection: "general" })).toEqual({
+      kind: "settings",
+      section: "general",
+    });
+    expect(resolveNavigatePayload({ view: "settings", settingsSection: "unknown" })).toEqual({
+      kind: "settings",
+      section: "connections",
+    });
+    expect(
+      resolveNavigatePayload({
+        view: "workspace",
+        profileId: "ssh-116",
+        runtimeId: "rt-116",
+        generation: 4,
+        mode: "local",
+        apiBaseUrl: "http://127.0.0.1:4319/p/ssh-116",
+        project: "workbench",
+        task: "task-abc123",
+      }),
+    ).toEqual({
+      kind: "workspace",
+      profileId: "ssh-116",
+      mode: "local",
+      projectId: "workbench",
+      taskId: "task-abc123",
+      resolvedBridge: {
+        runtimeId: "rt-116",
+        generation: 4,
+        apiBaseUrl: "http://127.0.0.1:4319/p/ssh-116",
+      },
+    });
+    expect(normalizeSettingsSection("about")).toBe("about");
+    expect(normalizeRouteMode("aggregated")).toBe("aggregated");
+    expect(normalizeRouteMode("local")).toBe("local");
+
+    expect(
+      pickDefaultDeviceProjectId({
+        projects: [
+          {
+            profileId: "p1",
+            profileName: "P1",
+            id: "__general__",
+            name: "通用会话",
+            root: "",
+            isGeneral: true,
+            initialized: true,
+            isGitRepo: false,
+            openCount: 0,
+            attentionCount: 0,
+            runningCount: 0,
+            online: true,
+            stale: false,
+          },
+          {
+            profileId: "p1",
+            profileName: "P1",
+            id: "workbench",
+            name: "workbench",
+            root: "/code/workbench",
+            isGeneral: false,
+            initialized: true,
+            isGitRepo: true,
+            openCount: 1,
+            attentionCount: 0,
+            runningCount: 0,
+            online: true,
+            stale: false,
+          },
+        ],
+      }),
+    ).toBe("workbench");
+  });
+
+  test("static guard: src/desktop-ui never calls desktop_set_badge_count, never renders 返回工作空间, and has zero magic z-index >= 100", () => {
     const desktopUiDir = path.resolve(import.meta.dir, "../../src/desktop-ui");
     const files: string[] = [];
     const walk = (dir: string) => {
@@ -389,6 +469,7 @@ describe("desktop-ui logic", () => {
     for (const file of files) {
       const content = fs.readFileSync(file, "utf8");
       expect(content).not.toContain("desktop_set_badge_count");
+      expect(content).not.toContain("返回工作空间");
       const magicZ = content.match(/\bz-\[(?:[^\]]*\b[1-9]\d{2,}\b[^\]]*)\]/g) ?? [];
       expect(magicZ).toEqual([]);
     }

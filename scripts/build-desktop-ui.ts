@@ -5,7 +5,6 @@ import { Scanner } from "@tailwindcss/oxide";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const WEB_DIR = path.join(ROOT, "src", "web");
-const WEB_COMPONENTS_DIR = path.join(WEB_DIR, "components");
 const DESKTOP_UI_DIR = path.join(ROOT, "src", "desktop-ui");
 const OUT_DIR = path.join(ROOT, "apps", "desktop", "dist");
 
@@ -68,13 +67,15 @@ export async function buildDesktopUi(opts?: { dev?: boolean }): Promise<void> {
   fs.mkdirSync(OUT_DIR, { recursive: true });
 
   // 1. Compile shared Tailwind v4 design system (src/web/styles.css)
-  // scanning BOTH src/desktop-ui and src/web/components for complete utility coverage.
+  // scanning BOTH src/desktop-ui and src/web so every utility class used by
+  // MangosteenWorkspace, CenterStage, RightPanel, MessageFeed, Composer,
+  // TaskDiffView, TerminalTab, and WorkspaceDialogsHost is compiled in.
   const stylesEntryPath = path.join(WEB_DIR, "styles.css");
   const rawCss = fs.readFileSync(stylesEntryPath, "utf8");
   const scanner = new Scanner({
     sources: [
       { base: DESKTOP_UI_DIR, pattern: "**/*", negated: false },
-      { base: WEB_COMPONENTS_DIR, pattern: "**/*", negated: false },
+      { base: WEB_DIR, pattern: "**/*", negated: false },
     ],
   });
   const candidates = scanner.scan();
@@ -111,12 +112,37 @@ export async function buildDesktopUi(opts?: { dev?: boolean }): Promise<void> {
     },
     define: {
       "process.env.NODE_ENV": JSON.stringify(devMode ? "development" : "production"),
+      __MANGOSTEEN_BUILD_COMMIT__: JSON.stringify(""),
+      __MANGOSTEEN_BUILD_TIME__: JSON.stringify(new Date().toISOString()),
+      __MANGOSTEEN_DEV_WEB__: JSON.stringify(devMode),
     },
   });
 
   if (!build.success) {
     const details = build.logs.map((log) => log.message).join("\n");
     throw new Error(`Failed to build desktop UI:\n${details}`);
+  }
+
+  // Copy static runtime assets referenced by embedded workspace components (Terminal, Mermaid, Chart.js).
+  const staticAssets: Array<{ src: string; dest: string }> = [
+    {
+      src: path.join(ROOT, "node_modules", "@xterm", "xterm", "css", "xterm.css"),
+      dest: path.join(OUT_DIR, "xterm.css"),
+    },
+    {
+      src: path.join(ROOT, "node_modules", "mermaid", "dist", "mermaid.min.js"),
+      dest: path.join(OUT_DIR, "vendor", "mermaid.min.js"),
+    },
+    {
+      src: path.join(ROOT, "node_modules", "chart.js", "dist", "chart.umd.min.js"),
+      dest: path.join(OUT_DIR, "vendor", "chart.umd.min.js"),
+    },
+  ];
+  for (const asset of staticAssets) {
+    if (fs.existsSync(asset.src)) {
+      fs.mkdirSync(path.dirname(asset.dest), { recursive: true });
+      fs.copyFileSync(asset.src, asset.dest);
+    }
   }
 
   // 3. Emit HTML shells for main window, quickbar, and tray popover.
