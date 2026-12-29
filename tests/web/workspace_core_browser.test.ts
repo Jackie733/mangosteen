@@ -145,7 +145,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
 
       const worktreeToggleSelector = '[data-testid="composer-worktree-toggle"]';
       await page.waitForSelector(worktreeToggleSelector);
-      expect(await page.$eval(worktreeToggleSelector, (el: Element) => el.textContent?.trim() ?? "")).toContain("Worktree");
+      expect(await page.$eval(worktreeToggleSelector, (el: Element) => el.textContent?.trim() ?? "")).toContain("工作区");
       expect(await page.$eval(worktreeToggleSelector, (el: Element) => el.getAttribute("data-branch-mode"))).toBe("spawn");
 
       // Open Branch & Workspace Mode Picker Popover and test switching between main_dir and spawn modes.
@@ -586,7 +586,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       );
 
       // Navigate to temp repoRoot and add it
-      await page.$eval('[data-testid="add-project-path"]', (el) => {
+      await page.$eval('[data-testid="add-project-path"]', (el: Element) => {
         const input = el as HTMLInputElement;
         input.focus();
         input.select();

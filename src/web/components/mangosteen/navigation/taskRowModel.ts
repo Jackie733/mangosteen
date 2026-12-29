@@ -4,6 +4,7 @@ import {
   type TaskSummary,
 } from "../../../../core/types.ts";
 import type { HubStateResponse } from "../../../api.ts";
+import { DIFF_MINUS_SIGN } from "../../../lib/diffLabels.ts";
 import { isAttentionStatus as isInboxAttentionStatus } from "../../../lib/inbox.ts";
 import { streamTaskKey } from "../../../stores/streamStore.ts";
 
@@ -70,7 +71,7 @@ export function resolveTaskRowSubtitle(input: {
   if (elicitationCount > 0) {
     return {
       priority: "needs",
-      label: `等待确认 · ${elicitationCount}项`,
+      label: `待确认 · ${elicitationCount}项`,
       branchBadge,
     };
   }
@@ -118,7 +119,7 @@ export function resolveTaskRowSubtitle(input: {
   if (task.derivedStatus === "needs_attention") {
     return {
       priority: "needs",
-      label: "等待确认",
+      label: "待确认",
       branchBadge,
     };
   }
@@ -178,7 +179,7 @@ export function resolveTaskRowSubtitle(input: {
 
   return {
     priority: "preview",
-    label: isGeneral ? "通用会话" : "就绪",
+    label: null,
     branchBadge,
   };
 }
@@ -212,7 +213,7 @@ export function resolveTaskRowTooltip(input: {
   if (summary.priority === "ready") {
     const adds = summary.diffAdditions ?? 0;
     const dels = summary.diffDeletions ?? 0;
-    const diffText = adds > 0 || dels > 0 ? ` +${adds} -${dels}` : "";
+    const diffText = adds > 0 || dels > 0 ? ` +${adds} ${DIFF_MINUS_SIGN}${dels}` : "";
     parts.push(`${summary.label ?? "待交付"}${diffText}`);
   } else if (summary.label && summary.priority !== "preview") {
     parts.push(summary.label);

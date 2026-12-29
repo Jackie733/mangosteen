@@ -408,11 +408,11 @@ describe("Stage 2.2 & 2.3 Browser E2E — /ask Oracle Consultation & Subagent Co
       await page.waitForSelector('[data-testid^="msg-consultation-"]', { timeout: 10_000 });
 
       const cardText = await page.$eval('[data-testid^="msg-consultation-"]', (el) => el.textContent ?? "");
-      expect(cardText).toContain("跨模型会诊");
+      expect(cardText).toContain("会诊");
       expect(cardText).toContain("agy/gemini-4-flash");
       expect(cardText).toContain("锁设计是否需要额外持久化？");
       expect(cardText).toContain("补充并发锁边界测试");
-      expect(cardText).toContain("采纳选中项并交给主程执行 (2)");
+      expect(cardText).toContain("采纳并执行 (2)");
 
       // Click one-click Adopt button -> dispatches to LEAD model (codex/gpt-5.3-codex), NOT oracle model!
       await page.click('[data-testid^="consultation-adopt-btn-"]');

@@ -171,7 +171,7 @@ export function ModelTargetSettings({
                           "shrink-0 text-xs",
                           effortSuffix.explicit
                             ? "font-medium text-brand"
-                            : "text-muted-foreground/80",
+                            : "text-muted-foreground",
                         )}
                       >
                         {effortSuffix.text}
@@ -189,7 +189,7 @@ export function ModelTargetSettings({
           anchor={anchorRef}
           className="w-[min(380px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0"
           finalFocus={(closeType) => (closeType === "keyboard" ? triggerRef.current : false)}
-          positionerClassName="z-[var(--z-toast)]"
+          positionerClassName="z-[var(--z-fullscreen)]"
           sideOffset={6}
           viewportClassName="p-0"
         >

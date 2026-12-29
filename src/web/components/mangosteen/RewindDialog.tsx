@@ -7,6 +7,7 @@ import type {
   TaskRewindResult,
 } from "../../../core/types.ts";
 import { api } from "../../api.ts";
+import { DIFF_MINUS_SIGN } from "../../lib/diffLabels.ts";
 import { Alert, AlertDescription } from "../ui/alert.tsx";
 import { AsyncButton } from "../ui/async-button.tsx";
 import { Badge } from "../ui/badge.tsx";
@@ -190,10 +191,10 @@ export function RewindDialog({
               )}
 
               {preview && (
-                <div className="flex flex-col gap-2 rounded-xl border border-border bg-background px-3 py-3 text-xs">
+                <div className="flex flex-col gap-2 rounded-xl border border-border bg-[var(--surface-sunken)] px-3 py-3 text-xs">
                   <div className="flex flex-wrap items-center gap-2">
                     {willRevertConversation ? (
-                      <Badge size="sm" variant="secondary">
+                      <Badge size="sm" variant="secondary" className="tabular-nums">
                         撤回 {preview.messagesToRemove} 条消息
                       </Badge>
                     ) : (
@@ -205,7 +206,7 @@ export function RewindDialog({
                       <>
                         {preview.canRestoreCode && preview.codeChangesDetected && (
                           <Badge size="sm" variant="warning" className="font-mono tabular-nums">
-                            恢复 {preview.diffStats.filesChanged} 个文件 · +{preview.diffStats.additions} -{preview.diffStats.deletions}
+                            恢复 {preview.diffStats.filesChanged} 个文件 · +{preview.diffStats.additions} {DIFF_MINUS_SIGN}{preview.diffStats.deletions}
                           </Badge>
                         )}
                         {preview.planChangesDetected && (
@@ -232,13 +233,13 @@ export function RewindDialog({
                           <span className="shrink-0 tabular-nums">
                             {f.additions > 0 && <span className="text-success-foreground">+{f.additions}</span>}
                             {f.deletions > 0 && (
-                              <span className="ms-1 text-destructive-foreground">-{f.deletions}</span>
+                              <span className="ms-1 text-destructive-foreground">{DIFF_MINUS_SIGN}{f.deletions}</span>
                             )}
                           </span>
                         </div>
                       ))}
                       {hiddenFileCount > 0 && (
-                        <div className="text-xs text-muted-foreground">
+                        <div className="text-xs text-muted-foreground tabular-nums">
                           +{hiddenFileCount} 个文件
                         </div>
                       )}
@@ -250,7 +251,7 @@ export function RewindDialog({
               {willRevertConversation && hasUnsentDraft && (
                 <label
                   data-testid="rewind-preserve-draft-notice"
-                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-warning/35 bg-warning/10 px-3 py-3 text-xs text-foreground select-none"
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--status-warning-raw)]/35 bg-[var(--status-warning-soft)] px-3 py-3 text-xs text-foreground select-none"
                 >
                   <Checkbox
                     checked={replaceDraft}
@@ -288,7 +289,7 @@ export function RewindDialog({
         </DialogPanel>
 
         <DialogFooter>
-          <DialogClose render={<Button type="button" variant="outline" size="sm" disabled={submitting} />}>
+          <DialogClose render={<Button type="button" variant="ghost" size="sm" disabled={submitting} />}>
             取消
           </DialogClose>
           <AsyncButton

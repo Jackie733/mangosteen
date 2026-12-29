@@ -441,7 +441,7 @@ export function GlobalSearchDialog() {
           搜索所有项目的任务、分支或执行快捷操作
         </DialogDescription>
 
-        <div className="flex items-center gap-2 border-b border-border px-3.5 py-2.5">
+        <div className="flex items-center gap-2 border-b border-border px-4 py-2.5">
           <Search aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
           <input
             ref={inputRef}
@@ -467,7 +467,7 @@ export function GlobalSearchDialog() {
               size="icon-xs"
               variant="ghost"
               aria-label="清空搜索"
-              className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+              className="shrink-0 text-muted-foreground hover:text-foreground"
               onClick={() => {
                 setQuery("");
                 setActiveIndex(0);
@@ -477,9 +477,6 @@ export function GlobalSearchDialog() {
               <X aria-hidden="true" className="size-3.5" />
             </Button>
           )}
-          <kbd className="hidden shrink-0 rounded border border-border bg-surface px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground sm:inline-block">
-            ESC
-          </kbd>
         </div>
 
         <ScrollArea className="max-h-[min(60vh,420px)]">
@@ -504,7 +501,7 @@ export function GlobalSearchDialog() {
               <>
                 {filteredTasks.length > 0 && (
                   <div className="mb-1">
-                    <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                    <div className="px-2 py-1 text-xs font-medium text-muted-foreground">
                       {normalizedQuery ? "匹配的任务与会话" : "最近任务与会话"}
                     </div>
                     {filteredTasks.map((entry, idx) => {
@@ -512,6 +509,12 @@ export function GlobalSearchDialog() {
                       const indicator = resolveTaskIndicator(entry.task, {
                         isUnread: Boolean(unreadTasks[makeTaskUnreadKey(entry.projectId, entry.task.id)]),
                       });
+                      const showInlineStatus =
+                        entry.task.status !== "closed" &&
+                        (indicator.tone === "running" ||
+                          indicator.tone === "decision" ||
+                          indicator.tone === "error" ||
+                          indicator.tone === "ready");
                       return (
                         <button
                           key={entry.key}
@@ -524,7 +527,7 @@ export function GlobalSearchDialog() {
                           onMouseEnter={() => setActiveIndex(idx)}
                           onClick={() => void handleSelectEntry(entry)}
                           className={cn(
-                            "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
+                            "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-2 text-left text-xs transition-colors",
                             isActive
                               ? "bg-accent text-accent-foreground"
                               : "text-foreground hover:bg-accent/60",
@@ -535,14 +538,13 @@ export function GlobalSearchDialog() {
                               <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
                             ) : (
                               <span
-                                aria-hidden="true"
-                                title={indicator.label}
                                 className="flex size-3 shrink-0 items-center justify-center"
                               >
+                                <span className="sr-only">{indicator.label}</span>
                                 {indicator.tone === "running" ? (
-                                  <Loader2 className="size-3 animate-spin text-muted-foreground motion-reduce:animate-none" />
+                                  <Loader2 aria-hidden="true" className="size-3 animate-spin text-[var(--status-info-text)] motion-reduce:animate-none" />
                                 ) : (
-                                  <span className={cn("size-2 rounded-full", taskIndicatorDotClass(indicator.tone))} />
+                                  <span aria-hidden="true" className={cn("size-2 rounded-full", taskIndicatorDotClass(indicator.tone))} />
                                 )}
                               </span>
                             )}
@@ -550,18 +552,23 @@ export function GlobalSearchDialog() {
                               {entry.task.title}
                             </span>
                             {entry.task.branch && (
-                              <span className="hidden max-w-[140px] truncate font-mono text-[11px] text-muted-foreground sm:inline">
+                              <span className="hidden max-w-[140px] truncate font-mono text-xs text-muted-foreground sm:inline">
                                 {entry.task.branch}
                               </span>
                             )}
                           </span>
                           <span className="flex shrink-0 items-center gap-1.5">
+                            {showInlineStatus && (
+                              <span className="text-xs text-[var(--text-tertiary)]">
+                                {indicator.label}
+                              </span>
+                            )}
                             {entry.task.status === "closed" && (
                               <Badge size="sm" variant="outline" className="font-normal text-muted-foreground">
                                 已关闭
                               </Badge>
                             )}
-                            <span className="max-w-[110px] truncate text-[11px] text-muted-foreground">
+                            <span className="max-w-[110px] truncate text-xs text-muted-foreground">
                               {entry.projectName}
                             </span>
                           </span>
@@ -573,7 +580,7 @@ export function GlobalSearchDialog() {
 
                 {filteredActions.length > 0 && (
                   <div className={cn(filteredTasks.length > 0 && "mt-2 border-t border-border pt-2")}>
-                    <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                    <div className="px-2 py-1 text-xs font-medium text-muted-foreground">
                       快捷操作
                     </div>
                     {filteredActions.map((action, offset) => {
@@ -591,7 +598,7 @@ export function GlobalSearchDialog() {
                           onMouseEnter={() => setActiveIndex(idx)}
                           onClick={() => void handleSelectEntry(action)}
                           className={cn(
-                            "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
+                            "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-left text-xs transition-colors",
                             isActive
                               ? "bg-accent text-accent-foreground"
                               : "text-foreground hover:bg-accent/60",
@@ -609,12 +616,12 @@ export function GlobalSearchDialog() {
           </div>
         </ScrollArea>
 
-        <div className="flex items-center justify-between border-t border-border bg-surface px-3.5 py-2 text-[11px] text-muted-foreground">
+        <div className="flex items-center justify-between border-t border-border bg-[var(--surface-sunken)] px-4 py-2 text-xs text-muted-foreground">
           <span className="flex items-center gap-3">
             <span>↑↓ 选择</span>
             <span>↵ 确认</span>
           </span>
-          <span>{getGlobalSearchShortcutHint()} 随时唤起</span>
+          <span>Esc 关闭</span>
         </div>
       </DialogPopup>
     </Dialog>

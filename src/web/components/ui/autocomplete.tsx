@@ -38,7 +38,7 @@ export function AutocompleteInput({
       {startAddon && (
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-y-0 start-0 z-10 flex items-center ps-3 opacity-75 [&_svg:not([class*='size-'])]:size-4"
+          className="pointer-events-none absolute inset-y-0 start-0 z-[1] flex items-center ps-3 opacity-75 [&_svg:not([class*='size-'])]:size-4"
           data-slot="autocomplete-start-addon"
         >
           {startAddon}

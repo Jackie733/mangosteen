@@ -17,7 +17,7 @@ export function MobileComposeView({ onBack }: { onBack: () => void }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--surface-paper)]" data-testid="mobile-compose-view">
-      <header className="mobile-nav flex shrink-0 items-center gap-1 border-b border-border/80 bg-[var(--surface-paper)] px-2 py-1.5">
+      <header className="mobile-nav flex h-12 shrink-0 items-center gap-1 border-b border-border/80 bg-[var(--surface-paper)] px-2">
         <Button
           type="button"
           variant="ghost"
@@ -35,14 +35,13 @@ export function MobileComposeView({ onBack }: { onBack: () => void }) {
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-6 text-center">
-        <BrandMark className="mb-3 size-11" />
-        <h2 className="text-lg font-semibold">开始一个新任务</h2>
-        <p className="mt-1.5 max-w-xs text-sm text-muted-foreground">
-          在下方选择项目、分支模式与模型，输入需求即可自动创建隔离工作树并启动。
+        <BrandMark className="mb-3 size-10" />
+        <p className="text-base font-medium text-foreground">
+          {isGeneral ? "开始一段自由对话" : "描述你想完成的任务"}
         </p>
       </div>
 
-      <div className="mobile-composer-dock relative z-20 max-h-none! overflow-visible! shrink-0 border-t border-border/80 bg-[var(--surface-paper)]">
+      <div className="mobile-composer-dock relative z-[var(--z-sticky)] max-h-none! overflow-visible! shrink-0 border-t border-border/80 bg-[var(--surface-paper)]">
         <Composer
           mobile
           projectId={activeProjectId}

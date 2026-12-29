@@ -566,7 +566,7 @@ function MarkdownTable({
         title={copied ? "已复制表格" : "复制表格 (TSV)"}
         aria-label={copied ? "已复制表格" : "复制表格"}
         onClick={() => void handleCopyTable()}
-        className="touch-visible absolute end-1.5 top-1.5 opacity-0 shadow-xs transition-opacity duration-150 group-hover/table:opacity-100 focus-visible:opacity-100"
+        className="touch-visible absolute end-1.5 top-1.5 opacity-0 shadow-elev-1 transition-opacity duration-150 group-hover/table:opacity-100 focus-visible:opacity-100"
       >
         {copied ? (
           <Check aria-hidden="true" className="size-3 text-success-foreground" />
@@ -844,7 +844,7 @@ const MarkdownImage: Components["img"] = function MarkdownImage({ node: _node, s
     <span
       data-testid="markdown-inline-image"
       data-attachment-id={resolved.attachmentId}
-      className="group relative my-2 inline-flex max-w-full flex-col overflow-hidden rounded-lg border border-border bg-surface align-middle"
+      className="group relative my-2 inline-flex max-w-full flex-col overflow-hidden rounded-lg border border-border bg-[var(--surface-sunken)] align-middle"
     >
       <button
         type="button"
@@ -860,7 +860,7 @@ const MarkdownImage: Components["img"] = function MarkdownImage({ node: _node, s
             caption: resolved.caption,
           })
         }
-        className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden bg-muted/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden bg-[var(--surface-sunken)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
       >
         <img
           src={resolved.src}
@@ -871,7 +871,7 @@ const MarkdownImage: Components["img"] = function MarkdownImage({ node: _node, s
         />
       </button>
       {(canDownload || (matchedMeta && mediaContext?.onReuseAttachment)) && (
-        <span className="flex items-center justify-between gap-2 border-t border-border bg-background px-3 py-1 text-xs text-muted-foreground">
+        <span className="flex items-center justify-between gap-2 border-t border-border bg-[var(--surface-raised)] px-3 py-1 text-xs text-muted-foreground">
           <span className="min-w-0 truncate font-mono" title={resolved.fileName ?? label}>
             {resolved.fileName ?? label}
           </span>

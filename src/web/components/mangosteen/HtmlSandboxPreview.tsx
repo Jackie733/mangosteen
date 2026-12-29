@@ -395,7 +395,7 @@ export function HtmlSandboxPreview({
         ) : (
           <div className="flex min-h-[200px] flex-col items-center justify-center gap-2 bg-background/60 px-4 py-8 text-center text-xs text-muted-foreground">
             <AppWindow aria-hidden="true" className="size-5 text-brand/70" />
-            <span>原型代码生成完成后将自动在安全沙箱中渲染预览</span>
+            <span>生成完成后自动预览</span>
           </div>
         )}
       </div>
@@ -407,23 +407,27 @@ export function HtmlSandboxPreview({
       ref={containerRef}
       data-testid="markdown-html-sandbox"
       data-file-path={filePath}
-      className={cn(!embedded && "console-msg-codeblock", embedded && "overflow-hidden rounded-lg border border-border bg-surface")}
+      className={cn(!embedded && "console-msg-codeblock", embedded && "overflow-hidden rounded-lg border border-border bg-[var(--surface-sunken)]")}
     >
       <div className="console-msg-code-head flex-wrap">
-        <span className="inline-flex min-w-0 items-center gap-2 text-xs font-medium text-muted-foreground">
-          <AppWindow aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
-          <span className="truncate text-foreground" title={displayTitle}>
-            {embedded ? "沙箱交互预览" : displayTitle}
-          </span>
-          {!embedded && filePath && filePath !== displayTitle && (
-            <span className="hidden truncate font-mono text-xs text-muted-foreground sm:inline" title={filePath}>
-              {filePath}
+        {!embedded ? (
+          <span className="inline-flex min-w-0 items-center gap-2 text-xs font-medium text-muted-foreground">
+            <AppWindow aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
+            <span className="truncate text-foreground" title={displayTitle}>
+              {displayTitle}
             </span>
-          )}
-          <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
-            {lineCount} 行
+            {filePath && filePath !== displayTitle && (
+              <span className="hidden truncate font-mono text-xs text-muted-foreground sm:inline" title={filePath}>
+                {filePath}
+              </span>
+            )}
+            <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
+              {lineCount} 行
+            </span>
           </span>
-        </span>
+        ) : (
+          <span className="text-xs text-muted-foreground tabular-nums">{lineCount} 行</span>
+        )}
 
         <div className="flex flex-wrap items-center gap-1">
           {viewMode === "preview" && (
@@ -553,11 +557,11 @@ export function HtmlSandboxPreview({
         <div
           role="alert"
           data-testid="html-sandbox-error-bar"
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-warning/10 px-3 py-1.5 text-xs text-warning-foreground"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-[var(--status-warning-soft)] px-3 py-1.5 text-xs text-[var(--status-warning-text)]"
         >
           <span className="inline-flex min-w-0 items-center gap-1.5">
             <AlertTriangle aria-hidden="true" className="size-3.5 shrink-0" />
-            <span className="truncate font-mono" title={runtimeError.message}>
+            <span className="truncate font-mono tabular-nums" title={runtimeError.message}>
               原型脚本错误{runtimeError.line ? ` (L${runtimeError.line})` : ""}：{runtimeError.message}
             </span>
           </span>
@@ -583,13 +587,13 @@ export function HtmlSandboxPreview({
               data-testid="html-sandbox-loading"
               className="flex min-h-[160px] items-center justify-center bg-background/70 px-4 py-6 text-xs text-muted-foreground"
             >
-              正在加载图表运行时…
+              加载中…
             </div>
           ) : (
             <div
               className={cn(
                 "flex w-full justify-center bg-background/70",
-                viewport === "mobile" && "bg-muted/30 p-3",
+                viewport === "mobile" && "bg-[var(--surface-sunken)] p-3",
               )}
             >
               <iframe
@@ -607,8 +611,8 @@ export function HtmlSandboxPreview({
                   width: viewport === "mobile" ? "390px" : "100%",
                 }}
                 className={cn(
-                  "block max-w-full border-0 bg-background transition-[width] duration-150",
-                  viewport === "mobile" && "rounded-lg border border-border shadow-sm",
+                  "block max-w-full border-0 bg-background",
+                  viewport === "mobile" && "rounded-lg border border-border shadow-elev-1",
                 )}
               />
             </div>
@@ -618,10 +622,10 @@ export function HtmlSandboxPreview({
             data-testid="html-sandbox-sleeping"
             className="flex min-h-[160px] flex-col items-center justify-center gap-2 bg-background/60 px-4 py-6 text-center text-xs text-muted-foreground"
           >
-            <span>该历史原型已休眠以节省页面性能</span>
+            <span>预览已休眠</span>
             <Button type="button" size="xs" variant="outline" onClick={activateSlot}>
               <Play aria-hidden="true" className="size-3" />
-              <span>点击激活交互预览</span>
+              <span>激活预览</span>
             </Button>
           </div>
         )
@@ -637,7 +641,7 @@ export function HtmlSandboxPreview({
         <div
           role="status"
           data-testid="html-sandbox-draft-bar"
-          className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-surface px-3 py-2 text-xs"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-[var(--surface-sunken)] px-3 py-2 text-xs"
         >
           <span className="min-w-0 flex-1 truncate text-muted-foreground" title={suggestedDraft.text}>
             <span className="font-medium text-foreground">
@@ -707,12 +711,12 @@ export function HtmlSandboxPreview({
         <div
           className={cn(
             "flex min-h-0 flex-1 w-full justify-center bg-background",
-            viewport === "mobile" && "bg-muted/30 p-4",
+            viewport === "mobile" && "bg-[var(--surface-sunken)] p-4",
           )}
         >
           {vendorChartJsLoading ? (
             <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-              正在加载图表运行时…
+              加载中…
             </div>
           ) : (
             <iframe
@@ -727,7 +731,7 @@ export function HtmlSandboxPreview({
               style={{ width: viewport === "mobile" ? "390px" : "100%" }}
               className={cn(
                 "block h-full max-w-full border-0 bg-background",
-                viewport === "mobile" && "rounded-lg border border-border shadow-sm",
+                viewport === "mobile" && "rounded-lg border border-border shadow-elev-1",
               )}
             />
           )}

@@ -109,27 +109,10 @@ export function ComposerModelEffortPicker({
   );
 
   const mod = shortcutPrefix();
-  const triggerTitle = (() => {
-    const parts = [`模型：${modelLabel}`];
-    if (effortCap.mode === "configurable") {
-      parts.push(
-        currentEffort
-          ? `思考深度：${effortLabel(currentEffort)} (${currentEffort})`
-          : effortCap.defaultEffort
-            ? `思考深度：默认（CLI 默认：${effortLabel(effortCap.defaultEffort)}）`
-            : "思考深度：默认",
-      );
-      parts.push(`${mod}/ 切换模型 · ${mod}. 切换深度`);
-    } else if (effortCap.mode === "locked") {
-      const locked = effortCap.defaultEffort ?? effortCap.efforts[0];
-      parts.push(`思考深度：固定 · ${locked ? effortLabel(locked) : "内置"}`);
-      parts.push(`${mod}/ 切换模型`);
-    } else {
-      parts.push("思考深度：当前模型不支持");
-      parts.push(`${mod}/ 切换模型`);
-    }
-    return parts.join(" · ");
-  })();
+  const triggerTitle =
+    effortCap.mode === "configurable"
+      ? `${modelLabel} · 深度：${currentEffort ? effortLabel(currentEffort) : "默认"} (${mod}/ · ${mod}.)`
+      : `${modelLabel} (${mod}/)`;
 
   const triggerAriaLabel = effortSuffix
     ? `选择模型与思考深度：${modelLabel} · ${effortSuffix.text}`
@@ -148,11 +131,11 @@ export function ComposerModelEffortPicker({
         ? currentEffort
           ? `${effortLabel(currentEffort)} · ${effortDescription(currentEffort)}`
           : effortCap.defaultEffort
-            ? `跟随 CLI 默认（${effortLabel(effortCap.defaultEffort)}）`
-            : "跟随 CLI 默认"
+            ? `默认（${effortLabel(effortCap.defaultEffort)}）`
+            : "默认"
         : effortCap.mode === "locked"
           ? `固定 · ${effortLabel(effortCap.defaultEffort ?? effortCap.efforts[0] ?? "medium")}`
-          : "当前模型不支持调节思考深度";
+          : "当前模型不支持调节";
 
     const renderMobileModelRow = (option: RunnerModelOption, showHarness: boolean) => {
       const selected = selectedKey === option.key;
@@ -186,12 +169,12 @@ export function ComposerModelEffortPicker({
               <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                 {showHarness && <span>{option.harnessLabel || option.harnessId}</span>}
                 {cooldownUntil && cooldownUntil > now && (
-                  <Badge size="sm" variant="error">
+                  <Badge size="sm" variant="error" className="tabular-nums">
                     冷却 {formatMobileCooldown(cooldownUntil, now)}
                   </Badge>
                 )}
                 {activeCount > 0 && (
-                  <Badge size="sm" variant={activeCount >= 2 ? "warning" : "secondary"}>
+                  <Badge size="sm" variant={activeCount >= 2 ? "warning" : "secondary"} className="tabular-nums">
                     {activeCount} 运行中
                   </Badge>
                 )}
@@ -240,7 +223,7 @@ export function ComposerModelEffortPicker({
             setMobileQuery("");
             onOpenChange(true);
           }}
-          className="inline-flex h-10 min-w-0 max-w-full shrink items-center gap-1.5 rounded-full border border-border/80 bg-surface/80 px-3 text-xs font-medium text-foreground transition-colors active:bg-brand-soft disabled:opacity-50"
+          className="inline-flex h-11 min-w-0 max-w-full shrink items-center gap-1.5 rounded-full border border-border/80 bg-[var(--surface-sunken)] px-3 text-xs font-medium text-foreground transition-colors active:bg-accent disabled:opacity-50"
         >
           <ModelVendorIcon vendor={activeModelVendor} className="size-3.5 shrink-0" />
           <span className="min-w-0 truncate font-mono">{activeTarget.model}</span>
@@ -248,17 +231,17 @@ export function ComposerModelEffortPicker({
             <span
               data-testid="composer-model-effort-label"
               className={cn(
-                "shrink-0 rounded-full px-1.5 py-0.5 text-[11px]",
+                "shrink-0 rounded-full px-1.5 py-0.5 text-xs",
                 effortSuffix.explicit
                   ? "bg-brand-soft font-semibold text-brand"
-                  : "bg-background/80 text-muted-foreground",
+                  : "bg-[var(--surface-paper)] text-muted-foreground",
               )}
             >
               {effortSuffix.text}
             </span>
           )}
           {activeTargetCooldownLabel && (
-            <span className="shrink-0 rounded-full bg-[var(--danger-soft)] px-1.5 py-0.5 text-[11px] font-medium text-destructive">
+            <span className="shrink-0 rounded-full bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-xs font-medium text-[var(--status-danger-text)]">
               冷却
             </span>
           )}
@@ -347,9 +330,9 @@ export function ComposerModelEffortPicker({
                         type="button"
                         aria-label="清空搜索"
                         onClick={() => setMobileQuery("")}
-                        className="grid size-9 place-items-center text-muted-foreground"
+                        className="-mr-2 grid size-11 place-items-center text-muted-foreground"
                       >
-                        <X className="size-4" />
+                        <X aria-hidden="true" className="size-4" />
                       </button>
                     )}
                   </div>
@@ -389,15 +372,14 @@ export function ComposerModelEffortPicker({
               </div>
 
               {/* Sticky Done Footer */}
-              <div className="shrink-0 border-t border-border bg-background px-4 py-3">
+              <div className="shrink-0 border-t border-border bg-[var(--surface-floating)] px-4 py-3">
                 <Button
                   type="button"
                   data-testid="mobile-model-done-btn"
                   className="mobile-primary h-11 w-full font-medium"
                   onClick={() => onOpenChange(false)}
                 >
-                  完成（{activeTarget.model}
-                  {effortSuffix ? ` · ${effortSuffix.text}` : ""}）
+                  完成
                 </Button>
               </div>
             </div>
@@ -450,8 +432,8 @@ export function ComposerModelEffortPicker({
                 size="sm"
                 variant="error"
                 data-testid="composer-pool-cooldown-badge"
-                title={`${activeTargetPoolLabel} 近期触发限流冷却（约剩余 ${activeTargetCooldownLabel}），建议切换其他订阅池模型`}
-                className="shrink-0"
+                title={`${activeTargetPoolLabel} 限流冷却中（约剩余 ${activeTargetCooldownLabel}）`}
+                className="shrink-0 tabular-nums"
               >
                 冷却 {activeTargetCooldownLabel}
               </Badge>
@@ -461,8 +443,8 @@ export function ComposerModelEffortPicker({
                 size="sm"
                 variant="warning"
                 data-testid="composer-pool-concurrency-badge"
-                title={`${activeTargetPoolLabel} 订阅池已有 ${activeTargetPoolCount} 个任务并发运行，建议错开到其他引擎/订阅池以降低限速`}
-                className="shrink-0"
+                title={`${activeTargetPoolLabel} 已有 ${activeTargetPoolCount} 个并发任务`}
+                className="shrink-0 tabular-nums"
               >
                 {activeTargetPoolCount} 并发
               </Badge>

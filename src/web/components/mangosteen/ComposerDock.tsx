@@ -25,7 +25,7 @@ import { useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
+import { Collapsible, CollapsibleTrigger } from "../ui/collapsible.tsx";
 import { ComposerHeader } from "../ui/composer.tsx";
 import type { PasteBlockDraft, PlanQuoteDraft } from "../../stores/draftStore.ts";
 import { AttachmentPreview } from "./AttachmentPreview.tsx";
@@ -80,7 +80,7 @@ function PasteBlockCard({
             />
           }
         >
-          <span className="shrink-0 font-medium text-foreground">
+          <span className="shrink-0 font-medium text-foreground tabular-nums">
             {block.kind === "code" ? "粘贴代码" : "粘贴文本"} · {block.lineCount} 行
           </span>
           {!expanded && firstLine && (
@@ -90,7 +90,7 @@ function PasteBlockCard({
           )}
           <ChevronDown
             className={cn(
-              "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+              "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none",
               expanded && "rotate-180",
             )}
             aria-hidden="true"
@@ -107,11 +107,11 @@ function PasteBlockCard({
           <X aria-hidden="true" className="size-3.5" />
         </Button>
       </div>
-      <CollapsiblePanel>
-        <pre className="mt-2 max-h-44 overflow-auto rounded-md bg-background p-2 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-all">
+      {expanded && (
+        <pre className="mt-2 max-h-44 overflow-auto rounded-md bg-[var(--surface-paper)] p-2 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-all">
           {block.text}
         </pre>
-      </CollapsiblePanel>
+      )}
     </Collapsible>
   );
 }
@@ -134,7 +134,7 @@ function PlanQuoteCard({
       open={expanded}
       onOpenChange={onToggle}
       data-testid="plan-quote-card"
-      className="rounded-lg border-s-2 border-s-brand bg-muted px-3 py-2 text-xs"
+      className="rounded-lg border-s-2 border-s-brand bg-[var(--surface-sunken)] px-3 py-2 text-xs"
     >
       <div className="flex items-center gap-2">
         <Quote aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
@@ -147,12 +147,12 @@ function PlanQuoteCard({
             />
           }
         >
-          <span className="shrink-0 font-medium text-foreground">
+          <span className="shrink-0 font-medium text-foreground tabular-nums">
             plan.md · 引用 {index + 1}
           </span>
           <ChevronDown
             className={cn(
-              "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+              "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none",
               expanded && "rotate-180",
             )}
             aria-hidden="true"
@@ -169,16 +169,15 @@ function PlanQuoteCard({
           <X aria-hidden="true" className="size-3.5" />
         </Button>
       </div>
-      {!expanded && (
+      {!expanded ? (
         <div className="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-muted-foreground">
           {quote.text}
         </div>
-      )}
-      <CollapsiblePanel>
+      ) : (
         <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words text-foreground">
           {quote.text}
         </pre>
-      </CollapsiblePanel>
+      )}
     </Collapsible>
   );
 }
@@ -442,7 +441,7 @@ export function ComposerDock({
                 data-testid={isOptimistic ? "queued-turn-optimistic" : undefined}
                 className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
               >
-                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--status-info-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-info-text)]">
+                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--status-info-soft)] px-1.5 py-0.5 text-xs font-medium text-[var(--status-info-text)]">
                   <ListPlus aria-hidden="true" className="size-3" />
                   <span>已排队</span>
                 </span>
@@ -483,7 +482,7 @@ export function ComposerDock({
           aria-live="polite"
           className="flex items-center gap-2 rounded-lg bg-[var(--surface-sunken)] px-3 py-1.5 text-xs text-muted-foreground"
         >
-          <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--status-info-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-info-text)]">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--status-info-soft)] px-1.5 py-0.5 text-xs font-medium text-[var(--status-info-text)]">
             <ListPlus aria-hidden="true" className="size-3" />
             <span>已排队</span>
           </span>
@@ -600,9 +599,9 @@ export function ComposerDock({
         >
           <div className="flex min-w-0 items-center gap-2">
             <ShieldAlert aria-hidden="true" className="size-3.5 shrink-0" />
-            <span className="truncate font-medium">
+            <span className="truncate font-medium tabular-nums">
               {approvalRisk === "danger" ? "高风险待确认" : "待确认"}
-              {pendingApprovalCount > 1 ? ` (${pendingApprovalCount} 项)` : ""} · 审批草稿已保留
+              {pendingApprovalCount > 1 ? ` (${pendingApprovalCount} 项)` : ""}
             </span>
           </div>
           <Button
@@ -611,7 +610,7 @@ export function ComposerDock({
             variant="outline"
             data-testid="composer-morph-return-btn"
             onClick={onReturnToApproval}
-            className="h-6 shrink-0 bg-[var(--surface-paper)] px-2 text-[11px] font-medium text-foreground hover:bg-accent"
+            className="h-6 shrink-0 bg-[var(--surface-paper)] px-2 text-xs font-medium text-foreground hover:bg-accent"
           >
             返回审批
           </Button>

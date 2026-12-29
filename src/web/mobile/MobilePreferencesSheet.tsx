@@ -137,7 +137,6 @@ export function MobilePreferencesSheet({
               onClick={() => {
                 void client.invalidateQueries();
                 setOpen(false);
-                showToast("已刷新同步", "info");
               }}
             >
               <RefreshCw className="size-4 text-muted-foreground" />
@@ -146,7 +145,7 @@ export function MobilePreferencesSheet({
             {auth?.required && (
               <Button
                 variant="ghost"
-                className="h-11 justify-start gap-2.5 text-destructive hover:text-destructive"
+                className="h-11 justify-start gap-2.5 text-destructive-foreground hover:text-destructive-foreground"
                 aria-label="退出登录"
                 onClick={() => void handleLogout()}
               >

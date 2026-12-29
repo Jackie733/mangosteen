@@ -72,7 +72,7 @@ import { useUiStore } from "../../stores/uiStore.ts";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
+import { Collapsible, CollapsibleTrigger } from "../ui/collapsible.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { AttachmentPreview } from "./AttachmentPreview.tsx";
@@ -339,19 +339,19 @@ function FoldedPasteChip({ block, text }: { block: TaskPasteBlock; text: string 
         )}
         <ChevronDown
           className={cn(
-            "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+            "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none",
             expanded && "rotate-180",
           )}
           aria-hidden="true"
         />
       </CollapsibleTrigger>
-      <CollapsiblePanel>
+      {expanded && (
         <ScrollArea className="mt-2 h-auto" viewportProps={{ className: "max-h-60" }} overscrollContain>
-          <pre className="rounded-md bg-surface p-2 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-all">
+          <pre className="rounded-md bg-[var(--surface-sunken)] p-2 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-all">
             {text}
           </pre>
         </ScrollArea>
-      </CollapsiblePanel>
+      )}
     </Collapsible>
   );
 }
@@ -395,13 +395,13 @@ function formatRunPhaseLabel(phaseInfo: RunPhaseInfo | undefined): string {
   if (!phaseInfo) return "等待响应…";
   switch (phaseInfo.phase) {
     case "spawning":
-      return "正在启动引擎…";
+      return "正在启动…";
     case "initializing":
-      return "协议握手中…";
+      return "连接中…";
     case "resuming_session":
-      return "正在恢复会话上下文…";
+      return "恢复上下文…";
     case "awaiting_first_token":
-      return phaseInfo.workerMode === "warm_reuse" ? "引擎已热就绪 · 等待响应…" : "等待响应…";
+      return "思考中…";
   }
 }
 
@@ -889,8 +889,8 @@ function AssistantMessageItem({
           className={cn(
             "min-w-0",
             showStatusFrame && "rounded-xl border p-3",
-            isFailed && "border-destructive/30 bg-destructive/10",
-            isCancelled && "border-border bg-surface",
+            isFailed && "border-[var(--status-danger-raw)]/30 bg-[var(--status-danger-soft)]",
+            isCancelled && "border-border bg-[var(--surface-sunken)]",
           )}
         >
           {showStatusFrame && msg && (
@@ -898,8 +898,8 @@ function AssistantMessageItem({
               <span className="inline-flex items-center gap-2 font-medium">
                 {isFailed ? (
                   <>
-                    <XCircle aria-hidden="true" className="size-3.5 text-destructive" />
-                    <span className="text-destructive">运行失败</span>
+                    <XCircle aria-hidden="true" className="size-3.5 text-[var(--status-danger-text)]" />
+                    <span className="text-[var(--status-danger-text)]">运行失败</span>
                   </>
                 ) : (
                   <>
@@ -919,7 +919,7 @@ function AssistantMessageItem({
                     isBusy
                       ? "运行中请先停止"
                       : hasLaterMessages
-                        ? "回退并重试此轮（将预览后续消息截断）"
+                        ? "回退并重试此轮"
                         : "重试"
                   }
                   onClick={() => void onRetryAssistant(msg, prevUserMsg, runRecord)}
@@ -992,7 +992,7 @@ function AssistantMessageItem({
             ? "opacity-90"
             : showPersistentActions
               ? "opacity-80 hover:opacity-100 focus-within:opacity-100"
-              : "opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-75",
+              : "touch-visible opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100",
         )}
       >
         {streaming && liveRun ? (
@@ -1024,10 +1024,10 @@ function AssistantMessageItem({
                     isBusy
                       ? "运行中请先停止"
                       : hasLaterMessages
-                        ? "回退并重试此轮（将预览后续消息截断）"
-                        : "重新生成本轮回复"
+                        ? "回退并重试此轮"
+                        : "重试此轮"
                   }
-                  aria-label={hasLaterMessages ? "回退并重试此轮" : "重新生成本轮回复"}
+                  aria-label={hasLaterMessages ? "回退并重试此轮" : "重试此轮"}
                   onClick={() => void onRetryAssistant(msg, prevUserMsg, runRecord)}
                   className="size-6 text-muted-foreground hover:text-foreground"
                 >
@@ -1210,7 +1210,7 @@ function UserMessageBubbleBody({
       {hasBubbleContent && (
         <div
           className={cn(
-            "rounded-2xl border border-border bg-surface px-4 py-3 text-foreground",
+            "rounded-2xl border border-border bg-[var(--surface-sunken)] px-4 py-3 text-foreground",
             highlighted && "turn-jump-target",
           )}
         >
@@ -1332,10 +1332,9 @@ export function MessageFeed({
       const prev = useDraftStore.getState().getDraft(taskId).text;
       const trimmedPrev = prev.trimEnd();
       patchDraft(taskId, { text: trimmedPrev ? `${trimmedPrev}\n\n${snippet}` : snippet });
-      showToast("已引用选中片段到输入框", "info");
       return true;
     },
-    [formatAnchoredProseQuote, patchDraft, showToast, taskClosed, taskId],
+    [formatAnchoredProseQuote, patchDraft, taskClosed, taskId],
   );
 
   const handleAskAssistantProse = useCallback(
@@ -1346,10 +1345,9 @@ export function MessageFeed({
       const prev = useDraftStore.getState().getDraft(taskId).text;
       const trimmedPrev = prev.trimEnd();
       patchDraft(taskId, { text: trimmedPrev ? `${trimmedPrev}\n\n${snippet}` : snippet });
-      showToast("已将追问内容放入输入框", "info");
       return true;
     },
-    [formatAnchoredProseQuote, patchDraft, showToast, taskClosed, taskId],
+    [formatAnchoredProseQuote, patchDraft, taskClosed, taskId],
   );
   const { data: scratchFilesData } = useScratchFilesQuery(projectId, taskId, isGeneral);
 
@@ -1377,7 +1375,6 @@ export function MessageFeed({
         if (uploaded.attachments.length > 0) {
           addAttachments(taskId, uploaded.attachments);
           document.getElementById("mgs-composer-input")?.focus();
-          showToast(`已将 ${meta.name} 添加到输入框，可直接继续修改`, "info");
         }
       } catch (err) {
         showToast(err instanceof Error ? `引用图片失败：${err.message}` : "引用图片失败", "error");
@@ -1970,7 +1967,7 @@ export function MessageFeed({
                   footer={
                     <div
                       data-testid={`msg-actions-${msg.id}`}
-                      className="flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-80"
+                      className="touch-visible flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100"
                     >
                       {msg.text && (
                         <CopyMessageButton
@@ -2091,14 +2088,14 @@ export function MessageFeed({
             const failedCount = failedItems.length;
             const checksTitle = snap
               ? failedCount > 0
-                ? `Checks：${failedCount} 失败${passedCount > 0 ? ` · ${passedCount} 通过` : ""}${skippedCount > 0 ? ` · ${skippedCount} 跳过` : ""}${cancelledCount > 0 ? ` · ${cancelledCount} 取消` : ""}`
+                ? `检查：${failedCount} 失败${passedCount > 0 ? ` · ${passedCount} 通过` : ""}${skippedCount > 0 ? ` · ${skippedCount} 跳过` : ""}${cancelledCount > 0 ? ` · ${cancelledCount} 取消` : ""}`
                 : cancelledCount > 0
-                  ? `Checks：已取消${passedCount > 0 ? ` · ${passedCount} 通过` : ""}${skippedCount > 0 ? ` · ${skippedCount} 跳过` : ""}`
+                  ? `检查：已取消${passedCount > 0 ? ` · ${passedCount} 通过` : ""}${skippedCount > 0 ? ` · ${skippedCount} 跳过` : ""}`
                   : skippedCount > 0
                     ? passedCount > 0
-                      ? `Checks：${passedCount} 通过 · ${skippedCount} 跳过`
-                      : `Checks：${skippedCount} 跳过`
-                    : "Checks：全部通过"
+                      ? `检查：${passedCount} 通过 · ${skippedCount} 跳过`
+                      : `检查：${skippedCount} 跳过`
+                    : "检查：全部通过"
               : null;
             return (
               <Alert
@@ -2129,7 +2126,7 @@ export function MessageFeed({
                           key={r.id}
                           size="sm"
                           variant={r.skipped || r.cancelled ? "secondary" : r.passed ? "success" : "error"}
-                          className="font-mono"
+                          className="font-mono tabular-nums"
                         >
                           {r.skipped
                             ? `⊘ ${r.name} (已跳过)`
@@ -2242,7 +2239,7 @@ export function MessageFeed({
       />
 
       {showScrollToBottom && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">
+        <div className="pointer-events-none absolute inset-x-0 bottom-3 z-[var(--z-sticky)] flex justify-center">
           <Button
             type="button"
             size="icon"
@@ -2251,7 +2248,7 @@ export function MessageFeed({
             aria-label="滚动到底部"
             data-testid="scroll-to-bottom-btn"
             onClick={handleScrollToBottomClick}
-            className="pointer-events-auto rounded-full bg-background"
+            className="pointer-events-auto rounded-full bg-[var(--surface-floating)] shadow-elev-2"
           >
             <ArrowDown aria-hidden="true" className="size-4" />
           </Button>

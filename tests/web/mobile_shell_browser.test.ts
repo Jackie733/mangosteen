@@ -249,8 +249,9 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
         { waitUntil: "domcontentloaded" },
       );
       await page.waitForSelector('[data-testid="mobile-task-view"]', { timeout: 10_000 });
-      expect(await page.$eval('[data-testid="mobile-task-view"]', (el) => el.textContent ?? "")).toContain(
-        "移动工作台联调验证",
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="mobile-task-view"]')?.textContent ?? "").includes("移动工作台联调验证"),
+        { timeout: 10_000 },
       );
 
       expect(pageErrors).toEqual([]);

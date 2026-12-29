@@ -1,6 +1,6 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Minimize2, X } from "lucide-react";
+import { X } from "lucide-react";
 import { DISMISS_PRIORITY, useDismissibleLayer } from "../../../lib/dismissibleLayer.ts";
 import { hasOpenFloatingPopup } from "../../../lib/focusTrap.ts";
 import { cn } from "../../../lib/utils.ts";
@@ -97,26 +97,14 @@ export function FullscreenArtifactOverlay({
         onDoubleClick={handleDesktopHeaderDoubleClick}
         className={cn(
           "flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border bg-[var(--surface-paper)]/95 backdrop-blur-sm",
-          showMacTrafficLightInset ? "pl-[78px]" : "pl-3",
-          showWindowControlsHere ? "pr-2" : "pr-3",
+          showMacTrafficLightInset ? "pl-[78px]" : "pl-4",
+          showWindowControlsHere ? "pr-2" : "pr-4",
         )}
       >
         <div
           data-tauri-drag-region={isDesktop ? "" : undefined}
           className="flex min-w-0 flex-1 items-center gap-2"
         >
-          <Button
-            type="button"
-            size="icon-xs"
-            variant="ghost"
-            data-testid="fullscreen-overlay-close-btn"
-            aria-label="退出全屏"
-            title="退出全屏 (Esc)"
-            onClick={onClose}
-            className="shrink-0 text-muted-foreground hover:text-foreground"
-          >
-            <Minimize2 aria-hidden="true" className="size-3.5" />
-          </Button>
           {icon && <span className="inline-flex shrink-0 items-center text-muted-foreground">{icon}</span>}
           <span className="truncate text-sm font-semibold text-foreground">{title}</span>
           {subtitle && (
@@ -128,22 +116,18 @@ export function FullscreenArtifactOverlay({
 
         <div className="flex h-full shrink-0 items-center gap-1.5">
           {actions}
-          <span
-            aria-hidden="true"
-            className="hidden items-center rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground sm:inline-flex"
-          >
-            Esc
-          </span>
           <Button
             type="button"
-            size="icon-xs"
+            size="xs"
             variant="ghost"
-            aria-label="关闭全屏预览"
-            title="关闭全屏预览 (Esc)"
+            data-testid="fullscreen-overlay-close-btn"
+            aria-label="退出全屏"
+            title="退出全屏 (Esc)"
             onClick={onClose}
-            className="shrink-0 text-muted-foreground hover:text-foreground"
+            className="h-8 shrink-0 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
           >
             <X aria-hidden="true" className="size-3.5" />
+            <span className="hidden sm:inline">退出全屏</span>
           </Button>
           {showWindowControlsHere && (
             <>

@@ -129,10 +129,11 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
         },
         { timeout: 10_000 },
       );
-      await page.click('[data-testid="add-project-path"]');
-      await page.keyboard.down("Control");
-      await page.keyboard.press("KeyA");
-      await page.keyboard.up("Control");
+      await page.$eval('[data-testid="add-project-path"]', (el: Element) => {
+        const input = el as HTMLInputElement;
+        input.focus();
+        input.select();
+      });
       await page.keyboard.press("Backspace");
       await page.type('[data-testid="add-project-path"]', repoRoot);
       await page.click('[data-testid="add-project-submit-btn"]');
@@ -667,7 +668,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
 
       // Default: only high-severity finding (F-1) is pre-selected; medium/low default unchecked.
       const initialBtnText = await page.$eval(batchBtnSel, (el: Element) => el.textContent?.trim() ?? "");
-      expect(initialBtnText).toContain("让主程修复所选 (1)");
+      expect(initialBtnText).toContain("修复所选 (1)");
       expect(await page.$eval(item0CheckboxSel, (el: Element) => el.getAttribute("aria-checked"))).toBe("true");
       expect(await page.$eval(item1CheckboxSel, (el: Element) => el.getAttribute("aria-checked"))).toBe("false");
       expect(await page.$eval(item2CheckboxSel, (el: Element) => el.getAttribute("aria-checked"))).toBe("false");
@@ -689,7 +690,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
       await page.$eval(item2CheckboxSel, (el: Element) => el.scrollIntoView({ block: "center", behavior: "instant" }));
       await page.click(item2CheckboxSel);
       await page.waitForFunction(
-        (sel: string) => (document.querySelector(sel)?.textContent ?? "").includes("让主程修复所选 (2)"),
+        (sel: string) => (document.querySelector(sel)?.textContent ?? "").includes("修复所选 (2)"),
         { timeout: 5_000 },
         batchBtnSel,
       );
@@ -763,7 +764,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
       await page.$eval(selectAllSel, (el: Element) => el.scrollIntoView({ block: "center", behavior: "instant" }));
       await page.click(selectAllSel);
       await page.waitForFunction(
-        (sel: string) => (document.querySelector(sel)?.textContent ?? "").includes("全部让主程修复 (3)"),
+        (sel: string) => (document.querySelector(sel)?.textContent ?? "").includes("全部修复 (3)"),
         { timeout: 5_000 },
         batchBtnSel,
       );
@@ -771,7 +772,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
       await page.waitForFunction(
         (sel: string) => {
           const btn = document.querySelector<HTMLButtonElement>(sel);
-          return Boolean(btn?.disabled && btn.textContent?.includes("让主程修复所选 (0)"));
+          return Boolean(btn?.disabled && btn.textContent?.includes("修复所选 (0)"));
         },
         { timeout: 5_000 },
         batchBtnSel,

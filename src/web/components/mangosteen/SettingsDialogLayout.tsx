@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, XIcon, type LucideIcon } from "lucide-react";
+import { ArrowLeft, type LucideIcon } from "lucide-react";
 import { DISMISS_PRIORITY, useDismissibleLayer } from "../../lib/dismissibleLayer.ts";
 import {
   hasOpenFloatingPopup,
@@ -362,7 +362,7 @@ export function SettingsDialogLayout<T extends string>({
               dialogClassName,
             )}
           >
-            <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-[var(--surface-paper)] px-4 pe-12">
+            <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-[var(--surface-paper)] px-4">
               <div className="flex min-w-0 items-center gap-2.5">
                 <Button
                   type="button"
@@ -376,7 +376,7 @@ export function SettingsDialogLayout<T extends string>({
                   <span>返回工作区</span>
                 </Button>
                 <span aria-hidden="true" className="h-4 w-px shrink-0 bg-border" />
-                <h2 className="flex min-w-0 items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
+                <h2 className="flex min-w-0 items-center gap-2 text-base font-semibold tracking-tight text-foreground">
                   <HeaderIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
                   <span className="truncate">{title}</span>
                 </h2>
@@ -393,7 +393,7 @@ export function SettingsDialogLayout<T extends string>({
                 {hasFooter && (
                   <footer
                     data-testid="settings-footer"
-                    className="shrink-0 border-t border-border bg-[var(--surface-paper)] px-6 py-3 lg:px-8"
+                    className="shrink-0 border-t border-border bg-[var(--surface-sunken)] px-6 py-3 lg:px-8"
                   >
                     {renderInCanvasFooterContent()}
                   </footer>
@@ -404,7 +404,7 @@ export function SettingsDialogLayout<T extends string>({
                 <nav
                   aria-label={`${title}导航`}
                   data-testid="settings-sidebar-nav"
-                  className="w-[200px] shrink-0 overflow-y-auto border-e border-border bg-[var(--surface-sunken)]/60 px-2.5 py-4 lg:w-[220px]"
+                  className="w-[200px] shrink-0 overflow-y-auto border-e border-border bg-[var(--surface-navigator)] px-2.5 py-4 lg:w-[220px]"
                 >
                   <div className="flex flex-col items-stretch gap-4">
                     {groups.map((group, groupIndex) => (
@@ -413,7 +413,7 @@ export function SettingsDialogLayout<T extends string>({
                         className="flex flex-col items-stretch gap-0.5"
                       >
                         {group.title && (
-                          <span className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground">
+                          <span className="px-2.5 pb-1 text-xs font-semibold tracking-wide text-muted-foreground">
                             {group.title}
                           </span>
                         )}
@@ -428,7 +428,7 @@ export function SettingsDialogLayout<T extends string>({
                               aria-current={active ? "page" : undefined}
                               onClick={() => onSelectSection(item.id)}
                               className={cn(
-                                "relative flex w-full shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+                                "relative flex w-full shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
                                 active
                                   ? "bg-brand-soft font-semibold text-brand before:absolute before:inset-y-1.5 before:start-0 before:w-[2.5px] before:rounded-full before:bg-brand"
                                   : "font-medium text-muted-foreground hover:bg-accent hover:text-foreground",
@@ -472,7 +472,7 @@ export function SettingsDialogLayout<T extends string>({
                   {hasFooter && (
                     <footer
                       data-testid="settings-footer"
-                      className="shrink-0 border-t border-border bg-[var(--surface-paper)] px-6 py-3 lg:px-8"
+                      className="shrink-0 border-t border-border bg-[var(--surface-sunken)] px-6 py-3 lg:px-8"
                     >
                       {renderInCanvasFooterContent()}
                     </footer>
@@ -480,19 +480,6 @@ export function SettingsDialogLayout<T extends string>({
                 </div>
               </div>
             )}
-
-            <Button
-              type="button"
-              size="icon-sm"
-              variant="ghost"
-              aria-label="关闭"
-              title="关闭 (Esc)"
-              data-testid="settings-close-btn"
-              onClick={() => handleDialogOpenChange(false)}
-              className="absolute end-3 top-2.5 text-muted-foreground hover:text-foreground"
-            >
-              <XIcon aria-hidden="true" className="size-4" />
-            </Button>
           </div>,
           canvasHost,
         )

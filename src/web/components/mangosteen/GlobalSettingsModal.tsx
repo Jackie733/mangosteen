@@ -772,13 +772,13 @@ export function GlobalSettingsModal() {
               </div>
             </div>
             {updateCheck?.updateAvailable && (
-              <div className="text-xs text-muted-foreground">
+              <div className="text-xs text-muted-foreground tabular-nums">
                 发现新版本 <span className="font-mono font-medium text-foreground">v{updateCheck.latestVersion}</span>
-                {updateCheck.latestCommit ? ` (${updateCheck.latestCommit.slice(0, 7)})` : ""}，点击「升级」将自动更新并重启服务。
+                {updateCheck.latestCommit ? ` (${updateCheck.latestCommit.slice(0, 7)})` : ""}
               </div>
             )}
             {desktopUpdateCheck?.updateAvailable && (
-              <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-xs">
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-[var(--surface-sunken)] px-3 py-2 text-xs tabular-nums">
                 <span className="text-muted-foreground">
                   发现新版桌面端{" "}
                   <span className="font-mono font-medium text-foreground">v{desktopUpdateCheck.latestVersion}</span>
@@ -872,20 +872,17 @@ export function GlobalSettingsModal() {
       {section === "nodes" && hub?.hubMode && (
         <div className="flex flex-col gap-4">
           {isDesktop && desktopInfo && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3.5 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-[var(--surface-sunken)] px-3.5 py-2.5 text-xs">
               <div className="min-w-0 flex-1 space-y-0.5">
                 <div className="flex items-center gap-1.5 font-medium text-foreground">
                   <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-success" />
-                  <span>当前主控服务器（Hub）：{desktopInfo.activeProfileName || "主控 Hub"}</span>
+                  <span>当前主控 Hub：{desktopInfo.activeProfileName || "主控 Hub"}</span>
                   {desktopInfo.activeHubUrl && (
-                    <span className="truncate font-mono text-[11px] font-normal text-muted-foreground">
+                    <span className="truncate font-mono text-xs font-normal text-muted-foreground">
                       {desktopInfo.activeHubUrl}
                     </span>
                   )}
                 </div>
-                <p className="text-[11px] text-muted-foreground">
-                  下方「设备节点」用于把 WSL / Mac 等执行机接入当前主控 Hub；只有切换另一套独立 Hub 时才需修改主控服务器。
-                </p>
               </div>
               <Button
                 type="button"
@@ -897,7 +894,7 @@ export function GlobalSettingsModal() {
                   })
                 }
               >
-                切换主控服务器…
+                切换主控 Hub…
               </Button>
             </div>
           )}

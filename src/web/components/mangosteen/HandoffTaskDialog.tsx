@@ -7,10 +7,10 @@ import {
   GitFork,
   Play,
   RefreshCw,
-  Sparkles,
 } from "lucide-react";
 import type { TaskDetail, TaskHandoffOriginMode } from "../../../core/types.ts";
 import { api, type TaskHandoffPreview } from "../../api.ts";
+import { DIFF_MINUS_SIGN } from "../../lib/diffLabels.ts";
 import { cn } from "../../lib/utils.ts";
 import { invalidateProjectTasks, qk, queryClient } from "../../queries.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
@@ -149,8 +149,8 @@ export function HandoffTaskDialog({
     const dirtyStats = preview?.diffStats;
     const dirtySummary =
       dirtyStats && (dirtyStats.filesChanged > 0 || dirtyStats.additions > 0 || dirtyStats.deletions > 0)
-        ? `当前有 ${dirtyStats.filesChanged} 个文件改动（+${dirtyStats.additions} -${dirtyStats.deletions}），复制到新 Worktree，源工作区保持不变`
-        : "将未提交改动与未跟踪文件复制到新 Worktree，源工作区保持不变";
+        ? `携带 ${dirtyStats.filesChanged} 个文件改动（+${dirtyStats.additions} ${DIFF_MINUS_SIGN}${dirtyStats.deletions}）到新 Worktree`
+        : "携带未提交改动与未跟踪文件到新 Worktree";
     return [
       {
         value: "base" as const,
@@ -229,7 +229,7 @@ export function HandoffTaskDialog({
             <span>交接新任务</span>
           </DialogTitle>
           <DialogDescription>
-            从「{detail.state.title}」提炼 1 页交接简报，创建全新 0% 上下文的独立任务并保留溯源链接。
+            基于「{detail.state.title}」生成交接简报，以全新上下文开启独立任务。
           </DialogDescription>
         </DialogHeader>
 
@@ -296,10 +296,10 @@ export function HandoffTaskDialog({
                   <div className="flex items-center justify-between gap-2">
                     <Label className="text-xs text-muted-foreground">代码起点</Label>
                     {preview.isDirty && (
-                      <Badge size="sm" variant="secondary" className="gap-1 font-mono text-[11px] tabular-nums">
+                      <Badge size="sm" variant="secondary" className="gap-1 font-mono text-xs tabular-nums">
                         <FileDiff aria-hidden="true" className="size-3" />
                         <span>
-                          +{preview.diffStats.additions} -{preview.diffStats.deletions}
+                          +{preview.diffStats.additions} {DIFF_MINUS_SIGN}{preview.diffStats.deletions}
                         </span>
                       </Badge>
                     )}
@@ -319,16 +319,16 @@ export function HandoffTaskDialog({
                           className={cn(
                             "flex w-full items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                             opt.disabled
-                              ? "cursor-not-allowed border-border bg-muted/40 opacity-55"
+                              ? "cursor-not-allowed border-border bg-[var(--surface-sunken)] opacity-55"
                               : active
                                 ? "cursor-pointer border-brand bg-brand-soft text-foreground"
-                                : "cursor-pointer border-border bg-background hover:bg-accent",
+                                : "cursor-pointer border-border bg-[var(--surface-paper)] hover:bg-accent",
                           )}
                         >
                           <GitBranch aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
                           <div className="min-w-0 flex-1">
                             <div className="text-xs font-medium text-foreground">{opt.label}</div>
-                            <div className="truncate text-[11px] text-muted-foreground" title={opt.description}>
+                            <div className="truncate text-xs text-muted-foreground" title={opt.description}>
                               {opt.description}
                             </div>
                           </div>
@@ -345,10 +345,10 @@ export function HandoffTaskDialog({
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <Label htmlFor="handoff-brief-textarea" className="text-xs text-muted-foreground">
-                    交接简报（可编辑，将注入新任务初始上下文）
+                    交接简报
                   </Label>
                   <div className="flex items-center gap-2">
-                    <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                    <span className="font-mono text-xs tabular-nums text-muted-foreground">
                       {(briefBytes / 1024).toFixed(1)} KB
                     </span>
                     {briefDirty && (
@@ -404,21 +404,14 @@ export function HandoffTaskDialog({
                   </div>
                 )}
 
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted px-3 py-2">
-                  <div className="min-w-0">
-                    <Label
-                      htmlFor="handoff-run-immediately-switch"
-                      className="flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground"
-                    >
-                      <Play aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                      <span>创建后立即执行目标</span>
-                    </Label>
-                    <p className="mt-0.5 text-[11px] text-muted-foreground">
-                      {goal.trim()
-                        ? "将以「下一步目标」作为首条指令自动发起首轮执行"
-                        : "未填写目标时将发送默认续作指令启动首轮执行"}
-                    </p>
-                  </div>
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-[var(--surface-sunken)] px-3 py-2">
+                  <Label
+                    htmlFor="handoff-run-immediately-switch"
+                    className="flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground"
+                  >
+                    <Play aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                    <span>创建后立即执行</span>
+                  </Label>
                   <Switch
                     id="handoff-run-immediately-switch"
                     size="sm"
@@ -427,14 +420,6 @@ export function HandoffTaskDialog({
                     onCheckedChange={(v) => setRunImmediately(Boolean(v))}
                   />
                 </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <Badge size="sm" variant="secondary" className="gap-1">
-                  <Sparkles aria-hidden="true" className="size-3" />
-                  <span>0% 全新上下文</span>
-                </Badge>
-                <span>源任务与历史会话保持不变</span>
               </div>
             </>
           )}

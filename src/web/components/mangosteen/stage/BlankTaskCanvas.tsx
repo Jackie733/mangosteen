@@ -13,8 +13,8 @@ import {
 import { BrandMark } from "../../BrandMark.tsx";
 
 const MODE_SHORT_LABEL: Record<TaskBranchMode, string> = {
-  spawn: "独立 Worktree (spawn)",
-  attach: "续写分支 (attach)",
+  spawn: "独立工作区",
+  attach: "续写分支",
   main_dir: "主目录直跑",
 };
 
@@ -76,23 +76,23 @@ export function BlankTaskCanvasHeader({
           {title}
         </h2>
         {isGeneral ? (
-          <div
+          <p
             data-testid="blank-canvas-context-pill"
-            className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-[var(--surface-sunken)] px-2.5 py-0.5 text-xs text-[var(--text-secondary)]"
+            className="inline-flex items-center gap-1.5 text-xs text-[var(--text-tertiary)]"
           >
-            <MessageSquare aria-hidden="true" className="size-3 opacity-75" />
-            <span>无需绑定仓库 · 可随时转入项目任务</span>
-          </div>
+            <MessageSquare aria-hidden="true" className="size-3.5" />
+            <span>独立自由对话</span>
+          </p>
         ) : branchName ? (
-          <div
+          <p
             data-testid="blank-canvas-branch-pill"
-            className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-[var(--surface-sunken)] px-2.5 py-0.5 font-mono text-xs text-[var(--text-secondary)]"
+            className="inline-flex max-w-full items-center gap-1.5 font-mono text-xs text-[var(--text-tertiary)]"
           >
-            <GitBranch aria-hidden="true" className="size-3 shrink-0 opacity-75" />
+            <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
             <span className="truncate">{branchName}</span>
-            <span aria-hidden="true" className="text-[var(--text-tertiary)]">·</span>
-            <span className="shrink-0 font-sans text-[var(--text-tertiary)]">{modeLabel}</span>
-          </div>
+            <span aria-hidden="true">·</span>
+            <span className="shrink-0 font-sans">{modeLabel}</span>
+          </p>
         ) : null}
       </div>
     </div>
@@ -150,7 +150,7 @@ export function BlankTaskSkillCapsules({
           data-testid="blank-canvas-skills"
           className="flex max-w-[680px] flex-wrap items-center justify-center gap-1.5 px-4 pt-3.5"
         >
-          <span className="text-xs text-[var(--text-tertiary)]">仓库 SKILL.md：</span>
+          <span className="text-xs text-[var(--text-tertiary)]">项目技能：</span>
           {repoSkills.map((skill) => (
             <button
               key={skill.name}
@@ -158,12 +158,12 @@ export function BlankTaskSkillCapsules({
               data-testid={`blank-skill-capsule-${skill.name}`}
               title={skill.description || `插入 /${skill.name}`}
               onClick={() => handleInsertSkill(skill.name)}
-              className="inline-flex h-7 max-w-56 items-center gap-1.5 rounded-full border border-border bg-[var(--surface-sunken)] px-2.5 text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--brand)]/30 hover:bg-[var(--brand-soft)] hover:text-[var(--brand-text)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              className="inline-flex min-h-8 max-w-56 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-[var(--surface-sunken)] px-3 text-xs text-[var(--text-secondary)] transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
             >
-              <Sparkles aria-hidden="true" className="size-3 shrink-0 opacity-75" />
+              <Sparkles aria-hidden="true" className="size-3 shrink-0" />
               <span className="shrink-0 font-mono">/{skill.name}</span>
               {skill.description && (
-                <span className="min-w-0 truncate text-[11px] opacity-75">{skill.description}</span>
+                <span className="min-w-0 truncate text-xs text-[var(--text-tertiary)]">{skill.description}</span>
               )}
             </button>
           ))}

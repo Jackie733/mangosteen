@@ -23,7 +23,7 @@ export function ProjectDirectoryBrowser({
 
   return (
     <div
-      className="overflow-hidden rounded-xl border border-border bg-background"
+      className="overflow-hidden rounded-xl border border-border bg-[var(--surface-sunken)]"
       data-testid="fs-browse-list"
     >
       {dirData ? (
@@ -65,7 +65,7 @@ export function ProjectDirectoryBrowser({
                 {dirData.entries.map((entry) => (
                   <div
                     key={entry.path}
-                    className="flex items-center justify-between gap-2 px-3 py-2 text-xs transition-colors hover:bg-accent"
+                    className="flex min-h-10 items-center justify-between gap-2 px-3 py-1.5 text-xs transition-colors hover:bg-accent"
                   >
                     <button
                       type="button"

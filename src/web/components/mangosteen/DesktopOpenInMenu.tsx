@@ -133,7 +133,8 @@ export function DesktopOpenInMenu({ path, nodeId }: DesktopOpenInMenuProps) {
             size="xs"
             variant="ghost"
             data-testid="desktop-open-in-btn"
-            title={canOpenDirect ? `在本地编辑器或终端中打开：${path}` : "绑定本机 WSL 发行版后可一键在本地编辑器打开"}
+            aria-label={canOpenDirect ? `在 ${buttonLabel} 中打开` : "配置 WSL 路径映射"}
+            title={canOpenDirect ? `打开：${path}` : "配置 WSL 发行版映射"}
             className="hidden sm:inline-flex gap-1 text-muted-foreground"
           >
             <Code2 aria-hidden="true" className="size-3.5" />
@@ -153,7 +154,7 @@ export function DesktopOpenInMenu({ path, nodeId }: DesktopOpenInMenuProps) {
                   onClick={() => void handleOpenEditor(editor.id)}
                 >
                   <Code2 aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                  <span className="flex-1">在 {editor.label} 中打开</span>
+                  <span className="flex-1">{editor.label}</span>
                   {editor.id === preferredEditor?.id && (
                     <Check aria-hidden="true" className="size-3.5 text-brand" />
                   )}

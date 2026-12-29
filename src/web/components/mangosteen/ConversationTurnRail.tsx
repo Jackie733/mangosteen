@@ -375,7 +375,7 @@ export function ConversationTurnRail({
     previewTurn?.status === "running"
       ? { label: "运行中", className: "text-brand" }
       : previewTurn?.status === "failed"
-        ? { label: "运行失败", className: "text-destructive" }
+        ? { label: "运行失败", className: "text-destructive-foreground" }
         : previewTurn?.status === "cancelled"
           ? { label: "已停止", className: "text-muted-foreground" }
           : null;
@@ -392,7 +392,7 @@ export function ConversationTurnRail({
       <nav
         aria-label="会话轮次导航"
         data-testid="turn-rail"
-        className="turn-rail absolute top-1/2 z-20 -translate-y-1/2 select-none"
+        className="turn-rail absolute top-1/2 z-[var(--z-sticky)] -translate-y-1/2 select-none"
         onMouseLeave={() => setPreviewTurnId(null)}
         onBlur={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
@@ -443,15 +443,15 @@ export function ConversationTurnRail({
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "block rounded-full transition-[width,height,background-color,box-shadow] duration-150",
+                    "block size-1.5 rounded-full transition-[transform,background-color,box-shadow] duration-150 motion-reduce:transition-none",
                     "group-focus-visible/dot:ring-2 group-focus-visible/dot:ring-ring group-focus-visible/dot:ring-offset-1 group-focus-visible/dot:ring-offset-background",
                     isActive
                       ? isPreviewed
-                        ? "size-[7.5px] bg-foreground"
-                        : "size-[6.5px] bg-foreground"
+                        ? "scale-125 bg-foreground"
+                        : "scale-110 bg-foreground"
                       : isPreviewed
-                        ? "size-[7px] bg-foreground/70"
-                        : "size-[5px] bg-foreground/22 group-hover/dot:size-[7px] group-hover/dot:bg-foreground/65",
+                        ? "scale-115 bg-foreground/70"
+                        : "scale-85 bg-foreground/22 group-hover/dot:scale-115 group-hover/dot:bg-foreground/65",
                     isRunning && "ring-2 ring-brand/35",
                   )}
                 />
@@ -468,12 +468,12 @@ export function ConversationTurnRail({
           data-testid="turn-rail-preview"
           data-turn-id={previewTurn.id}
           style={{ top: `${cardTop}px` }}
-          className="turn-rail-preview pointer-events-none absolute z-30 w-72 max-w-[calc(100%-56px)] rounded-xl border border-border bg-popover px-3.5 py-2.5 text-popover-foreground shadow-[0_8px_28px_-6px_rgba(0,0,0,0.12),0_2px_6px_-2px_rgba(0,0,0,0.06)] dark:shadow-[0_12px_32px_-6px_rgba(0,0,0,0.5)]"
+          className="turn-rail-preview pointer-events-none absolute z-[var(--z-popover)] w-72 max-w-[calc(100%-56px)] rounded-xl border border-border bg-[var(--surface-floating)] px-3.5 py-2.5 text-popover-foreground shadow-elev-3"
         >
           {showTopMeta && (
             <div className="mb-1 flex items-center gap-2 text-xs text-muted-foreground">
               {previewTurn.badge && (
-                <span className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] leading-none text-foreground">
+                <span className="rounded bg-[var(--surface-sunken)] px-1.5 py-0.5 font-mono text-xs leading-none text-foreground">
                   {previewTurn.badge}
                 </span>
               )}

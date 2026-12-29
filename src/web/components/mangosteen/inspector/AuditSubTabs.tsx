@@ -51,7 +51,7 @@ export function AuditSubTabs({
             <Activity aria-hidden="true" className="size-3.5" />
             <span>运行记录</span>
             {typeof runsCount === "number" && runsCount > 0 && (
-              <span className="rounded bg-muted px-1 font-mono text-[11px] tabular-nums text-muted-foreground">
+              <span className="rounded bg-[var(--surface-sunken)] px-1 font-mono text-xs tabular-nums text-muted-foreground">
                 {runsCount}
               </span>
             )}

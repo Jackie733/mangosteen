@@ -145,7 +145,7 @@ export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
           <button
             type="button"
             data-testid="desktop-hub-switcher"
-            title={`主控服务器（Hub）：${activeName}${info?.activeHubUrl ? ` (${info.activeHubUrl})` : ""}`}
+            title={`Hub：${activeName}${info?.activeHubUrl ? ` (${info.activeHubUrl})` : ""}`}
             className={cn(
               "inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-foreground transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
               compact ? "max-w-40 text-xs font-medium" : "max-w-full text-sm font-semibold tracking-tight",
@@ -156,16 +156,16 @@ export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
         <BrandMark className={cn("shrink-0", compact ? "size-4" : "size-5")} />
         <span className="truncate">Mangosteen</span>
         {!compact && hasMultipleHubs && (
-          <span className="hidden max-w-20 truncate rounded bg-surface px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground sm:inline">
+          <span className="hidden max-w-20 truncate rounded bg-[var(--surface-sunken)] px-1.5 py-0.5 text-xs font-normal text-muted-foreground sm:inline">
             {activeName}
           </span>
         )}
-        <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-success" />
+        <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-[var(--status-success-raw)]" />
         <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
       </MenuTrigger>
       <MenuPopup align="start" sideOffset={6} className="w-72">
         <MenuGroup>
-          <MenuGroupLabel>主控服务器（Hub）</MenuGroupLabel>
+          <MenuGroupLabel>Hub</MenuGroupLabel>
           {profiles.map((profile) => (
             <MenuItem
               key={profile.id}
@@ -180,7 +180,7 @@ export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
               <Server aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
               <div className="min-w-0 flex-1">
                 <div className="truncate text-xs font-medium">{profile.name}</div>
-                <div className="truncate font-mono text-[11px] text-muted-foreground">{profile.url}</div>
+                <div className="truncate font-mono text-xs text-muted-foreground">{profile.url}</div>
               </div>
               {profile.isActive && <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />}
             </MenuItem>
@@ -189,10 +189,7 @@ export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
         <MenuSeparator />
         <MenuItem onClick={() => setGlobalSettingsOpen(true, "nodes")}>
           <Cpu aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-medium">设备节点管理…</div>
-            <div className="text-[11px] text-muted-foreground">将 WSL / Mac 等执行机接入当前 Hub</div>
-          </div>
+          <span>设备节点管理…</span>
         </MenuItem>
         <MenuItem
           data-testid="desktop-menu-open-overview"
@@ -213,7 +210,7 @@ export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
           }
         >
           <Settings2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-          <span>切换 / 管理主控服务器…</span>
+          <span>切换 / 管理 Hub…</span>
         </MenuItem>
         {info?.quickBarShortcut && (
           <>
@@ -221,7 +218,7 @@ export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
             <MenuItem onClick={() => void openDesktopQuickBar()}>
               <Zap aria-hidden="true" className="size-3.5 text-brand" />
               <span className="flex-1">快速派发任务</span>
-              <span className="font-mono text-[10px] text-muted-foreground">
+              <span className="font-mono text-xs text-muted-foreground">
                 {formatDesktopShortcut(info.quickBarShortcut, isMac)}
               </span>
             </MenuItem>
@@ -235,7 +232,8 @@ export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
 export function DesktopQuickBarButton() {
   const { isDesktop, isMac, info } = useDesktopRuntimeInfo();
   if (!isDesktop || !info?.quickBarShortcut) return null;
-  const shortcutLabel = formatDesktopShortcut(info.quickBarShortcut, isMac) || "CommandOrControl+Shift+M";
+  const shortcutLabel =
+    formatDesktopShortcut(info.quickBarShortcut, isMac) || (isMac ? "⌘⇧M" : "Ctrl+Shift+M");
 
   return (
     <button
@@ -287,7 +285,7 @@ export function DesktopWindowControls({ className }: { className?: string }) {
         type="button"
         aria-label="关闭窗口"
         title="关闭窗口"
-        className="inline-flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/90 hover:text-white focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        className="inline-flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-[var(--status-danger-solid)] hover:text-[var(--status-danger-on-solid)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         onClick={() => void desktopWindowControl("close")}
       >
         <X aria-hidden="true" className="size-3.5" />
@@ -438,7 +436,7 @@ export function DesktopTitlebar() {
       data-tauri-drag-region
       data-testid="desktop-titlebar"
       className={cn(
-        "flex shrink-0 select-none items-center justify-between border-b border-border bg-surface text-xs",
+        "flex shrink-0 select-none items-center justify-between bg-[var(--surface-navigator)] text-xs",
         isMac ? "h-12 pr-3" : "h-10 pr-2",
         showMacTrafficLightInset ? "pl-[78px]" : "pl-3",
       )}

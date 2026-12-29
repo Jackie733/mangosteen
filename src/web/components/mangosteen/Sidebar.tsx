@@ -178,9 +178,9 @@ function AttentionCountPill({ count, title }: { count: number; title?: string })
   return (
     <span
       title={title ?? `${count} 个待处理`}
-      className="inline-flex shrink-0 items-center gap-1 rounded-full bg-destructive/12 px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-destructive"
+      className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-xs font-medium leading-none tabular-nums text-[var(--status-danger-text)]"
     >
-      <span aria-hidden="true" className="size-1.5 rounded-full bg-destructive" />
+      <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--status-danger-raw)]" />
       <span>{count}</span>
     </span>
   );
@@ -329,7 +329,7 @@ function SidebarInboxButton({
       type="button"
       data-testid="sidebar-inbox-btn"
       aria-pressed={desktopInboxOpen}
-      title="收件箱：查看所有项目的待处理与运行中任务 (⌘⇧I)"
+      title="收件箱 (⌘⇧I)"
       onClick={() => {
         setDesktopInboxOpen(!desktopInboxOpen);
         if (isDrawerOverlay) {
@@ -337,7 +337,7 @@ function SidebarInboxButton({
         }
       }}
       className={cn(
-        "relative flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 text-[13px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "relative flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
         desktopInboxOpen
           ? "bg-accent text-foreground before:absolute before:inset-y-1.5 before:start-0 before:w-[2px] before:rounded-full before:bg-brand"
           : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
@@ -354,10 +354,10 @@ function SidebarInboxButton({
         <span
           data-testid="sidebar-inbox-count"
           className={cn(
-            "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[11px] font-medium tabular-nums",
+            "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-xs font-medium tabular-nums",
             inboxSummary.attentionCount > 0
               ? "bg-brand-soft text-brand"
-              : "bg-[var(--success-soft)] text-success-foreground",
+              : "bg-[var(--status-success-soft)] text-[var(--status-success-text)]",
           )}
         >
           {inboxSummary.totalCount}
@@ -474,7 +474,7 @@ function SidebarGeneralSection({
           )}
           {isCollapsed && attentionCount > 0 && <AttentionCountPill count={attentionCount} />}
           {isCollapsed && generalWorkspace.runningCount === 0 && attentionCount === 0 && items.length > 0 && (
-            <span className="ms-0.5 text-[11px] font-normal tabular-nums text-muted-foreground/70">
+            <span className="ms-0.5 text-xs font-normal tabular-nums text-[var(--text-tertiary)]">
               {items.length}
             </span>
           )}
@@ -546,7 +546,7 @@ function SidebarGeneralSection({
                     type="button"
                     data-testid={expandedMore ? "general-collapse-more-btn" : "general-expand-more-btn"}
                     onClick={() => setExpandedMore((prev) => !prev)}
-                    className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+                    className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground tabular-nums transition-colors hover:bg-accent/60 hover:text-foreground"
                   >
                     {expandedMore ? (
                       <>
@@ -721,7 +721,7 @@ function SidebarProjectItem({
         <AttentionCountPill count={liveAttentionCount} />
       )}
       {proj.nodeOnline && isCollapsed && proj.runningCount === 0 && liveAttentionCount === 0 && items.length > 0 && (
-        <span className="ms-0.5 text-[11px] font-normal tabular-nums text-muted-foreground/65">
+        <span className="ms-0.5 text-xs font-normal tabular-nums text-[var(--text-tertiary)]">
           {items.length}
         </span>
       )}
@@ -951,10 +951,10 @@ function SidebarNodeGroup({
               type="button"
               data-testid={`sidebar-node-toggle-${node.id}`}
               className={cn(
-                "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left text-[11px] font-semibold tracking-tight transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-left text-xs font-semibold tracking-tight transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                 node.online
                   ? "text-muted-foreground hover:text-foreground"
-                  : "text-muted-foreground/65 hover:text-muted-foreground",
+                  : "text-[var(--text-tertiary)] hover:text-muted-foreground",
               )}
             />
           }
@@ -974,16 +974,16 @@ function SidebarNodeGroup({
             aria-hidden="true"
             className={cn(
               "size-1.5 shrink-0 rounded-full",
-              node.online ? "bg-success" : "bg-muted-foreground/50",
+              node.online ? "bg-[var(--status-success-raw)]" : "bg-muted-foreground/50",
             )}
           />
           {node.isLocal && (
-            <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] font-normal leading-none text-muted-foreground">
+            <span className="shrink-0 rounded bg-[var(--surface-sunken)] px-1 py-0.5 text-xs font-normal leading-none text-muted-foreground">
               本机
             </span>
           )}
           {!node.online && (
-            <span className="shrink-0 rounded border border-border px-1 py-0.5 text-[10px] font-normal leading-none text-muted-foreground/80">
+            <span className="shrink-0 rounded border border-border px-1 py-0.5 text-xs font-normal leading-none text-[var(--text-tertiary)]">
               离线
             </span>
           )}
@@ -992,7 +992,7 @@ function SidebarNodeGroup({
         <div className="flex shrink-0 items-center gap-1">
           {filter === "closed" ? (
             isCollapsed && closedTaskCount > 0 && (
-              <span className="text-[10px] tabular-nums text-muted-foreground/65">
+              <span className="text-xs tabular-nums text-[var(--text-tertiary)]">
                 {closedTaskCount}
               </span>
             )
@@ -1007,7 +1007,7 @@ function SidebarNodeGroup({
                 <AttentionCountPill count={attentionCount} />
               )}
               {isCollapsed && node.online && runningCount === 0 && attentionCount === 0 && sortedProjects.length > 0 && (
-                <span className="text-[10px] tabular-nums text-muted-foreground/65">
+                <span className="text-xs tabular-nums text-[var(--text-tertiary)]">
                   {sortedProjects.length}
                 </span>
               )}
@@ -1312,7 +1312,7 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
         <div
           aria-hidden="true"
           data-testid="mobile-sidebar-backdrop"
-          className="absolute inset-0 z-30 bg-backdrop sm:hidden"
+          className="absolute inset-0 z-[calc(var(--z-drawer)-1)] bg-backdrop sm:hidden"
           onClick={() => setSidebarOpen(false)}
         />
       )}
@@ -1352,9 +1352,9 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
               ref={backToWorkspaceBtnRef}
               type="button"
               data-testid="sidebar-back-to-workspace-btn"
-              title="返回桌面工作空间总览"
+              title="返回工作空间"
               onClick={handleBackToWorkspace}
-              className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-[13px] font-medium text-foreground/80 transition-colors outline-none hover:bg-accent/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+              className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-sm font-medium text-foreground/80 transition-colors outline-none hover:bg-accent/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
             >
               <ArrowLeft aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
               <span className="truncate">返回工作空间</span>
@@ -1374,7 +1374,7 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
             data-testid="sidebar-new-task-btn"
             onClick={handleQuickNewTask}
             className={cn(
-              "flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-[13px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+              "flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
               isNewTaskCanvasActive
                 ? "bg-accent text-foreground"
                 : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
@@ -1392,17 +1392,17 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
           {taskFilter === "closed" && (
             <div
               data-testid="sidebar-closed-banner"
-              className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface px-2 py-1.5 text-xs"
+              className="flex items-center justify-between gap-2 px-2 py-1 text-xs"
             >
-              <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
-                <Archive aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="flex min-w-0 items-center gap-1.5 font-medium text-muted-foreground">
+                <Archive aria-hidden="true" className="size-3.5 shrink-0" />
                 <span className="truncate">已关闭任务</span>
               </span>
               <button
                 type="button"
                 data-testid="sidebar-filter-open"
                 onClick={() => setTaskFilter("open")}
-                className="shrink-0 cursor-pointer text-[11px] font-medium text-brand hover:underline"
+                className="shrink-0 cursor-pointer text-xs font-medium text-brand hover:underline"
               >
                 返回活跃
               </button>
@@ -1434,7 +1434,7 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
 
                 {hub?.hubMode && !multiNode && taskFilter === "open" && (
                   <div className="flex items-center justify-between gap-2 px-4 py-1">
-                    <span className="text-[11px] font-medium text-muted-foreground">项目</span>
+                    <span className="text-xs font-medium text-muted-foreground">项目</span>
                     <Button
                       type="button"
                       size="icon-xs"
@@ -1521,7 +1521,7 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
         </ScrollArea>
 
         {/* Bottom Bar: Global Settings, Search, Closed Archive, Notifications & Theme */}
-        <div className="flex shrink-0 items-center justify-between border-t border-border/60 px-3 py-2">
+        <div className="flex shrink-0 items-center justify-between border-t border-border/60 px-4 py-2">
           <div className="flex items-center gap-1">
             <Button
               size="icon-xs"
@@ -1554,8 +1554,8 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
             <Button
               size="icon-xs"
               variant="ghost"
-              title={taskFilter === "closed" ? "返回活跃任务" : "已关闭任务（归档历史）"}
-              aria-label={taskFilter === "closed" ? "返回活跃任务" : "已关闭任务（归档历史）"}
+              title={taskFilter === "closed" ? "返回活跃任务" : "已关闭任务"}
+              aria-label={taskFilter === "closed" ? "返回活跃任务" : "已关闭任务"}
               aria-pressed={taskFilter === "closed"}
               data-testid="sidebar-filter-closed"
               data-active={taskFilter === "closed" ? "true" : undefined}
@@ -1572,15 +1572,14 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
             <Button
               size="icon-xs"
               variant="ghost"
-              title={desktopNotifications ? "已开启后台桌面提醒（点击关闭）" : "开启后台桌面提醒"}
-              aria-label={desktopNotifications ? "关闭后台桌面提醒" : "开启后台桌面提醒"}
+              title={desktopNotifications ? "关闭后台提醒" : "开启后台提醒"}
+              aria-label={desktopNotifications ? "关闭后台提醒" : "开启后台提醒"}
               aria-pressed={desktopNotifications}
               data-testid="sidebar-notifications-btn"
               className="text-muted-foreground hover:text-foreground"
               onClick={async () => {
                 if (desktopNotifications) {
                   setDesktopNotifications(false);
-                  showToast("已关闭后台桌面提醒", "info");
                   return;
                 }
                 const permission = getBrowserNotificationPermission();
@@ -1595,7 +1594,7 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
                 const result = permission === "granted" ? "granted" : await Notification.requestPermission();
                 if (result === "granted") {
                   setDesktopNotifications(true);
-                  showToast("已开启后台桌面提醒（切走标签页时通知）", "success");
+                  showToast("已开启后台桌面提醒", "success");
                 } else {
                   showToast("未获得系统通知权限", "warning");
                 }

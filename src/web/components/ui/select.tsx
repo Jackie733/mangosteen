@@ -111,12 +111,12 @@ export function SelectPopup({
           {...props}
         >
           <SelectPrimitive.ScrollUpArrow
-            className="top-0 z-50 flex h-6 w-full cursor-default items-center justify-center border-b border-border bg-popover"
+            className="top-0 z-[var(--z-panel)] flex h-6 w-full cursor-default items-center justify-center border-b border-border bg-popover"
             data-slot="select-scroll-up-arrow"
           >
             <ChevronUpIcon className="relative size-4" />
           </SelectPrimitive.ScrollUpArrow>
-          <div className="relative h-full min-w-(--anchor-width) rounded-lg border border-border bg-popover">
+          <div className="relative h-full min-w-(--anchor-width) rounded-lg border border-border bg-popover shadow-elev-3">
             <ScrollArea
               className={cn("max-h-(--available-height)", !alignItemWithTrigger && "h-auto")}
               viewportProps={{
@@ -130,7 +130,7 @@ export function SelectPopup({
             </ScrollArea>
           </div>
           <SelectPrimitive.ScrollDownArrow
-            className="bottom-0 z-50 flex h-6 w-full cursor-default items-center justify-center border-t border-border bg-popover"
+            className="bottom-0 z-[var(--z-panel)] flex h-6 w-full cursor-default items-center justify-center border-t border-border bg-popover"
             data-slot="select-scroll-down-arrow"
           >
             <ChevronDownIcon className="relative size-4" />

@@ -8,12 +8,12 @@ import {
 } from "../../lib/focusTrap.ts";
 import {
   Dialog,
-  DialogDescription,
   DialogHeader,
   DialogPanel,
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog.tsx";
+import { Kbd, KbdGroup } from "../ui/kbd.tsx";
 
 export interface ShortcutItem {
   keys: string[];
@@ -167,21 +167,17 @@ export function ShortcutCheatSheet() {
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogPopup
         data-testid="shortcut-cheat-sheet-dialog"
-        className="z-[var(--z-dialog)] max-w-2xl bg-[var(--surface-floating)] shadow-[var(--elev-3)]"
+        className="max-w-2xl"
         finalFocus={() => resolveSafeDialogFinalFocus(returnFocusRef.current)}
       >
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-base font-semibold">
+          <DialogTitle className="flex items-center gap-2 text-lg font-semibold">
             <Keyboard aria-hidden="true" className="size-4 text-brand" />
             <span>键盘快捷键</span>
           </DialogTitle>
-          <DialogDescription>
-            在非输入状态下按 <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-[11px] text-foreground">?</kbd> 或随时按{" "}
-            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-[11px] text-foreground">⌘⇧/</kbd> 打开此速查表。
-          </DialogDescription>
         </DialogHeader>
 
-        <DialogPanel className="space-y-5">
+        <DialogPanel className="space-y-4">
           <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
             {SHORTCUT_GROUPS.map((group) => (
               <section
@@ -192,22 +188,19 @@ export function ShortcutCheatSheet() {
                 <h3 className="mb-2 text-xs font-semibold tracking-wide text-muted-foreground">
                   {group.title}
                 </h3>
-                <dl className="divide-y divide-border/60 rounded-lg border border-border/80 bg-[var(--surface-paper)]">
+                <dl className="divide-y divide-border/60 rounded-lg border border-border/80 bg-[var(--surface-sunken)]">
                   {group.items.map((item) => (
                     <div
                       key={`${group.id}-${item.label}`}
                       className="flex items-center justify-between gap-3 px-3 py-2 text-sm"
                     >
                       <dt className="min-w-0 text-foreground">{item.label}</dt>
-                      <dd className="flex shrink-0 items-center gap-1">
-                        {item.keys.map((key) => (
-                          <kbd
-                            key={key}
-                            className="inline-flex min-w-5 items-center justify-center rounded border border-border bg-[var(--surface-sunken)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground"
-                          >
-                            {key}
-                          </kbd>
-                        ))}
+                      <dd className="shrink-0">
+                        <KbdGroup>
+                          {item.keys.map((key) => (
+                            <Kbd key={key}>{key}</Kbd>
+                          ))}
+                        </KbdGroup>
                       </dd>
                     </div>
                   ))}
@@ -215,10 +208,6 @@ export function ShortcutCheatSheet() {
               </section>
             ))}
           </div>
-
-          <p className="text-xs text-muted-foreground">
-            提示：Windows / Linux 环境下可使用 Ctrl 替代 ⌘。
-          </p>
         </DialogPanel>
       </DialogPopup>
     </Dialog>

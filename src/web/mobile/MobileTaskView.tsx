@@ -354,7 +354,7 @@ export function MobileTaskView({
   const statusText = taskQuery.isError && !detail
     ? "同步失败"
     : taskElicitations.length > 0 || detail?.derivedStatus === "needs_attention"
-      ? "等待回复"
+      ? "待确认"
       : isRunning
         ? "运行中"
         : checksFailed
@@ -363,7 +363,7 @@ export function MobileTaskView({
             ? "待交付"
             : isClosed
               ? "已关闭"
-              : "会话记录";
+              : null;
 
   const statusTone =
     taskElicitations.length > 0 || detail?.derivedStatus === "needs_attention"
@@ -371,7 +371,7 @@ export function MobileTaskView({
       : isRunning
         ? "text-success-foreground"
         : checksFailed
-          ? "text-destructive"
+          ? "text-destructive-foreground"
           : detail?.derivedStatus === "ready_to_deliver"
             ? "text-brand"
             : "text-muted-foreground";
@@ -888,7 +888,7 @@ export function MobileTaskView({
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="mobile-task-view">
       {/* Calm 48px Header with Tappable Title -> Quick Switcher */}
-      <header className="mobile-nav flex shrink-0 items-center gap-1 border-b border-border/80 bg-[var(--surface-paper)] px-2 py-1.5">
+      <header className="mobile-nav flex h-12 shrink-0 items-center gap-1 border-b border-border/80 bg-[var(--surface-paper)] px-2">
         <Button
           type="button"
           variant="ghost"
@@ -960,14 +960,17 @@ export function MobileTaskView({
                 className="size-3.5 shrink-0 text-muted-foreground"
               />
             </div>
-            <div className="mt-0.5 flex items-center gap-1.5 text-xs">
-              <span className={statusTone}>{statusText}</span>
-              {detail?.state.worktree.branch && !isGeneral && (
-                <span className="truncate font-mono text-[11px] text-muted-foreground">
-                  · {detail.state.worktree.branch}
-                </span>
-              )}
-            </div>
+            {(statusText || (detail?.state.worktree.branch && !isGeneral)) && (
+              <div className="mt-0.5 flex items-center gap-1.5 text-xs">
+                {statusText && <span className={statusTone}>{statusText}</span>}
+                {detail?.state.worktree.branch && !isGeneral && (
+                  <span className="truncate font-mono text-xs text-muted-foreground">
+                    {statusText ? "· " : ""}
+                    {detail.state.worktree.branch}
+                  </span>
+                )}
+              </div>
+            )}
           </button>
         )}
 
@@ -983,20 +986,24 @@ export function MobileTaskView({
           {isGeneral ? (
             <>
               <FolderOpen className="size-4" aria-hidden="true" />
-              <span>{scratchCount > 0 ? `文件 ${scratchCount}` : "文件"}</span>
+              <span className="tabular-nums">{scratchCount > 0 ? `文件 ${scratchCount}` : "文件"}</span>
             </>
-          ) : checksFailed ? (
+          ) : checksFailed && !showCompactSignalStrip ? (
             <>
-              <XCircle className="size-4 text-destructive" aria-hidden="true" />
-              <span className="text-destructive">检查失败</span>
+              <XCircle className="size-4 text-destructive-foreground" aria-hidden="true" />
+              <span className="text-destructive-foreground">检查失败</span>
             </>
           ) : (
             <>
               <FileDiff className="size-4" aria-hidden="true" />
               {diffScopeStats?.hasChanges ? (
                 <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                  <span className="text-success-foreground">{diffScopeStats.additionsLabel}</span>
-                  <span className="text-destructive">{diffScopeStats.deletionsLabel}</span>
+                  {diffScopeStats.additions > 0 && (
+                    <span className="text-success-foreground">{diffScopeStats.additionsLabel}</span>
+                  )}
+                  {diffScopeStats.deletions > 0 && (
+                    <span className="text-destructive-foreground">{diffScopeStats.deletionsLabel}</span>
+                  )}
                 </span>
               ) : (
                 <span>{hasPlan ? "计划/变更" : "变更"}</span>
@@ -1101,7 +1108,7 @@ export function MobileTaskView({
                   href={openPr.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="truncate font-medium underline-offset-2 hover:underline"
+                  className="truncate font-medium tabular-nums underline-offset-2 hover:underline"
                 >
                   PR #{openPr.number} · {openPr.state}
                 </a>
@@ -1123,7 +1130,7 @@ export function MobileTaskView({
             <>
               <div className="flex min-w-0 items-center gap-1.5 text-[var(--status-warning-text)]">
                 <AlertTriangle aria-hidden="true" className="size-3.5 shrink-0" />
-                <span className="truncate font-medium">
+                <span className="truncate font-medium tabular-nums">
                   落后主干 {behindCommits} 个提交
                 </span>
               </div>
@@ -1226,7 +1233,7 @@ export function MobileTaskView({
 
       {/* Full-capability Composer */}
       {detail && (
-        <div className="mobile-composer-dock relative z-20 max-h-none! overflow-visible! shrink-0 border-t border-border/80 bg-[var(--surface-paper)]">
+        <div className="mobile-composer-dock relative z-[var(--z-sticky)] max-h-none! overflow-visible! shrink-0 border-t border-border/80 bg-[var(--surface-paper)]">
           <Composer
             mobile
             projectId={activeProjectId}
@@ -1285,9 +1292,9 @@ export function MobileTaskView({
                   data-testid={`mobile-artifact-tab-${tab.id}`}
                   onClick={() => onOpenArtifactTab(tab.id)}
                   className={cn(
-                    "h-9 shrink-0 rounded-lg px-3 text-xs font-medium whitespace-nowrap transition-colors",
+                    "relative h-10 shrink-0 rounded-lg px-3 text-xs font-medium whitespace-nowrap tabular-nums transition-colors pointer-coarse:after:absolute pointer-coarse:after:-inset-y-0.5 pointer-coarse:after:inset-x-0",
                     active
-                      ? "bg-[var(--surface-paper)] font-semibold text-foreground shadow-[var(--elev-1)]"
+                      ? "bg-[var(--surface-paper)] font-semibold text-foreground shadow-elev-1"
                       : "text-muted-foreground active:text-foreground",
                   )}
                 >
@@ -1353,7 +1360,7 @@ export function MobileTaskView({
         {effectiveSheetTab === "plan" && detail && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="mobile-plan-view">
             {/* Plan Toolbar: Quote Mode + Edit plan.md */}
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-[var(--surface-sunken)] px-4 py-2">
+            <div data-vaul-no-drag="" className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-[var(--surface-sunken)] px-4 py-2">
               <span className="font-mono text-xs font-semibold text-foreground">plan.md</span>
               <div className="flex shrink-0 items-center gap-1.5">
                 {!editingPlan && detail.planMarkdown && !isClosed && (
@@ -1431,8 +1438,8 @@ export function MobileTaskView({
                 />
               ) : planQuoteMode && detail.planMarkdown ? (
                 <div className="flex flex-col gap-2.5" data-testid="mobile-plan-quote-blocks">
-                  <p className="rounded-lg bg-brand-soft/60 px-3 py-2 text-xs text-brand">
-                    点按任意段落或标题即可直接引用到输入框，无需唤起系统选区菜单。
+                  <p className="rounded-lg bg-brand-soft px-3 py-2 text-xs text-brand">
+                    点按任意段落即可引用到输入框
                   </p>
                   {planBlocks.map((block) => {
                     const isQuoted = quotedBlockIds.has(block.id);
@@ -1450,25 +1457,26 @@ export function MobileTaskView({
                               next.add(block.id);
                               return next;
                             });
-                            showToast("已引用到输入框", "info");
                           } else {
                             showToast(res.message, "warning");
                           }
                         }}
                         className={cn(
-                          "w-full rounded-xl border p-3 text-left transition-colors active:bg-brand-soft/70",
+                          "w-full rounded-xl border p-3 text-left transition-colors active:bg-accent",
                           isQuoted
                             ? "border-brand bg-brand-soft"
-                            : "border-dashed border-[var(--border-strong)] bg-[var(--surface-paper)]",
+                            : "border-border bg-[var(--surface-paper)]",
                         )}
                       >
-                        <div className="mb-1 flex items-center justify-between gap-2 text-[11px] font-semibold text-brand">
-                          <span className="inline-flex items-center gap-1">
-                            <Quote aria-hidden="true" className="size-3" />
-                            <span>{isQuoted ? "已引用" : "点按引用"}</span>
-                          </span>
-                          {isQuoted && <Check aria-hidden="true" className="size-3.5" />}
-                        </div>
+                        {isQuoted && (
+                          <div className="mb-1 flex items-center justify-between gap-2 text-xs font-semibold text-brand">
+                            <span className="inline-flex items-center gap-1">
+                              <Quote aria-hidden="true" className="size-3" />
+                              <span>已引用</span>
+                            </span>
+                            <Check aria-hidden="true" className="size-3.5" />
+                          </div>
+                        )}
                         <div
                           className={cn(
                             "whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground",
@@ -1525,7 +1533,7 @@ export function MobileTaskView({
         {effectiveSheetTab === "checks" && detail && !isGeneral && (
           <div
             data-vaul-no-drag=""
-            className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 pb-8 [&_button]:min-h-11 [&_a]:min-h-11"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 pb-8"
             data-testid="mobile-checks-view"
           >
             {preview.state === "running" && preview.url && (
@@ -1534,7 +1542,7 @@ export function MobileTaskView({
                 target="_blank"
                 rel="noreferrer"
                 data-testid="mobile-sandbox-preview-card"
-                className="mb-4 flex min-h-14 items-center justify-between gap-3 rounded-xl border border-brand/35 bg-brand-soft/60 px-4 py-3 text-left transition-colors active:bg-brand-soft"
+                className="mb-4 flex min-h-14 items-center justify-between gap-3 rounded-xl border border-brand/35 bg-brand-soft px-4 py-3 text-left transition-colors active:bg-accent"
               >
                 <div className="min-w-0 flex-1">
                   <div className="text-sm font-semibold text-brand">在新标签打开预览</div>
@@ -1664,20 +1672,7 @@ export function MobileTaskView({
               重跑项目检查
             </Button>
           )}
-          {hasPlan ? (
-            <Button
-              type="button"
-              variant="ghost"
-              className="h-12 justify-start gap-3 text-base"
-              onClick={() => {
-                setMoreOpen(false);
-                onOpenArtifactTab("plan");
-              }}
-            >
-              <FileText className="size-5 text-muted-foreground" />
-              查看计划文档
-            </Button>
-          ) : detail && !isClosed ? (
+          {!hasPlan && detail && !isClosed && (
             <Button
               type="button"
               variant="ghost"
@@ -1692,19 +1687,7 @@ export function MobileTaskView({
               <FileText className="size-5 text-muted-foreground" />
               新建计划文档
             </Button>
-          ) : null}
-          <Button
-            type="button"
-            variant="ghost"
-            className="h-12 justify-start gap-3 text-base"
-            onClick={() => {
-              setMoreOpen(false);
-              onOpenArtifactTab("runs");
-            }}
-          >
-            <Activity className="size-5 text-muted-foreground" />
-            查看运行记录
-          </Button>
+          )}
           {!isGeneral && (
             <Button
               type="button"
@@ -1758,23 +1741,11 @@ export function MobileTaskView({
             className="h-12 justify-start gap-3 text-base"
             onClick={() => {
               setMoreOpen(false);
-              setShellPreference("desktop");
-            }}
-          >
-            <Monitor className="size-5 text-muted-foreground" />
-            切换到桌面版视图
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            className="h-12 justify-start gap-3 text-base"
-            onClick={() => {
-              setMoreOpen(false);
               setPrefsOpen(true);
             }}
           >
             <Settings2 className="size-5 text-muted-foreground" />
-            外观与工作台设置
+            外观与视图设置
           </Button>
         </div>
       </SnapSheet>

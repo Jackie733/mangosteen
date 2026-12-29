@@ -24,6 +24,7 @@ import { streamTaskKey, useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { ElicitationCard } from "./ElicitationCard.tsx";
 
@@ -109,25 +110,25 @@ function DesktopInboxCard({
               {unread && <span aria-label="未读" className="size-1.5 shrink-0 rounded-full bg-brand" />}
               {hasElicitations && (
                 <Badge size="sm" variant="warning" className="tabular-nums">
-                  等待确认{elicitations.length > 1 ? ` · ${safeIndex + 1}/${elicitations.length}` : ""}
+                  待确认{elicitations.length > 1 ? ` · ${safeIndex + 1}/${elicitations.length}` : ""}
                 </Badge>
               )}
             </div>
             <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--text-tertiary)]">
-              <span className="font-medium text-foreground/75">{label}</span>
+              <span className="font-medium text-[var(--text-secondary)]">{label}</span>
               <span aria-hidden>·</span>
               <span className="inline-flex items-center gap-1 truncate">
                 {item.isGeneral && <MessageSquare className="size-3 shrink-0" aria-hidden />}
                 {item.projectName}
               </span>
               {item.nodeName && item.nodeId && item.nodeId !== LOCAL_NODE_ID && (
-                <span className="inline-flex items-center gap-1 rounded bg-[var(--surface-sunken)] px-1.5 py-0.5 text-[11px]">
-                  <Laptop className="size-2.5" aria-hidden />
+                <span className="inline-flex items-center gap-1 rounded bg-[var(--surface-sunken)] px-1.5 py-0.5 text-xs">
+                  <Laptop className="size-3" aria-hidden />
                   {item.nodeName}
                 </span>
               )}
               {item.task.branch && !item.isGeneral && (
-                <span className="hidden items-center gap-1 font-mono text-[11px] sm:inline-flex">
+                <span className="hidden items-center gap-1 font-mono text-xs sm:inline-flex">
                   <GitBranch className="size-3 shrink-0" aria-hidden />
                   <span className="max-w-[180px] truncate">{item.task.branch}</span>
                 </span>
@@ -213,7 +214,7 @@ function DesktopInboxCard({
           <ElicitationCard
             item={activeElicitation}
             projectId={item.projectId}
-            variant="standalone"
+            variant="embedded"
             pager={
               elicitations.length > 1
                 ? {
@@ -331,9 +332,9 @@ export function DesktopInboxView({ onNewTask }: { onNewTask: () => void }) {
               <Inbox className="size-4.5" aria-hidden />
             </span>
             <div>
-              <h1 className="text-xl font-semibold tracking-tight text-foreground">统一收件箱</h1>
+              <h1 className="text-xl font-semibold tracking-tight text-foreground">收件箱</h1>
               <p className="text-xs text-[var(--text-tertiary)] tabular-nums">
-                {inbox.attentionCount} 项待处理 · {inbox.runningCount} 项运行中 · 支持卡片内联审批
+                {inbox.attentionCount} 项待处理 · {inbox.runningCount} 项运行中
               </p>
             </div>
           </div>
@@ -344,12 +345,11 @@ export function DesktopInboxView({ onNewTask }: { onNewTask: () => void }) {
               size="sm"
               variant="ghost"
               data-testid="desktop-inbox-quick-triage-btn"
-              title={`在任意任务中按 ${quickTriageShortcutLabel} 打开键盘快速分诊浮层`}
+              title={`快速分诊 (${quickTriageShortcutLabel})`}
               className="gap-1.5 rounded-lg text-xs text-muted-foreground hover:text-foreground"
               onClick={triggerQuickTriageShortcut}
             >
               <Zap className="size-3.5 text-brand" aria-hidden />
-              <span className="font-mono text-[11px]">{quickTriageShortcutLabel}</span>
               <span>快速分诊</span>
             </Button>
 
@@ -393,7 +393,7 @@ export function DesktopInboxView({ onNewTask }: { onNewTask: () => void }) {
                 <span>{opt.label}</span>
                 <span
                   className={cn(
-                    "rounded-full px-1.5 py-0.5 text-[11px] tabular-nums",
+                    "rounded-full px-1.5 py-0.5 text-xs tabular-nums",
                     active ? "bg-[var(--surface-paper)]/85 text-brand" : "bg-[var(--surface-sunken)] text-muted-foreground",
                   )}
                 >
@@ -405,30 +405,23 @@ export function DesktopInboxView({ onNewTask }: { onNewTask: () => void }) {
         </div>
 
         {filteredItems.length === 0 ? (
-          <div
+          <Empty
             role="status"
-            className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-border/80 bg-[var(--surface-sunken)]/60 px-6 py-16 text-center"
+            className="rounded-2xl border border-border bg-[var(--surface-sunken)] py-14"
           >
-            <span className="grid size-11 place-items-center rounded-full bg-[var(--surface-raised)] text-muted-foreground shadow-[var(--elev-1)]">
-              {filter === "all" ? (
-                <CheckCircle2 className="size-5 text-[var(--status-success-text)]" aria-hidden />
-              ) : (
-                <Sparkles className="size-5" aria-hidden />
-              )}
-            </span>
-            <div>
-              <p className="text-sm font-medium text-foreground">
-                {filter === "all" ? "所有任务都已井然有序" : "当前筛选下没有任务"}
-              </p>
-              <p className="mt-1 text-xs text-[var(--text-tertiary)]">
-                需要确认、运行中、检查失败或待交付的任务会自动汇集在这里。
-              </p>
-            </div>
-            <Button type="button" size="sm" variant="outline" className="mt-1 gap-1.5" onClick={onNewTask}>
-              <Plus className="size-3.5" aria-hidden />
-              新建任务
-            </Button>
-          </div>
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                {filter === "all" ? (
+                  <CheckCircle2 className="size-4 text-[var(--status-success-text)]" aria-hidden />
+                ) : (
+                  <Sparkles className="size-4 text-muted-foreground" aria-hidden />
+                )}
+              </EmptyMedia>
+              <EmptyTitle>
+                {filter === "all" ? "暂无待处理或运行中的任务" : "当前筛选下没有任务"}
+              </EmptyTitle>
+            </EmptyHeader>
+          </Empty>
         ) : (
           <div className="flex flex-col gap-2.5">
             {filteredItems.map((item) => {

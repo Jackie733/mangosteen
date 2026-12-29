@@ -16,9 +16,9 @@ import { isMermaidMindmapSyntax } from "../../lib/markdownBlocks.ts";
 import { cn } from "../../lib/utils.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Button } from "../ui/button.tsx";
-import { Dialog, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Spinner } from "../ui/spinner.tsx";
+import { FullscreenArtifactOverlay } from "./inspector/FullscreenArtifactOverlay.tsx";
 
 interface MermaidGlobal {
   initialize: (config: Record<string, unknown>) => void;
@@ -108,11 +108,17 @@ function DiagramCanvas({
     onZoomDelta(e.deltaY < 0 ? 0.15 : -0.15);
   };
 
+  const reducedMotion =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
   return (
     <div
+      data-vaul-no-drag=""
       className={cn(
-        "relative overflow-hidden bg-background/60 select-none",
-        fullscreen ? "h-[72vh] w-full" : "min-h-[180px] max-h-[460px] w-full",
+        "relative touch-none overflow-hidden bg-background/60 select-none",
+        fullscreen ? "min-h-0 flex-1 w-full" : "min-h-[180px] max-h-[460px] w-full",
         dragging ? "cursor-grabbing" : "cursor-grab",
       )}
       onPointerDown={handlePointerDown}
@@ -126,7 +132,7 @@ function DiagramCanvas({
         style={{
           transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
           transformOrigin: "center center",
-          transition: dragging ? "none" : "transform 140ms cubic-bezier(0.23, 1, 0.32, 1)",
+          transition: dragging || reducedMotion ? "none" : "transform 140ms cubic-bezier(0.23, 1, 0.32, 1)",
         }}
         dangerouslySetInnerHTML={{ __html: svgHtml }}
       />
@@ -187,36 +193,36 @@ export function MermaidDiagram({
             themeVariables: isDark
               ? {
                   darkMode: true,
-                  background: "#111113",
-                  primaryColor: "#1b1b1f",
+                  background: "#101014",
+                  primaryColor: "#1b1b22",
                   primaryTextColor: "#f4f4f5",
-                  primaryBorderColor: "#d87cc4",
+                  primaryBorderColor: "#df86cc",
                   lineColor: "#f4f4f5",
-                  secondaryColor: "#1b1b1f",
-                  tertiaryColor: "#111113",
+                  secondaryColor: "#1b1b22",
+                  tertiaryColor: "#101014",
                   textColor: "#f4f4f5",
-                  mainBkg: "#1b1b1f",
-                  nodeBorder: "#d87cc4",
-                  clusterBkg: "#111113",
+                  mainBkg: "#1b1b22",
+                  nodeBorder: "#df86cc",
+                  clusterBkg: "#101014",
                   clusterBorder: "#f4f4f5",
-                  errorBkgColor: "#f26d6d",
-                  errorTextColor: "#111113",
+                  errorBkgColor: "#f87171",
+                  errorTextColor: "#101014",
                 }
               : {
                   darkMode: false,
                   background: "#ffffff",
-                  primaryColor: "#f4f4f5",
+                  primaryColor: "#f5f5f7",
                   primaryTextColor: "#18181b",
                   primaryBorderColor: "#7a2264",
                   lineColor: "#18181b",
-                  secondaryColor: "#f4f4f5",
+                  secondaryColor: "#f5f5f7",
                   tertiaryColor: "#ffffff",
                   textColor: "#18181b",
-                  mainBkg: "#f4f4f5",
+                  mainBkg: "#f5f5f7",
                   nodeBorder: "#7a2264",
                   clusterBkg: "#ffffff",
                   clusterBorder: "#18181b",
-                  errorBkgColor: "#c81e1e",
+                  errorBkgColor: "#dc2626",
                   errorTextColor: "#ffffff",
                 },
             securityLevel: "strict",
@@ -357,6 +363,7 @@ export function MermaidDiagram({
               type="button"
               size="xs"
               variant={viewMode === "source" ? "secondary" : "ghost"}
+              aria-pressed={viewMode === "source"}
               className="h-6 px-2 text-xs"
               onClick={() => setViewMode((v) => (v === "diagram" ? "source" : "diagram"))}
             >
@@ -392,7 +399,7 @@ export function MermaidDiagram({
       ) : (
         <div>
           {renderError && (
-            <div className="border-b border-border bg-warning/10 px-3 py-2 text-xs text-warning-foreground">
+            <div className="border-b border-border bg-[var(--status-warning-soft)] px-3 py-2 text-xs text-[var(--status-warning-text)]">
               渲染失败
             </div>
           )}
@@ -404,30 +411,31 @@ export function MermaidDiagram({
         </div>
       )}
 
-      <Dialog open={fullscreen} onOpenChange={setFullscreen}>
-        <DialogPopup className="max-w-5xl p-0 overflow-hidden">
-          <DialogHeader className="border-b border-border px-4 py-3">
-            <DialogTitle className="flex items-center gap-2 text-base font-semibold">
-              {isMindmap ? (
-                <Network aria-hidden="true" className="size-4 text-brand" />
-              ) : (
-                <GitBranch aria-hidden="true" className="size-4 text-brand" />
-              )}
-              <span>{isMindmap ? "思维导图" : "Mermaid"}</span>
-            </DialogTitle>
-          </DialogHeader>
-          {svgHtml && (
-            <DiagramCanvas
-              svgHtml={svgHtml}
-              scale={scale}
-              pan={pan}
-              onPanChange={setPan}
-              onZoomDelta={adjustZoom}
-              fullscreen
-            />
-          )}
-        </DialogPopup>
-      </Dialog>
+      <FullscreenArtifactOverlay
+        open={fullscreen}
+        onClose={() => setFullscreen(false)}
+        title={isMindmap ? "思维导图" : "Mermaid"}
+        icon={
+          isMindmap ? (
+            <Network aria-hidden="true" className="size-4 text-brand" />
+          ) : (
+            <GitBranch aria-hidden="true" className="size-4 text-brand" />
+          )
+        }
+        scrollFade={false}
+        testId="mermaid-fullscreen-overlay"
+      >
+        {svgHtml && (
+          <DiagramCanvas
+            svgHtml={svgHtml}
+            scale={scale}
+            pan={pan}
+            onPanChange={setPan}
+            onZoomDelta={adjustZoom}
+            fullscreen
+          />
+        )}
+      </FullscreenArtifactOverlay>
     </div>
   );
 }

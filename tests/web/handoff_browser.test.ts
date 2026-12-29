@@ -145,20 +145,22 @@ describe("Mangosteen v7 Browser E2E — Stage 2.1 One-Click Task Handoff", () =>
       expect(currentStateChecked).toBe("true");
 
       // Edit title, goal, and brief textarea.
-      await page.click('[data-testid="handoff-title-input"]');
-      await page.keyboard.down("Control");
-      await page.keyboard.press("KeyA");
-      await page.keyboard.up("Control");
+      await page.$eval('[data-testid="handoff-title-input"]', (el: Element) => {
+        const input = el as HTMLInputElement;
+        input.focus();
+        input.select();
+      });
       await page.keyboard.press("Backspace");
       await page.type('[data-testid="handoff-title-input"]', "Forked E2E Task");
 
       await page.click('[data-testid="handoff-goal-input"]');
       await page.type('[data-testid="handoff-goal-input"]', "完成交接后的验证步骤");
 
-      await page.click('[data-testid="handoff-brief-textarea"]');
-      await page.keyboard.down("Control");
-      await page.keyboard.press("KeyA");
-      await page.keyboard.up("Control");
+      await page.$eval('[data-testid="handoff-brief-textarea"]', (el: Element) => {
+        const input = el as HTMLTextAreaElement;
+        input.focus();
+        input.select();
+      });
       await page.keyboard.press("Backspace");
       await page.type(
         '[data-testid="handoff-brief-textarea"]',

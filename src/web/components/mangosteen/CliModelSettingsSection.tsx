@@ -563,7 +563,7 @@ export function CliModelSettingsSection({
                 }
                 if (useMultiProvider && enabledSubProviderCount < subProviders.length) {
                   return (
-                    <Badge size="sm" variant="info" data-testid={`cli-summary-${harness.id}`}>
+                    <Badge size="sm" variant="info" className="tabular-nums" data-testid={`cli-summary-${harness.id}`}>
                       {enabledSubProviderCount}/{subProviders.length} Provider · {visibleModelsCount}/{totalCount}
                     </Badge>
                   );
@@ -573,6 +573,7 @@ export function CliModelSettingsSection({
                     <Badge
                       size="sm"
                       variant={visibleModelsCount === 0 ? "warning" : "info"}
+                      className="tabular-nums"
                       data-testid={`cli-summary-${harness.id}`}
                     >
                       仅显示 {visibleModelsCount} / {totalCount}
@@ -580,7 +581,7 @@ export function CliModelSettingsSection({
                   );
                 }
                 return (
-                  <Badge size="sm" variant="secondary" data-testid={`cli-summary-${harness.id}`}>
+                  <Badge size="sm" variant="secondary" className="tabular-nums" data-testid={`cli-summary-${harness.id}`}>
                     全部 {totalCount} 模型
                   </Badge>
                 );
@@ -607,7 +608,7 @@ export function CliModelSettingsSection({
                       <ChevronRight
                         aria-hidden="true"
                         className={cn(
-                          "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+                          "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none",
                           isExpanded && "rotate-90",
                         )}
                       />
@@ -783,7 +784,7 @@ export function CliModelSettingsSection({
                                         <ChevronRight
                                           aria-hidden="true"
                                           className={cn(
-                                            "size-3 shrink-0 text-muted-foreground transition-transform duration-150",
+                                            "size-3 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none",
                                             providerOpen && "rotate-90",
                                           )}
                                         />
@@ -867,7 +868,7 @@ export function CliModelSettingsSection({
                             </div>
                           ) : (
                             <ScrollArea
-                              className="h-auto rounded-lg bg-muted"
+                              className="h-auto rounded-lg bg-[var(--surface-sunken)]"
                               viewportProps={{ className: "max-h-60" }}
                               overscrollContain
                             >
@@ -1014,7 +1015,7 @@ function CustomAcpAgentsCard({
                   {testRes && (
                     <div
                       className={cn(
-                        "text-xs",
+                        "text-xs tabular-nums",
                         testRes.ok ? "text-success-foreground" : "text-destructive-foreground",
                       )}
                     >

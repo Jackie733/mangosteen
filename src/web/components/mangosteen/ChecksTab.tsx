@@ -188,7 +188,7 @@ export function ChecksTab({
       <section className="flex flex-col gap-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
-            <h3 className="text-sm font-semibold text-foreground">Checks</h3>
+            <h3 className="text-sm font-semibold text-foreground">检查</h3>
             {results.length > 0 && (
               <span className="text-xs text-muted-foreground tabular-nums">
                 {failedCount > 0
@@ -206,7 +206,7 @@ export function ChecksTab({
                 variant="outline"
                 disabled={busyAction !== null || isRunning}
                 data-testid="checks-tab-ask-fix-btn"
-                title={isRunning ? "任务正在运行中，请等待结束后再发起修复" : "将失败项与错误摘要发送给主程修复"}
+                title={isRunning ? "运行中，结束后可用" : "让主程修复失败项"}
                 onClick={() => void onAskFixChecks(failedResults)}
               >
                 <Wrench aria-hidden="true" className="size-3" />
@@ -220,7 +220,7 @@ export function ChecksTab({
                 disabled={busyAction !== null || isRunning}
                 loading={busyAction === "checks"}
                 data-testid="checks-tab-run-btn"
-                title={isRunning ? "任务正在运行中，请等待结束后再执行检查" : undefined}
+                title={isRunning ? "运行中，结束后可用" : undefined}
                 onClick={() => void onRunChecks({ forceFresh: isAlreadyFullGreen })}
               >
                 <Play aria-hidden="true" className="size-3" />
@@ -266,7 +266,7 @@ export function ChecksTab({
                         <button
                           type="button"
                           data-testid={`check-item-toggle-${r.id}`}
-                          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-2 -mx-2 text-left transition-colors hover:bg-surface focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-2 -mx-2 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                         />
                       }
                     >
@@ -311,7 +311,7 @@ export function ChecksTab({
                         <ChevronDown
                           aria-hidden="true"
                           className={cn(
-                            "size-3.5 transition-transform duration-150",
+                            "size-3.5 transition-transform duration-150 motion-reduce:transition-none",
                             isOpen && "rotate-180",
                           )}
                         />
@@ -319,7 +319,7 @@ export function ChecksTab({
                     </CollapsibleTrigger>
 
                     <CollapsiblePanel>
-                      <div className="my-2 overflow-hidden rounded-lg border border-border bg-surface">
+                      <div className="my-2 overflow-hidden rounded-lg border border-border bg-[var(--surface-sunken)]">
                         {hasToolbar && (
                           <div className="flex items-center justify-end gap-1 px-2 pt-2 pb-1">
                             {showAskFix && onAskFixChecks && (
@@ -414,7 +414,7 @@ export function ChecksTab({
             </div>
           </div>
         ) : (
-          <Empty className="gap-3 rounded-xl bg-muted px-4 py-6">
+          <Empty className="gap-3 rounded-xl bg-[var(--surface-sunken)] px-4 py-6">
             <EmptyHeader className="gap-1">
               <EmptyTitle className="text-xs font-medium text-foreground">
                 {checksConfigured ? "暂无记录" : "未配置"}
@@ -525,7 +525,7 @@ export function ChecksTab({
             </div>
           ) : (
             <div className="truncate text-xs text-muted-foreground">
-              未配置命令，启动时自动探测 package.json dev
+              启动时自动探测预览命令
             </div>
           )}
         </div>

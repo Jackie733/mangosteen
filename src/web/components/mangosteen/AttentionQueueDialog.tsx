@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { GENERAL_WORKSPACE_ID, type PendingElicitationItem, type TaskSummary, type WorkspaceKind } from "../../../core/types.ts";
 import { api } from "../../api.ts";
+import { DIFF_MINUS_SIGN } from "../../lib/diffLabels.ts";
 import { resolveSafeDialogFinalFocus } from "../../lib/focusTrap.ts";
 import { cn } from "../../lib/utils.ts";
 import { useHubAttentionQuery } from "../../queries.ts";
@@ -106,7 +107,7 @@ export function buildAttentionQueueItems(
         projectName: task.projectName,
         workspaceKind: task.workspaceKind,
         title: task.title,
-        subtitle: task.attentionReason ?? (task.hasPendingQuestions ? "模型有待回答的问题" : ""),
+        subtitle: task.attentionReason ?? (task.hasPendingQuestions ? "有待回答的问题" : ""),
         task,
       });
     } else if (task.derivedStatus === "checks_failed") {
@@ -147,7 +148,7 @@ export function buildAttentionQueueItems(
         title: task.title,
         subtitle:
           task.diffStats.filesChanged > 0
-            ? `+${task.diffStats.additions} -${task.diffStats.deletions} · ${task.diffStats.filesChanged} 文件`
+            ? `+${task.diffStats.additions} ${DIFF_MINUS_SIGN}${task.diffStats.deletions} · ${task.diffStats.filesChanged} 个文件`
             : "",
         task,
       });
@@ -212,9 +213,12 @@ export function AttentionQueueDialog({
     if (open) {
       setActiveIdx(0);
       closedByJumpRef.current = false;
+      if (popupRef.current && !popupRef.current.contains(document.activeElement)) {
+        bodyRef.current?.focus({ preventScroll: true });
+      }
       requestAnimationFrame(() => {
         if (popupRef.current && !popupRef.current.contains(document.activeElement)) {
-          bodyRef.current?.focus();
+          bodyRef.current?.focus({ preventScroll: true });
         }
       });
     }
@@ -246,51 +250,57 @@ export function AttentionQueueDialog({
     [activeProjectId, onOpenChange, selectTask, showRightPanelTab],
   );
 
-  const handleDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const target = e.target as HTMLElement | null;
-    const insideInput =
-      target &&
-      (target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.tagName === "SELECT" ||
-        target.isContentEditable);
-    if (insideInput) return;
+  useEffect(() => {
+    if (!open || items.length === 0) return;
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const insideDialog = Boolean(popupRef.current && target && popupRef.current.contains(target));
+      const insideDialogInput =
+        insideDialog &&
+        Boolean(
+          target &&
+            (target.tagName === "INPUT" ||
+              target.tagName === "TEXTAREA" ||
+              target.tagName === "SELECT" ||
+              target.isContentEditable),
+        );
+      if (insideDialogInput) return;
 
-    if (items.length === 0) return;
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setActiveIdx((idx) => {
-        const next = (idx + 1) % items.length;
-        itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
-        return next;
-      });
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setActiveIdx((idx) => {
-        const next = (idx - 1 + items.length) % items.length;
-        itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
-        return next;
-      });
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      setActiveIdx(0);
-      itemRefs.current[0]?.scrollIntoView({ block: "nearest" });
-    } else if (e.key === "End") {
-      e.preventDefault();
-      const last = items.length - 1;
-      setActiveIdx(last);
-      itemRefs.current[last]?.scrollIntoView({ block: "nearest" });
-    } else if (e.key === "Enter") {
-      // If the user explicitly Tabbed onto a button/link inside the dialog (e.g. Close or elicitation option),
-      // let that control handle Enter rather than hijacking it.
-      if (target && target.closest("button, a, [role='radio'], [role='checkbox']")) return;
-      const current = items[activeIdx];
-      if (current && current.kind !== "elicitation") {
+      if (e.key === "ArrowDown") {
         e.preventDefault();
-        jumpToItem(current);
+        setActiveIdx((idx) => {
+          const next = (idx + 1) % items.length;
+          itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
+          return next;
+        });
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActiveIdx((idx) => {
+          const next = (idx - 1 + items.length) % items.length;
+          itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
+          return next;
+        });
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        setActiveIdx(0);
+        itemRefs.current[0]?.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "End") {
+        e.preventDefault();
+        const last = items.length - 1;
+        setActiveIdx(last);
+        itemRefs.current[last]?.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "Enter") {
+        if (insideDialog && target && target.closest("button, a, [role='radio'], [role='checkbox']")) return;
+        const current = items[activeIdx];
+        if (current && current.kind !== "elicitation") {
+          e.preventDefault();
+          jumpToItem(current);
+        }
       }
-    }
-  };
+    };
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => window.removeEventListener("keydown", onWindowKeyDown, true);
+  }, [open, items, activeIdx, jumpToItem]);
 
   const renderItemRow = (item: AttentionQueueItem, idx: number) => {
     const selected = idx === activeIdx;
@@ -305,21 +315,21 @@ export function AttentionQueueDialog({
         onMouseEnter={() => setActiveIdx(idx)}
         className={cn(
           "px-3 py-3 transition-colors first:rounded-t-lg last:rounded-b-lg",
-          selected ? "bg-muted" : "hover:bg-accent",
+          selected ? "bg-accent" : "hover:bg-accent/60",
         )}
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex min-w-0 flex-1 items-start gap-3">
             {item.kind === "elicitation" ? (
-              <HelpCircle className="mt-0.5 size-4 shrink-0 text-brand" aria-hidden="true" />
+              <HelpCircle className="mt-0.5 size-4 shrink-0 text-[var(--status-warning-text)]" aria-hidden="true" />
             ) : item.kind === "needs_attention" ? (
-              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive-foreground" aria-hidden="true" />
             ) : item.kind === "checks_failed" ? (
-              <XCircle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+              <XCircle className="mt-0.5 size-4 shrink-0 text-destructive-foreground" aria-hidden="true" />
             ) : item.kind === "review_concern" ? (
-              <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
+              <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warning-foreground" aria-hidden="true" />
             ) : (
-              <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" aria-hidden="true" />
+              <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success-foreground" aria-hidden="true" />
             )}
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
@@ -340,7 +350,7 @@ export function AttentionQueueDialog({
                   size="sm"
                   variant={
                     item.kind === "elicitation"
-                      ? "info"
+                      ? "warning"
                       : item.kind === "needs_attention" || item.kind === "checks_failed"
                         ? "error"
                         : item.kind === "review_concern"
@@ -349,18 +359,18 @@ export function AttentionQueueDialog({
                   }
                 >
                   {item.kind === "elicitation"
-                    ? "等待确认"
+                    ? "待确认"
                     : item.kind === "needs_attention"
-                      ? "需介入"
+                      ? "待处理"
                       : item.kind === "checks_failed"
-                        ? "Checks 失败"
+                        ? "检查失败"
                         : item.kind === "review_concern"
                           ? "审查建议"
                           : "待交付"}
                 </Badge>
               </div>
               {item.subtitle && (
-                <p className="mt-1 truncate text-xs text-muted-foreground">
+                <p className="mt-1 truncate font-mono text-xs text-muted-foreground tabular-nums">
                   {item.subtitle}
                 </p>
               )}
@@ -369,7 +379,7 @@ export function AttentionQueueDialog({
           <Button
             type="button"
             size="xs"
-            variant={selected ? "default" : "ghost"}
+            variant={selected ? "outline" : "ghost"}
             data-testid={`attention-jump-${item.taskId}`}
             aria-label={`前往 ${item.title}`}
             onClick={() => jumpToItem(item)}
@@ -395,7 +405,6 @@ export function AttentionQueueDialog({
         className="max-h-[82vh] max-w-xl"
         data-testid="attention-queue-dialog"
         initialFocus={bodyRef}
-        onKeyDown={handleDialogKeyDown}
         finalFocus={() =>
           closedByJumpRef.current ? false : resolveSafeDialogFinalFocus(returnFocusTo)
         }
@@ -486,12 +495,12 @@ export function AttentionQueueDialog({
           </div>
         </DialogPanel>
 
-        <div className="flex items-center justify-between border-t border-border bg-surface px-4 py-2 text-[11px] text-muted-foreground">
+        <div className="flex items-center justify-between border-t border-border bg-[var(--surface-sunken)] px-4 py-2 text-xs text-muted-foreground">
           <span className="flex items-center gap-3">
             <span>↑↓ 选择</span>
             <span>↵ 前往</span>
           </span>
-          <span>ESC 关闭</span>
+          <span>Esc 关闭</span>
         </div>
       </DialogPopup>
     </Dialog>

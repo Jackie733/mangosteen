@@ -25,17 +25,17 @@ function ensureXtermStylesheet(): void {
 function buildXtermTheme(theme: "light" | "dark") {
   if (theme === "dark") {
     return {
-      background: "#111113",
+      background: "#101014",
       foreground: "#f4f4f5",
-      cursor: "#d87cc4",
-      cursorAccent: "#111113",
-      selectionBackground: "rgba(216, 124, 196, 0.24)",
+      cursor: "#df86cc",
+      cursorAccent: "#101014",
+      selectionBackground: "rgba(223, 134, 204, 0.24)",
       black: "#27272a",
-      red: "#f26d6d",
+      red: "#f87171",
       green: "#34d399",
-      yellow: "#f59e0b",
+      yellow: "#fbbf24",
       blue: "#60a5fa",
-      magenta: "#d87cc4",
+      magenta: "#df86cc",
       cyan: "#2dd4bf",
       white: "#e4e4e7",
       brightBlack: "#71717a",
@@ -49,24 +49,24 @@ function buildXtermTheme(theme: "light" | "dark") {
     };
   }
   return {
-    background: "#f4f4f5",
+    background: "#f5f5f7",
     foreground: "#18181b",
     cursor: "#7a2264",
     cursorAccent: "#ffffff",
     selectionBackground: "rgba(122, 34, 100, 0.16)",
     black: "#18181b",
-    red: "#c81e1e",
+    red: "#dc2626",
     green: "#15803d",
     yellow: "#b45309",
-    blue: "#1d4ed8",
+    blue: "#0369a1",
     magenta: "#7a2264",
     cyan: "#0f766e",
     white: "#52525b",
     brightBlack: "#71717a",
-    brightRed: "#dc2626",
+    brightRed: "#ef4444",
     brightGreen: "#16a34a",
     brightYellow: "#d97706",
-    brightBlue: "#2563eb",
+    brightBlue: "#0284c7",
     brightMagenta: "#9d3383",
     brightCyan: "#0d9488",
     brightWhite: "#18181b",
@@ -128,7 +128,7 @@ export default function TerminalTab({
 
     const term = new Terminal({
       cursorBlink: true,
-      fontSize: 12.5,
+      fontSize: 12,
       lineHeight: 1.38,
       fontFamily:
         'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
@@ -309,16 +309,17 @@ export default function TerminalTab({
       data-testid="terminal-tab-pane"
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
-      <div className="flex min-h-9 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-background px-3 py-1 text-xs">
+      <div className="flex min-h-9 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-background px-4 py-1 text-xs">
         <div className="flex min-w-0 items-center gap-2">
           <TerminalIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
           <Badge
             size="sm"
             variant={statusBadgeVariant}
             data-testid="terminal-status-badge"
+            className="tabular-nums"
           >
             {connecting
-              ? "连接中…"
+              ? "连接中"
               : status === "exited"
                 ? `已退出${exitCode !== null ? ` (${exitCode})` : ""}`
                 : connected
@@ -383,13 +384,14 @@ export default function TerminalTab({
         </div>
       ) : (
         <div
-          className="relative min-h-0 flex-1 overflow-hidden px-3 py-2"
+          data-vaul-no-drag=""
+          className="relative min-h-0 flex-1 overflow-hidden px-4 py-2"
           style={{ background: buildXtermTheme(theme).background }}
         >
           {connecting && (
-            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 bg-background/50 text-xs text-muted-foreground backdrop-blur-[1px]">
+            <div className="pointer-events-none absolute inset-0 z-[var(--z-panel)] flex items-center justify-center gap-2 bg-background/50 text-xs text-muted-foreground backdrop-blur-[1px]">
               <Spinner className="size-3.5" />
-              <span>连接中…</span>
+              <span>正在启动终端…</span>
             </div>
           )}
           <div

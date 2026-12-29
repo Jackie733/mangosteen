@@ -21,7 +21,7 @@ export function DialogBackdrop({
   return (
     <DialogPrimitive.Backdrop
       className={cn(
-        "fixed inset-0 z-50 bg-backdrop transition-opacity duration-200 data-ending-style:pointer-events-none data-ending-style:opacity-0 data-starting-style:opacity-0 supports-[-webkit-touch-callout:none]:absolute",
+        "fixed inset-0 z-[var(--z-dialog)] bg-backdrop transition-opacity duration-200 data-ending-style:pointer-events-none data-ending-style:opacity-0 data-starting-style:opacity-0 supports-[-webkit-touch-callout:none]:absolute",
         className,
       )}
       data-slot="dialog-backdrop"
@@ -37,7 +37,7 @@ export function DialogViewport({
   return (
     <DialogPrimitive.Viewport
       className={cn(
-        "fixed inset-0 z-50 grid grid-rows-[1fr_auto_2fr] justify-items-center p-4 max-md:bottom-auto max-md:h-[var(--mobile-height,100dvh)] data-ending-style:pointer-events-none",
+        "fixed inset-0 z-[var(--z-dialog)] grid grid-rows-[1fr_auto_2fr] justify-items-center p-4 max-md:bottom-auto max-md:h-[var(--mobile-height,100dvh)] data-ending-style:pointer-events-none",
         className,
       )}
       data-slot="dialog-viewport"
@@ -76,7 +76,7 @@ export function DialogPopup({
       >
         <DialogPrimitive.Popup
           className={cn(
-            "relative row-start-2 flex max-h-full min-h-0 w-full min-w-0 max-w-lg origin-center flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground opacity-[calc(1-var(--nested-dialogs))] outline-none transition-[scale,opacity,translate] duration-200 ease-in-out will-change-transform data-ending-style:opacity-0 data-starting-style:opacity-0 motion-reduce:transition-opacity md:scale-[calc(1-0.1*var(--nested-dialogs))] motion-safe:md:data-ending-style:scale-98 motion-safe:md:data-starting-style:scale-98",
+            "relative row-start-2 flex max-h-full min-h-0 w-full min-w-0 max-w-lg origin-center flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-elev-3 opacity-[calc(1-var(--nested-dialogs))] outline-none transition-[scale,opacity,translate] duration-200 ease-in-out will-change-transform data-ending-style:opacity-0 data-starting-style:opacity-0 motion-reduce:transition-opacity md:scale-[calc(1-0.1*var(--nested-dialogs))] motion-safe:md:data-ending-style:scale-98 motion-safe:md:data-starting-style:scale-98",
             bottomStickOnMobile
               ? "max-md:max-h-[calc(var(--mobile-height,100dvh)-3rem-env(safe-area-inset-top,0px))]! max-md:max-w-none! max-md:origin-bottom max-md:rounded-b-none max-md:border-x-0 max-md:border-b-0 motion-safe:max-md:data-ending-style:translate-y-4 motion-safe:max-md:data-starting-style:translate-y-4"
               : "max-md:max-h-[calc(var(--mobile-height,100dvh)-2rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))]!",

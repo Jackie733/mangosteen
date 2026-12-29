@@ -936,7 +936,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
         '[data-testid="composer-stop-btn"]',
         (el: Element) => el.getAttribute("title") ?? "",
       );
-      expect(stopTitle).toBe("停止后台检查/自愈");
+      expect(stopTitle).toBe("停止后台检查");
       const placeholder = await page.$eval(
         '[data-testid="composer-input"]',
         (el: Element) => el.getAttribute("placeholder") ?? "",
@@ -946,7 +946,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       // Once checks complete, the phase banner clears and the system Checks card appears.
       await page.waitForFunction(
         () =>
-          (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("Checks："),
+          (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("检查："),
         { timeout: 15_000 },
       );
       await page.waitForFunction(() => !document.querySelector('[data-testid="pipeline-phase-stream"]'), {

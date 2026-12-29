@@ -266,7 +266,7 @@ export function MobileApprovalHost({
         <div className="min-w-0 flex-1">
           <div
             className={cn(
-              "text-[11px] font-semibold leading-tight",
+              "text-xs font-semibold leading-tight tabular-nums",
               risk === "danger" ? "text-[var(--status-danger-text)]" : "text-brand",
             )}
           >
@@ -296,21 +296,23 @@ export function MobileApprovalHost({
             size="xs"
             disabled={busyAction !== null}
             data-testid="mobile-approval-open-btn"
-            className="mobile-primary min-h-9 rounded-lg px-3 text-xs font-semibold"
+            className="mobile-primary min-h-9 gap-0.5 rounded-lg px-3 text-xs font-semibold"
             onClick={() => setSheetOpen(true)}
           >
-            <span>回答 ▸</span>
+            <span>回答</span>
+            <ChevronRight aria-hidden="true" className="size-3.5" />
           </Button>
         </div>
       </div>
 
-      {/* Dedicated vaul Snap Sheet (48px touch option rows + sticky 跳过/确认 footer) */}
+      {/* Dedicated vaul Snap Sheet (layer="dialog", 48px touch option rows + sticky 跳过/确认 footer) */}
       <SnapSheet
         open={sheetOpen}
         onOpenChange={setSheetOpen}
+        layer="dialog"
         initialSnap={SNAP_SHEET_PEEK}
         title={
-          <span className="flex items-center gap-1.5">
+          <span className="flex items-center gap-1.5 tabular-nums">
             <ShieldAlert
               aria-hidden="true"
               className={cn(
@@ -397,9 +399,11 @@ export function MobileApprovalHost({
           data-vaul-no-drag=""
           className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3"
         >
-          <p className="mb-4 text-sm font-medium leading-relaxed text-foreground">
-            {headline}
-          </p>
+          {!(activeItem.mode !== "url" && activeItem.fields.length === 1 && headline === (activeItem.fields[0]?.title || activeItem.fields[0]?.key)) && (
+            <p className="mb-4 text-sm font-medium leading-relaxed text-foreground">
+              {headline}
+            </p>
+          )}
 
           {activeItem.mode === "url" ? (
             <div className="rounded-xl border border-border bg-[var(--surface-sunken)] p-4">
@@ -415,7 +419,7 @@ export function MobileApprovalHost({
                   <span className="truncate">{urlHost || safeUrl}</span>
                 </a>
               ) : (
-                <p className="mt-2 text-xs text-destructive">链接无效或不受支持</p>
+                <p className="mt-2 text-xs text-destructive-foreground">链接无效或不受支持</p>
               )}
             </div>
           ) : (
@@ -429,7 +433,7 @@ export function MobileApprovalHost({
                     <div className="flex items-baseline justify-between gap-2">
                       <span className="text-sm font-semibold text-foreground">
                         {field.title || field.key}
-                        {field.required && <span className="ml-1 text-destructive">*</span>}
+                        {field.required && <span className="ml-1 text-destructive-foreground">*</span>}
                       </span>
                       {field.kind === "multi_select" && (
                         <span className="text-xs text-muted-foreground">可多选</span>
@@ -442,7 +446,11 @@ export function MobileApprovalHost({
                     )}
 
                     {(field.kind === "single_select" || field.kind === "multi_select") && (
-                      <div className="flex flex-col gap-2">
+                      <div
+                        role={field.kind === "single_select" ? "radiogroup" : "group"}
+                        aria-label={field.title || field.key}
+                        className="flex flex-col gap-2"
+                      >
                         {(field.options ?? []).map((opt) => {
                           const isSelected =
                             field.kind === "single_select"
@@ -499,7 +507,7 @@ export function MobileApprovalHost({
                                 <span className="flex items-center gap-1.5 text-sm font-medium text-foreground">
                                   <span>{optTitle}</span>
                                   {isRec && (
-                                    <span className="rounded bg-brand-soft px-1.5 py-0.5 text-[10px] font-semibold text-brand">
+                                    <span className="rounded bg-brand-soft px-1.5 py-0.5 text-xs font-semibold text-brand">
                                       推荐
                                     </span>
                                   )}
@@ -536,7 +544,7 @@ export function MobileApprovalHost({
                     )}
 
                     {field.kind === "boolean" && (
-                      <div className="grid grid-cols-2 gap-2">
+                      <div role="radiogroup" aria-label={field.title || field.key} className="grid grid-cols-2 gap-2">
                         {[
                           { val: true, label: "是 / 允许" },
                           { val: false, label: "否 / 拒绝" },
@@ -594,9 +602,9 @@ export function MobileApprovalHost({
                                 return next;
                               })
                             }
-                            className="absolute right-1 grid size-10 place-items-center text-muted-foreground"
+                            className="absolute right-0.5 grid size-11 place-items-center text-muted-foreground"
                           >
-                            {isSecretRevealed ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                            {isSecretRevealed ? <EyeOff aria-hidden="true" className="size-4" /> : <Eye aria-hidden="true" className="size-4" />}
                           </button>
                         )}
                       </div>

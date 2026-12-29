@@ -370,7 +370,7 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
           ? "项目"
           : activeTab === "settings"
             ? "设置"
-            : "Mangosteen";
+            : "收件箱";
 
   return (
     <main
@@ -379,7 +379,7 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
       className="mobile-workspace"
     >
       {!showWorkspace && (
-        <header className="mobile-nav flex shrink-0 items-center gap-1 border-b border-border/80 bg-[var(--surface-paper)] px-2 py-1.5">
+        <header className="mobile-nav flex h-12 shrink-0 items-center gap-1 border-b border-border/80 bg-[var(--surface-paper)] px-2">
           {routeAvailability.status === "unavailable" ? (
             <Button
               type="button"
@@ -403,23 +403,22 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
               <ChevronLeft className="size-6" />
             </Button>
           ) : (
-            <BrandMark className="mx-2 size-7 shrink-0" />
+            <BrandMark className="mx-2 size-6 shrink-0" />
           )}
 
           <div className="min-w-0 flex-1">
-            <div className="truncate text-base font-semibold leading-tight">
+            <h1 className="truncate text-base font-semibold leading-tight">
               {headerTitle}
-            </div>
-            <div role="status" className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
-              <span
-                aria-hidden="true"
-                className={
-                  "size-1.5 shrink-0 rounded-full " +
-                  (wsConnected ? "bg-success" : "bg-warning")
-                }
-              />
-              <span>{wsConnected ? "已连接" : "重连中"}</span>
-            </div>
+            </h1>
+            {!wsConnected && (
+              <div role="status" className="mt-0.5 flex items-center gap-1.5 text-xs text-warning-foreground">
+                <span
+                  aria-hidden="true"
+                  className="size-1.5 shrink-0 rounded-full bg-[var(--status-warning-raw)]"
+                />
+                <span>重连中</span>
+              </div>
+            )}
           </div>
 
           <Button
@@ -446,7 +445,7 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
           data-unavailable-reason={routeAvailability.reason}
           className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center"
         >
-          <span className="inline-flex size-11 items-center justify-center rounded-full bg-[var(--warning-soft)] text-warning-foreground">
+          <span className="inline-flex size-11 items-center justify-center rounded-full bg-[var(--status-warning-soft)] text-warning-foreground">
             <AlertTriangle aria-hidden="true" className="size-5" />
           </span>
           <h1 className="text-base font-semibold text-foreground">{routeAvailability.title}</h1>
@@ -514,45 +513,47 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
         <nav
           aria-label="底部导航"
           data-testid="mobile-bottom-nav"
-          className="grid shrink-0 grid-cols-3 border-t border-border/80 bg-[var(--surface-paper)] pb-[env(safe-area-inset-bottom,0px)]"
+          className="shrink-0 border-t border-border/80 bg-[var(--surface-paper)]"
         >
-          {(
-            [
-              { id: "inbox", label: "收件箱", icon: Inbox, badge: inboxAttentionCount },
-              { id: "projects", label: "项目", icon: FolderKanban, badge: 0 },
-              { id: "settings", label: "设置", icon: Settings, badge: 0 },
-            ] as const
-          ).map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                data-testid={`mobile-tab-${tab.id}`}
-                onClick={() => setActiveTab(tab.id)}
-                className={cn(
-                  "relative flex h-14 flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors",
-                  active ? "font-semibold text-brand" : "text-muted-foreground active:text-foreground",
-                )}
-              >
-                <span className="relative inline-flex items-center justify-center">
-                  <Icon aria-hidden="true" className="size-5" />
-                  {tab.badge > 0 && (
-                    <span
-                      data-testid="mobile-tab-inbox-badge"
-                      className="absolute -top-1.5 -right-3 inline-grid min-w-4.5 place-items-center rounded-full border border-[var(--surface-paper)] bg-brand px-1 text-[10px] font-bold leading-4 text-brand-foreground tabular-nums"
-                    >
-                      {tab.badge > 99 ? "99+" : tab.badge}
-                    </span>
+          <div role="tablist" className="grid grid-cols-3">
+            {(
+              [
+                { id: "inbox", label: "收件箱", icon: Inbox, badge: inboxAttentionCount },
+                { id: "projects", label: "项目", icon: FolderKanban, badge: 0 },
+                { id: "settings", label: "设置", icon: Settings, badge: 0 },
+              ] as const
+            ).map((tab) => {
+              const Icon = tab.icon;
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-testid={`mobile-tab-${tab.id}`}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={cn(
+                    "relative flex h-14 flex-col items-center justify-center gap-0.5 text-xs font-medium transition-colors",
+                    active ? "font-semibold text-brand" : "text-muted-foreground active:text-foreground",
                   )}
-                </span>
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
+                >
+                  <span className="relative inline-flex items-center justify-center">
+                    <Icon aria-hidden="true" className="size-5" />
+                    {tab.badge > 0 && (
+                      <span
+                        data-testid="mobile-tab-inbox-badge"
+                        className="absolute -top-1.5 -right-3 inline-grid min-w-4.5 place-items-center rounded-full border border-[var(--surface-paper)] bg-brand px-1 text-xs font-bold leading-4 text-brand-foreground tabular-nums"
+                      >
+                        {tab.badge > 99 ? "99+" : tab.badge}
+                      </span>
+                    )}
+                  </span>
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </nav>
       )}
 
@@ -566,7 +567,7 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
               data-testid="mobile-fab-new-task"
               aria-label="新建任务"
               onClick={() => openCompose(defaultNewProjectId, "home")}
-              className="mobile-primary pointer-events-auto inline-flex h-12 items-center gap-1.5 rounded-full px-4 text-sm font-semibold shadow-[var(--elev-3)] active:scale-[0.98]"
+              className="mobile-primary pointer-events-auto inline-flex h-12 items-center gap-1.5 rounded-full px-4 text-sm font-semibold shadow-elev-3 active:scale-[0.98]"
             >
               <Plus className="size-4" aria-hidden="true" />
               <span>新建</span>

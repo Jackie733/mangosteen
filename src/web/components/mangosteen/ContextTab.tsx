@@ -253,7 +253,7 @@ export function ContextTab({
             data-testid="context-mode-history"
             data-checked={viewMode === "history" ? "" : undefined}
             onClick={() => setViewMode("history")}
-            className="text-xs"
+            className="text-xs tabular-nums"
           >
             历史 Run ({historyRuns.length})
           </SegmentedControlItem>
@@ -326,7 +326,7 @@ export function ContextTab({
 
       {/* Honest Native CLI Context Layer (borderless soft surface + coss Meter) */}
       {nativeUsage && (
-        <section className="flex flex-col gap-2 rounded-lg border border-border bg-surface p-3">
+        <section className="flex flex-col gap-2 rounded-lg border border-border bg-[var(--surface-sunken)] p-3">
           <Meter value={Math.min(100, Math.max(0, nativeUsage.percent))} min={0} max={100}>
             <div className="flex items-center justify-between gap-2">
               <MeterLabel>会话上下文</MeterLabel>
@@ -428,6 +428,7 @@ export function ContextTab({
                     size="sm"
                     variant={activeData.workerMode === "warm_reuse" ? "success" : "secondary"}
                     data-testid="context-worker-mode-badge"
+                    className="tabular-nums"
                   >
                     {activeData.workerMode === "warm_reuse"
                       ? "热池复用"
@@ -456,7 +457,7 @@ export function ContextTab({
             {viewMode === "preview" && preview?.externalCodeChanges?.changed && (
               <Alert variant="warning" className="mt-1 py-2 text-xs">
                 <AlertTriangle aria-hidden="true" />
-                <AlertDescription>
+                <AlertDescription className="tabular-nums">
                   外部代码改动 · {preview.externalCodeChanges.files.length} 文件
                 </AlertDescription>
               </Alert>
@@ -470,11 +471,11 @@ export function ContextTab({
               {/* Mangosteen Injected Sections (flat divided list) */}
               <section className="flex flex-col gap-2">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-foreground">
+                  <h3 className="text-sm font-semibold text-foreground tabular-nums">
                     注入分段 ({activeData.sections.length})
                   </h3>
                   {activeData.truncatedSections.length > 0 && (
-                    <Badge size="sm" variant="warning">
+                    <Badge size="sm" variant="warning" className="tabular-nums">
                       {activeData.truncatedSections.length} 截断
                     </Badge>
                   )}
@@ -520,7 +521,7 @@ export function ContextTab({
                 <ChevronDown
                   aria-hidden="true"
                   className={cn(
-                    "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+                    "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none",
                     promptOpen && "rotate-180",
                   )}
                 />
@@ -544,7 +545,7 @@ export function ContextTab({
             <CollapsiblePanel>
               <ScrollArea className="h-auto" viewportProps={{ className: "max-h-72" }} overscrollContain>
                 <pre data-testid="context-prompt-raw" className="run-tree-log text-foreground">
-                  {activeData.promptText || "(empty)"}
+                  {activeData.promptText || "空"}
                 </pre>
               </ScrollArea>
             </CollapsiblePanel>
@@ -566,7 +567,7 @@ export function ContextTab({
                 <ChevronDown
                   aria-hidden="true"
                   className={cn(
-                    "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+                    "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none",
                     handoffOpen && "rotate-180",
                   )}
                 />

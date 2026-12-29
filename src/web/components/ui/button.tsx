@@ -32,9 +32,9 @@ export const buttonVariants = cva(
         default:
           "border-primary bg-primary text-primary-foreground hover:bg-primary/90 data-pressed:bg-primary/90 *:data-[slot=button-loading-indicator]:text-primary-foreground",
         destructive:
-          "border-destructive bg-destructive text-background hover:bg-destructive/90 data-pressed:bg-destructive/90 *:data-[slot=button-loading-indicator]:text-background",
+          "border-[var(--status-danger-solid)] bg-[var(--status-danger-solid)] text-[var(--status-danger-on-solid)] hover:opacity-90 data-pressed:opacity-90 *:data-[slot=button-loading-indicator]:text-[var(--status-danger-on-solid)]",
         "destructive-outline":
-          "border-destructive/40 bg-background text-destructive hover:bg-destructive/10 data-pressed:bg-destructive/10 *:data-[slot=button-loading-indicator]:text-destructive",
+          "border-destructive/40 bg-background text-destructive-foreground hover:bg-[var(--status-danger-soft)] data-pressed:bg-[var(--status-danger-soft)] *:data-[slot=button-loading-indicator]:text-destructive-foreground",
         ghost:
           "border-transparent text-foreground hover:bg-accent data-pressed:bg-accent *:data-[slot=button-loading-indicator]:text-foreground",
         link: "border-transparent text-brand underline-offset-4 hover:underline data-pressed:underline *:data-[slot=button-loading-indicator]:text-brand",

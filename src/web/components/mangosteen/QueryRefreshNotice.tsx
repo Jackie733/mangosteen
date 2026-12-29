@@ -132,8 +132,8 @@ export function QueryRefreshNotice({
 
   const message = severeOffline
     ? primaryLabel
-      ? `与服务连接已断开，${primaryLabel}可能不是最新`
-      : "与服务连接已断开，当前显示的数据可能不是最新"
+      ? `服务连接已断开，${primaryLabel}可能过旧`
+      : "服务连接已断开，数据可能不是最新"
     : failedQueries.length > 1
       ? `${primaryLabel}等 ${failedQueries.length} 项刷新失败`
       : `${primaryLabel ?? "相关数据"}刷新失败`;

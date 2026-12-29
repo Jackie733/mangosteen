@@ -175,7 +175,7 @@ export function ScratchFilesTab({
               data-testid={`scratch-file-row-${file.path}`}
               className={cn(
                 "group flex items-center gap-2 rounded-lg px-2 py-1 text-xs transition-colors",
-                active ? "bg-surface font-medium text-foreground" : "text-foreground/80 hover:bg-surface",
+                active ? "bg-brand-soft font-medium text-brand" : "text-foreground/80 hover:bg-accent",
               )}
             >
               <button
@@ -198,7 +198,7 @@ export function ScratchFilesTab({
                     type="button"
                     size="icon-xs"
                     variant="ghost"
-                    title="引用到输入框 (@)"
+                    title="引用到输入框"
                     aria-label={`引用 ${file.path}`}
                     className="size-6 opacity-70 hover:opacity-100"
                     onClick={() => {
@@ -239,7 +239,7 @@ export function ScratchFilesTab({
               <div className="truncate font-mono text-sm font-semibold text-foreground" title={selectedFile.path}>
                 {selectedFile.path}
               </div>
-              <div className="text-xs text-muted-foreground">
+              <div className="text-xs text-muted-foreground tabular-nums">
                 {formatFileSize(selectedFile.size)}
                 {previewData?.truncated ? " · 前 256 KB" : ""}
               </div>
@@ -311,7 +311,7 @@ export function ScratchFilesTab({
           </div>
 
           {selectedFile.isImage || (selectedIsSvg && svgViewMode === "preview") ? (
-            <div className="flex justify-center overflow-hidden rounded-lg bg-muted/30 p-2">
+            <div className="flex justify-center overflow-hidden rounded-lg bg-[var(--surface-sunken)] p-2">
               <button
                 type="button"
                 aria-label={`放大预览 ${selectedFile.name}`}
@@ -341,8 +341,8 @@ export function ScratchFilesTab({
               <div role="alert" className="py-6 text-center text-xs text-destructive-foreground">无法预览</div>
             ) : selectedIsHtml && htmlViewMode === "preview" ? (
               previewData?.truncated ? (
-                <div className="flex flex-col items-center gap-2 rounded-lg border border-border bg-surface px-4 py-6 text-center text-xs text-muted-foreground">
-                  <span>该 HTML 文件超过 256 KB 预览上限，为确保脚本完整暂不支持内联沙箱预览</span>
+                <div className="flex flex-col items-center gap-2 rounded-lg border border-border bg-[var(--surface-sunken)] px-4 py-6 text-center text-xs text-muted-foreground">
+                  <span>超过 256 KB，请下载查看</span>
                   <Button
                     size="xs"
                     variant="outline"
@@ -378,11 +378,11 @@ export function ScratchFilesTab({
                       : undefined,
                   }}
                 >
-                  <MarkdownContent content={previewData?.content ?? ""} />
+                  <MarkdownContent reading content={previewData?.content ?? ""} />
                 </MarkdownMediaProvider>
               </div>
             ) : (
-              <pre className="max-h-[420px] overflow-auto rounded-lg border border-border bg-surface p-3 font-mono text-xs leading-relaxed text-foreground">
+              <pre className="max-h-[420px] overflow-auto rounded-lg border border-border bg-[var(--surface-sunken)] p-3 font-mono text-xs leading-relaxed text-foreground">
                 {previewData?.content ?? ""}
               </pre>
             )

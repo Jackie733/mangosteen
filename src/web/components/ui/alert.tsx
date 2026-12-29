@@ -12,7 +12,7 @@ const alertVariants = cva(
       variant: {
         default: "border-border bg-surface [&>svg]:text-muted-foreground",
         error: "border-destructive/30 bg-destructive/10 [&>svg]:text-destructive",
-        info: "border-border bg-surface [&>svg]:text-muted-foreground",
+        info: "border-[var(--status-info-raw)]/30 bg-[var(--status-info-soft)] [&>svg]:text-[var(--status-info-text)]",
         success: "border-success/30 bg-success/10 [&>svg]:text-success",
         warning: "border-warning/30 bg-warning/10 [&>svg]:text-warning",
       },

@@ -231,7 +231,7 @@ export function ImageLightbox({
 
   const isTransformed = scale !== 1 || rotation !== 0 || pan.x !== 0 || pan.y !== 0;
   const lightboxBtnClass =
-    "text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40";
+    "text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40";
 
   return (
     <Dialog
@@ -245,10 +245,10 @@ export function ImageLightbox({
     >
       {displayedImage && (
         <DialogPortal>
-          <DialogBackdrop className="bg-backdrop backdrop-blur-xs" />
+          <DialogBackdrop className="z-[var(--z-fullscreen)] bg-backdrop backdrop-blur-xs" />
           <DialogPrimitive.Popup
             data-testid="attachment-lightbox"
-            className="fixed inset-0 z-50 flex flex-col bg-background/95 text-foreground outline-none transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0"
+            className="fixed inset-0 z-[var(--z-fullscreen)] flex flex-col bg-background/95 text-foreground outline-none transition-opacity duration-150 motion-reduce:transition-none data-ending-style:opacity-0 data-starting-style:opacity-0"
           >
             <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-border bg-background px-4">
               <div className="flex min-w-0 items-center gap-3">
@@ -402,9 +402,10 @@ export function ImageLightbox({
                 data-testid="lightbox-image"
                 style={{
                   transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale}) rotate(${rotation}deg)`,
-                  transition: dragging ? "none" : "transform 160ms cubic-bezier(0.215, 0.61, 0.355, 1)",
                 }}
-                className={`max-h-full w-auto max-w-full rounded-sm border border-border object-contain will-change-transform motion-reduce:transition-none ${
+                className={`max-h-full w-auto max-w-full rounded-sm border border-border object-contain will-change-transform ${
+                  dragging ? "transition-none" : "transition-transform duration-150 ease-out motion-reduce:transition-none"
+                } ${
                   scale > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
                 }`}
               />
@@ -446,7 +447,7 @@ export function ImageLightbox({
                   onClick={(event) => event.stopPropagation()}
                   onWheel={(event) => event.stopPropagation()}
                   onPointerDown={(event) => event.stopPropagation()}
-                  className="absolute top-2 right-4 z-10 flex w-[min(24rem,calc(100vw-2rem))] flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground"
+                  className="absolute top-2 right-4 z-[var(--z-panel)] flex w-[min(24rem,calc(100vw-2rem))] flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-elev-3"
                 >
                   <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
                     <span className="text-xs font-medium text-foreground">生成提示词</span>
@@ -542,7 +543,7 @@ export function AttachmentPreview({
         isGallery ? (
           <figure
             key={meta.id}
-            className="group relative flex max-w-full flex-col overflow-hidden rounded-xl border border-border bg-muted"
+            className="group relative flex max-w-full flex-col overflow-hidden rounded-xl border border-border bg-[var(--surface-sunken)]"
           >
             <button
               type="button"
@@ -551,7 +552,7 @@ export function AttachmentPreview({
               title={`${meta.name} · ${formatSize(meta.size)}`}
               aria-label={`预览图片 ${meta.name}`}
               onClick={() => setPreviewId(meta.id)}
-              className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden bg-[var(--surface-sunken)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
             >
               <img
                 src={urlFor(meta.id)}
@@ -603,7 +604,7 @@ export function AttachmentPreview({
               title={`${meta.name} · ${formatSize(meta.size)}`}
               aria-label={`预览图片 ${meta.name}`}
               onClick={() => setPreviewId(meta.id)}
-              className={`block cursor-pointer overflow-hidden border border-border bg-muted transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
+              className={`block cursor-pointer overflow-hidden border border-border bg-[var(--surface-sunken)] transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
                 effectiveVariant === "compact" ? "rounded-lg" : "rounded-xl"
               }`}
             >

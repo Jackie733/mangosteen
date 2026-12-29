@@ -120,7 +120,7 @@ export function RunsTab({
       {/* Single stat strip (flat surface + hairline dividers) */}
       {runs.length > 0 && (
         <div
-          className="grid grid-cols-2 divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface @[380px]:grid-cols-4 @[380px]:divide-y-0 @[380px]:divide-x"
+          className="grid grid-cols-2 divide-y divide-border overflow-hidden rounded-lg border border-border bg-[var(--surface-sunken)] @[380px]:grid-cols-4 @[380px]:divide-y-0 @[380px]:divide-x"
           data-testid="runs-usage-summary"
         >
           <div className="px-3 py-2">
@@ -133,7 +133,10 @@ export function RunsTab({
           <Tooltip>
             <TooltipTrigger
               render={
-                <div className="px-3 py-2">
+                <div
+                  tabIndex={0}
+                  className="px-3 py-2 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                >
                   <div className="text-xs text-muted-foreground">Token</div>
                   <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
                     {summary.totalTokens > 0 ? formatCompactTokens(summary.totalTokens) : "—"}
@@ -163,7 +166,7 @@ export function RunsTab({
       )}
 
       {runs.length === 0 ? (
-        <Empty className="gap-2 rounded-xl bg-muted px-4 py-8">
+        <Empty className="gap-2 rounded-xl bg-[var(--surface-sunken)] px-4 py-8">
           <EmptyHeader className="gap-1">
             <Activity aria-hidden="true" className="mb-1 size-5 text-muted-foreground/70" />
             <EmptyTitle className="text-xs font-medium">暂无运行记录</EmptyTitle>
@@ -213,7 +216,7 @@ export function RunsTab({
                   render={
                     <button
                       type="button"
-                      className="flex w-full min-w-0 cursor-pointer flex-col gap-1 rounded-lg px-2 py-1 text-left transition-colors hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none"
+                      className="flex w-full min-w-0 cursor-pointer flex-col gap-1 rounded-lg px-2 py-1 text-left transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none"
                     />
                   }
                 >
@@ -228,7 +231,7 @@ export function RunsTab({
                         {statusMeta.label}
                       </Badge>
                       <span
-                        className="inline-flex h-5 shrink-0 items-center rounded border border-border/80 bg-surface px-1.5 font-mono text-xs text-foreground/85"
+                        className="inline-flex h-5 shrink-0 items-center rounded border border-border/80 bg-[var(--surface-sunken)] px-1.5 font-mono text-xs text-foreground/85"
                         data-testid={`run-action-${run.id}`}
                       >
                         {run.action}

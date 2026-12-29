@@ -40,6 +40,14 @@
     opacity: 1 !important;
     pointer-events: auto !important;
   }
+  .touch-inline-action {
+    position: static !important;
+    top: auto !important;
+    right: auto !important;
+    transform: none !important;
+    margin-inline-end: 2px;
+    flex-shrink: 0;
+  }
 }
 
 @layer components {

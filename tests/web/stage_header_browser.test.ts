@@ -75,7 +75,7 @@ describe("Phase 2 Track 2 — 48px Quiet Header, TaskControlPopover, Conditional
         (el) => el.textContent ?? "",
       );
       expect(branchPillText).toContain("main");
-      expect(branchPillText).toContain("Worktree");
+      expect(branchPillText).toContain("独立工作区");
 
       const capsuleCount = await page.$$eval('[data-testid^="blank-skill-capsule-"]', (els) => els.length);
       expect(capsuleCount).toBe(3);

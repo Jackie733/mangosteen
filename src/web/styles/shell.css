@@ -428,6 +428,8 @@ html.mgs-mobile-lock body {
   width: 100%;
   touch-action: manipulation;
 }
+
+@layer components {
 .mobile-workspace {
   position: fixed;
   inset-inline: 0;
@@ -441,7 +443,7 @@ html.mgs-mobile-lock body {
   overscroll-behavior: none;
   container: phone / size;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
-  background: var(--surface);
+  background: var(--surface-navigator);
 }
 [data-theme="dark"] .mobile-workspace {
   background: var(--surface-paper);
@@ -492,7 +494,7 @@ html.mgs-mobile-lock body {
 .mobile-row:first-child { border-start-start-radius: inherit; border-start-end-radius: inherit; }
 .mobile-row:last-child { border-end-start-radius: inherit; border-end-end-radius: inherit; }
 .mobile-row + .mobile-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }
-.mobile-row:active { background: var(--brand-soft); }
+.mobile-row:active { background: var(--coss-accent); }
 .mobile-row:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .mobile-icon {
   display: grid;
@@ -511,7 +513,7 @@ html.mgs-mobile-lock body {
 }
 .mobile-segments button {
   flex: 1;
-  min-height: 40px;
+  min-height: 44px;
   border-radius: 9px;
   color: var(--muted-foreground);
   padding-inline: var(--space-2);
@@ -535,13 +537,13 @@ html.mgs-mobile-lock body {
   height: 44px;
 }
 .mobile-primary {
-  color: var(--brand-foreground);
-  background: var(--brand);
+  color: var(--primary-foreground);
+  background: var(--primary);
   border-color: transparent;
   border-radius: 12px;
   font-size: var(--type-base);
 }
-.mobile-primary:is(:hover, :active) { background: color-mix(in srgb, var(--brand) 90%, var(--foreground)); }
+.mobile-primary:is(:hover, :active) { background: color-mix(in srgb, var(--primary) 88%, var(--background)); }
 /* Keep overflow visible so bottom-full slash (/) and @file autocomplete popups are never clipped. */
 .mobile-composer-dock {
   max-height: 52%;
@@ -564,4 +566,5 @@ html.mgs-mobile-lock body {
   .mobile-nav { padding-block: 2px; }
   .mobile-composer-dock { max-height: 58%; }
   .mobile-scroll { padding-block: var(--space-2); }
+}
 }

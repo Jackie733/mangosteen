@@ -251,7 +251,7 @@ describe("TaskRow summary/tooltip model & uiStore sidebarWidth", () => {
       liveElicitationCount: 2,
     });
     expect(waitingAndRunning.priority).toBe("needs");
-    expect(waitingAndRunning.label).toBe("等待确认 · 2项");
+    expect(waitingAndRunning.label).toBe("待确认 · 2项");
 
     const runningOverFailed = resolveTaskRowSubtitle({
       task: makeTaskSummary({ derivedStatus: "checks_failed", attentionReason: "err" }),
@@ -315,7 +315,7 @@ describe("TaskRow summary/tooltip model & uiStore sidebarWidth", () => {
     });
     expect(readyTooltip).toContain("优化桌面侧边栏");
     expect(readyTooltip).toContain("已置顶");
-    expect(readyTooltip).toContain("待交付 +42 -8");
+    expect(readyTooltip).toContain("待交付 +42 −8");
     expect(readyTooltip).toContain("task/sidebar-v2 → main");
     expect(readyTooltip).toContain("3m");
 
@@ -331,7 +331,7 @@ describe("TaskRow summary/tooltip model & uiStore sidebarWidth", () => {
       liveRunning: true,
       liveElicitationCount: 1,
     });
-    expect(waitingTooltip).toContain("等待确认 · 1项");
+    expect(waitingTooltip).toContain("待确认 · 1项");
     expect(waitingTooltip).toContain("续写 feat/pay");
     expect(waitingTooltip).toContain("刚刚");
 

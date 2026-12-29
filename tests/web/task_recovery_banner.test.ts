@@ -147,7 +147,7 @@ describe("TaskRecoveryBanner review recovery UI states", () => {
         onViewDiff: () => {},
       }),
     );
-    expect(html).toContain("原审查版本不可用，请使用 /review 审查当前版本。");
+    expect(html).toContain("原审查快照不可用，请用 /review 审查当前改动");
     expect(html).not.toContain('data-testid="recovery-continue-btn"');
     expect(html).not.toContain('data-testid="recovery-switch-model-btn"');
   });
@@ -168,7 +168,7 @@ describe("TaskRecoveryBanner review recovery UI states", () => {
         onViewDiff: () => {},
       }),
     );
-    expect(html).toContain("原审查版本不可用，请使用 /review 审查当前版本。");
+    expect(html).toContain("原审查快照不可用，请用 /review 审查当前改动");
     expect(html).not.toContain('data-testid="recovery-continue-btn"');
     expect(html).not.toContain('data-testid="recovery-switch-model-btn"');
   });

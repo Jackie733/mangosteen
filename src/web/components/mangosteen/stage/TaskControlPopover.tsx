@@ -74,9 +74,9 @@ export interface TaskControlPopoverProps {
 }
 
 const BRANCH_MODE_BADGE: Record<"spawn" | "attach" | "main_dir", string> = {
-  spawn: "spawn · 独立 Worktree",
-  attach: "attach · 续写分支",
-  main_dir: "main_dir · 主目录直跑",
+  spawn: "独立工作区",
+  attach: "续写分支",
+  main_dir: "主目录直跑",
 };
 
 export function TaskControlPopover({
@@ -248,10 +248,10 @@ export function TaskControlPopover({
             {!isGeneral && (
               <section className="flex flex-col gap-2 px-3.5 py-3" data-testid="popover-worktree-section">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold tracking-wide text-[var(--text-tertiary)] uppercase">
+                  <span className="text-xs font-semibold tracking-wide text-[var(--text-tertiary)] uppercase">
                     工作区与分支
                   </span>
-                  <Badge size="sm" variant="secondary" className="font-mono text-[11px]">
+                  <Badge size="sm" variant="secondary" className="text-xs">
                     {BRANCH_MODE_BADGE[branchMode]}
                   </Badge>
                 </div>
@@ -291,7 +291,7 @@ export function TaskControlPopover({
                     data-testid="delivery-bar-behind-main"
                     className="flex items-center justify-between gap-2 rounded-lg bg-[var(--status-warning-soft)] px-2.5 py-1.5 text-[var(--status-warning-text)]"
                   >
-                    <span className="min-w-0 truncate font-medium">
+                    <span className="min-w-0 truncate font-medium tabular-nums">
                       落后 {targetLabel} {behindCommits} 个提交
                     </span>
                     <Button
@@ -318,7 +318,7 @@ export function TaskControlPopover({
                     <div className="flex items-center justify-between gap-2">
                       <span className="flex min-w-0 items-center gap-1.5 font-medium">
                         <Layers aria-hidden="true" className="size-3.5 shrink-0" />
-                        <span className="truncate">
+                        <span className="truncate tabular-nums">
                           并行冲突：与「{taskOverlaps[0]!.taskTitle}」
                           {taskOverlaps.length > 1 ? `等 ${taskOverlaps.length} 个任务` : ""}
                           共享 {overlapFileCount} 个文件
@@ -327,13 +327,13 @@ export function TaskControlPopover({
                       <button
                         type="button"
                         onClick={() => setOverlapsExpanded((v) => !v)}
-                        className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--surface-paper)]/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                        className="shrink-0 rounded px-1.5 py-0.5 text-xs font-medium hover:bg-[var(--surface-paper)]/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                       >
                         {overlapsExpanded ? "收起" : "查看"}
                       </button>
                     </div>
                     {overlapsExpanded && (
-                      <div className="flex flex-col gap-1 border-t border-border/40 pt-1.5 text-[11px] text-foreground">
+                      <div className="flex flex-col gap-1 border-t border-border/40 pt-1.5 text-xs text-foreground">
                         {taskOverlaps.map((ov) => (
                           <div key={ov.taskId} className="flex flex-col gap-0.5">
                             <button
@@ -363,8 +363,8 @@ export function TaskControlPopover({
             {/* Section 2: Transparent Verification & Signals (Checks + Heterogeneous Review) */}
             {!isGeneral && (
               <section className="flex flex-col gap-2 px-3.5 py-3" data-testid="popover-signals-section">
-                <span className="text-[11px] font-semibold tracking-wide text-[var(--text-tertiary)] uppercase">
-                  验证与审查信号（非阻断）
+                <span className="text-xs font-semibold tracking-wide text-[var(--text-tertiary)] uppercase">
+                  检查与审查
                 </span>
 
                 {/* Checks Row */}
@@ -483,7 +483,7 @@ export function TaskControlPopover({
             {!isGeneral && (
               <section className="flex flex-col gap-2.5 px-3.5 py-3" data-testid="popover-delivery-section">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold tracking-wide text-[var(--text-tertiary)] uppercase">
+                  <span className="text-xs font-semibold tracking-wide text-[var(--text-tertiary)] uppercase">
                     交付操作
                   </span>
                   {view.remoteLoadFailed && (
@@ -531,7 +531,7 @@ export function TaskControlPopover({
                       )}
                     </div>
                     {localReceipt.pushFailed && localReceipt.pushError && (
-                      <p className="text-[11px] text-[var(--status-warning-text)]">
+                      <p className="text-xs text-[var(--status-warning-text)]">
                         推送失败：{localReceipt.pushError}
                       </p>
                     )}
@@ -714,12 +714,12 @@ export function TaskControlPopover({
                 ) : (
                   <p className="text-[var(--text-tertiary)]">
                     {isClosed
-                      ? "任务已归档关闭。"
+                      ? "任务已关闭"
                       : isBusy
                         ? view.busyReason === "waiting"
-                          ? "等待确认或恢复后可交付。"
-                          : "任务运行中，完成后可交付。"
-                        : "当前工作区暂无可交付的代码改动。"}
+                          ? "等待处理后可交付"
+                          : "运行完成后可交付"
+                        : "暂无可交付改动"}
                   </p>
                 )}
 
@@ -740,7 +740,7 @@ export function TaskControlPopover({
                             <ChevronRight aria-hidden="true" className="size-3" />
                           )}
                           <History aria-hidden="true" className="size-3.5" />
-                          <span>WIP 检查点 ({checkpoints.length})</span>
+                          <span className="tabular-nums">WIP 检查点 ({checkpoints.length})</span>
                         </button>
                       ) : (
                         <Button
@@ -797,7 +797,7 @@ export function TaskControlPopover({
                             className="flex items-center gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                           >
                             <RotateCcw aria-hidden="true" className="size-3 shrink-0 text-[var(--text-tertiary)]" />
-                            <span className="shrink-0 font-mono text-[11px] text-[var(--text-secondary)]">
+                            <span className="shrink-0 font-mono text-xs text-[var(--text-secondary)]">
                               {cp.shortHash}
                             </span>
                             <span className="min-w-0 truncate text-foreground">{cp.subject}</span>
@@ -813,7 +813,7 @@ export function TaskControlPopover({
             {/* Section 4: Task Provenance & Promoted Links */}
             {hasProvenance && (
               <section className="flex flex-col gap-2 px-3.5 py-3" data-testid="popover-provenance-section">
-                <span className="text-[11px] font-semibold tracking-wide text-[var(--text-tertiary)] uppercase">
+                <span className="text-xs font-semibold tracking-wide text-[var(--text-tertiary)] uppercase">
                   任务溯源与关联
                 </span>
                 <div className="flex flex-wrap items-center gap-1.5">

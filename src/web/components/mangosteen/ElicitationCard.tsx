@@ -564,7 +564,7 @@ function QuestionCardCore({
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <Label
             htmlFor={field.options?.length ? undefined : inputId}
-            className="break-words text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground"
+            className="break-words text-base font-semibold leading-snug tracking-[-0.01em] text-foreground"
           >
             <span>{field.title}</span>
             {field.required && (
@@ -574,7 +574,7 @@ function QuestionCardCore({
             )}
           </Label>
           {field.kind === "multi_select" && (
-            <span className="shrink-0 text-xs text-muted-foreground">
+            <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
               {multiCountHint}
               {selectedMultiCount > 0 ? ` · 已选 ${selectedMultiCount} 项` : ""}
             </span>
@@ -634,14 +634,14 @@ function QuestionCardCore({
                     <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                       <span
                         className={cn(
-                          "whitespace-normal break-words text-[13px] leading-snug",
+                          "whitespace-normal break-words text-sm leading-snug",
                           selected ? "font-semibold text-brand" : "font-medium text-foreground",
                         )}
                       >
                         {display.title}
                       </span>
                       {opt.recommended && (
-                        <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-brand">
+                        <span className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-brand">
                           <Sparkles aria-hidden="true" className="size-2.5" />
                           <span>推荐</span>
                         </span>
@@ -653,14 +653,6 @@ function QuestionCardCore({
                       </span>
                     )}
                   </span>
-                  {optIdx < 9 && (
-                    <span
-                      aria-hidden="true"
-                      className="mt-0.5 hidden shrink-0 px-1 font-mono text-[11px] text-muted-foreground/55 sm:inline"
-                    >
-                      {optIdx + 1}
-                    </span>
-                  )}
                 </button>
               );
             })}
@@ -710,14 +702,14 @@ function QuestionCardCore({
                     <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                       <span
                         className={cn(
-                          "whitespace-normal break-words text-[13px] leading-snug",
+                          "whitespace-normal break-words text-sm leading-snug",
                           checked ? "font-semibold text-brand" : "font-medium text-foreground",
                         )}
                       >
                         {display.title}
                       </span>
                       {opt.recommended && (
-                        <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-brand">
+                        <span className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-brand">
                           <Sparkles aria-hidden="true" className="size-2.5" />
                           <span>推荐</span>
                         </span>
@@ -729,14 +721,6 @@ function QuestionCardCore({
                       </span>
                     )}
                   </span>
-                  {optIdx < 9 && (
-                    <span
-                      aria-hidden="true"
-                      className="mt-0.5 hidden shrink-0 px-1 font-mono text-[11px] text-muted-foreground/55 sm:inline"
-                    >
-                      {optIdx + 1}
-                    </span>
-                  )}
                 </label>
               );
             })}
@@ -744,7 +728,7 @@ function QuestionCardCore({
         )}
 
         {field.kind === "multi_select" && selectedMultiCount > 0 && fieldError && (
-          <p className="text-[11px] text-destructive-foreground" role="alert">
+          <p className="text-xs text-destructive-foreground" role="alert">
             {fieldError}
           </p>
         )}
@@ -795,10 +779,10 @@ function QuestionCardCore({
           >
             {(
               [
-                [true, "是", 1],
-                [false, "否", 2],
+                [true, "是"],
+                [false, "否"],
               ] as const
-            ).map(([val, label, num]) => {
+            ).map(([val, label]) => {
               const selected = draft.value === val;
               return (
                 <button
@@ -817,7 +801,7 @@ function QuestionCardCore({
                     )
                   }
                   className={cn(
-                    "group flex cursor-pointer items-center justify-between gap-2 px-3 py-2.5 text-left text-[13px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset disabled:pointer-events-none disabled:opacity-50",
+                    "group flex cursor-pointer items-center justify-between gap-2 px-3 py-2.5 text-left text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset disabled:pointer-events-none disabled:opacity-50",
                     selected
                       ? "bg-brand-soft/45 font-semibold text-brand"
                       : "font-medium text-foreground hover:bg-muted/45",
@@ -836,12 +820,6 @@ function QuestionCardCore({
                       {selected && <span className="size-1.5 rounded-full bg-current" />}
                     </span>
                     <span>{label}</span>
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="hidden font-mono text-[11px] text-muted-foreground/55 sm:inline"
-                  >
-                    {num}
                   </span>
                 </button>
               );
@@ -863,7 +841,7 @@ function QuestionCardCore({
                 value={typeof draft.value === "string" ? draft.value : ""}
                 disabled={busyAction !== null}
                 data-testid={`elicitation-input-${field.key}`}
-                placeholder={field.secret ? "请输入敏感内容（已开启掩码保护）…" : "请输入回答…"}
+                placeholder={field.secret ? "输入密钥…" : "请输入回答…"}
                 onChange={(e) => updateField(field, (prev) => ({ ...prev, value: e.target.value }))}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -905,17 +883,17 @@ function QuestionCardCore({
               )}
             </div>
             {textLengthHint && (
-              <p className="text-[11px] text-muted-foreground">{textLengthHint}</p>
+              <p className="text-xs text-muted-foreground tabular-nums">{textLengthHint}</p>
             )}
             {textTyped && fieldError && (
-              <p className="text-[11px] text-destructive-foreground" role="alert">
+              <p className="text-xs text-destructive-foreground" role="alert">
                 {fieldError}
               </p>
             )}
             {field.secret && (
-              <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
+              <p className="flex items-center gap-1 text-xs text-muted-foreground">
                 <Lock aria-hidden="true" className="size-3 shrink-0" />
-                <span>敏感输入不会以明文记录到执行摘要中</span>
+                <span>不写入明文摘要</span>
               </p>
             )}
           </div>
@@ -944,13 +922,13 @@ function QuestionCardCore({
               }}
             />
             {(field.minimum !== undefined || field.maximum !== undefined) && (
-              <p className="text-[11px] text-muted-foreground">
+              <p className="text-xs text-muted-foreground tabular-nums">
                 范围：{field.minimum ?? "-∞"} ～ {field.maximum ?? "+∞"}
                 {field.integer ? "（整数）" : ""}
               </p>
             )}
             {draft.value !== undefined && fieldError && (
-              <p className="text-[11px] text-destructive-foreground" role="alert">
+              <p className="text-xs text-destructive-foreground" role="alert">
                 {fieldError}
               </p>
             )}
@@ -1020,7 +998,7 @@ function QuestionCardCore({
           >
             <ChevronLeft aria-hidden="true" className="size-3" />
           </Button>
-          <span className="px-0.5 text-[11px] tabular-nums">
+          <span className="px-0.5 text-xs tabular-nums">
             {pager.index + 1}/{pager.total}
           </span>
           <Button
@@ -1042,9 +1020,9 @@ function QuestionCardCore({
           size="xs"
           variant="ghost"
           data-testid="composer-morph-steer-toggle"
-          title="切回自由输入（发送 Steer / 排队消息，保留当前审批草稿）"
+          title="切回自由输入"
           onClick={onSwitchToSteer}
-          className="h-6 gap-1 px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+          className="h-6 gap-1 px-2 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
         >
           <CornerDownRight aria-hidden="true" className="size-3" />
           <span>切回自由输入</span>
@@ -1073,7 +1051,7 @@ function QuestionCardCore({
     <>
       {/* Editorial Eyebrow Row */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted-foreground">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
           <span className={eyebrowClass}>{eyebrowTag}</span>
           {isMultiQuestion && (
             <>
@@ -1093,12 +1071,12 @@ function QuestionCardCore({
                       key={field.key}
                       value={field.key}
                       data-testid={`elicitation-tab-${idx}`}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] text-muted-foreground transition-colors outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-active:bg-muted data-active:font-semibold data-active:text-foreground"
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-xs text-muted-foreground transition-colors outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-active:bg-muted data-active:font-semibold data-active:text-foreground"
                     >
                       {answered ? (
                         <Check aria-hidden="true" className="size-3 shrink-0 text-success-foreground" />
                       ) : (
-                        <span className="font-mono text-[10.5px] opacity-65">{idx + 1}</span>
+                        <span className="font-mono text-xs opacity-65 tabular-nums">{idx + 1}</span>
                       )}
                       <span className="max-w-[140px] truncate">{tabLabel}</span>
                     </TabsPrimitive.Tab>
@@ -1114,13 +1092,13 @@ function QuestionCardCore({
       {/* Body */}
       {mode === "url" ? (
         <div className="flex flex-col gap-2.5">
-          <p className="break-words text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground">
+          <p className="break-words text-base font-semibold leading-snug tracking-[-0.01em] text-foreground">
             {message}
           </p>
           {urlHost && (
             <div className="flex items-center justify-between gap-3 border-y border-border/60 py-2.5">
               <div className="min-w-0">
-                <div className="text-[11px] text-muted-foreground">即将访问目标站点</div>
+                <div className="text-xs text-muted-foreground">即将访问目标站点</div>
                 <div className="truncate font-mono text-xs font-medium text-foreground">{urlHost}</div>
               </div>
               {safeUrl && (
@@ -1142,7 +1120,7 @@ function QuestionCardCore({
         <div data-testid="elicitation-empty-confirmation" className="flex flex-col gap-1.5">
           <p
             data-testid="elicitation-instructions"
-            className="whitespace-pre-wrap break-words text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground"
+            className="whitespace-pre-wrap break-words text-base font-semibold leading-snug tracking-[-0.01em] text-foreground"
           >
             {trimmedMessage || "请确认是否继续"}
           </p>
@@ -1207,7 +1185,7 @@ function QuestionCardCore({
             </>
           )}
           {invalidFieldCount > 0 && mode === "form" && (
-            <span className="ms-1 text-[11px] text-muted-foreground">
+            <span className="ms-1 text-xs text-muted-foreground tabular-nums">
               还有 {invalidFieldCount} 项待完善
             </span>
           )}
@@ -1269,8 +1247,8 @@ function QuestionCardCore({
         variant === "morphed"
           ? "rounded-2xl bg-[var(--surface-raised)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
           : variant === "embedded"
-            ? "rounded-t-[11px] bg-background focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-            : "rounded-lg border border-border/75 bg-background focus-visible:ring-2 focus-visible:ring-ring",
+            ? "rounded-t-[11px] bg-[var(--surface-raised)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+            : "rounded-lg border border-border/75 bg-[var(--surface-raised)] focus-visible:ring-2 focus-visible:ring-ring",
       )}
     >
       {collapsed ? (
@@ -1280,7 +1258,7 @@ function QuestionCardCore({
             <span aria-hidden="true" className="text-muted-foreground/50">
               ·
             </span>
-            <span className="min-w-0 truncate text-xs text-muted-foreground" title={collapsedSummary}>
+            <span className="min-w-0 truncate text-xs text-muted-foreground tabular-nums" title={collapsedSummary}>
               {collapsedSummary}
             </span>
           </div>
@@ -1292,14 +1270,14 @@ function QuestionCardCore({
           <div aria-hidden="true" className="h-[2px] w-full overflow-hidden bg-border/50">
             <div
               className={cn(
-                "h-full transition-[width] duration-200 ease-out motion-reduce:transition-none",
+                "h-full w-full origin-left transition-transform duration-200 ease-out motion-reduce:transition-none",
                 isDanger
                   ? "bg-[var(--status-danger-raw)]"
                   : isMorphed
                     ? "bg-[var(--status-info-raw)]"
                     : "bg-brand",
               )}
-              style={{ width: `${progressPct}%` }}
+              style={{ transform: `scaleX(${progressPct / 100})` }}
             />
           </div>
 

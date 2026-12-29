@@ -256,7 +256,7 @@ function RightPanelFrame({
         className="right-panel-resizer"
         role="separator"
         tabIndex={0}
-        title="拖动调整右侧工程面板宽度（双击重置为 48%）"
+        title="拖动调整宽度（双击重置）"
         aria-label="调整右侧工程面板宽度"
         aria-controls="mgs-right-panel"
         aria-orientation="vertical"
@@ -754,7 +754,7 @@ export function RightPanel({
                 取消
               </Button>
             </>
-          ) : (
+          ) : hasPlan ? (
             <Button
               size="xs"
               variant="outline"
@@ -766,7 +766,7 @@ export function RightPanel({
             >
               编辑
             </Button>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -867,89 +867,30 @@ export function RightPanel({
               showToast("已打包 Diff 批注发送给主程修复", "success");
             });
           }}
-          signals={(failedChecks || detail.checksStale || reviewWarning || (detail.behindCommits ?? 0) > 0 || taskOverlaps.length > 0) && (
-            <>
-              {failedChecks && (
-                <span className="font-medium text-destructive" title="Checks 有失败项">
-                  Checks 失败
-                </span>
-              )}
-              {detail.checksStale && (
-                <>
-                  {failedChecks && <span aria-hidden="true" className="text-muted-foreground/60">·</span>}
-                  <span
-                    className="font-medium text-warning-foreground"
-                    title={detail.checksBaseDrifted ? "主干已推进，Checks 基于旧基线" : "代码有新改动，Checks 已过期"}
-                  >
-                    {detail.checksBaseDrifted ? "Checks 基线过期" : "Checks 已过期"}
-                  </span>
-                </>
-              )}
-              {reviewWarning && (
-                <>
-                  {(failedChecks || detail.checksStale) && (
-                    <span aria-hidden="true" className="text-muted-foreground/60">·</span>
-                  )}
-                  <span className="font-medium text-warning-foreground" title="代码审查存在阻塞建议">
-                    审查有阻塞
-                  </span>
-                </>
-              )}
-              {(detail.behindCommits ?? 0) > 0 && (
-                <>
-                  {(failedChecks || detail.checksStale || reviewWarning) && (
-                    <span aria-hidden="true" className="text-muted-foreground/60">·</span>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="diff-behind-main-warning"
-                    title={`${targetBaseLabel} 已新增 ${detail.behindCommits} 个提交，点击将最新 ${targetBaseLabel} 同步到当前沙箱`}
-                    disabled={busyAction !== null}
-                    className="inline-flex cursor-pointer items-center gap-1 font-medium text-warning-foreground underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
-                    onClick={() =>
-                      void runAction("sync", async () => {
-                        const res = await api.syncWorktree(selectedTaskId, activeProjectId);
-                        invalidateProjectTasks(activeProjectId, selectedTaskId);
-                        showToast(res.message, res.conflict ? "warning" : "success");
-                      })
-                    }
-                  >
-                    <RefreshCw aria-hidden="true" className="size-3" />
-                    <span>落后 {targetBaseLabel} {detail.behindCommits} 提交</span>
-                  </button>
-                </>
-              )}
-              {taskOverlaps.length > 0 && (
-                <>
-                  {(failedChecks || detail.checksStale || reviewWarning || (detail.behindCommits ?? 0) > 0) && (
-                    <span aria-hidden="true" className="text-muted-foreground/60">·</span>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="diff-overlap-warning"
-                    title={taskOverlaps
-                      .map((o) => `与「${o.taskTitle}」共享：${o.files.join(", ")}`)
-                      .join("\n")}
-                    className="inline-flex cursor-pointer items-center gap-1 font-medium text-warning-foreground underline-offset-2 hover:underline"
-                    onClick={() => {
-                      if (taskOverlaps.length === 1) {
-                        selectTask(taskOverlaps[0]!.taskId, activeProjectId);
-                      } else {
-                        showToast(
-                          taskOverlaps
-                            .map((o) => `「${o.taskTitle}」(${o.files.slice(0, 2).join(", ")}${o.files.length > 2 ? "…" : ""})`)
-                            .join("；"),
-                          "warning",
-                        );
-                      }
-                    }}
-                  >
-                    <GitCompareArrows aria-hidden="true" className="size-3" />
-                    <span>并行冲突 · {overlapFileCount} 文件</span>
-                  </button>
-                </>
-              )}
-            </>
+          signals={taskOverlaps.length > 0 && (
+            <button
+              type="button"
+              data-testid="diff-overlap-warning"
+              title={taskOverlaps
+                .map((o) => `与「${o.taskTitle}」共享：${o.files.join(", ")}`)
+                .join("\n")}
+              className="inline-flex cursor-pointer items-center gap-1 font-medium text-warning-foreground underline-offset-2 hover:underline tabular-nums"
+              onClick={() => {
+                if (taskOverlaps.length === 1) {
+                  selectTask(taskOverlaps[0]!.taskId, activeProjectId);
+                } else {
+                  showToast(
+                    taskOverlaps
+                      .map((o) => `「${o.taskTitle}」(${o.files.slice(0, 2).join(", ")}${o.files.length > 2 ? "…" : ""})`)
+                      .join("；"),
+                    "warning",
+                  );
+                }
+              }}
+            >
+              <GitCompareArrows aria-hidden="true" className="size-3" />
+              <span>并行冲突 · {overlapFileCount} 文件</span>
+            </button>
           )}
           delivery={(canDeliver || pr || state.worktree.branch || Boolean(checkpoints?.length)) && (
             <Menu>
@@ -1031,7 +972,7 @@ export function RightPanel({
                 )}
                 {checkpoints && checkpoints.length > 0 && (
                   <MenuSub>
-                    <MenuSubTrigger><History aria-hidden="true" className="size-3.5" /> WIP 检查点 ({checkpoints.length})</MenuSubTrigger>
+                    <MenuSubTrigger className="tabular-nums"><History aria-hidden="true" className="size-3.5" /> WIP 检查点 ({checkpoints.length})</MenuSubTrigger>
                     <MenuSubPopup className="min-w-52 max-w-72">
                       {checkpoints.map((cp) => (
                         <MenuItem key={cp.hash} disabled={deliveryBusy} title={cp.subject}
@@ -1204,7 +1145,7 @@ export function RightPanel({
       <div
         data-tauri-drag-region={isDesktop ? "" : undefined}
         onDoubleClick={handleDesktopHeaderDoubleClick}
-        className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-2"
+        className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-3"
       >
         <div
           data-tauri-drag-region={isDesktop ? "" : undefined}
@@ -1238,7 +1179,7 @@ export function RightPanel({
                     {hasChanges && (
                       <span
                         data-testid="right-tab-diff-count"
-                        className="rounded bg-surface px-1 font-mono text-xs tabular-nums text-muted-foreground"
+                        className="rounded bg-[var(--surface-sunken)] px-1 font-mono text-xs tabular-nums text-muted-foreground"
                       >
                         {diffScopeStats.totalFiles}
                       </span>
@@ -1296,7 +1237,7 @@ export function RightPanel({
                   {scratchFileCount > 0 && (
                     <span
                       data-testid="right-tab-files-count"
-                      className="rounded bg-surface px-1 font-mono text-xs tabular-nums text-muted-foreground"
+                      className="rounded bg-[var(--surface-sunken)] px-1 font-mono text-xs tabular-nums text-muted-foreground"
                     >
                       {scratchFileCount}
                     </span>
@@ -1346,7 +1287,7 @@ export function RightPanel({
               size="icon-xs"
               variant="ghost"
               aria-label="全屏查看"
-              title="全屏查看 (↗)"
+              title="全屏查看"
               data-testid="right-panel-fullscreen-btn"
               className="shrink-0 text-muted-foreground hover:text-foreground"
               onClick={openFullscreen}

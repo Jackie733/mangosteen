@@ -216,10 +216,10 @@ export function TaskRecoveryBanner({
                 </span>
               )}
               {failoverTarget === null && !unavailableReview && (
-                <span>当前节点暂无符合权限、费用和冷却条件的备用模型。</span>
+                <span>暂无可用备用模型，可手动切换模型重试</span>
               )}
-              {isReview && !unavailableReview && <span>重试将读取原快照，之后的改动请用 /review 另行审查。</span>}
-              {unavailableReview && <span>原审查版本不可用，请使用 /review 审查当前版本。</span>}
+              {isReview && !unavailableReview && <span>重试将读取原快照，新改动请用 /review 审查</span>}
+              {unavailableReview && <span>原审查快照不可用，请用 /review 审查当前改动</span>}
               {isInterrupted && hasDiff && (
                 <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
                   {diffScopeStats.shortFileCountLabel} · {diffScopeStats.additionsLabel} {diffScopeStats.deletionsLabel}
@@ -236,7 +236,7 @@ export function TaskRecoveryBanner({
               </span>
             </>
           ) : (
-            <span className="font-medium text-foreground">
+            <span className="font-medium text-foreground tabular-nums">
               {idleQueuedCount} 条排队消息
             </span>
           )}
@@ -330,7 +330,7 @@ export function TaskRecoveryBanner({
                 onClick={() => void handleDrainQueue()}
               >
                 <Play aria-hidden="true" className="size-3.5" />
-                <span>继续执行队列 ({idleQueuedCount})</span>
+                <span className="tabular-nums">继续执行队列 ({idleQueuedCount})</span>
               </Button>
               <Button
                 type="button"

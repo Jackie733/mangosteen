@@ -34,11 +34,43 @@ export function HubStateErrorState({
   message,
   onRetry,
   className,
+  variant = "card",
 }: {
   message?: string;
   onRetry: () => Promise<unknown> | unknown;
   className?: string;
+  variant?: "card" | "strip";
 }) {
+  if (variant === "strip") {
+    return (
+      <div
+        className={cn(
+          "shrink-0 border-b border-border/70 bg-[var(--status-danger-soft)] px-3 py-1.5 sm:px-4",
+          className,
+        )}
+        data-testid="hub-state-error"
+      >
+        <Alert variant="error" className="border-0 bg-transparent p-0 text-xs shadow-none">
+          <AlertTriangle aria-hidden="true" />
+          <AlertDescription className="flex flex-wrap items-center gap-1.5 text-foreground">
+            <span className="font-medium">工作台状态加载失败</span>
+            {message && <span className="break-words text-muted-foreground">{message}</span>}
+          </AlertDescription>
+          <AlertAction>
+            <AsyncButton
+              size="xs"
+              variant="outline"
+              type="button"
+              data-testid="hub-state-retry-btn"
+              onAction={onRetry}
+            >
+              重试
+            </AsyncButton>
+          </AlertAction>
+        </Alert>
+      </div>
+    );
+  }
   return (
     <div className={cn("px-3 py-2", className)} data-testid="hub-state-error">
       <Alert variant="error" className="py-2 text-xs">
@@ -107,14 +139,14 @@ export function TaskListErrorState({
 export function TaskDetailLoadingState() {
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-6 sm:px-8"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-6 sm:px-6"
       data-testid="task-detail-skeleton"
       aria-busy="true"
       aria-label="正在加载任务对话"
     >
-      <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
+      <div className="mx-auto flex w-full max-w-[768px] flex-col gap-6">
         <div className="flex justify-end">
-          <div className="flex w-2/3 max-w-md flex-col items-end gap-2 rounded-2xl bg-muted px-4 py-3">
+          <div className="flex w-2/3 max-w-md flex-col items-end gap-2 rounded-2xl border border-border bg-[var(--surface-sunken)] px-4 py-3">
             <Skeleton className="h-3.5 w-full rounded-md" />
             <Skeleton className="h-3.5 w-3/4 rounded-md" />
           </div>

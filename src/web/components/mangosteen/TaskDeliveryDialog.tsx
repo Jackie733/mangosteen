@@ -22,6 +22,7 @@ import {
 } from "../ui/dialog.tsx";
 import { Input } from "../ui/input.tsx";
 import { Label } from "../ui/label.tsx";
+import { SimpleSelect } from "../ui/select.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { Textarea } from "../ui/textarea.tsx";
 import { ModelTargetSettings } from "./ReviewerModelSettings.tsx";
@@ -239,23 +240,23 @@ export function TaskDeliveryDialog({
                       <ArrowRight className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
                     )}
                     {mode === "pr" && onPrBaseBranchChange && availableBranches.length > 0 ? (
-                      <select
+                      <SimpleSelect
                         aria-label="PR 目标分支"
                         data-testid="delivery-pr-base-branch-select"
+                        size="sm"
                         disabled={submitting}
                         value={effectivePrTarget}
-                        onChange={(e) => onPrBaseBranchChange(e.target.value)}
-                        className="h-6 rounded-md border border-border bg-background px-1.5 font-mono text-xs text-foreground"
-                      >
-                        {!availableBranches.includes(effectivePrTarget) && effectivePrTarget && (
-                          <option value={effectivePrTarget}>{effectivePrTarget}</option>
-                        )}
-                        {availableBranches.map((b) => (
-                          <option key={b} value={b}>
-                            {b}
-                          </option>
-                        ))}
-                      </select>
+                        onValueChange={(v) => {
+                          if (v) onPrBaseBranchChange(v);
+                        }}
+                        className="h-6 min-w-28 font-mono text-xs"
+                        options={[
+                          ...(!availableBranches.includes(effectivePrTarget) && effectivePrTarget
+                            ? [{ value: effectivePrTarget, label: effectivePrTarget }]
+                            : []),
+                          ...availableBranches.map((b) => ({ value: b, label: b })),
+                        ]}
+                      />
                     ) : (
                       mode !== "commit" &&
                       (mode === "pr" ? effectivePrTarget : view.targetBranch) && (
@@ -312,15 +313,15 @@ export function TaskDeliveryDialog({
             {mode === "merge" && view.targetWorktreeDirty && (
               <Alert variant="warning" className="text-xs" data-testid="delivery-dialog-main-dirty-warning">
                 <AlertTriangle aria-hidden="true" />
-                <AlertDescription className="text-foreground">
+                <AlertDescription className="text-foreground tabular-nums">
                   {view.targetBranchCheckedOutIn === "other_worktree"
-                    ? `目标分支 ${targetLabel} 所在的工作区存在`
-                    : `主仓库当前检出 ${targetLabel} 且存在`}
+                    ? `目标分支 ${targetLabel} 所在工作区存在`
+                    : `主仓库 ${targetLabel} 存在`}
                   {view.targetWorktreeDirtyFilesCount > 0 ? ` ${view.targetWorktreeDirtyFilesCount} 个` : ""}
-                  未提交改动，暂无法直接合入 {targetLabel}
+                  未提交改动，暂无法直接合入
                   {view.canCreateOrUpdatePr && view.hasOriginRemote
-                    ? "；可改为创建/更新 PR（在独立 Worktree 执行，不受影响），或先提交/暂存目标工作区改动。"
-                    : "，请先提交或暂存目标工作区改动后再合入。"}
+                    ? "；可改为创建/更新 PR，或先处理目标工作区改动。"
+                    : "，请先提交或暂存目标工作区改动。"}
                 </AlertDescription>
                 {view.canCreateOrUpdatePr && view.hasOriginRemote && onSwitchToPr && (
                   <AlertAction>
@@ -342,9 +343,9 @@ export function TaskDeliveryDialog({
             {mode !== "commit" && view.behindCommits > 0 && (
               <Alert variant="warning" className="text-xs" data-testid="delivery-dialog-behind-main-warning">
                 <AlertTriangle aria-hidden="true" />
-                <AlertDescription className="text-foreground">
-                  {targetLabel} 已新增 {view.behindCommits} 个提交，当前沙箱尚未同步
-                  {view.checksBaseDrifted || view.reviewBaseDrifted ? `，现有检查/审查基于旧 ${targetLabel}` : ""}。建议先同步 {targetLabel} 再合入，确认无影响也可直接合入。
+                <AlertDescription className="text-foreground tabular-nums">
+                  {targetLabel} 已新增 {view.behindCommits} 个提交
+                  {view.checksBaseDrifted || view.reviewBaseDrifted ? `，现有检查基于旧基线` : ""}；建议先同步再合入。
                 </AlertDescription>
                 {onSyncMain && (
                   <AlertAction>
@@ -369,7 +370,7 @@ export function TaskDeliveryDialog({
               <div className="flex flex-wrap items-center justify-between gap-2" data-testid="delivery-dialog-signals">
                 <div className="flex flex-wrap items-center gap-2">
                   {signalNotices.map((notice) => (
-                    <Badge key={notice.key} size="sm" variant={notice.variant}>
+                    <Badge key={notice.key} size="sm" variant={notice.variant} className="tabular-nums">
                       {notice.text}
                     </Badge>
                   ))}
@@ -474,8 +475,8 @@ export function TaskDeliveryDialog({
                 />
                 <span>
                   {mode === "commit"
-                    ? `提交后自动推送 ${view.sourceBranch || "当前分支"} 到 origin（非强推）`
-                    : `合入后自动推送 ${targetLabel} 到 origin（非强推）`}
+                    ? `提交后推送 ${view.sourceBranch || "当前分支"} 到 origin`
+                    : `合入后推送 ${targetLabel} 到 origin`}
                 </span>
               </Label>
             )}
@@ -488,7 +489,7 @@ export function TaskDeliveryDialog({
                   checked={releaseAfterCommit}
                   onCheckedChange={(value) => onReleaseAfterCommitChange(Boolean(value))}
                 />
-                <span>提交后释放本地 Worktree（保留分支供主目录或其他任务检出）</span>
+                <span>提交后释放本地 Worktree</span>
               </Label>
             )}
 

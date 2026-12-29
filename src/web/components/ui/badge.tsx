@@ -25,11 +25,11 @@ export const badgeVariants = cva(
         default:
           "bg-primary text-primary-foreground [button&,a&]:hover:bg-primary/90",
         destructive:
-          "bg-destructive text-background [button&,a&]:hover:bg-destructive/90",
+          "bg-[var(--status-danger-solid)] text-[var(--status-danger-on-solid)] [button&,a&]:hover:opacity-90",
         error:
-          "bg-destructive/10 text-destructive-foreground",
+          "bg-[var(--status-danger-soft)] text-[var(--status-danger-text)]",
         info:
-          "bg-secondary text-muted-foreground",
+          "bg-[var(--status-info-soft)] text-[var(--status-info-text)]",
         outline:
           "border-border bg-background text-foreground [button&,a&]:hover:bg-accent",
         secondary:

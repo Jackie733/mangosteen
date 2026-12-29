@@ -204,7 +204,11 @@ export function PromoteTaskDialog({
             <>
               <div className="flex flex-col gap-2">
                 <Label className="text-xs text-muted-foreground">项目</Label>
-                <div className="flex max-h-44 flex-col gap-2 overflow-y-auto pr-1">
+                <div
+                  role="radiogroup"
+                  aria-label="选择目标项目"
+                  className="flex max-h-44 flex-col gap-2 overflow-y-auto pr-1"
+                >
                   {projects.map((proj) => {
                     const active = selectedProject?.id === proj.id;
                     const offline = proj.nodeOnline === false;
@@ -214,16 +218,18 @@ export function PromoteTaskDialog({
                       <button
                         key={proj.id}
                         type="button"
+                        role="radio"
+                        aria-checked={active}
                         disabled={offline}
                         data-testid={`promote-project-option-${proj.id}`}
                         onClick={() => setTargetProjectId(proj.id)}
                         className={cn(
                           "flex w-full items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                           offline
-                            ? "cursor-not-allowed border-border bg-muted/40 opacity-55"
+                            ? "cursor-not-allowed border-border bg-[var(--surface-sunken)] opacity-55"
                             : active
                               ? "cursor-pointer border-brand bg-brand-soft text-foreground"
-                              : "cursor-pointer border-border bg-background hover:bg-accent",
+                              : "cursor-pointer border-border bg-[var(--surface-paper)] hover:bg-accent",
                         )}
                       >
                         <Icon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
@@ -299,13 +305,13 @@ export function PromoteTaskDialog({
                       <span>转入后关闭原会话</span>
                     </Label>
                     {closeBlockedReason === "running" && (
-                      <p className="mt-0.5 text-[11px] text-muted-foreground" data-testid="promote-close-source-running-hint">
-                        当前会话仍在运行，转入后将保持打开
+                      <p className="mt-0.5 text-xs text-muted-foreground" data-testid="promote-close-source-running-hint">
+                        运行中，转入后保持打开
                       </p>
                     )}
                     {closeBlockedReason === "queued_turns" && (
-                      <p className="mt-0.5 text-[11px] text-muted-foreground" data-testid="promote-close-source-queued-hint">
-                        当前会话存在待执行指令，转入后将保持打开
+                      <p className="mt-0.5 text-xs text-muted-foreground" data-testid="promote-close-source-queued-hint">
+                        存在待执行指令，转入后保持打开
                       </p>
                     )}
                   </div>
@@ -345,7 +351,7 @@ export function PromoteTaskDialog({
                     </Badge>
                   )}
                   {uniqueAttachmentCount > 0 && (
-                    <Badge size="sm" variant="secondary" className="gap-1">
+                    <Badge size="sm" variant="secondary" className="gap-1 tabular-nums">
                       <Paperclip aria-hidden="true" className="size-3" />
                       <span>{uniqueAttachmentCount} 个附件</span>
                     </Badge>

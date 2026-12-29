@@ -280,7 +280,7 @@ export function ModelPickerMenu({
       </Command>
       {footerAddon}
       {onManageModels && (
-        <div className="relative z-10 flex shrink-0 items-center justify-between gap-2 border-t border-border bg-surface px-2 py-2">
+        <div className="relative z-[var(--z-panel)] flex shrink-0 items-center justify-between gap-2 border-t border-border bg-[var(--surface-sunken)] px-2 py-2">
           {filtered ? <Badge size="sm" variant="secondary">已过滤</Badge> : <span />}
           <Button
             type="button"

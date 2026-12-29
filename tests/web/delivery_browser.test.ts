@@ -14,11 +14,17 @@ import { createBrowserTestHarness, waitForRunCount } from "./browser_helpers.ts"
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 
 async function openDeliveryPopover(page: Page) {
-  const existing = await page.$('[data-testid="task-control-popover"]');
+  const existing = await page.$(
+    '[data-testid="task-control-popover"]:not([data-ending-style]):not([data-closed])',
+  );
   if (existing) return;
+  await page.waitForSelector('[data-testid="task-control-popover"]', { hidden: true, timeout: 5_000 });
   await page.waitForSelector('[data-testid="header-delivery-trigger"]', { visible: true, timeout: 10_000 });
   await page.click('[data-testid="header-delivery-trigger"]');
-  await page.waitForSelector('[data-testid="task-control-popover"]', { visible: true, timeout: 10_000 });
+  await page.waitForSelector(
+    '[data-testid="task-control-popover"]:not([data-ending-style]):not([data-closed])',
+    { visible: true, timeout: 10_000 },
+  );
 }
 
 async function closeDeliveryPopover(page: Page) {
@@ -940,6 +946,11 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
       });
       await page.waitForSelector(`[data-testid="sidebar-task-${taskPushRetry.id}"]`, { timeout: 10_000 });
       await page.click(`[data-testid="sidebar-task-${taskPushRetry.id}"]`);
+      await page.waitForFunction(
+        (tid: string) => new URLSearchParams(window.location.search).get("task") === tid,
+        { timeout: 5_000 },
+        taskPushRetry.id,
+      );
       await openDeliveryPopover(page);
       await page.waitForSelector('[data-testid="delivery-bar-merge-btn"]', { visible: true, timeout: 10_000 });
       await page.click('[data-testid="delivery-bar-merge-btn"]');

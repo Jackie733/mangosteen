@@ -106,7 +106,7 @@ export function TabletIconRail({ hub, hubStatus }: TabletIconRailProps) {
 
   const railBtnClass = (active: boolean) =>
     cn(
-      "relative flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+      "relative flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-ring",
       active
         ? "bg-brand-soft text-brand"
         : "text-muted-foreground hover:bg-accent hover:text-foreground",
@@ -127,7 +127,7 @@ export function TabletIconRail({ hub, hubStatus }: TabletIconRailProps) {
           if (sidebarOpen) setSidebarOpen(false, { restoreFocus: false });
           selectTask(null, activeProjectId);
         }}
-        className="mb-1 flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-xl transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring"
+        className="mb-1 flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-xl transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring"
       >
         <BrandMark className="size-6 shrink-0" />
       </button>
@@ -146,12 +146,12 @@ export function TabletIconRail({ hub, hubStatus }: TabletIconRailProps) {
           onClick={handleToggleInbox}
           className={railBtnClass(desktopInboxOpen)}
         >
-          <Inbox aria-hidden="true" className="size-[19px]" />
+          <Inbox aria-hidden="true" className="size-5" />
           {inboxSummary.totalCount > 0 && (
             <span
               data-testid="tablet-rail-inbox-badge"
               className={cn(
-                "pointer-events-none absolute top-1 right-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-semibold leading-none tabular-nums",
+                "pointer-events-none absolute top-0.5 right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-xs font-semibold leading-none tabular-nums",
                 inboxSummary.attentionCount > 0
                   ? "bg-brand text-brand-foreground"
                   : "bg-[var(--status-success-solid)] text-[var(--status-success-on-solid)]",
@@ -181,18 +181,18 @@ export function TabletIconRail({ hub, hubStatus }: TabletIconRailProps) {
           quickNewTaskDisabled && "pointer-events-none opacity-45",
         )}
       >
-        <SquarePen aria-hidden="true" className="size-[19px]" />
+        <SquarePen aria-hidden="true" className="size-5" />
       </button>
 
       <button
         type="button"
         data-testid="tablet-rail-search-btn"
         title={`全局搜索 (${searchShortcutHint})`}
-        aria-label={`全局搜索 (${searchShortcutHint})`}
+        aria-label="全局搜索"
         onClick={handleOpenSearch}
         className={railBtnClass(false)}
       >
-        <Search aria-hidden="true" className="size-[18px]" />
+        <Search aria-hidden="true" className="size-5" />
       </button>
 
       <button
@@ -205,7 +205,7 @@ export function TabletIconRail({ hub, hubStatus }: TabletIconRailProps) {
         onClick={handleToggleDrawer}
         className={railBtnClass(sidebarOpen)}
       >
-        <FolderGit2 aria-hidden="true" className="size-[19px]" />
+        <FolderGit2 aria-hidden="true" className="size-5" />
       </button>
 
       <div className="flex-1" />
@@ -219,11 +219,11 @@ export function TabletIconRail({ hub, hubStatus }: TabletIconRailProps) {
         className={railBtnClass(false)}
       >
         {theme === "system" ? (
-          <Monitor aria-hidden="true" className="size-[18px]" />
+          <Monitor aria-hidden="true" className="size-5" />
         ) : theme === "dark" ? (
-          <Moon aria-hidden="true" className="size-[18px]" />
+          <Moon aria-hidden="true" className="size-5" />
         ) : (
-          <Sun aria-hidden="true" className="size-[18px]" />
+          <Sun aria-hidden="true" className="size-5" />
         )}
       </button>
 
@@ -235,7 +235,7 @@ export function TabletIconRail({ hub, hubStatus }: TabletIconRailProps) {
         onClick={handleOpenSettings}
         className={railBtnClass(false)}
       >
-        <Settings aria-hidden="true" className="size-[19px]" />
+        <Settings aria-hidden="true" className="size-5" />
       </button>
     </aside>
   );

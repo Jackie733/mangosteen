@@ -61,11 +61,7 @@ describe("Mangosteen Multi-Node Browser E2E", () => {
       // 2. Open Global Settings -> Nodes section -> create a remote WSL node via UI.
       await page.click('[data-testid="sidebar-settings-btn"]');
       await page.waitForSelector('[data-testid="global-settings-modal"]');
-      await page.evaluate(() => {
-        const buttons = Array.from(document.querySelectorAll('[data-testid="global-settings-modal"] button'));
-        const nodesBtn = buttons.find((b) => b.textContent?.includes("设备节点"));
-        if (nodesBtn) (nodesBtn as HTMLButtonElement).click();
-      });
+      await page.click('[data-testid="global-settings-modal"] [data-testid="settings-nav-nodes"]');
       await page.waitForSelector('[data-testid="nodes-settings-section"]');
 
       await page.type('[data-testid="new-node-id-input"]', "wsl");
@@ -302,11 +298,7 @@ describe("Mangosteen Multi-Node Browser E2E", () => {
       // Create node via Settings -> Nodes
       await page.click('[data-testid="sidebar-settings-btn"]');
       await page.waitForSelector('[data-testid="global-settings-modal"]');
-      await page.evaluate(() => {
-        const buttons = Array.from(document.querySelectorAll('[data-testid="global-settings-modal"] button'));
-        const nodesBtn = buttons.find((b) => b.textContent?.includes("设备节点"));
-        if (nodesBtn) (nodesBtn as HTMLButtonElement).click();
-      });
+      await page.click('[data-testid="global-settings-modal"] [data-testid="settings-nav-nodes"]');
       await page.waitForSelector('[data-testid="nodes-settings-section"]');
 
       await page.type('[data-testid="new-node-id-input"]', "wsl");
@@ -424,17 +416,9 @@ describe("Mangosteen Multi-Node Browser E2E", () => {
       //    in-progress state and disabled buttons persist, then new commit notice appears.
       await page.click('[data-testid="node-upgrade-btn-wsl"]');
       await page.waitForSelector('[data-testid="node-op-status-wsl"]', { timeout: 5_000 });
-      await page.evaluate(() => {
-        const buttons = Array.from(document.querySelectorAll('[data-testid="global-settings-modal"] button'));
-        const generalBtn = buttons.find((b) => b.textContent?.includes("常规"));
-        if (generalBtn) (generalBtn as HTMLButtonElement).click();
-      });
+      await page.click('[data-testid="global-settings-modal"] [data-testid="settings-nav-general"]');
       await page.waitForSelector('[data-testid="nodes-settings-section"]', { hidden: true, timeout: 5_000 });
-      await page.evaluate(() => {
-        const buttons = Array.from(document.querySelectorAll('[data-testid="global-settings-modal"] button'));
-        const nodesBtn = buttons.find((b) => b.textContent?.includes("设备节点"));
-        if (nodesBtn) (nodesBtn as HTMLButtonElement).click();
-      });
+      await page.click('[data-testid="global-settings-modal"] [data-testid="settings-nav-nodes"]');
       await page.waitForSelector('[data-testid="nodes-settings-section"]', { timeout: 5_000 });
       await page.waitForSelector('[data-testid="node-op-status-wsl"]', { timeout: 5_000 });
       const stillDisabledAfterTabSwitch = await page.$eval(

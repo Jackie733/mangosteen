@@ -19,7 +19,7 @@ import {
 import { isUserInteractionTool } from "../../../../core/reply_segments.ts";
 import { GENERAL_WORKSPACE_ID } from "../../../../core/types.ts";
 import { copyTextToClipboard } from "../../../lib/clipboard.ts";
-import { formatDiffStatsDelta, TOOL_PATCH_COMPARISON } from "../../../lib/diffLabels.ts";
+import { DIFF_MINUS_SIGN, formatDiffStatsDelta, TOOL_PATCH_COMPARISON } from "../../../lib/diffLabels.ts";
 import { inferToolShape } from "../../../lib/toolShape.ts";
 import { cn } from "../../../lib/utils.ts";
 import { useUiStore } from "../../../stores/uiStore.ts";
@@ -189,7 +189,7 @@ export function ThinkingBlock({
           <button
             type="button"
             data-testid={`execution-step-toggle-${node.id}`}
-            className="flex min-h-[26px] w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            className="flex min-h-7 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           />
         }
       >
@@ -208,7 +208,7 @@ export function ThinkingBlock({
         )}
         <span className="ms-auto flex shrink-0 items-center gap-1.5">
           {durationText && (
-            <span className="font-mono text-[11px] text-muted-foreground/85 tabular-nums">
+            <span className="font-mono text-xs text-muted-foreground/85 tabular-nums">
               {durationText}
             </span>
           )}
@@ -360,6 +360,18 @@ export function StepRow({
   const subagentLabel = shape.kind === "subagent" ? shape.agentLabel : undefined;
   const subagentChildCount = isSubagentStep ? (nestedChildren?.length ?? 0) : 0;
 
+  const questionFocusBtn =
+    shape.kind === "question" && step.status === "running" ? (
+      <button
+        type="button"
+        data-testid={`execution-step-focus-question-${step.id}`}
+        onClick={() => dispatchFocusElicitationCard({ toolCallId: step.id })}
+        className="shrink-0 cursor-pointer rounded bg-brand-soft px-1.5 py-0.5 text-xs font-medium text-brand hover:bg-brand-soft/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+      >
+        去回答
+      </button>
+    ) : null;
+
   const rowContent = (
     <>
       <StepIcon step={step} />
@@ -380,7 +392,7 @@ export function StepRow({
           size="sm"
           variant="secondary"
           data-testid={`subagent-label-${step.id}`}
-          className="h-4.5 max-w-28 shrink-0 truncate px-1.5 font-mono text-[11px]"
+          className="h-4.5 max-w-28 shrink-0 truncate px-1.5 font-mono text-xs"
           title={subagentLabel}
         >
           {subagentLabel}
@@ -388,7 +400,7 @@ export function StepRow({
       )}
       <span
         className={cn(
-          "min-w-0 flex-1 truncate text-[11.5px]",
+          "min-w-0 flex-1 truncate text-xs",
           shape.kind !== "question" && shape.kind !== "subagent" && "font-mono",
           step.status === "error"
             ? "text-[var(--status-danger-text)]"
@@ -400,7 +412,7 @@ export function StepRow({
       >
         {displayTitle}
       </span>
-      <span className="ms-auto flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+      <span className="ms-auto flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
         {isSubagentStep && subagentChildCount > 0 && (
           <span
             data-testid={`subagent-step-count-${step.id}`}
@@ -411,43 +423,30 @@ export function StepRow({
         )}
         {shape.kind === "patch" && (shape.additions > 0 || shape.deletions > 0) && (
           <span className="font-mono tabular-nums">
-            <span className="text-[var(--status-success-text)]">+{shape.additions}</span>{" "}
-            <span className="text-[var(--status-danger-text)]">-{shape.deletions}</span>
+            {shape.additions > 0 && (
+              <span className="text-[var(--status-success-text)]">+{shape.additions}</span>
+            )}
+            {shape.additions > 0 && shape.deletions > 0 ? " " : null}
+            {shape.deletions > 0 && (
+              <span className="text-[var(--status-danger-text)]">
+                {DIFF_MINUS_SIGN}
+                {shape.deletions}
+              </span>
+            )}
           </span>
         )}
         {shape.kind === "command" && shape.exitCode !== null && step.status !== "running" && (
           <Badge
             size="sm"
             variant={shape.exitCode === 0 ? "success" : "error"}
-            className="h-4.5 px-1.5 font-mono text-[11px] tabular-nums"
+            className="h-4.5 px-1.5 font-mono text-xs tabular-nums"
           >
             exit {shape.exitCode}
           </Badge>
         )}
-        {shape.kind === "question" && step.status === "running" ? (
-          <span
-            role="button"
-            tabIndex={0}
-            data-testid={`execution-step-focus-question-${step.id}`}
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              dispatchFocusElicitationCard({ toolCallId: step.id });
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                e.stopPropagation();
-                dispatchFocusElicitationCard({ toolCallId: step.id });
-              }
-            }}
-            className="cursor-pointer rounded bg-brand-soft px-1.5 py-0.5 text-[11px] font-medium text-brand hover:bg-brand-soft/80"
-          >
-            去回答
-          </span>
-        ) : step.status === "running" ? (
+        {step.status === "running" && !questionFocusBtn && (
           <span className="text-[var(--status-info-text)]">进行中</span>
-        ) : null}
+        )}
         {step.status === "error" && shape.kind !== "command" && (
           <span className="text-[var(--status-danger-text)]">失败</span>
         )}
@@ -474,11 +473,12 @@ export function StepRow({
         <div data-testid={`execution-step-${step.id}`} className="min-w-0">
           <div
             className={cn(
-              "flex min-h-[26px] w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-xs",
+              "flex min-h-7 w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-xs",
               step.status === "error" && "bg-[var(--status-danger-soft)]",
             )}
           >
             {rowContent}
+            {questionFocusBtn}
           </div>
         </div>
       ) : (
@@ -488,21 +488,24 @@ export function StepRow({
           data-testid={`execution-step-${step.id}`}
           className="min-w-0"
         >
-          <CollapsibleTrigger
-            render={
-              <button
-                type="button"
-                data-testid={`execution-step-toggle-${step.id}`}
-                className={cn(
-                  "flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 text-left text-xs transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                  isSubagentStep ? "h-7" : "min-h-[26px] py-0.5",
-                  step.status === "error" && "bg-[var(--status-danger-soft)] hover:bg-[var(--status-danger-soft)]/90",
-                )}
-              />
-            }
-          >
-            {rowContent}
-          </CollapsibleTrigger>
+          <div className="flex min-w-0 items-center gap-1">
+            <CollapsibleTrigger
+              render={
+                <button
+                  type="button"
+                  data-testid={`execution-step-toggle-${step.id}`}
+                  className={cn(
+                    "flex min-h-7 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-xs transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                    isSubagentStep && "h-7",
+                    step.status === "error" && "bg-[var(--status-danger-soft)] hover:bg-[var(--status-danger-soft)]/90",
+                  )}
+                />
+              }
+            >
+              {rowContent}
+            </CollapsibleTrigger>
+            {questionFocusBtn}
+          </div>
 
           <QuietCollapsiblePanel>
             <div
@@ -533,7 +536,7 @@ export function StepRow({
                   </div>
                   {step.output?.trim() && (
                     <div className="p-3">
-                      <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                      <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
                         <span>
                           {shape.truncated && !showFullOutput
                             ? `最近 5 / ${shape.totalOutputLines} 行`
@@ -675,7 +678,7 @@ export function StepRow({
                               {q.question}
                             </span>
                             {q.multiSelect && (
-                              <span className="text-[11px] font-normal text-muted-foreground">（多选）</span>
+                              <span className="text-xs font-normal text-muted-foreground">（多选）</span>
                             )}
                           </div>
                           {q.options && q.options.length > 0 && (
@@ -701,7 +704,7 @@ export function StepRow({
                   )}
                   {shape.answerSummary && (
                     <div className="bg-[var(--surface-sunken)] p-3">
-                      <div className="mb-1 text-[11px] font-medium text-muted-foreground">回答摘要</div>
+                      <div className="mb-1 text-xs font-medium text-muted-foreground">回答摘要</div>
                       <div className="whitespace-pre-wrap break-words leading-relaxed text-foreground">
                         {shape.answerSummary}
                       </div>
@@ -712,10 +715,10 @@ export function StepRow({
                 <div className="divide-y divide-border/75 text-xs" data-testid={`subagent-panel-${step.id}`}>
                   {shape.prompt && (
                     <div className="px-3 py-2">
-                      <div className="mb-1 flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
+                      <div className="mb-1 flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
                         <span>任务指令</span>
                         {shape.agentLabel && (
-                          <span className="font-mono text-[11px] text-foreground/80">{shape.agentLabel}</span>
+                          <span className="font-mono text-xs text-foreground/80">{shape.agentLabel}</span>
                         )}
                       </div>
                       <p
@@ -739,7 +742,7 @@ export function StepRow({
                                 ? "success"
                                 : "secondary"
                           }
-                          className="max-w-full truncate font-mono text-[11px]"
+                          className="max-w-full truncate font-mono text-xs"
                         >
                           {entry.id.slice(0, 12)}: {entry.status}
                         </Badge>
@@ -774,7 +777,7 @@ export function StepRow({
                   )}
                   {shape.resultPreview && (
                     <div className="bg-[var(--surface-sunken)] px-3 py-2">
-                      <div className="mb-1 flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
+                      <div className="mb-1 flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
                         <span>返回摘要</span>
                         <CopyIconButton text={shape.resultPreview} label="复制子代理结果" />
                       </div>
@@ -925,7 +928,7 @@ export function SubagentGroupRow({
         <span className="min-w-0 flex-1 truncate font-medium text-foreground/90" title={summaryLabel}>
           {summaryLabel}
         </span>
-        <span className="ms-auto flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground/85 tabular-nums">
+        <span className="ms-auto flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground/85 tabular-nums">
           {durationLabel && <span className="font-mono">{durationLabel}</span>}
           <ChevronRight
             aria-hidden="true"
@@ -986,7 +989,7 @@ export function ExploreGroupRow({
         render={
           <button
             type="button"
-            className="flex min-h-[26px] w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            className="flex min-h-7 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           />
         }
       >
@@ -997,11 +1000,11 @@ export function ExploreGroupRow({
         )}
         <span className="shrink-0 font-medium text-muted-foreground">{summaryLabel}</span>
         {runningStep && (
-          <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-muted-foreground/80">
+          <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground/80">
             {runningStep.title}
           </span>
         )}
-        <span className="ms-auto flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground/85 tabular-nums">
+        <span className="ms-auto flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground/85 tabular-nums">
           {durationLabel && <span className="font-mono">{durationLabel}</span>}
           <ChevronRight
             aria-hidden="true"
@@ -1163,7 +1166,7 @@ export function QuestionStepCard({
                       {q.question}
                     </span>
                     {q.multiSelect && (
-                      <span className="text-[11px] font-normal text-muted-foreground">（多选）</span>
+                      <span className="text-xs font-normal text-muted-foreground">（多选）</span>
                     )}
                   </div>
                   {q.options && q.options.length > 0 && (
@@ -1189,7 +1192,7 @@ export function QuestionStepCard({
           )}
           {effectiveAnswer && (
             <div className="bg-[var(--surface-paper)]/60 px-3 py-2.5">
-              <div className="mb-1 text-[11px] font-medium text-muted-foreground">回答摘要</div>
+              <div className="mb-1 text-xs font-medium text-muted-foreground">回答摘要</div>
               <div className="whitespace-pre-wrap break-words leading-relaxed text-foreground">
                 {effectiveAnswer}
               </div>

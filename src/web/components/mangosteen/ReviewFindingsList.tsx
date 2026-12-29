@@ -90,7 +90,7 @@ function FindingSupplementary({ finding }: { finding: ReviewFinding }) {
                   type="button"
                   data-file-link={classified.path}
                   title={`在右侧边栏查看 ${rawFile}`}
-                  className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-background/85 px-2 py-0.5 font-mono text-[11px] leading-4 text-muted-foreground transition-colors hover:border-border hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-[var(--surface-paper)] px-2 py-0.5 font-mono text-xs leading-4 text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                   onClick={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
@@ -105,7 +105,7 @@ function FindingSupplementary({ finding }: { finding: ReviewFinding }) {
             return (
               <span
                 key={`${rawFile}-${idx}`}
-                className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/60 bg-background/60 px-2 py-0.5 font-mono text-[11px] leading-4 text-muted-foreground"
+                className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/60 bg-[var(--surface-paper)]/60 px-2 py-0.5 font-mono text-xs leading-4 text-muted-foreground"
               >
                 <FileCode2 aria-hidden="true" className="size-3 shrink-0 opacity-60" />
                 <span className="truncate">{rawFile}</span>
@@ -351,11 +351,6 @@ export function ReviewFindingsList({
               {waivedCount > 0 ? ` · 已忽略 ${waivedCount} 项` : ""}
             </span>
           </Label>
-          {openIndices.length > 0 && !hasOpenHigh && selectedCount === 0 && (
-            <span className="text-[11px] text-muted-foreground/80">
-              中/低危默认不勾选，按需选择或忽略
-            </span>
-          )}
         </div>
         <Button
           type="button"
@@ -367,10 +362,10 @@ export function ReviewFindingsList({
           onClick={() => void handleDispatch(selectedFindings, "batch")}
         >
           <Wrench aria-hidden="true" className="size-3" />
-          <span>
+          <span className="tabular-nums">
             {allSelected
-              ? `全部让主程修复 (${openIndices.length})`
-              : `让主程修复所选 (${selectedCount})`}
+              ? `全部修复 (${openIndices.length})`
+              : `修复所选 (${selectedCount})`}
           </span>
         </Button>
       </div>
@@ -413,7 +408,7 @@ export function ReviewFindingsList({
                 className={cn(
                   "flex shrink-0 items-center gap-0.5 transition-opacity",
                   !isWaived &&
-                    "opacity-75 group-hover/finding:opacity-100 group-focus-within/finding:opacity-100 [@media(hover:none)]:opacity-100",
+                    "touch-visible opacity-75 group-hover/finding:opacity-100 group-focus-within/finding:opacity-100",
                 )}
               >
                 {isWaived && hasDetails && (

@@ -16,6 +16,15 @@ import {
 } from "../../lib/desktopBridge.ts";
 import { queryClient, qk } from "../../queries.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../ui/alert-dialog.tsx";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
@@ -205,6 +214,7 @@ export function NodesSettingsSection({
   const [localNodeOps, setLocalNodeOps] = useState<Record<string, NodeOperationState>>({});
   const [localNodeNotices, setLocalNodeNotices] = useState<Record<string, NodeOperationNotice>>({});
   const [adding, setAdding] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<NodeSummary | null>(null);
   const [issuedCommand, setIssuedCommand] = useState<{ nodeId: string; nodeName: string; command: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const unmountedRef = useRef(false);
@@ -627,8 +637,7 @@ export function NodesSettingsSection({
       <div className="flex flex-col gap-1">
         <div className="font-medium text-foreground">执行设备节点</div>
         <p className="text-xs text-muted-foreground">
-          本机作为常驻主控 Hub，其他设备（如 Windows WSL2、Linux 服务器或另一台 Mac）运行无头{" "}
-          <code className="font-mono">mgs node</code> 主动出站连接即可统一纳管项目、终端与飞书调度。
+          统一管理本机主控 Hub 与远端执行设备。
         </p>
       </div>
 
@@ -693,7 +702,7 @@ export function NodesSettingsSection({
                     </Badge>
                   )}
                 </div>
-                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-xs text-muted-foreground">
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-xs text-muted-foreground tabular-nums">
                   <span>id: {node.id}</span>
                   {node.runtimeId && (
                     <span
@@ -723,10 +732,10 @@ export function NodesSettingsSection({
                     data-testid={`node-op-notice-${node.id}`}
                     className={`mt-1.5 text-xs ${
                       nodeNotice.tone === "success"
-                        ? "text-success"
+                        ? "text-success-foreground"
                         : nodeNotice.tone === "warning"
-                          ? "text-warning"
-                          : "text-destructive"
+                          ? "text-warning-foreground"
+                          : "text-destructive-foreground"
                     }`}
                   >
                     {nodeNotice.text}
@@ -781,8 +790,8 @@ export function NodesSettingsSection({
                     variant="ghost"
                     disabled={isRowBusy}
                     data-testid={`node-delete-btn-${node.id}`}
-                    className="text-destructive hover:text-destructive"
-                    onClick={() => void handleDeleteNode(node)}
+                    className="text-destructive-foreground hover:text-destructive-foreground"
+                    onClick={() => setDeleteTarget(node)}
                   >
                     <Trash2 aria-hidden="true" className="size-3" />
                     <span>移除</span>
@@ -797,20 +806,17 @@ export function NodesSettingsSection({
       {/* Desktop One-Click Node Provisioning (Local Mac / WSL2 / SSH) */}
       {(canOneClickLocalMac || canOneClickWsl || canOneClickSsh) && (
         <div
-          className="flex flex-col gap-3 rounded-xl border border-brand/25 bg-brand-soft/30 p-4"
+          className="flex flex-col gap-3 rounded-xl border border-border bg-[var(--surface-sunken)] p-4"
           data-testid="desktop-oneclick-node-card"
         >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-              <Zap aria-hidden="true" className="size-3.5 text-brand" />
-              <span>桌面端一键接入执行节点（免复制命令）</span>
-            </div>
-            <Badge size="sm" variant="secondary">自动安装并保活</Badge>
+          <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+            <Zap aria-hidden="true" className="size-3.5 text-brand" />
+            <span>一键接入执行节点</span>
           </div>
 
           <div className="flex flex-col gap-1">
             <Label htmlFor="node-provision-hub-url" className="text-xs text-muted-foreground">
-              节点回连的主控 Hub 地址（供目标机器访问）
+              主控 Hub 地址
             </Label>
             <Input
               id="node-provision-hub-url"
@@ -823,11 +829,11 @@ export function NodesSettingsSection({
           </div>
 
           {canOneClickLocalMac && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background/80 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
               <div className="min-w-44 flex-1">
-                <div className="text-xs font-medium text-foreground">将当前 Mac 本机接入为执行节点</div>
-                <div className="text-[11px] text-muted-foreground">
-                  自动复用或下载独立版 mgs 并注册为 macOS LaunchAgent 常驻保活，连接当前远端主控 Hub。
+                <div className="text-xs font-medium text-foreground">接入当前 Mac</div>
+                <div className="text-xs text-muted-foreground">
+                  安装常驻服务并连接到当前远端主控 Hub。
                 </div>
               </div>
               <Button
@@ -845,10 +851,10 @@ export function NodesSettingsSection({
           )}
 
           {canOneClickWsl && envInfo && (
-            <div className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-background/80 p-3">
+            <div className="flex flex-wrap items-end gap-2 border-t border-border/70 pt-3">
               <div className="min-w-44 flex-1">
                 <Label htmlFor="oneclick-wsl-distro" className="mb-1 block text-xs text-muted-foreground">
-                  本机 WSL2 发行版（接入后自动绑定编辑器映射）
+                  WSL2 发行版
                 </Label>
                 <SimpleSelect
                   id="oneclick-wsl-distro"
@@ -875,20 +881,20 @@ export function NodesSettingsSection({
           {canOneClickSsh && envInfo && (
             <form
               onSubmit={(e) => void handleOneClickSshNode(e)}
-              className="flex flex-col gap-2 rounded-lg border border-border bg-background/80 p-3"
+              className="flex flex-col gap-2 border-t border-border/70 pt-3"
             >
               <Label htmlFor="oneclick-ssh-host" className="text-xs text-muted-foreground">
-                通过 SSH 一键部署远端 Linux / Mac 执行节点
+                通过 SSH 部署远端节点
               </Label>
               {envInfo.sshHosts.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-muted-foreground">~/.ssh/config：</span>
+                  <span className="text-xs text-muted-foreground">SSH 主机：</span>
                   {envInfo.sshHosts.slice(0, 6).map((host) => (
                     <button
                       key={host}
                       type="button"
                       onClick={() => setSshHostInput(host)}
-                      className="cursor-pointer rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:border-brand hover:text-brand"
+                      className="cursor-pointer rounded-full border border-border bg-[var(--surface-paper)] px-2 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                     >
                       {host}
                     </button>
@@ -920,7 +926,7 @@ export function NodesSettingsSection({
           )}
 
           {provisionLogs.length > 0 && (
-            <pre className="max-h-32 overflow-auto rounded-lg border border-border bg-surface p-2.5 font-mono text-[11px] leading-relaxed text-muted-foreground">
+            <pre className="max-h-32 overflow-auto rounded-lg border border-border bg-[var(--surface-paper)] p-2.5 font-mono text-xs leading-relaxed text-muted-foreground">
               {provisionLogs.join("\n")}
             </pre>
           )}
@@ -942,8 +948,7 @@ export function NodesSettingsSection({
               </Button>
             </div>
             <p className="text-muted-foreground">
-              在目标设备（如 WSL）执行上述命令即可立即连入；如需开机自启，附加 <code className="font-mono">--save-only</code>{" "}
-              后再执行 <code className="font-mono">mgs node install</code>。
+              在目标设备执行上述命令即可连入。
             </p>
           </AlertDescription>
         </Alert>
@@ -951,14 +956,14 @@ export function NodesSettingsSection({
 
       <form
         onSubmit={(e) => void handleAddNode(e)}
-        className="flex flex-col gap-3 rounded-xl border border-border bg-muted/30 p-4"
+        className="flex flex-col gap-3 rounded-xl border border-border bg-[var(--surface-sunken)] p-4"
         data-testid="add-node-form"
       >
-        <div className="text-xs font-medium text-foreground">手动生成远端节点接入命令</div>
+        <div className="text-xs font-medium text-foreground">手动生成接入命令</div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="new-node-id" className="text-xs">
-              节点 ID（小写字母/数字/连字符）
+              节点 ID
             </Label>
             <Input
               id="new-node-id"
@@ -996,6 +1001,41 @@ export function NodesSettingsSection({
           </Button>
         </div>
       </form>
+
+      <AlertDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(next) => {
+          if (!next) setDeleteTarget(null);
+        }}
+      >
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>移除节点「{deleteTarget?.name}」？</AlertDialogTitle>
+            <AlertDialogDescription>
+              移除后该设备将断开连接，且令牌立即失效。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button type="button" variant="ghost" size="sm" />}>
+              取消
+            </AlertDialogClose>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              loading={Boolean(deleteTarget && busyId === deleteTarget.id)}
+              onClick={async () => {
+                if (!deleteTarget) return;
+                const target = deleteTarget;
+                setDeleteTarget(null);
+                await handleDeleteNode(target);
+              }}
+            >
+              移除
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
     </div>
   );
 }

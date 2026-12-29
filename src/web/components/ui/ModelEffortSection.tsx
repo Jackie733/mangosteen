@@ -55,7 +55,7 @@ export function ModelEffortSection({
           <Brain aria-hidden="true" className="size-3.5" />
           <span>{title}</span>
         </span>
-        <span className="truncate font-mono text-[11px] text-muted-foreground">
+        <span className="truncate font-mono text-xs text-muted-foreground">
           {lockedLabel}
         </span>
       </div>
@@ -73,7 +73,7 @@ export function ModelEffortSection({
           <Brain aria-hidden="true" className="size-3.5" />
           <span>{title}</span>
         </span>
-        <span className="truncate text-[11px] text-muted-foreground">当前模型不支持</span>
+        <span className="truncate text-xs text-muted-foreground">当前模型不支持</span>
       </div>
     );
   }
@@ -114,7 +114,7 @@ export function ModelEffortSection({
         </span>
         <span
           data-testid={`${testIdPrefix}-hint`}
-          className="min-w-0 truncate text-[11px] text-muted-foreground"
+          className="min-w-0 truncate text-xs text-muted-foreground"
         >
           {headerHint}
         </span>

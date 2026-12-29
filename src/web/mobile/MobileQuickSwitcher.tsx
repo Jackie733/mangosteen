@@ -120,8 +120,8 @@ export function MobileQuickSwitcher({
       testId="mobile-quick-switcher"
     >
       {totalCount > 5 && (
-        <div className="shrink-0 border-b border-border px-4 py-2.5">
-          <div className="flex items-center gap-2 rounded-xl border border-border/80 bg-background px-3 focus-within:border-brand focus-within:ring-2 focus-within:ring-brand-soft">
+        <div data-vaul-no-drag="" className="shrink-0 border-b border-border px-4 py-2.5">
+          <div className="flex items-center gap-2 rounded-xl border border-border/80 bg-[var(--surface-sunken)] px-3 focus-within:border-brand focus-within:ring-2 focus-within:ring-brand-soft">
             <Search aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
             <input
               type="search"
@@ -136,9 +136,9 @@ export function MobileQuickSwitcher({
                 type="button"
                 aria-label="清空搜索"
                 onClick={() => setQuery("")}
-                className="grid size-9 place-items-center text-muted-foreground"
+                className="-mr-2 grid size-11 place-items-center text-muted-foreground"
               >
-                <X className="size-4" />
+                <X aria-hidden="true" className="size-4" />
               </button>
             )}
           </div>
@@ -190,7 +190,7 @@ export function MobileQuickSwitcher({
                         </span>
                         <span className="min-w-0 flex-1">
                           <span className="flex items-start gap-1.5">
-                            <span className="line-clamp-2 flex-1 text-sm font-medium leading-snug [overflow-wrap:anywhere]">
+                            <span className="line-clamp-2 flex-1 text-base font-medium leading-snug [overflow-wrap:anywhere]">
                               {item.task.title}
                             </span>
                             {unread && !isCurrent && (
@@ -202,8 +202,12 @@ export function MobileQuickSwitcher({
                           </span>
                           <span className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
                             <span className="shrink-0">{statusLabel}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="truncate">{item.projectName}</span>
+                            {section.id !== "recent" && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="truncate">{item.projectName}</span>
+                              </>
+                            )}
                             <time className="ml-auto shrink-0 tabular-nums">
                               {formatMobileTime(item.task.updatedAt)}
                             </time>

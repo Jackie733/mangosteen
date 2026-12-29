@@ -86,6 +86,7 @@ export function usePhoneViewport({ lockDocument = false }: UsePhoneViewportOptio
       window.removeEventListener("orientationchange", scheduleSync);
       window.removeEventListener("focusout", handleFocusOut);
       docEl.classList.remove("mgs-mobile-lock");
+      docEl.style.removeProperty("--mobile-height");
     };
   }, [lockDocument]);
 }

@@ -372,13 +372,13 @@ describe("Mangosteen v7 Browser E2E — Plan reading and quoting", () => {
       await page.mouse.up();
       await page.waitForSelector(quoteBtn, { visible: true, timeout: 5_000 });
 
-      // Calm morphing SelectionIsland exposes "引用到输入框" and "直接追问此段" actions.
+      // Calm morphing SelectionIsland exposes "引用" and "追问" actions.
       await page.waitForSelector('[data-testid="selection-island"]', { visible: true, timeout: 5_000 });
-      expect(await page.$eval(quoteBtn, (el: Element) => (el.textContent ?? "").trim())).toContain("引用到输入框");
+      expect(await page.$eval(quoteBtn, (el: Element) => (el.textContent ?? "").trim())).toContain("引用");
       expect(await page.$eval(quoteBtn, (el: Element) => el.getAttribute("aria-label"))).toBe("引用到输入框");
       expect(
         await page.$eval('[data-testid="selection-island-ask-btn"]', (el: Element) => (el.textContent ?? "").trim()),
-      ).toContain("直接追问此段");
+      ).toContain("追问");
       await page.click(quoteBtn);
       await page.waitForFunction(
         (m: string) => (document.querySelector('[data-testid="plan-quotes"]')?.textContent ?? "").includes(m),
@@ -449,10 +449,11 @@ describe("Mangosteen v7 Browser E2E — Plan reading and quoting", () => {
         { timeout: 5_000 },
       );
       expect(dispatchBodies).toHaveLength(0);
-      await page.click('[data-testid="composer-input"]');
-      await page.keyboard.down("Control");
-      await page.keyboard.press("KeyA");
-      await page.keyboard.up("Control");
+      await page.$eval('[data-testid="composer-input"]', (el: Element) => {
+        const input = el as HTMLTextAreaElement;
+        input.focus();
+        input.select();
+      });
       await page.keyboard.press("Backspace");
 
       await page.type('[data-testid="composer-input"]', "这里改用事件通知，并补充失败恢复");

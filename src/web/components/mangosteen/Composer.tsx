@@ -1100,12 +1100,6 @@ export function Composer({
         void queryClient.invalidateQueries({ queryKey: projectId ? ["tasks", projectId] : ["tasks"] });
         void queryClient.invalidateQueries({ queryKey: qk.hub });
         void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
-
-        if (res.result.kind === "queued") {
-          showToast("已加入待发队列，本轮结束后自动执行", "info");
-        } else if (res.result.kind === "steered") {
-          showToast("已实时插话引导当前任务", "info");
-        }
       }
     } catch (err) {
       if (!taskId) {
@@ -1240,7 +1234,7 @@ export function Composer({
   const ProjectIcon = isGeneral ? MessageSquare : isGitProject ? FolderGit2 : Folder;
   const canSwitchProject = !taskId && Boolean(hub?.hubMode) && (Boolean(generalWorkspace) || hubProjects.length > 1);
   const projectTooltip = isGeneral
-    ? `${GENERAL_WORKSPACE_NAME}：不绑定代码仓库，独立沙箱自由对话`
+    ? `${GENERAL_WORKSPACE_NAME} · 独立自由对话`
     : [
         projectName ? `项目：${projectName}` : null,
         projectRoot ? `目录：${projectRoot}` : null,
@@ -1365,7 +1359,7 @@ export function Composer({
                     setProjectQuery("");
                     setProjectSheetOpen(true);
                   }}
-                  className="inline-flex h-10 min-w-0 max-w-full shrink items-center gap-1.5 rounded-full border border-border/80 bg-surface/80 px-3 text-xs font-medium text-foreground transition-colors active:bg-brand-soft"
+                  className="inline-flex h-11 min-w-0 max-w-full shrink items-center gap-1.5 rounded-full border border-border/80 bg-[var(--surface-sunken)] px-3 text-xs font-medium text-foreground transition-colors active:bg-accent"
                 >
                   <ProjectIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 truncate">{projectName}</span>
@@ -1374,7 +1368,7 @@ export function Composer({
               ) : (
                 <div
                   data-testid="composer-project-indicator"
-                  className="inline-flex h-10 min-w-0 max-w-full shrink items-center gap-1.5 rounded-full border border-border/60 bg-surface/60 px-3 text-xs font-medium text-muted-foreground select-none"
+                  className="inline-flex h-11 min-w-0 max-w-full shrink items-center gap-1.5 rounded-full border border-border/60 bg-[var(--surface-sunken)] px-3 text-xs font-medium text-muted-foreground select-none"
                 >
                   <ProjectIcon aria-hidden="true" className="size-3.5 shrink-0 opacity-80" />
                   <span className="min-w-0 truncate">{projectName}</span>
@@ -1414,7 +1408,7 @@ export function Composer({
             role="listbox"
             aria-label="命令与技能"
             data-testid="composer-slash-menu"
-            className="absolute right-1 bottom-full left-1 z-30 mb-2 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-lg"
+            className="absolute right-1 bottom-full left-1 z-[var(--z-popover)] mb-2 overflow-hidden rounded-xl border border-border bg-[var(--surface-floating)] text-popover-foreground shadow-elev-3"
           >
             <ScrollArea
               className="h-auto"
@@ -1450,7 +1444,7 @@ export function Composer({
                     {item.kind === "skill" && <Sparkles aria-hidden="true" className="size-3 text-brand" />}
                     <span>{item.label}</span>
                     {item.kind === "harness" && item.badge && (
-                      <span className="rounded bg-muted px-1 py-0.5 font-sans text-[10px] font-medium text-muted-foreground">
+                      <span className="rounded bg-[var(--surface-sunken)] px-1.5 py-0.5 font-sans text-xs font-medium text-muted-foreground">
                         {item.badge}
                       </span>
                     )}
@@ -1469,7 +1463,7 @@ export function Composer({
             role="listbox"
             aria-label="引用文件"
             data-testid="composer-mention-menu"
-            className="absolute right-1 bottom-full left-1 z-30 mb-2 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-lg"
+            className="absolute right-1 bottom-full left-1 z-[var(--z-popover)] mb-2 overflow-hidden rounded-xl border border-border bg-[var(--surface-floating)] text-popover-foreground shadow-elev-3"
           >
             <ScrollArea
               className="h-auto"
@@ -1584,17 +1578,17 @@ export function Composer({
             rows={2}
             placeholder={
               nodeOffline
-                ? `设备「${currentNode?.name ?? "远端节点"}」当前离线，开机重连后可继续发送…`
+                ? `设备「${currentNode?.name ?? "远端节点"}」已离线…`
                 : taskClosed
                 ? isGeneral
                   ? "会话已关闭"
                   : "任务已关闭"
                 : pendingElicitations.length > 0
                   ? canSteer
-                    ? "完成上方确认，或直接输入自由回复并插话…"
-                    : "请先完成上方问题确认…"
+                    ? "完成上方确认，或输入插话…"
+                    : "请先完成上方确认…"
                   : activeAsyncQuestions
-                    ? "在上方选择回答，或直接输入自由回复…"
+                    ? "选择上方回答，或直接输入…"
                     : isRunning
                       ? canSteer
                         ? "排队或插话…"
@@ -1741,7 +1735,7 @@ export function Composer({
                   variant="ghost"
                   aria-label="添加附件"
                   disabled={uploading || taskClosed || nodeOffline}
-                  className="size-10 shrink-0 rounded-full text-muted-foreground"
+                  className="size-11 shrink-0 rounded-full text-muted-foreground"
                   onClick={() => fileInputRef.current?.click()}
                 >
                   {uploading ? <Spinner className="size-4" /> : <Paperclip aria-hidden="true" className="size-4" />}
@@ -1755,7 +1749,7 @@ export function Composer({
                   aria-pressed={slashQuery !== null}
                   data-testid="mobile-composer-slash-btn"
                   disabled={taskClosed || nodeOffline}
-                  className="size-9 shrink-0 rounded-full font-mono text-sm font-semibold text-muted-foreground"
+                  className="size-11 shrink-0 rounded-full font-mono text-sm font-semibold text-muted-foreground"
                   onClick={handleMobileTriggerSlash}
                 >
                   /
@@ -1770,7 +1764,7 @@ export function Composer({
                     aria-pressed={mentionQuery !== null}
                     data-testid="mobile-composer-mention-btn"
                     disabled={taskClosed || nodeOffline}
-                    className="size-9 shrink-0 rounded-full text-muted-foreground"
+                    className="size-11 shrink-0 rounded-full text-muted-foreground"
                     onClick={handleMobileTriggerMention}
                   >
                     <AtSign aria-hidden="true" className="size-4" />
@@ -1787,8 +1781,8 @@ export function Composer({
                     data-testid="mobile-composer-dictate-btn"
                     disabled={taskClosed || nodeOffline}
                     className={cn(
-                      "size-9 shrink-0 rounded-full",
-                      dictating ? "text-destructive" : "text-muted-foreground",
+                      "size-11 shrink-0 rounded-full",
+                      dictating ? "text-destructive-foreground" : "text-muted-foreground",
                     )}
                     onClick={handleToggleDictation}
                   >
@@ -1843,7 +1837,7 @@ export function Composer({
                       setOracleQuery("");
                       setOraclePopoverOpen(true);
                     }}
-                    className="inline-flex h-10 min-w-0 max-w-[140px] shrink items-center gap-1 rounded-full border border-brand/40 bg-brand-soft/60 px-2.5 text-xs font-medium text-brand"
+                    className="inline-flex h-11 min-w-0 max-w-[140px] shrink items-center gap-1 rounded-full border border-brand/40 bg-brand-soft/60 px-3 text-xs font-medium text-brand"
                   >
                     <Sparkles aria-hidden="true" className="size-3.5 shrink-0" />
                     <span className="truncate font-mono">{oracleTarget.model}</span>
@@ -1903,7 +1897,7 @@ export function Composer({
                         variant="outline"
                         disabled={submitting || isRestagingAttachments}
                         data-testid="composer-steer-btn"
-                        className="h-10 rounded-full px-3 text-xs font-medium"
+                        className="h-11 rounded-full px-3 text-xs font-medium"
                         onClick={() => void submitMessage({ dispatch: "steer" })}
                       >
                         <CornerDownRight aria-hidden="true" className="size-3.5" />
@@ -1914,7 +1908,7 @@ export function Composer({
                       type="button"
                       disabled={submitting || isRestagingAttachments}
                       data-testid="composer-queue-btn"
-                      className="h-10 rounded-full px-3.5 text-xs font-medium"
+                      className="h-11 rounded-full px-3.5 text-xs font-medium"
                       onClick={() => void submitMessage({ dispatch: "queue" })}
                     >
                       <ListPlus aria-hidden="true" className="size-3.5" />
@@ -1927,8 +1921,8 @@ export function Composer({
                     size="icon-xl"
                     variant="destructive"
                     data-testid="composer-stop-btn"
-                    aria-label={isRunning ? "停止运行" : "停止后台检查/自愈"}
-                    className="size-10 rounded-full"
+                    aria-label={isRunning ? "停止运行" : "停止后台检查"}
+                    className="size-11 rounded-full"
                     onClick={() => void handleStop()}
                   >
                     <Square aria-hidden="true" className="size-4" />
@@ -1939,7 +1933,7 @@ export function Composer({
                     variant="outline"
                     data-testid="composer-reopen-btn"
                     loading={reopening}
-                    className="h-10 rounded-full px-3.5 text-xs font-medium"
+                    className="h-11 rounded-full px-3.5 text-xs font-medium"
                     onClick={() => void handleReopenTask()}
                   >
                     <RotateCcw aria-hidden="true" className="size-3.5" />
@@ -1956,8 +1950,8 @@ export function Composer({
                       taskClosed
                     }
                     data-testid="composer-send-btn"
-                    aria-label={isRestagingAttachments ? "正在恢复附件，请稍候" : "发送消息"}
-                    className="size-10 rounded-full border-brand bg-brand text-brand-foreground hover:bg-brand/90"
+                    aria-label={isRestagingAttachments ? "恢复附件中" : "发送消息"}
+                    className="size-11 rounded-full"
                     onClick={() => void submitMessage({ dispatch: "send" })}
                   >
                     {submitting || isRestagingAttachments ? (
@@ -2070,7 +2064,7 @@ export function Composer({
                     <div className="max-h-72 overflow-y-auto p-1.5">
                       {desktopFilteredGeneralDevices.length > 0 && (
                         <div className="mb-1.5 space-y-0.5">
-                          <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                          <div className="px-2 py-1 text-xs font-medium text-muted-foreground">
                             通用对话
                           </div>
                           {desktopFilteredGeneralDevices.map((dev) => {
@@ -2111,7 +2105,7 @@ export function Composer({
                           {desktopFilteredProjectGroups.map((group) => (
                             <div key={group.profileId} className="space-y-0.5">
                               {desktopOnlineDevices.length > 1 && (
-                                <div className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground">
+                                <div className="px-2 pt-1 pb-0.5 text-xs font-medium text-muted-foreground">
                                   {group.profileName}
                                 </div>
                               )}
@@ -2143,7 +2137,7 @@ export function Composer({
                                       </div>
                                       {proj.root && (
                                         <div
-                                          className="truncate font-mono text-[10px] text-muted-foreground"
+                                          className="truncate font-mono text-xs text-muted-foreground"
                                           title={proj.root}
                                         >
                                           {proj.root}
@@ -2331,7 +2325,7 @@ export function Composer({
                         size="xs"
                         variant="outline"
                         data-testid="composer-oracle-model-btn"
-                        title={`会诊模型：${oracleTarget.harness}/${oracleTarget.model}（独立于主程模型，仅本次与后续 /ask 会诊使用）`}
+                        title={`会诊模型：${oracleTarget.harness}/${oracleTarget.model}`}
                         className="max-w-[min(240px,50vw)] gap-1 border-brand/40 bg-brand-soft/40 text-foreground hover:bg-brand-soft/70"
                       >
                         <Sparkles aria-hidden="true" className="size-3 shrink-0 text-brand" />
@@ -2408,7 +2402,7 @@ export function Composer({
                     variant="error"
                     data-testid="composer-context-usage"
                     data-level={contextUsage.level}
-                    title={`上下文占用 ${formatCompactTokens(contextUsage.peakContextTokens)} / ${formatCompactTokens(contextUsage.contextWindow)}（${contextUsage.percent}%）· 点击填入 /compact 压缩上下文`}
+                    title={`上下文 ${formatCompactTokens(contextUsage.peakContextTokens)} / ${formatCompactTokens(contextUsage.contextWindow)}（${contextUsage.percent}%）· 点击压缩`}
                     className="cursor-pointer font-mono text-xs tabular-nums"
                     render={
                       <button
@@ -2425,7 +2419,7 @@ export function Composer({
                     variant={contextUsage.level === "high" ? "error" : contextUsage.level === "warn" ? "warning" : "secondary"}
                     data-testid="composer-context-usage"
                     data-level={contextUsage.level}
-                    title={`上下文占用 ${formatCompactTokens(contextUsage.peakContextTokens)} / ${formatCompactTokens(contextUsage.contextWindow)}（${contextUsage.percent}%）`}
+                    title={`上下文 ${formatCompactTokens(contextUsage.peakContextTokens)} / ${formatCompactTokens(contextUsage.contextWindow)}（${contextUsage.percent}%）`}
                     className={
                       contextUsage.level === "normal"
                         ? "bg-transparent font-mono text-xs font-normal text-muted-foreground tabular-nums"
@@ -2490,10 +2484,10 @@ export function Composer({
                       data-testid="composer-steer-btn"
                       title={
                         isRestagingAttachments
-                          ? "正在恢复附件，请稍候…"
+                          ? "恢复附件中…"
                           : isCancelAndContinueSteer
-                            ? "中止当前步骤并发送引导（ACP 引擎可能保留未完成改动，Cmd/Ctrl+Enter）"
-                            : "立即插话引导 (Cmd/Ctrl+Enter)"
+                            ? "中断并插话 (⌘↵)"
+                            : "插话 (⌘↵)"
                       }
                       onClick={() => void submitMessage({ dispatch: "steer" })}
                     >
@@ -2506,7 +2500,7 @@ export function Composer({
                     size="xs"
                     disabled={submitting || isRestagingAttachments}
                     data-testid="composer-queue-btn"
-                    title={isRestagingAttachments ? "正在恢复附件，请稍候…" : "加入待发队列 (Enter)"}
+                    title={isRestagingAttachments ? "恢复附件中…" : "加入队列 (Enter)"}
                     onClick={() => void submitMessage({ dispatch: "queue" })}
                   >
                     <ListPlus aria-hidden="true" className="size-3.5" />
@@ -2519,8 +2513,8 @@ export function Composer({
                   size="icon-sm"
                   variant="destructive"
                   data-testid="composer-stop-btn"
-                  aria-label={isRunning ? "停止运行" : "停止后台检查/自愈"}
-                  title={isRunning ? "停止运行" : "停止后台检查/自愈"}
+                  aria-label={isRunning ? "停止运行" : "停止后台检查"}
+                  title={isRunning ? "停止运行" : "停止后台检查"}
                   className="rounded-full"
                   onClick={() => void handleStop()}
                 >
@@ -2549,9 +2543,9 @@ export function Composer({
                     taskClosed
                   }
                   data-testid="composer-send-btn"
-                  aria-label={isRestagingAttachments ? "正在恢复附件，请稍候" : "发送消息"}
-                  title={isRestagingAttachments ? "正在恢复附件，请稍候…" : "发送 (Enter)"}
-                  className="rounded-full border-brand bg-brand text-brand-foreground hover:bg-brand/90"
+                  aria-label={isRestagingAttachments ? "恢复附件中" : "发送消息"}
+                  title={isRestagingAttachments ? "恢复附件中…" : "发送 (Enter)"}
+                  className="rounded-full"
                   onClick={() => void submitMessage({ dispatch: "send" })}
                 >
                   {submitting || isRestagingAttachments ? (
@@ -2614,9 +2608,9 @@ export function Composer({
                           type="button"
                           aria-label="清空搜索"
                           onClick={() => setProjectQuery("")}
-                          className="grid size-9 place-items-center text-muted-foreground"
+                          className="grid size-11 place-items-center text-muted-foreground"
                         >
-                          <X className="size-4" />
+                          <X aria-hidden="true" className="size-4" />
                         </button>
                       )}
                     </div>
@@ -2653,7 +2647,7 @@ export function Composer({
                                 {generalWorkspace.name}
                               </div>
                               <div className="mt-0.5 truncate text-xs text-muted-foreground">
-                                不绑定代码仓库，独立沙箱自由对话
+                                独立自由对话
                               </div>
                             </div>
                             {projectId === GENERAL_WORKSPACE_ID && (
@@ -2691,7 +2685,7 @@ export function Composer({
                                   isOffline && "opacity-60",
                                 )}
                               >
-                                <span className="mobile-icon bg-surface text-muted-foreground">
+                                <span className="mobile-icon bg-[var(--surface-sunken)] text-muted-foreground">
                                   <RowIcon aria-hidden="true" />
                                 </span>
                                 <div className="min-w-0 flex-1">
@@ -2788,7 +2782,7 @@ export function Composer({
                             setOraclePopoverOpen(false);
                           }}
                           className={cn(
-                            "flex min-h-[52px] w-full items-center gap-3 border-t border-border/60 px-4 py-2.5 text-left first:border-t-0 active:bg-brand-soft",
+                            "flex min-h-[52px] w-full items-center gap-3 border-t border-border/60 px-4 py-2.5 text-left first:border-t-0 active:bg-accent",
                             selected && "bg-brand-soft/60",
                           )}
                         >

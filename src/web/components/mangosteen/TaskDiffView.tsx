@@ -173,7 +173,7 @@ function DiffBinaryImagePreview({
         aria-label={`放大预览 ${name}`}
         title="点击放大预览"
         onClick={() => setLightboxOpen(true)}
-        className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden rounded-xl border border-border bg-muted p-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden rounded-xl border border-border bg-[var(--surface-sunken)] p-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
       >
         <img
           src={src}
@@ -560,13 +560,13 @@ function PatchLines({
                     data-targeted={targetedIndices.has(left.rowIndex) ? "true" : undefined}
                     data-target-anchor={left.rowIndex === anchorIndex ? "true" : undefined}
                   >
-                    <span className="task-diff-gutter" title="旧行号">
+                    <span className="task-diff-gutter">
                       {canComment && (
                         <button
                           type="button"
                           data-testid="task-diff-line-comment-btn"
                           className="task-diff-comment-trigger touch-visible"
-                          title="给此行添加审查批注"
+                          title="添加批注"
                           aria-label={`给第 ${left.row.old ?? left.row.next ?? left.rowIndex + 1} 行添加批注`}
                           onClick={() => {
                             setEditingRowIndex(editingRowIndex === left.rowIndex ? null : left.rowIndex);
@@ -599,13 +599,13 @@ function PatchLines({
                     data-targeted={targetedIndices.has(right.rowIndex) ? "true" : undefined}
                     data-target-anchor={!isSameContext && right.rowIndex === anchorIndex ? "true" : undefined}
                   >
-                    <span className="task-diff-gutter" title="新行号">
+                    <span className="task-diff-gutter">
                       {canComment && !isSameContext && (
                         <button
                           type="button"
                           data-testid="task-diff-line-comment-btn"
                           className="task-diff-comment-trigger touch-visible"
-                          title="给此行添加审查批注"
+                          title="添加批注"
                           aria-label={`给第 ${right.row.next ?? right.row.old ?? right.rowIndex + 1} 行添加批注`}
                           onClick={() => {
                             setEditingRowIndex(editingRowIndex === right.rowIndex ? null : right.rowIndex);
@@ -672,13 +672,13 @@ function PatchLines({
               data-targeted={targetedIndices.has(index) ? "true" : undefined}
               data-target-anchor={index === anchorIndex ? "true" : undefined}
             >
-              <span className="task-diff-gutter" title="旧行号">
+              <span className="task-diff-gutter">
                 {canComment && (
                   <button
                     type="button"
                     data-testid="task-diff-line-comment-btn"
                     className="task-diff-comment-trigger touch-visible"
-                    title="给此行添加审查批注"
+                    title="添加批注"
                     aria-label={`给第 ${next ?? old ?? index + 1} 行添加批注`}
                     onClick={() => {
                       setEditingRowIndex(isEditing ? null : index);
@@ -690,7 +690,7 @@ function PatchLines({
                 )}
                 {old}
               </span>
-              <span className="task-diff-gutter" title="新行号">{next}</span>
+              <span className="task-diff-gutter">{next}</span>
               <span className="task-diff-sign">{kind === "add" ? "+" : kind === "delete" ? "−" : ""}</span>
               <code>
                 <CodeTokens text={text} tokens={tokensByRow.get(index)} />
@@ -913,7 +913,7 @@ export function TaskDiffView({
     content = (
       <Empty className="gap-3 py-8 px-4">
         <EmptyHeader className="gap-1">
-          <EmptyTitle className="text-xs font-medium">无法加载 Diff</EmptyTitle>
+          <EmptyTitle className="text-xs font-medium">{DIFF_COPY.unavailableTitle}</EmptyTitle>
         </EmptyHeader>
         <EmptyContent>
           <Button size="xs" variant="outline" onClick={request.refresh}>
@@ -1013,31 +1013,31 @@ export function TaskDiffView({
 
   return (
     <div ref={layoutRef} className="task-diff" data-testid="task-diff">
-      <div
-        className="task-diff-comparison"
-        data-testid="task-diff-comparison"
-        title={comparison.directionLabel}
-        aria-label={comparison.ariaLabel}
-      >
-        <span className="task-diff-compare-side">
-          <span className="task-diff-compare-role">{comparison.baseRole}</span>
-          <span className="task-diff-compare-ref" data-testid="task-diff-base-ref" title={comparison.baseLabel}>
-            {comparison.baseLabel}
-          </span>
-        </span>
-        <ArrowRight aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-        <span className="task-diff-compare-side">
-          <span className="task-diff-compare-role">{comparison.candidateRole}</span>
-          <span
-            className="task-diff-compare-ref"
-            data-testid="task-diff-candidate-ref"
-            title={comparison.candidateLabel}
-          >
-            {comparison.candidateLabel}
-          </span>
-        </span>
-      </div>
       <div className="task-diff-toolbar">
+        <div
+          className="task-diff-comparison"
+          data-testid="task-diff-comparison"
+          title={comparison.directionLabel}
+          aria-label={comparison.ariaLabel}
+        >
+          <span className="task-diff-compare-side">
+            <span className="task-diff-compare-role">{comparison.baseRole}</span>
+            <span className="task-diff-compare-ref" data-testid="task-diff-base-ref" title={comparison.baseLabel}>
+              {comparison.baseLabel}
+            </span>
+          </span>
+          <ArrowRight aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+          <span className="task-diff-compare-side">
+            <span className="task-diff-compare-role">{comparison.candidateRole}</span>
+            <span
+              className="task-diff-compare-ref"
+              data-testid="task-diff-candidate-ref"
+              title={comparison.candidateLabel}
+            >
+              {comparison.candidateLabel}
+            </span>
+          </span>
+        </div>
         <span className="task-diff-wide-count" data-testid="task-diff-file-count">{scopeStats.fileCountLabel}</span>
         <div className="task-diff-picker">
           <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
@@ -1055,7 +1055,9 @@ export function TaskDiffView({
         </div>
         {scopeStats.hasChanges && (
           <span className="task-diff-stats" data-testid="task-diff-stats" aria-label={scopeStats.ariaSummary}>
-            <span>{scopeStats.additionsLabel}</span> <span>{scopeStats.deletionsLabel}</span>
+            {scopeStats.additions > 0 && <span className="task-diff-stat-add">{scopeStats.additionsLabel}</span>}
+            {scopeStats.additions > 0 && scopeStats.deletions > 0 ? " " : null}
+            {scopeStats.deletions > 0 && <span className="task-diff-stat-del">{scopeStats.deletionsLabel}</span>}
           </span>
         )}
         <div className="ms-auto flex shrink-0 items-center gap-1">
@@ -1065,8 +1067,8 @@ export function TaskDiffView({
               aria-label="统一视图"
               aria-pressed={effectiveViewMode === "unified"}
               data-checked={effectiveViewMode === "unified" ? "" : undefined}
-              title="统一视图 (Unified)"
-              className="h-5 px-1.5 text-[11px]"
+              title="统一视图"
+              className="h-5 px-1.5 text-xs"
               onClick={() => setViewMode("unified")}
             >
               <Rows3 aria-hidden="true" className="size-3" />
@@ -1077,8 +1079,8 @@ export function TaskDiffView({
               aria-label="分栏视图"
               aria-pressed={effectiveViewMode === "split"}
               data-checked={effectiveViewMode === "split" ? "" : undefined}
-              title={canSplit ? "分栏视图 (Split)" : "分栏视图（面板宽度 ≥ 680px 时自动启用）"}
-              className="h-5 px-1.5 text-[11px]"
+              title={canSplit ? "分栏视图" : "分栏视图（拉宽面板启用）"}
+              className="h-5 px-1.5 text-xs"
               onClick={() => setViewMode("split")}
             >
               <Columns2 aria-hidden="true" className="size-3" />

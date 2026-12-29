@@ -30,13 +30,13 @@ import { useStreamStore } from "../stores/streamStore.ts";
 import { useUiStore } from "../stores/uiStore.ts";
 
 export const TASK_STATUS_META: Record<TaskDerivedStatus, [string, LucideIcon, string]> = {
-  needs_attention: ["等待回复", MessageCircleQuestion, "text-warning-foreground bg-[var(--warning-soft)]"],
-  checks_failed: ["检查失败", CircleX, "text-destructive bg-[var(--danger-soft)]"],
-  review_concern: ["审查有疑问", CircleAlert, "text-warning-foreground bg-[var(--warning-soft)]"],
+  needs_attention: ["待确认", MessageCircleQuestion, "text-[var(--status-warning-text)] bg-[var(--status-warning-soft)]"],
+  checks_failed: ["检查失败", CircleX, "text-[var(--status-danger-text)] bg-[var(--status-danger-soft)]"],
+  review_concern: ["审查建议", CircleAlert, "text-[var(--status-warning-text)] bg-[var(--status-warning-soft)]"],
   ready_to_deliver: ["待交付", PackageCheck, "text-brand bg-brand-soft"],
-  running: ["运行中", Radio, "text-success-foreground bg-[var(--success-soft)]"],
-  idle: ["空闲", CircleDashed, "text-muted-foreground bg-surface"],
-  closed: ["已关闭", CircleCheck, "text-muted-foreground bg-surface"],
+  running: ["运行中", Radio, "text-[var(--status-success-text)] bg-[var(--status-success-soft)]"],
+  idle: ["空闲", CircleDashed, "text-muted-foreground bg-[var(--surface-sunken)]"],
+  closed: ["已关闭", CircleCheck, "text-muted-foreground bg-[var(--surface-sunken)]"],
 };
 
 export type InboxFilterChip = "all" | "attention" | "running" | "ready_to_deliver";
@@ -95,17 +95,17 @@ function InboxRow({
           <span aria-hidden="true">·</span>
           <span className="truncate">{item.projectName}</span>
           {item.nodeName && item.nodeId && item.nodeId !== LOCAL_NODE_ID && (
-            <span className="shrink-0 rounded bg-surface px-1.5 py-0.5 text-[11px]">
+            <span className="shrink-0 rounded bg-[var(--surface-sunken)] px-1.5 py-0.5 text-xs">
               {item.nodeName}
             </span>
           )}
           {diffStats?.hasChanges && (
-            <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
+            <span className="inline-flex shrink-0 items-center gap-1 font-mono text-xs tabular-nums">
               {item.task.diffStats!.additions > 0 && (
                 <span className="text-success-foreground">+{item.task.diffStats!.additions}</span>
               )}
               {item.task.diffStats!.deletions > 0 && (
-                <span className="text-destructive">
+                <span className="text-destructive-foreground">
                   {DIFF_MINUS_SIGN}
                   {item.task.diffStats!.deletions}
                 </span>
@@ -204,7 +204,6 @@ export function MobileOverview({
         client.refetchQueries({ queryKey: qk.hub }),
         client.refetchQueries({ queryKey: qk.hubAttention }),
       ]);
-      showToast("已刷新收件箱", "info");
     } finally {
       setRefreshing(false);
     }
@@ -282,7 +281,7 @@ export function MobileOverview({
               data-testid={`mobile-inbox-filter-${chip.id}`}
               onClick={() => setFilter(chip.id)}
               className={cn(
-                "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors",
+                "relative inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors pointer-coarse:after:absolute pointer-coarse:after:-inset-y-1 pointer-coarse:after:inset-x-0",
                 active
                   ? "border-brand/40 bg-brand-soft font-semibold text-brand"
                   : "border-border bg-[var(--surface-sunken)] text-muted-foreground active:bg-accent",
@@ -290,7 +289,7 @@ export function MobileOverview({
             >
               <span>{chip.label}</span>
               {chip.count > 0 && (
-                <span className="text-[11px] tabular-nums opacity-85">{chip.count}</span>
+                <span className="text-xs tabular-nums opacity-85">{chip.count}</span>
               )}
             </button>
           );
@@ -303,10 +302,10 @@ export function MobileOverview({
           aria-label="刷新收件箱"
           data-testid="mobile-inbox-refresh"
           disabled={refreshing}
-          className="ml-auto size-8 shrink-0 rounded-full text-muted-foreground"
+          className="ml-auto size-9 shrink-0 rounded-full text-muted-foreground"
           onClick={() => void handleRefresh()}
         >
-          <RefreshCw aria-hidden="true" className={cn("size-3.5", refreshing && "animate-spin")} />
+          <RefreshCw aria-hidden="true" className={cn("size-4", refreshing && "animate-spin")} />
         </Button>
       </div>
 
@@ -349,21 +348,10 @@ export function MobileOverview({
           </div>
         )}
 
-        <div className="flex items-baseline justify-between gap-2">
-          <h1 className="text-xl font-semibold tracking-tight">收件箱</h1>
-          <span className="text-xs text-muted-foreground">
-            {new Date().toLocaleDateString("zh-CN", {
-              month: "long",
-              day: "numeric",
-              weekday: "short",
-            })}
-          </span>
-        </div>
-
         {groups.length > 0 ? (
-          groups.map((group) => (
+          groups.map((group, idx) => (
             <div key={group.id}>
-              <h2 className="mobile-section">
+              <h2 className={cn("mobile-section", idx === 0 && "mt-1")}>
                 {group.label}
                 <span>{group.items.length}</span>
               </h2>
@@ -384,9 +372,9 @@ export function MobileOverview({
         ) : (
           <div
             data-testid="mobile-inbox-empty"
-            className="mobile-group mt-4 flex flex-col items-center gap-2 px-5 py-10 text-center"
+            className="mobile-group mt-2 flex flex-col items-center gap-2 px-5 py-10 text-center"
           >
-            <CircleCheck aria-hidden="true" className="size-7 text-success-foreground/80" />
+            <CircleCheck aria-hidden="true" className="size-7 text-success-foreground" />
             <p className="text-sm font-medium text-foreground">
               {filter === "all"
                 ? "收件箱已清空"
@@ -395,9 +383,6 @@ export function MobileOverview({
                   : filter === "running"
                     ? "当前没有运行中的任务"
                     : "暂无待交付任务"}
-            </p>
-            <p className="text-xs text-muted-foreground">
-              点击右下角「新建」或前往「项目」标签查看全部任务。
             </p>
           </div>
         )}
@@ -465,14 +450,13 @@ export function MobileProjectsTab({
 
   return (
     <section className="mobile-scroll pb-28" data-testid="mobile-projects-tab">
-      <div className="flex items-center justify-between gap-2">
-        <h1 className="text-xl font-semibold tracking-tight">项目</h1>
+      <div className="mb-2 flex items-center justify-end">
         <Button
           type="button"
           size="sm"
           variant="outline"
           data-testid="mobile-add-project-btn"
-          className="h-10 shrink-0 gap-1.5 rounded-full px-3.5 text-xs font-medium"
+          className="h-11 shrink-0 gap-1.5 rounded-full px-4 text-xs font-medium"
           onClick={() => setAddProjectOpen(true)}
         >
           <FolderPlus aria-hidden="true" className="size-4 text-brand" />
@@ -482,7 +466,7 @@ export function MobileProjectsTab({
 
       {general && (
         <>
-          <h2 className="mobile-section">通用会话</h2>
+          <h2 className="mobile-section mt-1">通用会话</h2>
           <div className="mobile-group">
             <button
               type="button"
@@ -490,7 +474,7 @@ export function MobileProjectsTab({
               data-testid="mobile-general-row"
               onClick={() => onOpenProject(general.id ?? GENERAL_WORKSPACE_ID)}
             >
-              <span className="mobile-icon bg-surface text-foreground">
+              <span className="mobile-icon bg-[var(--surface-sunken)] text-foreground">
                 <MessageSquare aria-hidden="true" />
               </span>
               <span className="min-w-0 flex-1">
@@ -543,10 +527,10 @@ export function MobileProjectsTab({
                 {group.id !== LOCAL_NODE_ID && (
                   <span
                     className={
-                      "ml-auto rounded-full px-2 py-0.5 text-[11px] font-medium " +
+                      "ml-auto rounded-full px-2 py-0.5 text-xs font-medium " +
                       (group.online
-                        ? "bg-[var(--success-soft)] text-success-foreground"
-                        : "bg-surface text-muted-foreground")
+                        ? "bg-[var(--status-success-soft)] text-[var(--status-success-text)]"
+                        : "bg-[var(--surface-sunken)] text-muted-foreground")
                     }
                   >
                     {group.online ? "在线" : "离线"}
@@ -567,7 +551,7 @@ export function MobileProjectsTab({
       ) : (
         <>
           <h2 className="mobile-section">
-            项目<span>{unpinnedProjects.length}</span>
+            全部仓库<span>{unpinnedProjects.length}</span>
           </h2>
           <div className="mobile-group" data-testid="mobile-projects">
             {unpinnedProjects.map((p) => (

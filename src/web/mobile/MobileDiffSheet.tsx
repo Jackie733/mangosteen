@@ -134,7 +134,7 @@ function MobilePatchPreview({
                 <div
                   key={index}
                   className={cn(
-                    "bg-[var(--surface-navigator)]/70 px-3 py-0.5 text-[11px] text-brand",
+                    "bg-[var(--surface-sunken)] px-3 py-0.5 text-xs text-brand",
                     wrap ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre",
                   )}
                 >
@@ -180,7 +180,7 @@ function MobilePatchPreview({
                         : "",
                   )}
                 >
-                  <span className="select-none pr-2 text-right text-[11px] text-muted-foreground/80 tabular-nums">
+                  <span className="select-none pr-2 text-right text-xs text-muted-foreground tabular-nums">
                     {lineNumber ?? ""}
                   </span>
                   <span
@@ -228,23 +228,25 @@ function MobilePatchPreview({
                     className="sticky left-0 flex items-start justify-between gap-2 border-y border-brand/25 border-l-3 border-l-brand bg-[var(--surface-raised)] px-3 py-2 font-sans text-xs text-foreground whitespace-normal"
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="text-[11px] font-medium text-brand">
+                      <div className="text-xs font-medium text-brand tabular-nums">
                         批注 · 第 {c.line ?? c.oldLine ?? "?"} 行
                       </div>
                       <div className="mt-0.5 break-words">{c.comment}</div>
                     </div>
                     {onRemoveComment && (
-                      <button
+                      <Button
                         type="button"
+                        variant="ghost"
+                        size="icon-sm"
                         aria-label="删除批注"
                         onClick={(e) => {
                           e.stopPropagation();
                           onRemoveComment(c.id);
                         }}
-                        className="grid size-8 shrink-0 place-items-center rounded-lg text-muted-foreground active:bg-accent"
+                        className="shrink-0 text-muted-foreground"
                       >
-                        <Trash2 className="size-3.5" />
-                      </button>
+                        <Trash2 aria-hidden="true" className="size-3.5" />
+                      </Button>
                     )}
                   </div>
                 ))}
@@ -257,23 +259,25 @@ function MobilePatchPreview({
                     onClick={(e) => e.stopPropagation()}
                   >
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="inline-flex items-center gap-1.5 font-medium text-brand">
+                      <span className="inline-flex items-center gap-1.5 font-medium text-brand tabular-nums">
                         <MessageSquarePlus aria-hidden="true" className="size-3.5" />
                         <span>
                           批注 {filePath}:{lineNumber ?? "?"}
                         </span>
                       </span>
-                      <button
+                      <Button
                         type="button"
+                        variant="ghost"
+                        size="icon-sm"
                         aria-label="关闭行内批注"
                         onClick={() => {
                           setCommentingRowIdx(null);
                           setCommentText("");
                         }}
-                        className="grid size-7 place-items-center rounded text-muted-foreground"
+                        className="text-muted-foreground"
                       >
-                        <X className="size-3.5" />
-                      </button>
+                        <X aria-hidden="true" className="size-3.5" />
+                      </Button>
                     </div>
                     <input
                       type="text"
@@ -447,10 +451,11 @@ export function MobileDiffSheet({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div
+        data-vaul-no-drag=""
         data-testid="mobile-diff-comparison"
         title={comparison.directionLabel}
         aria-label={comparison.ariaLabel}
-        className="flex min-w-0 shrink-0 items-center gap-1.5 border-b border-border bg-[var(--surface-sunken)] px-4 py-2 text-xs"
+        className="flex min-w-0 shrink-0 items-center gap-1.5 border-b border-border bg-[var(--surface-sunken)] px-4 py-1.5 text-xs"
       >
         <span className="inline-flex min-w-0 max-w-[46%] items-center gap-1">
           <span className="shrink-0 text-muted-foreground">{comparison.baseRole}</span>
@@ -468,6 +473,7 @@ export function MobileDiffSheet({
       </div>
 
       <div
+        data-vaul-no-drag=""
         data-testid="mobile-diff-summary"
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-[var(--surface-paper)] px-4 py-2 text-sm font-medium tabular-nums"
       >
@@ -479,15 +485,16 @@ export function MobileDiffSheet({
               aria-label={scopeStats.ariaSummary}
               className="inline-flex items-center gap-2 font-mono text-xs"
             >
-              <span className="text-success-foreground">{scopeStats.additionsLabel}</span>
-              <span className="text-destructive">{scopeStats.deletionsLabel}</span>
+              {scopeStats.additions > 0 && (
+                <span className="text-success-foreground">{scopeStats.additionsLabel}</span>
+              )}
+              {scopeStats.deletions > 0 && (
+                <span className="text-destructive-foreground">{scopeStats.deletionsLabel}</span>
+              )}
             </span>
           )}
         </div>
         <div className="flex items-center gap-1.5">
-          {canComment && observation.files.length > 0 && (
-            <span className="text-[11px] font-normal text-muted-foreground">点行批注</span>
-          )}
           {observation.files.length > 0 && (
             <Button
               type="button"
@@ -507,25 +514,25 @@ export function MobileDiffSheet({
       </div>
 
       {observation.files.length > 5 && (
-        <div className="shrink-0 border-b border-border px-4 py-2">
-          <label className="flex items-center gap-2 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs">
-            <Search aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+        <div data-vaul-no-drag="" className="shrink-0 border-b border-border px-4 py-2">
+          <label className="flex items-center gap-2 rounded-lg border border-border bg-[var(--surface-sunken)] px-3 text-xs">
+            <Search aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
             <input
               type="search"
               aria-label="搜索变更文件"
               placeholder="搜索文件…"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              className="min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-muted-foreground"
+              className="h-11 min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-muted-foreground"
             />
             {search && (
               <button
                 type="button"
                 aria-label="清空文件搜索"
                 onClick={() => setSearch("")}
-                className="text-muted-foreground hover:text-foreground"
+                className="-mr-2 grid size-11 shrink-0 place-items-center text-muted-foreground hover:text-foreground"
               >
-                <X aria-hidden="true" className="size-3.5" />
+                <X aria-hidden="true" className="size-4" />
               </button>
             )}
           </label>
@@ -538,7 +545,7 @@ export function MobileDiffSheet({
         data-testid="mobile-diff-files"
       >
         {observation.diffTruncated && (
-          <p className="px-4 pt-2 text-xs text-warning">{DIFF_COPY.remoteTruncatedNotice}</p>
+          <p className="px-4 pt-2 text-xs text-warning-foreground">{DIFF_COPY.remoteTruncatedNotice}</p>
         )}
 
         {!observation.files.length && (
@@ -568,7 +575,7 @@ export function MobileDiffSheet({
             file.status === "A" || file.status === "??"
               ? "text-success-foreground"
               : file.status === "D"
-                ? "text-destructive"
+                ? "text-destructive-foreground"
                 : "text-muted-foreground";
           return (
             <div key={file.path} className="border-t border-border first:border-t-0">
@@ -585,13 +592,13 @@ export function MobileDiffSheet({
                 />
                 <span
                   title={formatFileStatusLabel(file.status)}
-                  className={`shrink-0 rounded bg-surface px-1.5 py-0.5 text-xs font-semibold ${statusTone}`}
+                  className={`shrink-0 rounded bg-[var(--surface-sunken)] px-1.5 py-0.5 text-xs font-semibold ${statusTone}`}
                 >
                   {file.status}
                 </span>
                 <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{file.path}</span>
                 {fileComments.length > 0 && (
-                  <span className="shrink-0 rounded-full bg-brand-soft px-1.5 py-0.5 font-sans text-[11px] font-semibold text-brand tabular-nums">
+                  <span className="shrink-0 rounded-full bg-brand-soft px-1.5 py-0.5 font-sans text-xs font-semibold text-brand tabular-nums">
                     {fileComments.length} 批注
                   </span>
                 )}
@@ -601,7 +608,7 @@ export function MobileDiffSheet({
                       <span className="text-success-foreground">+{lineStats.additions}</span>
                     )}
                     {lineStats.deletions > 0 && (
-                      <span className="text-destructive">
+                      <span className="text-destructive-foreground">
                         {DIFF_MINUS_SIGN}
                         {lineStats.deletions}
                       </span>
@@ -637,16 +644,17 @@ export function MobileDiffSheet({
         })}
       </div>
 
-      {/* Sticky Bottom Bar: Diff Comments Batch + Delivery CTA */}
+      {/* Sticky Bottom Bar: Diff Comments Batch + Delivery CTA (SnapSheet handles safe-area-inset-bottom) */}
       {(diffComments.length > 0 || (canDeliver && onOpenDelivery)) && (
         <div
+          data-vaul-no-drag=""
           data-testid="mobile-diff-sticky-footer"
-          className="flex shrink-0 flex-col gap-2 border-t border-border bg-[var(--surface-floating)] px-4 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))]"
+          className="flex shrink-0 flex-col gap-2 border-t border-border bg-[var(--surface-floating)] px-4 py-2.5"
         >
           {diffComments.length > 0 && (
             <div
               data-testid="mobile-diff-comments-bar"
-              className="flex items-center justify-between gap-2 rounded-xl border border-brand/30 bg-brand-soft/60 px-3 py-2 text-xs"
+              className="flex items-center justify-between gap-2 rounded-xl border border-brand/30 bg-brand-soft px-3 py-2 text-xs"
             >
               <span className="font-medium text-brand tabular-nums">
                 {diffComments.length} 条行内批注

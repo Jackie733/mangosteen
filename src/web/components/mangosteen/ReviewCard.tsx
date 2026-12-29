@@ -25,7 +25,7 @@ import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { cn } from "../../lib/utils.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
+import { Collapsible, CollapsibleTrigger } from "../ui/collapsible.tsx";
 import { ExecutionSteps } from "./ExecutionSteps.tsx";
 import { MarkdownContent } from "./MarkdownContent.tsx";
 import { ReviewFindingsList } from "./ReviewFindingsList.tsx";
@@ -256,14 +256,14 @@ export function ReviewCard({
                         原始报告
                       </span>
                     </CollapsibleTrigger>
-                    <CollapsiblePanel>
-                      <div className="mt-1.5 rounded-lg bg-[var(--surface-paper)] px-3.5 py-3 shadow-[var(--elev-0)]">
+                    {rawReportOpen && (
+                      <div className="mt-1.5 rounded-lg bg-[var(--surface-paper)] px-3.5 py-3 shadow-elev-0">
                         <MarkdownContent
                           content={report.markdown}
                           className="text-xs! leading-relaxed! gap-2!"
                         />
                       </div>
-                    </CollapsiblePanel>
+                    )}
                   </Collapsible>
                 )}
               </div>

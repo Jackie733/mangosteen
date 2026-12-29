@@ -300,22 +300,22 @@ export const TaskRow = memo(function TaskRow({
           data-testid={`task-status-indicator-${task.id}`}
           data-status-tone={indicator.tone}
           className="flex size-3.5 shrink-0 items-center justify-center"
-          title={indicator.label}
         >
+          <span className="sr-only">{indicator.label}</span>
           {indicator.tone === "running" ? (
             <Loader2
               aria-hidden="true"
               className="size-3 animate-spin text-[var(--status-info-text)] motion-reduce:animate-none"
             />
           ) : (
-            <span className={cn("rounded-full", glyphDotClass(indicator.tone))} />
+            <span aria-hidden="true" className={cn("rounded-full", glyphDotClass(indicator.tone))} />
           )}
         </span>
 
         {/* Middle slot: strictly single-line task title (font-medium ONLY when unread) */}
         <span
           className={cn(
-            "min-w-0 flex-1 truncate text-[13px] leading-5",
+            "min-w-0 flex-1 truncate text-sm leading-5",
             isUnread ? "font-medium text-foreground" : "font-normal",
             isSelected && "text-foreground",
           )}
@@ -327,16 +327,14 @@ export const TaskRow = memo(function TaskRow({
         {branchBadge && (
           <span
             data-testid={`sidebar-task-branch-${task.id}`}
-            title={branchTooltip}
-            className="max-w-[64px] shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
+            className="max-w-[64px] shrink-0 truncate font-mono text-xs text-muted-foreground"
           >
             {branchBadge}
           </span>
         )}
         {task.pinned && (
           <span
-            className="shrink-0 text-muted-foreground/65"
-            title="已置顶"
+            className="shrink-0 text-muted-foreground"
             data-testid={`task-pinned-icon-${task.id}`}
           >
             <Pin aria-hidden="true" className="size-2.5 rotate-45" />
@@ -344,29 +342,28 @@ export const TaskRow = memo(function TaskRow({
         )}
         {overlapCount > 0 && (
           <span
-            className="shrink-0 text-warning"
+            className="shrink-0 text-warning-foreground"
             title={overlapTooltip}
             data-testid={`sidebar-overlap-${task.id}`}
           >
             <GitCompareArrows aria-hidden="true" className="size-3" />
           </span>
         )}
-        <span className="inline-flex min-w-[20px] shrink-0 items-center justify-end gap-1 text-[11px] leading-none tabular-nums text-[var(--text-tertiary)] group-hover:invisible group-focus-within:invisible group-has-[[data-popup-open]]:invisible">
+        <span className="inline-flex min-w-[20px] shrink-0 items-center justify-end gap-1 text-xs leading-none tabular-nums text-[var(--text-tertiary)] group-hover:invisible group-focus-within:invisible group-has-[[data-popup-open]]:invisible">
           {pr && (
             <span
               data-testid={`sidebar-task-pr-${task.id}`}
               data-pr-state={pr.state}
               data-pr-ci={pr.ciStatus ?? ""}
-              title={`PR #${pr.number} · ${prStateText}`}
               className={cn(
                 "inline-flex items-center justify-center",
                 pr.state === "merged"
-                  ? "text-brand/80"
+                  ? "text-brand"
                   : pr.state === "closed"
-                    ? "text-muted-foreground/60"
+                    ? "text-muted-foreground"
                     : pr.ciStatus === "failure"
-                      ? "text-destructive"
-                      : "text-success-foreground/80",
+                      ? "text-destructive-foreground"
+                      : "text-success-foreground",
               )}
             >
               {pr.state === "merged" ? (
@@ -380,9 +377,9 @@ export const TaskRow = memo(function TaskRow({
         </span>
       </button>
 
-      {/* Sibling overflow menu button — vertically centered, swapped in-place, never nested inside <button> */}
+      {/* Sibling overflow menu button — vertically centered, swapped in-place on hover; flows inline on touch devices without covering time */}
       <div
-        className="touch-visible pointer-events-none absolute top-1/2 right-1 -translate-y-1/2 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 has-[[data-popup-open]]:pointer-events-auto has-[[data-popup-open]]:opacity-100"
+        className="touch-visible touch-inline-action pointer-events-none absolute top-1/2 right-1 -translate-y-1/2 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 has-[[data-popup-open]]:pointer-events-auto has-[[data-popup-open]]:opacity-100"
         onClick={(e) => e.stopPropagation()}
       >
         <Menu>

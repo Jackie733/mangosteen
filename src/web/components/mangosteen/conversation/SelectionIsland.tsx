@@ -419,13 +419,13 @@ export function SelectionIsland({
             data-testid={quoteButtonTestId}
             aria-label="引用到输入框"
             title="引用到输入框"
-            className="h-7 rounded-full px-2.5 text-xs font-medium text-foreground hover:bg-brand-soft hover:text-brand"
+            className="h-7 rounded-full px-2.5 text-xs font-medium text-foreground hover:bg-accent"
             onPointerDown={(event) => event.preventDefault()}
             onMouseDown={(event) => event.preventDefault()}
             onClick={handleQuote}
           >
             <Quote aria-hidden="true" className="size-3.5 text-brand" />
-            <span>引用到输入框</span>
+            <span>引用</span>
           </Button>
           {onAsk && (
             <>
@@ -446,7 +446,7 @@ export function SelectionIsland({
                 }}
               >
                 <CornerDownRight aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                <span>直接追问此段</span>
+                <span>追问</span>
               </Button>
             </>
           )}
@@ -460,7 +460,7 @@ export function SelectionIsland({
           }}
         >
           <div className="flex items-center justify-between gap-2 px-1">
-            <span className="min-w-0 flex-1 truncate border-l-2 border-brand pl-2 text-[11px] text-muted-foreground">
+            <span className="min-w-0 flex-1 truncate border-l-2 border-brand pl-2 text-xs text-muted-foreground">
               {previewSnippet}
             </span>
             <Button
@@ -493,14 +493,14 @@ export function SelectionIsland({
                   clearSelection();
                 }
               }}
-              placeholder="针对此段追问，Enter 填入输入框…"
-              className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-brand focus:outline-none"
+              placeholder="针对此段输入追问…"
+              className="h-7 min-w-0 flex-1 rounded-md border border-border bg-[var(--surface-sunken)] px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-brand focus:outline-none"
             />
             <Button
               type="submit"
               size="xs"
               data-testid="selection-island-ask-submit"
-              className="h-7 shrink-0 bg-brand px-2.5 text-xs text-brand-foreground hover:bg-brand/90"
+              className="h-7 shrink-0 px-2.5 text-xs"
             >
               <Send aria-hidden="true" className="size-3" />
               <span>追问</span>

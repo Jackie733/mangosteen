@@ -43,21 +43,21 @@ const MODE_OPTIONS: Array<{
 }> = [
   {
     id: "spawn",
-    label: "新建 Worktree",
-    shortLabel: "Worktree",
-    hint: "基于所选分支切出独立 task/* 沙箱，支持多任务并行且不动主目录",
+    label: "独立工作区",
+    shortLabel: "工作区",
+    hint: "隔离副本运行，不影响主目录",
   },
   {
     id: "attach",
     label: "续写此分支",
     shortLabel: "续写",
-    hint: "在独立 Worktree 直接检出已有分支继续提交，保留既有历史且不动主目录",
+    hint: "直接续写该分支历史，不影响主目录",
   },
   {
     id: "main_dir",
     label: "主目录直跑",
     shortLabel: "主目录",
-    hint: "直接在项目主目录运行；选择其他分支将在启动前安全切换主目录 HEAD",
+    hint: "直接在项目主目录修改并运行",
   },
 ];
 
@@ -281,15 +281,11 @@ export function BranchWorkspacePicker({
       : effectiveMode === "main_dir"
         ? FolderGit2
         : GitBranch;
-  const modeShortLabel = MODE_OPTIONS.find((m) => m.id === effectiveMode)?.shortLabel ?? "Worktree";
+  const modeShortLabel = MODE_OPTIONS.find((m) => m.id === effectiveMode)?.shortLabel ?? "工作区";
   const activeModeMeta = MODE_OPTIONS.find((m) => m.id === activeMode) ?? MODE_OPTIONS[0]!;
   const triggerTitle = selectionError
     ? selectionError
-    : effectiveMode === "spawn"
-      ? `新建独立 Worktree（基于 ${effectiveBranch}）· 点击切换分支或执行模式`
-      : effectiveMode === "attach"
-        ? `独立 Worktree 续写已有分支 ${effectiveBranch} · 点击切换分支或执行模式`
-        : `直接在项目主目录运行（分支 ${effectiveBranch}）· 点击切换分支或执行模式`;
+    : `${modeShortLabel} · ${effectiveBranch}`;
 
   const renderBranchRow = (item: ProjectBranchItem) => {
     const isSelected =
@@ -355,10 +351,10 @@ export function BranchWorkspacePicker({
               )}
             </div>
             {item.subject && (
-              <span className="truncate text-[11px] text-muted-foreground">{item.subject}</span>
+              <span className="truncate text-xs text-muted-foreground">{item.subject}</span>
             )}
           </div>
-          <div className="flex shrink-0 items-center gap-1.5 text-[11px] font-mono text-muted-foreground tabular-nums">
+          <div className="flex shrink-0 items-center gap-1.5 text-xs font-mono text-muted-foreground tabular-nums">
             {item.source === "local" && item.aheadRemote > 0 && (
               <span className="inline-flex items-center text-success-foreground" title={`领先远端 ${item.aheadRemote} 提交`}>
                 <ArrowUp aria-hidden="true" className="size-3" />
@@ -379,7 +375,7 @@ export function BranchWorkspacePicker({
             type="button"
             size="xs"
             variant="ghost"
-            className="shrink-0 px-1.5 text-[11px] text-muted-foreground"
+            className="shrink-0 px-1.5 text-xs text-muted-foreground"
             title={`跳转到占用该分支的任务「${item.checkedOutTaskTitle ?? item.checkedOutTaskId}」`}
             onClick={() => {
               setOpen(false);
@@ -506,6 +502,9 @@ export function BranchWorkspacePicker({
         <button
           type="button"
           disabled={disabled}
+          aria-label={`分支与工作区模式：${modeShortLabel} ${effectiveBranch}`}
+          aria-expanded={open}
+          aria-haspopup="dialog"
           data-testid="composer-worktree-toggle"
           data-branch-mode={effectiveMode}
           data-branch-name={selection?.branch ?? fallbackBranch ?? ""}
@@ -513,16 +512,16 @@ export function BranchWorkspacePicker({
           data-branch-invalid={selectionError ? "true" : undefined}
           onClick={() => !disabled && handleOpenChange(true)}
           className={cn(
-            "inline-flex h-10 min-w-0 max-w-full shrink items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors active:bg-brand-soft disabled:opacity-50",
+            "inline-flex h-11 min-w-0 max-w-full shrink items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors active:bg-accent disabled:opacity-50",
             selectionError
-              ? "border-destructive/40 bg-destructive/10 text-destructive"
+              ? "border-destructive/40 bg-[var(--status-danger-soft)] text-[var(--status-danger-text)]"
               : effectiveMode === "attach"
-                ? "border-brand/30 bg-brand-soft/70 text-brand"
+                ? "border-brand/30 bg-brand-soft text-brand"
                 : effectiveMode === "main_dir"
                   ? isNonDefault
-                    ? "border-warning/40 bg-warning/12 text-warning-foreground"
-                    : "border-border/80 bg-surface/80 text-muted-foreground"
-                  : "border-brand/30 bg-brand-soft/60 text-brand",
+                    ? "border-warning/40 bg-[var(--status-warning-soft)] text-[var(--status-warning-text)]"
+                    : "border-border/80 bg-[var(--surface-sunken)] text-muted-foreground"
+                  : "border-brand/30 bg-brand-soft text-brand",
           )}
         >
           <ModeIcon aria-hidden="true" className="size-3.5 shrink-0" />
@@ -544,7 +543,7 @@ export function BranchWorkspacePicker({
 
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               {/* Section A: Execution Mode Segmented Control */}
-              <div className="shrink-0 border-b border-border bg-surface/60 px-4 py-3">
+              <div className="shrink-0 border-b border-border bg-[var(--surface-sunken)] px-4 py-3">
                 <div
                   role="radiogroup"
                   aria-label="分支执行模式"
@@ -558,7 +557,6 @@ export function BranchWorkspacePicker({
                         type="button"
                         role="radio"
                         aria-checked={selected}
-                        aria-pressed={selected}
                         data-testid={`branch-mode-${opt.id}`}
                         onClick={() => handleModeSwitch(opt.id)}
                         className="text-xs font-medium"
@@ -575,7 +573,7 @@ export function BranchWorkspacePicker({
                   <div
                     role="alert"
                     data-testid="branch-picker-selection-error"
-                    className="mt-2 flex items-center gap-2 rounded-xl bg-destructive/12 px-3 py-2 text-xs text-destructive"
+                    className="mt-2 flex items-center gap-2 rounded-xl bg-[var(--status-danger-soft)] px-3 py-2 text-xs text-[var(--status-danger-text)]"
                   >
                     <AlertTriangle aria-hidden="true" className="size-4 shrink-0" />
                     <span>{selectionError}</span>
@@ -585,7 +583,7 @@ export function BranchWorkspacePicker({
                   <div
                     role="status"
                     data-testid="branch-picker-main-dirty-hint"
-                    className="mt-2 flex items-center gap-2 rounded-xl bg-warning/12 px-3 py-2 text-xs text-warning-foreground"
+                    className="mt-2 flex items-center gap-2 rounded-xl bg-[var(--status-warning-soft)] px-3 py-2 text-xs text-[var(--status-warning-text)] tabular-nums"
                   >
                     <AlertTriangle aria-hidden="true" className="size-4 shrink-0" />
                     <span>
@@ -597,7 +595,7 @@ export function BranchWorkspacePicker({
 
               {/* Section B: Search + Fetch + Create Branch (16px inputs to prevent iOS Safari zoom) */}
               <div className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2.5">
-                <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-border/80 bg-background px-3 focus-within:border-brand focus-within:ring-2 focus-within:ring-brand-soft">
+                <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-border/80 bg-[var(--surface-sunken)] px-3 focus-within:border-brand focus-within:ring-2 focus-within:ring-brand-soft">
                   <Search aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
                   <input
                     type="search"
@@ -613,9 +611,9 @@ export function BranchWorkspacePicker({
                       type="button"
                       aria-label="清空搜索"
                       onClick={() => setQuery("")}
-                      className="grid size-9 place-items-center text-muted-foreground"
+                      className="-mr-2 grid size-11 place-items-center text-muted-foreground"
                     >
-                      <X className="size-4" />
+                      <X aria-hidden="true" className="size-4" />
                     </button>
                   )}
                 </div>
@@ -686,7 +684,7 @@ export function BranchWorkspacePicker({
                       创建
                     </Button>
                   </div>
-                  {createError && <span role="alert" className="text-xs text-destructive">{createError}</span>}
+                  {createError && <span role="alert" className="text-xs text-destructive-foreground">{createError}</span>}
                 </div>
               )}
 
@@ -738,14 +736,14 @@ export function BranchWorkspacePicker({
               </div>
 
               {/* Sticky Done Footer */}
-              <div className="shrink-0 border-t border-border bg-background px-4 py-3">
+              <div className="shrink-0 border-t border-border bg-[var(--surface-floating)] px-4 py-3">
                 <Button
                   type="button"
                   data-testid="mobile-branch-done-btn"
                   className="mobile-primary h-11 w-full font-medium"
                   onClick={() => handleOpenChange(false)}
                 >
-                  完成（{modeShortLabel} · {effectiveBranch}）
+                  完成
                 </Button>
               </div>
             </div>
@@ -773,16 +771,16 @@ export function BranchWorkspacePicker({
             className={cn(
               "max-w-[230px] gap-1",
               selectionError
-                ? "bg-destructive/12 text-destructive hover:bg-destructive/20"
+                ? "bg-[var(--status-danger-soft)] text-[var(--status-danger-text)] hover:opacity-90"
                 : effectiveMode === "attach"
-                  ? "bg-brand-soft/60 text-brand hover:bg-brand-soft"
+                  ? "bg-brand-soft text-brand hover:bg-accent"
                   : effectiveMode === "main_dir"
                     ? isNonDefault
-                      ? "bg-warning/12 text-warning-foreground hover:bg-warning/20"
+                      ? "bg-[var(--status-warning-soft)] text-[var(--status-warning-text)] hover:opacity-90"
                       : "text-muted-foreground"
                     : isNonDefault
-                      ? "bg-brand-soft/60 text-brand hover:bg-brand-soft"
-                      : "text-brand hover:bg-brand-soft",
+                      ? "bg-brand-soft text-brand hover:bg-accent"
+                      : "text-brand hover:bg-accent",
             )}
           >
             <ModeIcon aria-hidden="true" className="size-3.5 shrink-0" />
@@ -807,7 +805,7 @@ export function BranchWorkspacePicker({
             <div
               role="radiogroup"
               aria-label="分支执行模式"
-              className="grid grid-cols-3 gap-1 rounded-lg bg-muted p-0.5"
+              className="grid grid-cols-3 gap-1 rounded-lg bg-[var(--surface-sunken)] p-0.5"
             >
               {MODE_OPTIONS.map((opt) => {
                 const selected = activeMode === opt.id;
@@ -822,7 +820,7 @@ export function BranchWorkspacePicker({
                     className={cn(
                       "rounded-md px-2 py-1 text-xs font-medium transition-colors",
                       selected
-                        ? "bg-background text-foreground shadow-xs"
+                        ? "bg-[var(--surface-floating)] text-foreground shadow-elev-1"
                         : "text-muted-foreground hover:text-foreground",
                     )}
                   >
@@ -831,14 +829,14 @@ export function BranchWorkspacePicker({
                 );
               })}
             </div>
-            <p className="mt-1.5 px-0.5 text-[11px] leading-4 text-muted-foreground">
+            <p className="mt-1.5 px-0.5 text-xs leading-4 text-muted-foreground">
               {activeModeMeta.hint}
             </p>
             {selectionError && (
               <div
                 role="alert"
                 data-testid="branch-picker-selection-error"
-                className="mt-1.5 flex items-center gap-1.5 rounded-md bg-destructive/12 px-2 py-1 text-[11px] text-destructive"
+                className="mt-1.5 flex items-center gap-1.5 rounded-md bg-[var(--status-danger-soft)] px-2 py-1 text-xs text-[var(--status-danger-text)]"
               >
                 <AlertTriangle aria-hidden="true" className="size-3 shrink-0" />
                 <span>{selectionError}</span>
@@ -848,7 +846,7 @@ export function BranchWorkspacePicker({
               <div
                 role="status"
                 data-testid="branch-picker-main-dirty-hint"
-                className="mt-1.5 flex items-center gap-1.5 rounded-md bg-warning/12 px-2 py-1 text-[11px] text-warning-foreground"
+                className="mt-1.5 flex items-center gap-1.5 rounded-md bg-[var(--status-warning-soft)] px-2 py-1 text-xs text-[var(--status-warning-text)] tabular-nums"
               >
                 <AlertTriangle aria-hidden="true" className="size-3 shrink-0" />
                 <span>
@@ -879,7 +877,7 @@ export function BranchWorkspacePicker({
                 variant="ghost"
                 disabled={fetching}
                 data-testid="branch-picker-fetch-btn"
-                title="拉取远端最新分支（git fetch --prune）"
+                title="刷新远端分支"
                 aria-label="刷新远端分支"
                 onClick={() => void handleFetchRemote()}
               >
@@ -891,7 +889,7 @@ export function BranchWorkspacePicker({
               size="icon-xs"
               variant={creatingOpen ? "secondary" : "ghost"}
               data-testid="branch-picker-new-btn"
-              title="基于当前所选分支新建本地分支"
+              title="新建本地分支"
               aria-label="新建分支"
               aria-expanded={creatingOpen}
               onClick={() => {
@@ -905,8 +903,8 @@ export function BranchWorkspacePicker({
 
           {/* Inline Create Branch Form */}
           {creatingOpen && (
-            <div className="flex flex-col gap-1.5 border-b border-border bg-muted/40 px-2.5 py-2">
-              <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+            <div className="flex flex-col gap-1.5 border-b border-border bg-[var(--surface-sunken)] px-2.5 py-2">
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
                 <span>
                   基于 <span className="font-mono text-foreground">{effectiveBranch}</span> 新建分支
                 </span>
@@ -942,7 +940,7 @@ export function BranchWorkspacePicker({
                   创建
                 </Button>
               </div>
-              {createError && <span role="alert" className="text-[11px] text-destructive">{createError}</span>}
+              {createError && <span role="alert" className="text-xs text-destructive-foreground">{createError}</span>}
             </div>
           )}
 
@@ -961,7 +959,7 @@ export function BranchWorkspacePicker({
               <div className="flex flex-col gap-2">
                 {pinnedLocal.length > 0 && (
                   <div data-testid="branch-group-pinned" className="flex flex-col gap-0.5">
-                    <div className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground">
+                    <div className="px-2 pt-1 pb-0.5 text-xs font-medium text-muted-foreground">
                       常用 / 当前
                     </div>
                     {pinnedLocal.map(renderBranchRow)}
@@ -969,7 +967,7 @@ export function BranchWorkspacePicker({
                 )}
                 {otherLocal.length > 0 && (
                   <div data-testid="branch-group-local" className="flex flex-col gap-0.5">
-                    <div className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground">
+                    <div className="px-2 pt-1 pb-0.5 text-xs font-medium text-muted-foreground">
                       本地分支
                     </div>
                     {otherLocal.map(renderBranchRow)}
@@ -977,7 +975,7 @@ export function BranchWorkspacePicker({
                 )}
                 {remoteList.length > 0 && (
                   <div data-testid="branch-group-remote" className="flex flex-col gap-0.5">
-                    <div className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground">
+                    <div className="px-2 pt-1 pb-0.5 text-xs font-medium text-muted-foreground">
                       远端分支 (origin)
                     </div>
                     {remoteList.map(renderBranchRow)}

@@ -138,11 +138,11 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       await page.type('[data-testid="composer-input"]', "第二轮顺序与阶段验证");
       await page.click('[data-testid="composer-send-btn"]');
 
-      // Wait for live-run-stream & fine-grained handshake phase label ("协议握手中…")
+      // Wait for live-run-stream & fine-grained handshake phase label ("连接中…")
       await page.waitForFunction(
         () => {
           const phase = document.querySelector('[data-testid="live-run-phase"]')?.textContent ?? "";
-          return phase.includes("协议握手中");
+          return phase.includes("连接中");
         },
         { timeout: 8_000 },
       );
@@ -167,7 +167,7 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       await page.waitForFunction(
         () => {
           const phase = document.querySelector('[data-testid="live-run-phase"]')?.textContent ?? "";
-          return phase.includes("等待响应");
+          return phase.includes("思考中");
         },
         { timeout: 5_000 },
       );

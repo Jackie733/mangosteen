@@ -238,15 +238,15 @@ describe("Issue #21 Browser E2E — Global Keyboard Loop, Mobile Drawer Focus & 
           { timeout: 5_000 },
         );
 
-        // 4. Global Settings modal: open via keyboard on sidebar-settings-btn, audit localized close label, Escape restores focus
+        // 4. Global Settings modal: open via keyboard on sidebar-settings-btn, audit localized back button, Escape restores focus
         await page.focus('[data-testid="sidebar-settings-btn"]');
         await page.keyboard.press("Enter");
         await page.waitForSelector('[data-testid="global-settings-modal"]', { visible: true, timeout: 5_000 });
-        const settingsCloseLabel = await page.$eval(
-          '[data-testid="global-settings-modal"] [data-slot="dialog-popup"] > button[aria-label], [data-testid="global-settings-modal"] > button[aria-label]',
-          (el) => el.getAttribute("aria-label"),
+        const settingsBackText = await page.$eval(
+          '[data-testid="global-settings-modal"] [data-testid="settings-back-btn"]',
+          (el) => el.textContent?.trim() ?? "",
         );
-        expect(settingsCloseLabel).toBe("关闭");
+        expect(settingsBackText).toContain("返回工作区");
         expect(await auditVisibleA11y(page, '[data-testid="global-settings-modal"]')).toEqual([]);
         await page.keyboard.press("Escape");
         await page.waitForSelector('[data-testid="global-settings-modal"]', { hidden: true, timeout: 5_000 });

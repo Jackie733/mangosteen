@@ -205,14 +205,14 @@ export function AddProjectModal() {
             )}
             {dirData?.roots && dirData.roots.length > 1 && (
               <div className="flex flex-wrap items-center gap-1.5" data-testid="browse-drive-roots">
-                <span className="text-[11px] text-muted-foreground">驱动器：</span>
+                <span className="text-xs text-muted-foreground">驱动器：</span>
                 {dirData.roots.map((drive) => (
                   <Button
                     key={drive}
                     type="button"
                     size="xs"
                     variant={dirData.currentPath.toUpperCase().startsWith(drive.toUpperCase()) ? "secondary" : "outline"}
-                    className="font-mono text-[11px]"
+                    className="font-mono text-xs"
                     disabled={loadingDir || busy}
                     onClick={() => void browse(drive)}
                   >

@@ -281,9 +281,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       });
       void queryClient.invalidateQueries({ queryKey: activeProjectId ? ["tasks", activeProjectId] : ["tasks"] });
       void queryClient.invalidateQueries({ queryKey: qk.hub });
-      if (res.result.kind === "queued") {
-        showToast("修复指令已加入待发队列，本轮结束后自动执行", "info");
-      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "发送修复指令失败", "error");
     }
@@ -306,9 +303,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       });
       void queryClient.invalidateQueries({ queryKey: activeProjectId ? ["tasks", activeProjectId] : ["tasks"] });
       void queryClient.invalidateQueries({ queryKey: qk.hub });
-      if (res.result.kind === "queued") {
-        showToast("修复指令已加入待发队列，本轮结束后自动执行", "info");
-      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "发送修复指令失败", "error");
     }
@@ -330,9 +324,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       });
       void queryClient.invalidateQueries({ queryKey: activeProjectId ? ["tasks", activeProjectId] : ["tasks"] });
       void queryClient.invalidateQueries({ queryKey: qk.hub });
-      if (res.result.kind === "queued") {
-        showToast("已采纳会诊建议并加入待发队列，本轮结束后自动执行", "info");
-      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "采纳会诊建议失败", "error");
     }
@@ -362,12 +353,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
         prev ? { ...prev, detail: updatedDetail } : prev,
       );
       invalidateProjectTasks(activeProjectId, selectedTaskId);
-      showToast(
-        input.disposition === "waived"
-          ? "已忽略该审查项，后续复审将不再重提"
-          : "已恢复该审查项",
-        "info",
-      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : "更新审查项状态失败", "error");
     }
@@ -791,7 +776,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             />
           ) : showHubErrorBar ? (
             <HubStateErrorState
-              className="shrink-0 px-3 py-2 sm:px-4"
+              variant="strip"
               message={hubFetchError instanceof Error ? hubFetchError.message : undefined}
               onRetry={() => refetchHub()}
             />

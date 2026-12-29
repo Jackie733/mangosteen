@@ -16,6 +16,15 @@ import {
 import { api } from "../../api.ts";
 import { queryClient, qk, useHubMcpQuery, useProjectMcpQuery } from "../../queries.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../ui/alert-dialog.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
@@ -23,6 +32,7 @@ import { Input } from "../ui/input.tsx";
 import { Label } from "../ui/label.tsx";
 import { SimpleSelect } from "../ui/select.tsx";
 import { Switch } from "../ui/switch.tsx";
+import { Textarea } from "../ui/textarea.tsx";
 
 interface KvPair {
   key: string;
@@ -131,6 +141,7 @@ export function McpSettingsSection({
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, McpServerTestResult>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<SanitizedMcpServer | null>(null);
 
   const invalidate = async () => {
     if (scope === "project") {
@@ -287,10 +298,10 @@ export function McpSettingsSection({
   return (
     <div className="flex flex-col gap-3.5 text-xs" data-testid={scope === "project" ? "project-pane-mcp" : "global-pane-mcp"}>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-[11px] text-muted-foreground">
+        <p className="text-xs text-muted-foreground">
           {scope === "project"
-            ? "项目级 MCP Server 将在会话启动时原生注入给 Codex 与 ACP Agent；配置与密钥仅存于本机 Hub 私有目录（0600），不会写入仓库。"
-            : "全局 MCP Server 默认对当前设备下所有项目生效，可在单个项目的 MCP 设置中按 ID 覆盖或停用。"}
+            ? "仅对当前项目生效，密钥保存在本机私有目录，不写入仓库。"
+            : "默认对本机所有项目生效，可在单项目中按 ID 覆盖。"}
         </p>
         <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -329,8 +340,8 @@ export function McpSettingsSection({
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="mcp-id" className="text-[11px] text-muted-foreground">
-                ID（小写字母/数字/-/_）
+              <Label htmlFor="mcp-id" className="text-xs text-muted-foreground">
+                ID
               </Label>
               <Input
                 id="mcp-id"
@@ -344,7 +355,7 @@ export function McpSettingsSection({
               />
             </div>
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="mcp-name" className="text-[11px] text-muted-foreground">
+              <Label htmlFor="mcp-name" className="text-xs text-muted-foreground">
                 显示名称
               </Label>
               <Input
@@ -357,7 +368,7 @@ export function McpSettingsSection({
               />
             </div>
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="mcp-transport" className="text-[11px] text-muted-foreground">
+              <Label htmlFor="mcp-transport" className="text-xs text-muted-foreground">
                 传输方式
               </Label>
               <SimpleSelect
@@ -367,7 +378,7 @@ export function McpSettingsSection({
                 onValueChange={(v) => setEditor({ ...editor, transport: v as McpTransportType })}
                 options={[
                   { value: "stdio", label: "stdio（本地进程）" },
-                  { value: "http", label: "http（远端 Streamable HTTP）" },
+                  { value: "http", label: "http（Streamable HTTP）" },
                 ]}
               />
             </div>
@@ -377,7 +388,7 @@ export function McpSettingsSection({
             <>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="mcp-command" className="text-[11px] text-muted-foreground">
+                  <Label htmlFor="mcp-command" className="text-xs text-muted-foreground">
                     启动命令
                   </Label>
                   <Input
@@ -391,7 +402,7 @@ export function McpSettingsSection({
                   />
                 </div>
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="mcp-cwd" className="text-[11px] text-muted-foreground">
+                  <Label htmlFor="mcp-cwd" className="text-xs text-muted-foreground">
                     工作目录（可选）
                   </Label>
                   <Input
@@ -406,24 +417,24 @@ export function McpSettingsSection({
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="mcp-args" className="text-[11px] text-muted-foreground">
-                  参数（每行一个参数）
+                <Label htmlFor="mcp-args" className="text-xs text-muted-foreground">
+                  参数（每行一个）
                 </Label>
-                <textarea
+                <Textarea
                   id="mcp-args"
                   rows={3}
                   data-testid="mcp-input-args"
                   value={editor.argsText}
                   onChange={(e) => setEditor({ ...editor, argsText: e.target.value })}
                   placeholder={"-y\n@gitee/mcp-gitee-ent@latest\n--enabled-toolsets=..."}
-                  className="w-full rounded-lg border border-input bg-background px-2.5 py-2 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="font-mono text-xs"
                 />
               </div>
 
               {/* Secret env pairs */}
               <div className="flex flex-col gap-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-muted-foreground">环境变量（密钥仅写不回显）</span>
+                  <span className="text-xs font-medium text-muted-foreground">环境变量</span>
                   <Button
                     type="button"
                     size="xs"
@@ -441,8 +452,8 @@ export function McpSettingsSection({
                     {editor.mode === "edit" &&
                       editor.originalCommand !== undefined &&
                       editor.originalCommand.trim() !== editor.command.trim() && (
-                        <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                          修改启动命令后，原保存的环境变量凭据将被清除，如需保留请重新输入。
+                        <p className="text-xs text-[var(--status-warning-text)]">
+                          修改启动命令将清除已存环境变量，如需保留请重新输入。
                         </p>
                       )}
                     <div className="flex flex-wrap gap-1.5">
@@ -512,8 +523,8 @@ export function McpSettingsSection({
           ) : (
             <>
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="mcp-url" className="text-[11px] text-muted-foreground">
-                  MCP HTTP Endpoint URL
+                <Label htmlFor="mcp-url" className="text-xs text-muted-foreground">
+                  Endpoint URL
                 </Label>
                 <Input
                   id="mcp-url"
@@ -528,7 +539,7 @@ export function McpSettingsSection({
 
               <div className="flex flex-col gap-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-muted-foreground">HTTP 请求头（密钥仅写不回显）</span>
+                  <span className="text-xs font-medium text-muted-foreground">HTTP 请求头</span>
                   <Button
                     type="button"
                     size="xs"
@@ -546,8 +557,8 @@ export function McpSettingsSection({
                     {editor.mode === "edit" &&
                       editor.originalUrl &&
                       getOriginSafe(editor.originalUrl) !== getOriginSafe(editor.url) && (
-                        <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                          修改目标域名/Origin 后，原保存的请求头凭据将被自动清除以防泄露，如需保留请重新输入。
+                        <p className="text-xs text-[var(--status-warning-text)]">
+                          修改目标域名将清除已存请求头凭据，如需保留请重新输入。
                         </p>
                       )}
                     <div className="flex flex-wrap gap-1.5">
@@ -671,12 +682,12 @@ export function McpSettingsSection({
                       {server.transport}
                     </Badge>
                     {server.envKeys.length > 0 && (
-                      <Badge size="sm" variant="secondary">
+                      <Badge size="sm" variant="secondary" className="tabular-nums">
                         {server.envKeys.length} 个环境变量
                       </Badge>
                     )}
                     {server.headerKeys.length > 0 && (
-                      <Badge size="sm" variant="secondary">
+                      <Badge size="sm" variant="secondary" className="tabular-nums">
                         {server.headerKeys.length} 个请求头
                       </Badge>
                     )}
@@ -716,13 +727,13 @@ export function McpSettingsSection({
                       aria-label={`删除 ${server.name}`}
                       disabled={busyId === server.id}
                       className="text-muted-foreground hover:text-destructive-foreground"
-                      onClick={() => void handleDelete(server)}
+                      onClick={() => setDeleteTarget(server)}
                     >
                       <Trash2 aria-hidden="true" className="size-3" />
                     </Button>
                   </div>
                 </div>
-                <div className="truncate font-mono text-[11px] text-muted-foreground">
+                <div className="truncate font-mono text-xs text-muted-foreground">
                   {server.transport === "stdio"
                     ? `${server.command ?? ""} ${server.args.join(" ")}`.trim()
                     : server.url}
@@ -730,8 +741,10 @@ export function McpSettingsSection({
                 {tr && (
                   <div
                     role={tr.ok ? "status" : "alert"}
-                    className={`flex flex-wrap items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] ${
-                      tr.ok ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-destructive/10 text-destructive-foreground"
+                    className={`flex flex-wrap items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs tabular-nums ${
+                      tr.ok
+                        ? "bg-[var(--status-success-soft)] text-[var(--status-success-text)]"
+                        : "bg-[var(--status-danger-soft)] text-[var(--status-danger-text)]"
                     }`}
                   >
                     {tr.ok ? (
@@ -743,7 +756,7 @@ export function McpSettingsSection({
                           {tr.tools ? ` · ${tr.tools.length} 个工具` : ""}
                         </span>
                         {tr.tools && tr.tools.length > 0 && (
-                          <span className="truncate font-mono text-[10px] opacity-80">
+                          <span className="truncate font-mono text-xs opacity-80">
                             ({tr.tools.slice(0, 6).join(", ")}
                             {tr.tools.length > 6 ? "…" : ""})
                           </span>
@@ -760,7 +773,7 @@ export function McpSettingsSection({
 
           {visibleInheritedGlobals.length > 0 && (
             <div className="mt-1 flex flex-col gap-1.5">
-              <span className="text-[11px] font-medium text-muted-foreground">继承自全局 MCP</span>
+              <span className="text-xs font-medium text-muted-foreground">继承自全局 MCP</span>
               {visibleInheritedGlobals.map((server) => (
                 <div
                   key={server.id}
@@ -796,6 +809,41 @@ export function McpSettingsSection({
           )}
         </div>
       )}
+
+      <AlertDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(next) => {
+          if (!next) setDeleteTarget(null);
+        }}
+      >
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>移除 MCP「{deleteTarget?.name}」？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将同时清除该 MCP 在本机保存的凭据，无法恢复。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button type="button" variant="ghost" size="sm" />}>
+              取消
+            </AlertDialogClose>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              loading={Boolean(deleteTarget && busyId === deleteTarget.id)}
+              onClick={async () => {
+                if (!deleteTarget) return;
+                const target = deleteTarget;
+                setDeleteTarget(null);
+                await handleDelete(target);
+              }}
+            >
+              移除
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
     </div>
   );
 }

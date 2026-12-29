@@ -227,7 +227,7 @@ export function RepoFilePreview({
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       {/* Flat sticky header */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <FileCode2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
           <span
@@ -238,14 +238,14 @@ export function RepoFilePreview({
             {resolvedPath}
           </span>
           {startLine !== undefined && (
-            <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+            <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
               L{startLine}
               {endLine && endLine !== startLine ? `-L${endLine}` : ""}
             </span>
           )}
           {data && (
-            <Badge size="sm" variant="secondary" className="h-5 shrink-0 px-1.5 text-[11px]">
-              {formatSourceLabel(data.source)} · 只读
+            <Badge size="sm" variant="secondary" className="h-5 shrink-0 px-1.5 text-xs">
+              {formatSourceLabel(data.source)}
             </Badge>
           )}
         </div>
@@ -258,14 +258,14 @@ export function RepoFilePreview({
             aria-label="复制路径"
             onClick={handleCopyPath}
           >
-            {copiedPath ? <Check aria-hidden="true" className="size-3.5 text-success" /> : <Copy aria-hidden="true" className="size-3.5" />}
+            {copiedPath ? <Check aria-hidden="true" className="size-3.5 text-success-foreground" /> : <Copy aria-hidden="true" className="size-3.5" />}
           </Button>
           {!isClosed && (
             <Button
               type="button"
               size="icon-xs"
               variant="ghost"
-              title="引用到输入框 (@)"
+              title="引用到输入框"
               aria-label={`引用 ${resolvedPath}`}
               onClick={() => onMention(resolvedPath, startLine, endLine)}
             >
@@ -298,12 +298,16 @@ export function RepoFilePreview({
       </div>
 
       {data?.truncated && (
-        <div className="shrink-0 border-b border-border bg-muted px-3 py-1.5 text-xs text-muted-foreground">
-          文件较大（{(data.sizeBytes / 1024).toFixed(1)} KB），当前仅展示前 512 KB 内容。
+        <div className="shrink-0 border-b border-border bg-[var(--surface-sunken)] px-4 py-1.5 text-xs text-muted-foreground tabular-nums">
+          仅展示前 512 KB（共 {(data.sizeBytes / 1024).toFixed(1)} KB）
         </div>
       )}
 
-      <div ref={containerRef} className="min-h-0 flex-1 overflow-auto bg-background font-mono text-xs leading-5">
+      <div
+        ref={containerRef}
+        data-vaul-no-drag=""
+        className="min-h-0 flex-1 overflow-auto bg-background font-mono text-xs leading-5"
+      >
         {isLoading && !data ? (
           <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
             <Spinner className="size-3.5" />
@@ -325,7 +329,7 @@ export function RepoFilePreview({
             {remainingAbove > 0 && (
               <div
                 data-testid="repo-file-window-above"
-                className="flex items-center justify-between gap-2 border-b border-border bg-muted/60 px-3 py-1.5 font-sans text-xs text-muted-foreground"
+                className="flex items-center justify-between gap-2 border-b border-border bg-[var(--surface-sunken)] px-4 py-1.5 font-sans text-xs text-muted-foreground"
               >
                 <span className="tabular-nums">
                   上方已折叠 {remainingAbove} 行（当前显示 L{activeWindow.start + 1}–L{activeWindow.end} / 共 {rawLines.length} 行）
@@ -354,12 +358,12 @@ export function RepoFilePreview({
                       data-targeted={targeted ? "true" : undefined}
                       className={cn(
                         "repo-file-line align-top",
-                        targeted && "bg-brand/15",
+                        targeted && "bg-brand-soft",
                       )}
                     >
                       <td
                         className={cn(
-                          "w-12 shrink-0 select-none border-r border-border/60 px-2.5 text-right text-[11px] text-muted-foreground/75 tabular-nums",
+                          "w-12 shrink-0 select-none border-r border-border/60 px-2.5 text-right text-xs text-muted-foreground/75 tabular-nums",
                           targeted && "border-l-2 border-l-brand font-medium text-brand",
                         )}
                       >
@@ -380,7 +384,7 @@ export function RepoFilePreview({
             {remainingBelow > 0 && (
               <div
                 data-testid="repo-file-window-below"
-                className="flex items-center justify-between gap-2 border-t border-border bg-muted/60 px-3 py-1.5 font-sans text-xs text-muted-foreground"
+                className="flex items-center justify-between gap-2 border-t border-border bg-[var(--surface-sunken)] px-4 py-1.5 font-sans text-xs text-muted-foreground"
               >
                 <span className="tabular-nums">
                   {isWindowed

@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import type { RunTraceEvent, TaskMessageStepSummary } from "../../../core/types.ts";
 import type { LiveReplyDeltaInput } from "../../lib/toolShape.ts";
+import { DIFF_MINUS_SIGN } from "../../lib/diffLabels.ts";
 import { cn } from "../../lib/utils.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
@@ -292,7 +293,7 @@ export function ExecutionSteps({
         <button
           type="button"
           data-testid={resolvedTriggerTestId}
-          className="group/steps flex h-7 w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          className="group/steps flex h-7 w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-left text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         />
       }
     >
@@ -356,18 +357,26 @@ export function ExecutionSteps({
       {/* Right-aligned tabular stats & status badges */}
       <span className="ms-auto flex shrink-0 items-center gap-1.5 tabular-nums">
         {liveActionBadge && (
-          <Badge size="sm" variant="info" className="h-4.5 shrink-0 px-1.5 text-[11px]">
+          <Badge size="sm" variant="info" className="h-4.5 shrink-0 px-1.5 text-xs">
             {liveActionBadge}
           </Badge>
         )}
         {hasDiffStats && (
-          <span className="font-mono text-[11px] tabular-nums">
-            <span className="text-[var(--status-success-text)]">+{diffStats.additions}</span>{" "}
-            <span className="text-[var(--status-danger-text)]">-{diffStats.deletions}</span>
+          <span className="font-mono text-xs tabular-nums">
+            {diffStats.additions > 0 && (
+              <span className="text-[var(--status-success-text)]">+{diffStats.additions}</span>
+            )}
+            {diffStats.additions > 0 && diffStats.deletions > 0 && " "}
+            {diffStats.deletions > 0 && (
+              <span className="text-[var(--status-danger-text)]">
+                {DIFF_MINUS_SIGN}
+                {diffStats.deletions}
+              </span>
+            )}
           </span>
         )}
         {errorCount > 0 && (
-          <Badge size="sm" variant="error" className="h-4.5 shrink-0 px-1.5 text-[11px] tabular-nums">
+          <Badge size="sm" variant="error" className="h-4.5 shrink-0 px-1.5 text-xs tabular-nums">
             {errorCount} 失败
           </Badge>
         )}
@@ -409,7 +418,7 @@ export function ExecutionSteps({
                         isAbsolute: filePath.startsWith("/") || /^[a-zA-Z]:\//.test(filePath),
                       })
                     }
-                    className="max-w-44 cursor-pointer truncate rounded-md border border-border/75 bg-[var(--surface-paper)] px-1.5 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:border-brand/50 hover:text-brand focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    className="max-w-44 cursor-pointer truncate rounded-md border border-border/75 bg-[var(--surface-paper)] px-1.5 py-0.5 font-mono text-xs text-foreground transition-colors hover:border-brand/50 hover:text-brand focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                   >
                     {shortLabel}
                   </button>
@@ -417,7 +426,7 @@ export function ExecutionSteps({
                   <span
                     key={filePath}
                     title={filePath}
-                    className="max-w-44 truncate rounded-md border border-border/75 bg-[var(--surface-paper)] px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+                    className="max-w-44 truncate rounded-md border border-border/75 bg-[var(--surface-paper)] px-1.5 py-0.5 font-mono text-xs text-foreground"
                   >
                     {shortLabel}
                   </span>
@@ -427,7 +436,7 @@ export function ExecutionSteps({
                 <button
                   type="button"
                   onClick={() => setShowAllEditedFiles(true)}
-                  className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  className="cursor-pointer rounded-md px-1.5 py-0.5 text-xs text-muted-foreground tabular-nums transition-colors hover:bg-accent hover:text-foreground"
                 >
                   +{hiddenEditedFilesCount} 个文件
                 </button>
@@ -436,7 +445,7 @@ export function ExecutionSteps({
                 <button
                   type="button"
                   onClick={() => setShowAllEditedFiles(false)}
-                  className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  className="cursor-pointer rounded-md px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                 >
                   收起
                 </button>

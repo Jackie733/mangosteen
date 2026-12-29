@@ -142,18 +142,7 @@ export function MobileSettingsTab() {
       data-testid="mobile-settings-tab"
       aria-label="移动端设置"
     >
-      <div className="mb-3 flex items-baseline justify-between gap-2">
-        <h1 className="text-xl font-semibold tracking-tight">设置</h1>
-        <Badge
-          size="sm"
-          variant={secureContext ? "success" : "warning"}
-          data-testid="mobile-pwa-context-badge"
-        >
-          {secureContext ? "HTTPS / 安全上下文" : "局域网 HTTP"}
-        </Badge>
-      </div>
-
-      {/* Explicit LAN HTTP isSecureContext === false guidance banner */}
+      {/* Single concise LAN HTTP notice when not on HTTPS */}
       {!secureContext && (
         <div
           role="note"
@@ -164,19 +153,19 @@ export function MobileSettingsTab() {
             aria-hidden="true"
             className="mt-0.5 size-4 shrink-0 text-[var(--status-warning-text)]"
           />
-          <div className="min-w-0 flex-1 space-y-1">
+          <div className="min-w-0 flex-1 space-y-0.5">
             <div className="font-semibold text-[var(--status-warning-text)]">
-              当前通过局域网 HTTP 访问（非安全上下文）
+              当前为局域网 HTTP 连接
             </div>
             <p className="text-foreground/90">
-              iOS「添加到主屏幕」与核心对话/审批功能仍可正常使用；如需解锁 Service Worker 离线缓存、桌面角标（App Badge）与浏览器系统通知，请使用 HTTPS 或 Tailscale Serve 访问。
+              对话与审批正常可用；如需浏览器通知与离线角标，请改用 HTTPS 或 Tailscale 访问。
             </p>
           </div>
         </div>
       )}
 
       {/* Theme Selection (Plum Light / Plum Dark / System) */}
-      <h2 className="mobile-section mt-2!">外观主题</h2>
+      <h2 className="mobile-section mt-1">外观主题</h2>
       <div className="mobile-group p-3">
         <div className="mobile-segments" role="group" aria-label="外观">
           {THEME_MODES.map((mode) => (
@@ -192,9 +181,6 @@ export function MobileSettingsTab() {
             </Button>
           ))}
         </div>
-        <p className="mt-2 px-1 text-xs text-muted-foreground">
-          支持 Plum Light 与 Plum Dark 两套高对比度主题。
-        </p>
       </div>
 
       {/* Shell Override */}
@@ -221,9 +207,9 @@ export function MobileSettingsTab() {
         </div>
       </div>
 
-      {/* Notifications & PWA Capabilities */}
-      <h2 className="mobile-section">通知与 PWA 状态</h2>
-      <div className="mobile-group divide-y divide-border/70">
+      {/* Notifications */}
+      <h2 className="mobile-section">通知</h2>
+      <div className="mobile-group">
         <div className="flex min-h-14 items-center justify-between gap-3 px-4 py-3">
           <div className="flex min-w-0 items-center gap-3">
             <span className="mobile-icon bg-brand-soft text-brand">
@@ -231,9 +217,7 @@ export function MobileSettingsTab() {
             </span>
             <div className="min-w-0">
               <div className="text-sm font-medium text-foreground">浏览器通知</div>
-              <div className="text-xs text-muted-foreground">
-                状态：{notificationStatusLabel}
-              </div>
+              <div className="text-xs text-muted-foreground">{notificationStatusLabel}</div>
             </div>
           </div>
           <Switch
@@ -242,23 +226,6 @@ export function MobileSettingsTab() {
             aria-label="开启浏览器通知"
             onCheckedChange={(checked) => void handleToggleNotifications(checked)}
           />
-        </div>
-
-        <div className="flex min-h-14 items-center justify-between gap-3 px-4 py-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <span className="mobile-icon bg-surface text-muted-foreground">
-              <ShieldCheck aria-hidden="true" />
-            </span>
-            <div className="min-w-0">
-              <div className="text-sm font-medium text-foreground">离线缓存与角标</div>
-              <div className="text-xs text-muted-foreground">
-                SW：{swSupported ? "可用" : "需 HTTPS"} · App Badge：{badgeSupported ? "支持" : "不可用"}
-              </div>
-            </div>
-          </div>
-          <Badge size="sm" variant={badgeSupported ? "success" : "secondary"}>
-            {badgeSupported ? "已就绪" : "降级"}
-          </Badge>
         </div>
       </div>
 
@@ -271,13 +238,13 @@ export function MobileSettingsTab() {
           data-testid="mobile-open-global-settings"
           onClick={() => setGlobalSettingsOpen(true, "general")}
         >
-          <span className="mobile-icon bg-surface text-foreground">
+          <span className="mobile-icon bg-[var(--surface-sunken)] text-foreground">
             <Settings aria-hidden="true" />
           </span>
           <span className="min-w-0 flex-1">
             <span className="block text-sm font-medium text-foreground">完整全局设置</span>
             <span className="block text-xs text-muted-foreground">
-              CLI 模型、多节点、飞书渠道、MCP 与远程终端
+              模型、设备节点、飞书与 MCP
             </span>
           </span>
           <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground/70" />
@@ -290,35 +257,55 @@ export function MobileSettingsTab() {
           disabled={refreshing}
           onClick={() => void handleRefreshAll()}
         >
-          <span className="mobile-icon bg-surface text-foreground">
+          <span className="mobile-icon bg-[var(--surface-sunken)] text-foreground">
             <RefreshCw
               aria-hidden="true"
               className={refreshing ? "animate-spin" : undefined}
             />
           </span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-sm font-medium text-foreground">刷新全部数据</span>
-            <span className="block text-xs text-muted-foreground">
-              重新同步 Hub、收件箱与任务状态
-            </span>
+          <span className="min-w-0 flex-1 text-sm font-medium text-foreground">
+            刷新全部数据
           </span>
         </button>
 
         {auth?.required && (
           <button
             type="button"
-            className="mobile-row text-destructive"
+            className="mobile-row text-destructive-foreground"
             aria-label="退出登录"
             data-testid="mobile-settings-logout"
             onClick={() => void handleLogout()}
           >
-            <span className="mobile-icon bg-[var(--danger-soft)] text-destructive">
+            <span className="mobile-icon bg-[var(--status-danger-soft)] text-destructive-foreground">
               <LogOut aria-hidden="true" />
             </span>
             <span className="min-w-0 flex-1 text-sm font-medium">退出登录</span>
           </button>
         )}
       </div>
+
+      {/* Collapsible Diagnostics (keeps PWA plumbing out of primary settings) */}
+      <details className="mt-6 rounded-xl border border-border/70 bg-[var(--surface-raised)] px-4 py-3 text-xs text-muted-foreground">
+        <summary className="flex cursor-pointer list-none items-center justify-between font-medium text-foreground">
+          <span className="inline-flex items-center gap-2">
+            <ShieldCheck aria-hidden="true" className="size-4 text-muted-foreground" />
+            <span>连接与 PWA 诊断</span>
+          </span>
+          <Badge
+            size="sm"
+            variant={secureContext ? "success" : "warning"}
+            data-testid="mobile-pwa-context-badge"
+          >
+            {secureContext ? "HTTPS" : "HTTP"}
+          </Badge>
+        </summary>
+        <div className="mt-2.5 flex items-center justify-between border-t border-border/60 pt-2.5">
+          <span>SW：{swSupported ? "可用" : "需 HTTPS"} · 角标：{badgeSupported ? "支持" : "不可用"}</span>
+          <Badge size="sm" variant={badgeSupported ? "success" : "secondary"}>
+            {badgeSupported ? "已就绪" : "降级"}
+          </Badge>
+        </div>
+      </details>
     </section>
   );
 }

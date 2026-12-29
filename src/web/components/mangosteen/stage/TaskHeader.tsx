@@ -13,7 +13,6 @@ import {
   MessageSquare,
   MoreHorizontal,
   PanelRight,
-  SlidersHorizontal,
   XCircle,
 } from "lucide-react";
 import {
@@ -168,11 +167,23 @@ function resolveDeliveryPillSummary(delivery: WorkspaceDeliveryController): {
           : view.reviewStatus === "passed" && view.checksStatus === "passed"
             ? "success"
             : "brand";
+    const baseVerb = view.branchMode === "attach" ? "提交" : "交付";
+    const statusLabel = view.checksFailed
+      ? "检查失败"
+      : view.reviewStatus === "block"
+        ? "审查阻塞"
+        : view.behindCommits > 0
+          ? "落后主干"
+          : view.checksStale || view.reviewStatus === "concern" || view.reviewStatus === "stale"
+            ? "待复核"
+            : view.reviewStatus === "passed" && view.checksStatus === "passed"
+              ? "已通过"
+              : null;
     return {
-      label: view.branchMode === "attach" ? "提交" : "交付",
+      label: statusLabel && tone === "danger" ? `${baseVerb} · ${statusLabel}` : baseVerb,
       tone,
       highlightBrand: true,
-      title: "打开任务交付与工程控制面板",
+      title: statusLabel ? `${baseVerb}（${statusLabel}）` : `${baseVerb}与工作区控制`,
     };
   }
 
@@ -180,7 +191,7 @@ function resolveDeliveryPillSummary(delivery: WorkspaceDeliveryController): {
     label: "交付",
     tone: view.behindCommits > 0 ? "warning" : "neutral",
     highlightBrand: false,
-    title: "打开工作区与交付控制面板",
+    title: view.behindCommits > 0 ? "工作区落后主干" : "工作区与交付控制",
   };
 }
 
@@ -336,7 +347,7 @@ export function TaskHeader({
         ) : selectedTaskId && taskLoading ? (
           <Skeleton className="h-4 w-36 rounded-md" data-testid="task-title-skeleton" />
         ) : selectedTaskId && taskError ? (
-          <span className="text-sm font-medium text-destructive">
+          <span className="text-sm font-medium text-destructive-foreground">
             {isGeneral ? "会话加载失败" : "任务加载失败"}
           </span>
         ) : null}
@@ -345,7 +356,7 @@ export function TaskHeader({
         {!desktopInboxOpen && detail && isGeneral ? (
           <span
             data-testid="header-general-badge"
-            className="hidden min-w-0 shrink-[100] items-center gap-1 overflow-hidden rounded-md border border-border/60 bg-[var(--surface-sunken)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] sm:inline-flex"
+            className="hidden min-w-0 shrink-[100] items-center gap-1 overflow-hidden rounded-md border border-border/60 bg-[var(--surface-sunken)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)] sm:inline-flex"
           >
             <MessageSquare aria-hidden="true" className="size-3 shrink-0 opacity-75" />
             <span className="truncate">{GENERAL_WORKSPACE_NAME}</span>
@@ -368,12 +379,12 @@ export function TaskHeader({
               data-testid="header-branch-badge"
               title={
                 mode === "attach"
-                  ? `独立 Worktree 续写分支 ${wt.branch}${wt.baseBranch ? `（目标基线 ${wt.baseBranch}）` : ""}`
+                  ? `续写分支 ${wt.branch}${wt.baseBranch ? `（基线 ${wt.baseBranch}）` : ""}`
                   : mode === "main_dir"
-                    ? `主目录直跑${wt.branch ? `（分支 ${wt.branch}）` : ""}`
-                    : `独立 Worktree ${wt.branch}${wt.baseBranch ? ` → ${wt.baseBranch}` : ""}`
+                    ? `主目录直跑${wt.branch ? `（${wt.branch}）` : ""}`
+                    : `独立工作区 ${wt.branch}${wt.baseBranch ? ` → ${wt.baseBranch}` : ""}`
               }
-              className="hidden max-w-[190px] min-w-0 shrink-[100] items-center gap-1 overflow-hidden rounded-md border border-border/60 bg-[var(--surface-sunken)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] md:inline-flex"
+              className="hidden max-w-[190px] min-w-0 shrink-[100] items-center gap-1 overflow-hidden rounded-md border border-border/60 bg-[var(--surface-sunken)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-secondary)] md:inline-flex"
             >
               <GitBranch aria-hidden="true" className="size-3 shrink-0 opacity-75" />
               <span className="truncate">{headerBranchText}</span>
@@ -399,7 +410,7 @@ export function TaskHeader({
                 className="inline-flex h-[22px] items-center gap-1 rounded-md px-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-paper)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
               >
                 <FileDiff aria-hidden="true" className="size-3 text-[var(--text-tertiary)]" />
-                <span className="font-mono text-[11.5px] tabular-nums">
+                <span className="font-mono text-xs tabular-nums">
                   {diffScopeStats.additions > 0 || diffScopeStats.deletions > 0 ? (
                     <>
                       <span className="text-[var(--status-success-text)]">{diffScopeStats.additionsLabel}</span>
@@ -428,7 +439,7 @@ export function TaskHeader({
                   type="button"
                   data-testid="header-checks-pill"
                   onClick={() => onOpenRightPanelTab("checks")}
-                  className="hidden h-[22px] items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium transition-colors hover:bg-[var(--surface-paper)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:inline-flex"
+                  className="hidden h-[22px] items-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors hover:bg-[var(--surface-paper)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:inline-flex"
                 >
                   {latestChecks.allPassed ? (
                     <CheckCircle2
@@ -455,8 +466,8 @@ export function TaskHeader({
                     }
                   >
                     {isPartial
-                      ? `Checks ${verifiedCount}/${totalApplicable}`
-                      : `Checks${detail.checksStale ? "·过期" : ""}`}
+                      ? `检查 ${verifiedCount}/${totalApplicable}`
+                      : `检查${detail.checksStale ? "·过期" : ""}`}
                   </span>
                 </button>
               );
@@ -467,11 +478,11 @@ export function TaskHeader({
                 type="button"
                 data-testid="header-files-pill"
                 onClick={() => onOpenRightPanelTab("files")}
-                className="inline-flex h-[22px] items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-paper)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                className="inline-flex h-[22px] items-center gap-1 rounded-md px-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-paper)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
               >
                 <FolderOpen aria-hidden="true" className="size-3 text-[var(--text-tertiary)]" />
                 <span>文件</span>
-                <span className="font-mono text-[11px] tabular-nums text-[var(--text-tertiary)]">
+                <span className="font-mono text-xs tabular-nums text-[var(--text-tertiary)]">
                   {scratchFileCount}
                 </span>
               </button>
@@ -489,11 +500,11 @@ export function TaskHeader({
                       ? "查看任务溯源与关联"
                       : showHeaderReceiptAnchor
                         ? "查看交付详情与推送选项"
-                        : undefined
+                        : deliveryPillSummary.title
                   }
                   title={isGeneral ? "查看任务溯源与关联" : deliveryPillSummary.title}
                   className={cn(
-                    "inline-flex h-[22px] items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                    "inline-flex h-[22px] items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                     !isGeneral && deliveryPillSummary.highlightBrand
                       ? "bg-[var(--brand-soft)] font-semibold text-[var(--brand-text)] hover:brightness-95 dark:hover:brightness-110"
                       : "text-[var(--text-secondary)] hover:bg-[var(--surface-paper)] hover:text-foreground",
@@ -546,7 +557,7 @@ export function TaskHeader({
                       data-delivery-kind={showHeaderReceiptAnchor ? "delivered_local" : undefined}
                       className={
                         showHeaderReceiptAnchor
-                          ? "inline-flex h-[22px] items-center gap-1 rounded-md px-1.5 text-[11.5px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          ? "inline-flex h-[22px] items-center gap-1 rounded-md px-1.5 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           : "sr-only"
                       }
                     >
@@ -563,7 +574,7 @@ export function TaskHeader({
                           {localReceipt.targetBranch && (
                             <span
                               data-testid="delivery-receipt-branch"
-                              className="hidden font-mono text-[11px] text-[var(--text-secondary)] lg:inline"
+                              className="hidden font-mono text-xs text-[var(--text-secondary)] lg:inline"
                             >
                               {localReceipt.targetBranch}
                             </span>
@@ -571,7 +582,7 @@ export function TaskHeader({
                           {localReceipt.shortHash && (
                             <span
                               data-testid="delivery-receipt-hash"
-                              className="hidden font-mono text-[11px] text-[var(--text-tertiary)] xl:inline"
+                              className="hidden font-mono text-xs text-[var(--text-tertiary)] xl:inline"
                             >
                               {localReceipt.shortHash}
                             </span>
@@ -648,15 +659,6 @@ export function TaskHeader({
                   <MenuItem data-testid="header-handoff-btn" onClick={onOpenHandoff}>
                     <GitFork aria-hidden="true" className="size-3.5" />
                     <span>交接新任务</span>
-                  </MenuItem>
-                )}
-                {!isGeneral && (
-                  <MenuItem
-                    data-testid="overflow-open-control-btn"
-                    onClick={() => setControlPopoverOpen(true)}
-                  >
-                    <SlidersHorizontal aria-hidden="true" className="size-3.5" />
-                    <span>交付与工作区控制</span>
                   </MenuItem>
                 )}
                 <MenuItem

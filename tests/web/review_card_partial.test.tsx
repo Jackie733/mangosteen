@@ -53,7 +53,7 @@ describe("ReviewCard & ChecksTab partial + block rendering", () => {
     expect(html).toContain('data-testid="review-verdict-badge-msg-rev-1"');
     expect(html).toContain("建议修复");
     expect(html).toContain("before:bg-[var(--status-danger-raw)]");
-    expect(html).toContain("text-destructive-foreground");
+    expect(html).toContain("text-[var(--status-danger-text)]");
   });
 
   test("ReviewCard renders BOTH 部分覆盖 and 存在关注点 for partial + concern", () => {

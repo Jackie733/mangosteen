@@ -48,12 +48,12 @@ function MobileTaskListRow({
             </>
           )}
           {diffStats?.hasChanges && (
-            <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
+            <span className="inline-flex shrink-0 items-center gap-1 font-mono text-xs tabular-nums">
               {task.diffStats!.additions > 0 && (
                 <span className="text-success-foreground">+{task.diffStats!.additions}</span>
               )}
               {task.diffStats!.deletions > 0 && (
-                <span className="text-destructive">
+                <span className="text-destructive-foreground">
                   {DIFF_MINUS_SIGN}
                   {task.diffStats!.deletions}
                 </span>
@@ -102,41 +102,39 @@ export function MobileProjectTasks({
 
   return (
     <section className="mobile-scroll pb-24" data-testid="mobile-project-tasks">
-      <div className="flex items-center justify-between gap-2">
-        <h1 className="truncate text-xl font-semibold tracking-tight">{projectName}</h1>
+      <div className="mb-3 flex items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-border/70 bg-[var(--surface-sunken)] px-3 text-muted-foreground focus-within:border-brand focus-within:ring-2 focus-within:ring-brand-soft">
+          <Search aria-hidden="true" className="size-4 shrink-0" />
+          <input
+            type="search"
+            className="h-11 min-w-0 flex-1 bg-transparent text-[16px] text-foreground outline-none placeholder:text-muted-foreground"
+            aria-label={`在 ${projectName} 中筛选任务`}
+            placeholder="筛选任务标题或分支…"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          />
+          {filter && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xl"
+              className="-mr-2 size-11"
+              aria-label="清除筛选"
+              onClick={() => setFilter("")}
+            >
+              <X aria-hidden="true" className="size-4" />
+            </Button>
+          )}
+        </div>
         <Button
           type="button"
           size="sm"
-          className="mobile-primary h-10 shrink-0 gap-1 rounded-full px-3.5"
+          className="mobile-primary h-11 shrink-0 gap-1 rounded-full px-4"
           onClick={onNewTask}
         >
           <Plus className="size-4" aria-hidden="true" />
           新建
         </Button>
-      </div>
-
-      <div className="my-3 flex items-center gap-2 rounded-xl border border-border/70 bg-background px-3 text-muted-foreground focus-within:border-brand focus-within:ring-2 focus-within:ring-brand-soft">
-        <Search aria-hidden="true" className="size-4 shrink-0" />
-        <input
-          type="search"
-          className="h-11 min-w-0 flex-1 bg-transparent text-[16px] text-foreground outline-none placeholder:text-muted-foreground"
-          aria-label="筛选任务"
-          placeholder="筛选任务标题或分支…"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        />
-        {filter && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xl"
-            className="-mr-2 size-11"
-            aria-label="清除筛选"
-            onClick={() => setFilter("")}
-          >
-            <X className="size-4" />
-          </Button>
-        )}
       </div>
 
       <div className="mobile-segments mb-4" role="group" aria-label="任务范围">

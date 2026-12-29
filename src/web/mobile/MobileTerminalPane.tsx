@@ -234,7 +234,7 @@ export function MobileTerminalPane({
             需在本机设置开启远程终端
           </h3>
           <p className="text-xs leading-relaxed text-muted-foreground">
-            出于安全边界考虑，服务端默认仅允许本机回环访问 PTY 终端。如需在手机或局域网中使用，请在本机打开「全局设置 → 通用 → 远程终端」显式开启。
+            默认仅本机可用。如需在手机或局域网访问，请在本机「全局设置 → 通用 → 远程终端」中开启。
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-center gap-2">
@@ -266,7 +266,7 @@ export function MobileTerminalPane({
         data-testid="mobile-terminal-error"
         className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-8 text-center"
       >
-        <p className="text-sm font-medium text-destructive">{errorMsg}</p>
+        <p className="text-sm font-medium text-destructive-foreground">{errorMsg}</p>
         <Button
           type="button"
           variant="outline"
@@ -289,11 +289,15 @@ export function MobileTerminalPane({
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       {/* Status & Controls bar */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-[var(--surface-sunken)] px-4 py-2 text-xs">
+      <div
+        data-vaul-no-drag=""
+        className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-[var(--surface-sunken)] px-4 py-1.5 text-xs"
+      >
         <div className="flex min-w-0 items-center gap-2">
           <TerminalIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
           <Badge
             size="sm"
+            className="tabular-nums"
             variant={
               connecting
                 ? "info"
@@ -316,13 +320,13 @@ export function MobileTerminalPane({
             <span className="truncate font-mono text-xs text-muted-foreground">{cwdLabel}</span>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
           <Button
             type="button"
             variant="ghost"
             size="icon-xl"
             aria-label="清屏"
-            className="size-9 rounded-lg"
+            className="size-11 rounded-lg"
             onClick={() => setOutput("")}
           >
             <Trash2 aria-hidden="true" className="size-4" />
@@ -332,7 +336,7 @@ export function MobileTerminalPane({
             variant="ghost"
             size="icon-xl"
             aria-label="重启终端"
-            className="size-9 rounded-lg"
+            className="size-11 rounded-lg"
             onClick={() => void handleRestart()}
           >
             <RotateCw aria-hidden="true" className="size-4" />
@@ -343,7 +347,7 @@ export function MobileTerminalPane({
               variant="ghost"
               size="icon-xl"
               aria-label="停止终端"
-              className="size-9 rounded-lg text-destructive"
+              className="size-11 rounded-lg text-destructive-foreground"
               onClick={() => void handleStop()}
             >
               <Square aria-hidden="true" className="size-4" />
@@ -353,20 +357,20 @@ export function MobileTerminalPane({
       </div>
 
       {/* Read-only live terminal stream (data-vaul-no-drag protects scrolling) */}
-      <div className="relative flex min-h-0 flex-1 flex-col bg-[#0d0e12] p-3">
+      <div className="relative flex min-h-0 flex-1 flex-col bg-[var(--surface-sunken)] p-3">
         {connecting && (
-          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 bg-[#0d0e12]/70 text-xs text-zinc-300">
+          <div className="pointer-events-none absolute inset-0 z-[var(--z-panel)] flex items-center justify-center gap-2 bg-[var(--surface-sunken)]/80 text-xs text-muted-foreground">
             <Spinner className="size-4" />
-            <span>正在连接终端…</span>
+            <span>连接中…</span>
           </div>
         )}
         <pre
           ref={streamRef}
           data-vaul-no-drag=""
           data-testid="mobile-terminal-stream"
-          className="min-h-0 flex-1 overflow-auto overscroll-contain font-mono text-xs leading-5 text-zinc-100 whitespace-pre"
+          className="min-h-0 flex-1 overflow-auto overscroll-contain font-mono text-xs leading-5 text-foreground whitespace-pre"
         >
-          {output || (connected ? "终端已就绪，请在下方输入命令…" : "")}
+          {output}
         </pre>
       </div>
 
@@ -381,7 +385,7 @@ export function MobileTerminalPane({
             disabled={!connected}
             data-testid="mobile-terminal-ctrl-c"
             onClick={() => sendInput("\x03")}
-            className="inline-flex h-9 shrink-0 items-center rounded-lg border border-border bg-[var(--surface-paper)] px-3 font-mono text-xs font-semibold text-foreground active:bg-accent disabled:opacity-50"
+            className="inline-flex h-11 shrink-0 items-center rounded-lg border border-border bg-[var(--surface-paper)] px-3 font-mono text-xs font-semibold text-foreground active:bg-accent disabled:opacity-50"
           >
             Ctrl+C
           </button>
@@ -390,24 +394,24 @@ export function MobileTerminalPane({
             disabled={!connected}
             aria-label="上一条历史命令"
             onClick={() => sendInput("\x1b[A")}
-            className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-border bg-[var(--surface-paper)] px-3 text-xs font-medium text-foreground active:bg-accent disabled:opacity-50"
+            className="inline-flex h-11 shrink-0 items-center gap-1 rounded-lg border border-border bg-[var(--surface-paper)] px-3.5 text-xs font-medium text-foreground active:bg-accent disabled:opacity-50"
           >
-            <ArrowUp aria-hidden="true" className="size-3.5" />
+            <ArrowUp aria-hidden="true" className="size-4" />
           </button>
           <button
             type="button"
             disabled={!connected}
             aria-label="下一条历史命令"
             onClick={() => sendInput("\x1b[B")}
-            className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-border bg-[var(--surface-paper)] px-3 text-xs font-medium text-foreground active:bg-accent disabled:opacity-50"
+            className="inline-flex h-11 shrink-0 items-center gap-1 rounded-lg border border-border bg-[var(--surface-paper)] px-3.5 text-xs font-medium text-foreground active:bg-accent disabled:opacity-50"
           >
-            <ArrowDown aria-hidden="true" className="size-3.5" />
+            <ArrowDown aria-hidden="true" className="size-4" />
           </button>
           <button
             type="button"
             disabled={!connected}
             onClick={() => sendInput("\t")}
-            className="inline-flex h-9 shrink-0 items-center rounded-lg border border-border bg-[var(--surface-paper)] px-3 font-mono text-xs font-medium text-foreground active:bg-accent disabled:opacity-50"
+            className="inline-flex h-11 shrink-0 items-center rounded-lg border border-border bg-[var(--surface-paper)] px-3.5 font-mono text-xs font-medium text-foreground active:bg-accent disabled:opacity-50"
           >
             Tab
           </button>
@@ -416,9 +420,9 @@ export function MobileTerminalPane({
             disabled={!connected}
             aria-label="发送回车"
             onClick={() => sendInput("\r")}
-            className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-border bg-[var(--surface-paper)] px-3 text-xs font-medium text-foreground active:bg-accent disabled:opacity-50"
+            className="inline-flex h-11 shrink-0 items-center gap-1 rounded-lg border border-border bg-[var(--surface-paper)] px-3.5 text-xs font-medium text-foreground active:bg-accent disabled:opacity-50"
           >
-            <CornerDownLeft aria-hidden="true" className="size-3.5" />
+            <CornerDownLeft aria-hidden="true" className="size-4" />
             <span>Enter</span>
           </button>
         </div>
