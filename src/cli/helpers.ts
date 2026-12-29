@@ -32,6 +32,7 @@ export function helpText(): string {
     "  mgs node connect <hubUrl> --id <id> --token <token>      将当前设备作为无头执行节点接入主控 Hub（支持 --save-only）",
     "  mgs node export enable [--allow-insecure-lan] | disable | status  显式管理本机 Runtime 的出站节点共享",
     "  mgs node run | install [--no-linger] | status | start | stop | restart | uninstall  运行或托管本机执行节点常驻服务",
+    "  mgs mobile status | pair | approve | reject | list | revoke | relay | bark  管理 iOS 端配对、加密中继与 Bark 推送",
     "",
     "全局参数：",
     "  --root <path>    指定目标项目根目录",

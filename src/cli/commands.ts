@@ -38,6 +38,7 @@ import {
 import { printJson } from "./helpers.ts";
 import { requestLocalHubJson } from "./hub_http.ts";
 import { formatLingerStatusLines } from "./linger.ts";
+import { executeMobileCommand } from "./mobile_commands.ts";
 import { createNodeServiceManager, type NodeServiceAction } from "./node_service.ts";
 import {
   DEFAULT_SERVICE_HOLD_INTERVAL_MS,
@@ -1267,6 +1268,9 @@ export async function executeCliCommand(
 
       throw new MangosteenError("invalid_input", nodeUsage);
     }
+
+    case "mobile":
+      return executeMobileCommand(parsed, asJson);
 
     default:
       throw new MangosteenError("invalid_input", `未知命令: ${command}（运行 mgs --help 查看可用命令）`);

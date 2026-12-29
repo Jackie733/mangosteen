@@ -1,0 +1,99 @@
+name: iOS Unsigned IPA (SideStore)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag/version label for SideStore source metadata (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+  push:
+    branches:
+      - "main"
+      - "feat/ios-client"
+    paths:
+      - "apps/ios/**"
+      - "scripts/generate-noise-vectors.ts"
+      - ".github/workflows/ios-unsigned-ipa.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-build-ipa:
+    name: Swift Package Tests & Unsigned IPA
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run SwiftPM unit & cross-platform Bun↔Swift Noise crypto tests
+        run: |
+          swift --version
+          swift test --package-path apps/ios/Packages/MangosteenCrypto
+          swift test --package-path apps/ios/Packages/MangosteenProtocol
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate single-target Xcode project
+        working-directory: apps/ios
+        run: xcodegen generate
+
+      - name: Build unsigned iOS archive (Free Apple ID / SideStore compatible)
+        working-directory: apps/ios
+        run: |
+          xcodebuild clean archive \
+            -project Mangosteen.xcodeproj \
+            -scheme Mangosteen \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$PWD/build/Mangosteen.xcarchive" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package unsigned .ipa and SideStore source metadata
+        working-directory: apps/ios
+        env:
+          APP_VERSION: ${{ github.event.inputs.release_tag || '0.1.0' }}
+        run: |
+          mkdir -p build/Payload
+          cp -r build/Mangosteen.xcarchive/Products/Applications/Mangosteen.app build/Payload/
+          (cd build && zip -9 -r Mangosteen-unsigned.ipa Payload)
+          rm -rf build/Payload
+          IPA_SIZE=$(stat -f%z build/Mangosteen-unsigned.ipa)
+          BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          cat > build/sidestore-source.json <<EOF
+          {
+            "name": "Mangosteen iOS (Personal)",
+            "identifier": "dev.mangosteen.sidestore",
+            "apps": [
+              {
+                "name": "Mangosteen",
+                "bundleIdentifier": "dev.mangosteen.ios",
+                "developerName": "Jackie Tsien",
+                "localizedDescription": "Local-first native iOS client for Mangosteen multi-runtime agent control plane.",
+                "versions": [
+                  {
+                    "version": "${APP_VERSION}",
+                    "date": "${BUILD_DATE}",
+                    "size": ${IPA_SIZE},
+                    "downloadURL": "https://github.com/${GITHUB_REPOSITORY}/releases/download/ios-v${APP_VERSION}/Mangosteen-unsigned.ipa",
+                    "minOSVersion": "18.0"
+                  }
+                ]
+              }
+            ]
+          }
+          EOF
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mangosteen-iOS-Unsigned-IPA
+          path: |
+            apps/ios/build/Mangosteen-unsigned.ipa
+            apps/ios/build/sidestore-source.json
+          retention-days: 30

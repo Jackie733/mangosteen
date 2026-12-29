@@ -1,0 +1,11 @@
+FROM oven/bun:1-slim
+
+WORKDIR /app
+COPY services/relay/src/index.ts ./index.ts
+
+ENV RELAY_HOST=0.0.0.0
+ENV RELAY_PORT=8787
+EXPOSE 8787
+
+USER bun
+CMD ["bun", "run", "/app/index.ts"]

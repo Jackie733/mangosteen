@@ -75,7 +75,28 @@ export interface ElicitationResolvedPayload {
   source: ElicitationResolveSource;
   waitingCount: number;
   resolvedAt: number;
+  resolvedBy?: string;
 }
+
+export interface RecentlyResolvedElicitation {
+  elicitationId: string;
+  runId: string;
+  root: string;
+  taskId: string;
+  message: string;
+  action: ElicitationAction;
+  source: ElicitationResolveSource;
+  resolvedAt: number;
+  resolvedBy?: string;
+}
+
+export type ElicitationLookupResult =
+  | { status: "pending"; item: PendingElicitationItem }
+  | { status: "resolved"; resolved: RecentlyResolvedElicitation }
+  | { status: "not_found" };
+
+const MAX_RECENTLY_RESOLVED = 200;
+const RECENTLY_RESOLVED_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface ElicitationBrokerCallbacks {
   onPendingCountChanged?: (runId: string, nextCount: number, prevCount: number) => void;
@@ -349,7 +370,54 @@ export class ElicitationBroker {
   private readonly runContexts = new Map<string, ElicitationRunContext>();
   private readonly pendingById = new Map<string, PendingEntry>();
   private readonly pendingCountByRun = new Map<string, number>();
+  private readonly recentlyResolved = new Map<string, RecentlyResolvedElicitation>();
   private nextSeq = 0;
+
+  private recordResolved(
+    entry: PendingEntry,
+    action: ElicitationAction,
+    source: ElicitationResolveSource,
+    resolvedAt: number,
+    resolvedBy?: string,
+  ): void {
+    const cutoff = resolvedAt - RECENTLY_RESOLVED_TTL_MS;
+    for (const [id, rec] of this.recentlyResolved) {
+      if (rec.resolvedAt < cutoff) this.recentlyResolved.delete(id);
+    }
+    this.recentlyResolved.delete(entry.item.elicitationId);
+    this.recentlyResolved.set(entry.item.elicitationId, {
+      elicitationId: entry.item.elicitationId,
+      runId: entry.item.runId,
+      root: entry.item.root,
+      taskId: entry.item.taskId,
+      message: entry.item.message,
+      action,
+      source,
+      resolvedAt,
+      ...(resolvedBy ? { resolvedBy } : {}),
+    });
+    while (this.recentlyResolved.size > MAX_RECENTLY_RESOLVED) {
+      const oldestKey = this.recentlyResolved.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.recentlyResolved.delete(oldestKey);
+    }
+  }
+
+  getStatus(elicitationId: string): ElicitationLookupResult {
+    const pending = this.pendingById.get(elicitationId);
+    if (pending) {
+      return { status: "pending", item: pending.item };
+    }
+    const resolved = this.recentlyResolved.get(elicitationId);
+    if (resolved) {
+      if (Date.now() - resolved.resolvedAt > RECENTLY_RESOLVED_TTL_MS) {
+        this.recentlyResolved.delete(elicitationId);
+        return { status: "not_found" };
+      }
+      return { status: "resolved", resolved };
+    }
+    return { status: "not_found" };
+  }
 
   constructor(callbacks: ElicitationBrokerCallbacks = {}) {
     this.callbacks = callbacks;
@@ -462,6 +530,8 @@ export class ElicitationBroker {
       this.pendingCountByRun.set(entry.item.runId, nextCount);
     }
 
+    const resolvedAt = Date.now();
+    this.recordResolved(entry, "cancel", source, resolvedAt);
     entry.resolve({ action: "cancel" });
     this.callbacks.onPendingCountChanged?.(entry.item.runId, nextCount, prevCount);
     this.callbacks.onResolved?.({
@@ -472,7 +542,7 @@ export class ElicitationBroker {
       action: "cancel",
       source,
       waitingCount: nextCount,
-      resolvedAt: Date.now(),
+      resolvedAt,
     });
     return true;
   }
@@ -482,6 +552,7 @@ export class ElicitationBroker {
     elicitationId: string;
     root?: string;
     response: ElicitationResponsePayload;
+    resolvedBy?: string;
   }): ElicitationResolvedPayload {
     const entry = this.pendingById.get(input.elicitationId);
     if (!entry || entry.item.runId !== input.runId) {
@@ -514,6 +585,9 @@ export class ElicitationBroker {
       this.pendingCountByRun.set(entry.item.runId, nextCount);
     }
 
+    const resolvedAt = Date.now();
+    const resolvedBy = input.resolvedBy ?? "desktop";
+    this.recordResolved(entry, sanitizedResponse.action, "human", resolvedAt, resolvedBy);
     entry.resolve(sanitizedResponse);
     this.callbacks.onPendingCountChanged?.(entry.item.runId, nextCount, prevCount);
 
@@ -525,7 +599,8 @@ export class ElicitationBroker {
       action: sanitizedResponse.action,
       source: "human",
       waitingCount: nextCount,
-      resolvedAt: Date.now(),
+      resolvedAt,
+      resolvedBy,
     };
     this.callbacks.onResolved?.(payload);
     return payload;
@@ -561,6 +636,7 @@ export class ElicitationBroker {
     const resolvedAt = Date.now();
     this.callbacks.onPendingCountChanged?.(runId, 0, prevCount);
     for (const entry of matching) {
+      this.recordResolved(entry, "cancel", source, resolvedAt);
       entry.resolve({ action: "cancel" });
       this.callbacks.onResolved?.({
         elicitationId: entry.item.elicitationId,
@@ -592,6 +668,7 @@ export class ElicitationBroker {
     const resolvedAt = Date.now();
     this.callbacks.onPendingCountChanged?.(runId, 0, prevCount);
     for (const entry of matching) {
+      this.recordResolved(entry, "cancel", "run_cleanup", resolvedAt);
       entry.resolve({ action: "cancel" });
       this.callbacks.onResolved?.({
         elicitationId: entry.item.elicitationId,
