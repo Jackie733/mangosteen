@@ -28,6 +28,12 @@ import {
   type TaskUnreadSnapshot,
 } from "../lib/taskStatusIndicator.ts";
 import type { TaskSummary } from "../../core/types.ts";
+import {
+  browserStorage,
+  normalizeRuntimeStorageId,
+  readRuntimeScopedItem,
+  writeRuntimeScopedItem,
+} from "./storageHelpers.ts";
 
 export type { ResolvedTheme, ThemeMode };
 
@@ -54,10 +60,12 @@ export const SIDEBAR_MIN_WIDTH = 220;
 export const SIDEBAR_MAX_WIDTH = 420;
 
 interface UiState {
+  runtimeId: string | null;
   theme: ThemeMode;
   resolvedTheme: ResolvedTheme;
   shellPreference: ShellPreference;
   desktopNotifications: boolean;
+  hasUnsavedPlanEdit: boolean;
   sidebarOpen: boolean;
   sidebarWidth: number;
   desktopInboxOpen: boolean;
@@ -85,6 +93,8 @@ interface UiState {
   taskUnread: TaskUnreadSnapshot;
   activeRewindToast: { id: string; taskId: string } | null;
 
+  setRuntimeId: (runtimeId: string | null) => void;
+  setHasUnsavedPlanEdit: (dirty: boolean) => void;
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setShellPreference: (pref: ShellPreference) => void;
@@ -127,7 +137,7 @@ interface UiState {
   dismissRewindToast: (taskId?: string) => void;
 }
 
-const SIDEBAR_COLLAPSED_STORAGE_KEY = "mgs.sidebarCollapsed.v1";
+export const SIDEBAR_COLLAPSED_STORAGE_KEY = "mgs.sidebarCollapsed.v1";
 const SIDEBAR_WIDTH_STORAGE_KEY = "mgs.sidebarWidth.v1";
 const SHELL_PREFERENCE_STORAGE_KEY = "mgs.shellPreference.v1";
 
@@ -178,10 +188,13 @@ function persistShellPreference(pref: ShellPreference): void {
   }
 }
 
-function readStoredSidebarCollapsed(): Record<string, boolean> {
-  if (typeof window === "undefined") return {};
+export function readStoredSidebarCollapsed(
+  runtimeId: string | null = null,
+  storage: Pick<Storage, "getItem"> | null = browserStorage(),
+): Record<string, boolean> {
+  if (!storage) return {};
   try {
-    const raw = window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY);
+    const raw = readRuntimeScopedItem(storage, SIDEBAR_COLLAPSED_STORAGE_KEY, runtimeId);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
@@ -195,13 +208,12 @@ function readStoredSidebarCollapsed(): Record<string, boolean> {
   }
 }
 
-function persistSidebarCollapsed(state: Record<string, boolean>): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // Ignore storage quota or private-mode errors.
-  }
+export function persistSidebarCollapsed(
+  state: Record<string, boolean>,
+  runtimeId: string | null = null,
+  storage: Pick<Storage, "setItem"> | null = browserStorage(),
+): void {
+  writeRuntimeScopedItem(storage, SIDEBAR_COLLAPSED_STORAGE_KEY, JSON.stringify(state), runtimeId);
 }
 
 function readStoredDesktopNotifications(): boolean {
@@ -216,10 +228,12 @@ const initialRoute = readCurrentTaskRoute();
 const initialSidebarOpen = typeof window !== "undefined" ? window.innerWidth >= 640 : true;
 
 export const useUiStore = create<UiState>((set, get) => ({
+  runtimeId: null,
   theme: initialTheme,
   resolvedTheme: initialResolvedTheme,
   shellPreference: readStoredShellPreference(),
   desktopNotifications: readStoredDesktopNotifications(),
+  hasUnsavedPlanEdit: false,
   sidebarOpen: initialSidebarOpen,
   sidebarWidth: readStoredSidebarWidth(),
   desktopInboxOpen: false,
@@ -243,6 +257,21 @@ export const useUiStore = create<UiState>((set, get) => ({
   taskUnread: readTaskUnreadSnapshot(),
   activeRewindToast: null,
 
+  setRuntimeId: (nextRuntimeId) => {
+    const normalized = normalizeRuntimeStorageId(nextRuntimeId);
+    if (normalized === get().runtimeId) return;
+    const storage = browserStorage();
+    set({
+      runtimeId: normalized,
+      sidebarCollapsed: readStoredSidebarCollapsed(normalized, storage),
+      taskUnread: readTaskUnreadSnapshot(storage, normalized),
+    });
+  },
+  setHasUnsavedPlanEdit: (hasUnsavedPlanEdit) => {
+    if (hasUnsavedPlanEdit !== get().hasUnsavedPlanEdit) {
+      set({ hasUnsavedPlanEdit });
+    }
+  },
   setTheme: (theme) => {
     const resolvedTheme = resolveTheme(theme);
     persistTheme(theme);
@@ -326,7 +355,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         ? applyTaskRead(prev.taskUnread, makeTaskUnreadKey(activeProjectId, selectedTaskId))
         : prev.taskUnread;
     if (nextUnread !== prev.taskUnread) {
-      persistTaskUnreadSnapshot(nextUnread);
+      persistTaskUnreadSnapshot(nextUnread, browserStorage(), prev.runtimeId);
     }
     set({
       selectedTaskId,
@@ -372,7 +401,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     set((prev) => {
       if (prev.sidebarCollapsed[key] === collapsed) return prev;
       const next = { ...prev.sidebarCollapsed, [key]: collapsed };
-      persistSidebarCollapsed(next);
+      persistSidebarCollapsed(next, prev.runtimeId);
       return { sidebarCollapsed: next };
     }),
   expandSidebarSections: (keys) =>
@@ -386,7 +415,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         }
       }
       if (!changed) return prev;
-      persistSidebarCollapsed(next);
+      persistSidebarCollapsed(next, prev.runtimeId);
       return { sidebarCollapsed: next };
     }),
   markTaskUnread: (projectId, taskId) =>
@@ -394,7 +423,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       const key = makeTaskUnreadKey(projectId, taskId);
       const next = applyTaskUnread(prev.taskUnread, key);
       if (next === prev.taskUnread) return prev;
-      persistTaskUnreadSnapshot(next);
+      persistTaskUnreadSnapshot(next, browserStorage(), prev.runtimeId);
       return { taskUnread: next };
     }),
   markTaskRead: (projectId, taskId, seenMessageCount, seenUpdatedAt) =>
@@ -402,7 +431,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       const key = makeTaskUnreadKey(projectId, taskId);
       const next = applyTaskRead(prev.taskUnread, key, seenMessageCount, seenUpdatedAt);
       if (next === prev.taskUnread) return prev;
-      persistTaskUnreadSnapshot(next);
+      persistTaskUnreadSnapshot(next, browserStorage(), prev.runtimeId);
       return { taskUnread: next };
     }),
   syncTaskListUnread: (projectId, tasks) =>
@@ -416,7 +445,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         isDocumentVisible,
       });
       if (next === prev.taskUnread) return prev;
-      persistTaskUnreadSnapshot(next);
+      persistTaskUnreadSnapshot(next, browserStorage(), prev.runtimeId);
       return { taskUnread: next };
     }),
   showToast: (text, tone = "info", opts) =>

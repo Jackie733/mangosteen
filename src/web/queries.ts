@@ -9,6 +9,10 @@ import {
   deliverDesktopNotification,
 } from "./lib/desktopNotifications.ts";
 import { shouldMarkRunEndedUnread } from "./lib/taskStatusIndicator.ts";
+import { useLastBranchStore } from "./stores/lastBranchStore.ts";
+import { useLastModelStore } from "./stores/lastModelStore.ts";
+import { useModelFavoritesStore } from "./stores/modelFavoritesStore.ts";
+import { normalizeRuntimeStorageId } from "./stores/storageHelpers.ts";
 import { pipelinePhaseKey, useStreamStore } from "./stores/streamStore.ts";
 import { useUiStore } from "./stores/uiStore.ts";
 import {
@@ -111,6 +115,14 @@ export function seedHubOpenTasksCache(data: HubStateResponse, client: QueryClien
   }
 }
 
+export function syncRuntimeStorageScope(runtimeId: string | null | undefined): void {
+  const normalized = normalizeRuntimeStorageId(runtimeId);
+  useLastModelStore.getState().setRuntimeId(normalized);
+  useLastBranchStore.getState().setRuntimeId(normalized);
+  useModelFavoritesStore.getState().setRuntimeId(normalized);
+  useUiStore.getState().setRuntimeId(normalized);
+}
+
 export function useHubStateQuery(enabled = true) {
   return useQuery({
     queryKey: qk.hub,
@@ -118,6 +130,7 @@ export function useHubStateQuery(enabled = true) {
     queryFn: async () => {
       const startedAt = Date.now();
       const data = await api.hubState(false);
+      syncRuntimeStorageScope(data.runtimeId);
       seedHubOpenTasksCache(data);
       useStreamStore.getState().syncSnapshot({
         runs: data.activeRuns,

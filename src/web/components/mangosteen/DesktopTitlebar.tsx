@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
   Cpu,
@@ -22,6 +23,7 @@ import {
   isDesktopWindowFullscreen,
   listDesktopProfiles,
   openDesktopLauncher,
+  openDesktopOverview,
   openDesktopQuickBar,
   subscribeDesktopFullscreen,
   switchDesktopProfile,
@@ -38,6 +40,7 @@ import { useUiStore } from "../../stores/uiStore.ts";
 import { BrandMark } from "../BrandMark.tsx";
 import { Button } from "../ui/button.tsx";
 import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
+import { requestCloseSettingsBeforeAction } from "./SettingsDialogLayout.tsx";
 
 let cachedDesktopInfo: DesktopInfo | null = null;
 let desktopInfoPromise: Promise<DesktopInfo | null> | null = null;
@@ -168,7 +171,9 @@ export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
               key={profile.id}
               onClick={() => {
                 if (!profile.isActive) {
-                  void switchDesktopProfile(profile.id);
+                  requestCloseSettingsBeforeAction(() => {
+                    void switchDesktopProfile(profile.id);
+                  });
                 }
               }}
             >
@@ -189,7 +194,24 @@ export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
             <div className="text-[11px] text-muted-foreground">将 WSL / Mac 等执行机接入当前 Hub</div>
           </div>
         </MenuItem>
-        <MenuItem onClick={() => void openDesktopLauncher()}>
+        <MenuItem
+          data-testid="desktop-menu-open-overview"
+          onClick={() =>
+            requestCloseSettingsBeforeAction(() => {
+              void openDesktopOverview();
+            })
+          }
+        >
+          <ArrowLeft aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+          <span>返回工作空间</span>
+        </MenuItem>
+        <MenuItem
+          onClick={() =>
+            requestCloseSettingsBeforeAction(() => {
+              void openDesktopLauncher();
+            })
+          }
+        >
           <Settings2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
           <span>切换 / 管理主控服务器…</span>
         </MenuItem>

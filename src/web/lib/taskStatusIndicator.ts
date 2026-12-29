@@ -1,4 +1,5 @@
 import type { AgentAction, TaskSummary } from "../../core/types.ts";
+import { readRuntimeScopedItem, writeRuntimeScopedItem } from "../stores/storageHelpers.ts";
 
 export type TaskIndicatorTone = "running" | "decision" | "error" | "unread" | "ready" | "idle" | "closed";
 
@@ -148,10 +149,11 @@ function pruneSeenMaps(
 
 export function readTaskUnreadSnapshot(
   storage: Pick<Storage, "getItem"> | null = typeof window !== "undefined" ? window.localStorage : null,
+  runtimeId: string | null = null,
 ): TaskUnreadSnapshot {
   if (!storage) return EMPTY_TASK_UNREAD_SNAPSHOT;
   try {
-    const raw = storage.getItem(TASK_UNREAD_STORAGE_KEY);
+    const raw = readRuntimeScopedItem(storage, TASK_UNREAD_STORAGE_KEY, runtimeId);
     if (!raw) return EMPTY_TASK_UNREAD_SNAPSHOT;
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return EMPTY_TASK_UNREAD_SNAPSHOT;
@@ -187,13 +189,10 @@ export function readTaskUnreadSnapshot(
 export function persistTaskUnreadSnapshot(
   snapshot: TaskUnreadSnapshot,
   storage: Pick<Storage, "setItem"> | null = typeof window !== "undefined" ? window.localStorage : null,
+  runtimeId: string | null = null,
 ): void {
   if (!storage) return;
-  try {
-    storage.setItem(TASK_UNREAD_STORAGE_KEY, JSON.stringify(snapshot));
-  } catch {
-    // Ignore storage quota or private-mode errors.
-  }
+  writeRuntimeScopedItem(storage, TASK_UNREAD_STORAGE_KEY, JSON.stringify(snapshot), runtimeId);
 }
 
 export function applyTaskUnread(snapshot: TaskUnreadSnapshot, key: string): TaskUnreadSnapshot {

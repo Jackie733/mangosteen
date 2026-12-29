@@ -1,6 +1,5 @@
-import type { NodeSummary } from "../../hub/nodes/types.ts";
 import type { HarnessInfo, HubModelVisibilityConfig } from "../../hub/types.ts";
-import type { HubStateResponse } from "../api.ts";
+import type { HubStateResponse, NodeSummary } from "../api.ts";
 
 export const LOCAL_NODE_ID = "local";
 

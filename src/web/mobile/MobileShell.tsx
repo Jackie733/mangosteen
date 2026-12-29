@@ -1,15 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, FolderKanban, Inbox, Plus, Search, Settings } from "lucide-react";
+import { AlertTriangle, ChevronLeft, FolderKanban, Inbox, Plus, Search, Settings } from "lucide-react";
 import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../../core/types.ts";
+import type { HubStateResponse } from "../api.ts";
 import { BrandMark } from "../components/BrandMark.tsx";
 import { MangosteenWorkspace } from "../components/mangosteen/MangosteenWorkspace.tsx";
 import { Button } from "../components/ui/button.tsx";
 import type { ShellTier } from "../hooks/useActiveShell.ts";
-import { isDesktopApp, setDesktopBadgeCount } from "../lib/desktopBridge.ts";
+import { isDesktopApp, syncDesktopBadgeCount } from "../lib/desktopBridge.ts";
 import { collectInboxTasks } from "../lib/inbox.ts";
+import { parseScopedProjectId } from "../lib/nodeScope.ts";
 import { computeHubAttentionCount, syncAppBadge } from "../lib/pwa.ts";
-import { readCurrentTaskRoute } from "../lib/taskRoute.ts";
+import { parseRemoteRoute } from "../lib/taskRoute.ts";
 import { cn } from "../lib/utils.ts";
 import { connectMangosteenWs, useHubStateQuery } from "../queries.ts";
 import { useStreamStore } from "../stores/streamStore.ts";
@@ -21,11 +23,95 @@ import { MobileSettingsTab } from "./MobileSettingsTab.tsx";
 type MobileTopTab = "inbox" | "projects" | "settings";
 type MobileScreen = "home" | "project" | "compose" | "task";
 
-function initialMobileScreen(): MobileScreen {
-  const route = readCurrentTaskRoute();
-  if (route.taskId) return "task";
-  if (route.projectId) return "project";
-  return "home";
+export type MobileRouteAvailability =
+  | { status: "available" }
+  | { status: "loading" }
+  | {
+      status: "unavailable";
+      reason: "invalid_route" | "project_not_found" | "node_offline";
+      title: string;
+      description: string;
+      projectId: string | null;
+    };
+
+export function resolveMobileRouteAvailability(
+  hub: HubStateResponse | undefined,
+  projectId: string | null,
+  invalidRoute: boolean,
+): MobileRouteAvailability {
+  if (invalidRoute) {
+    return {
+      status: "unavailable",
+      reason: "invalid_route",
+      title: "链接不可用",
+      description: "当前访问的项目链接格式无效或缺少项目标识，未自动切换到其他本机项目。",
+      projectId: null,
+    };
+  }
+  if (!projectId) {
+    return { status: "available" };
+  }
+  if (!hub) {
+    return { status: "loading" };
+  }
+  const parsed = parseScopedProjectId(projectId);
+  if (!hub.hubMode) {
+    if (parsed.isRemote) {
+      return {
+        status: "unavailable",
+        reason: "project_not_found",
+        title: "远端项目不可用",
+        description: `当前服务器未托管远端项目「${projectId}」，未自动打开本机项目。`,
+        projectId,
+      };
+    }
+    return { status: "available" };
+  }
+  if (projectId === GENERAL_WORKSPACE_ID) {
+    if (hub.generalWorkspace) return { status: "available" };
+    return {
+      status: "unavailable",
+      reason: "project_not_found",
+      title: "项目不可用",
+      description: "通用会话当前不可用。",
+      projectId,
+    };
+  }
+  const matched = hub.projects.find((p) => p.id === projectId);
+  if (!matched) {
+    return {
+      status: "unavailable",
+      reason: "project_not_found",
+      title: "项目不可用",
+      description: parsed.isRemote
+        ? `远端项目「${projectId}」不存在或所属设备未接入，未自动打开本机同名项目。`
+        : `项目「${projectId}」不存在或已移除。`,
+      projectId,
+    };
+  }
+  if (matched.nodeOnline === false) {
+    return {
+      status: "unavailable",
+      reason: "node_offline",
+      title: "设备离线，项目暂不可用",
+      description: `所属设备「${matched.nodeName || matched.nodeId || parsed.nodeId}」当前离线，项目「${matched.name}」暂不可用。设备恢复在线后可重试。`,
+      projectId,
+    };
+  }
+  return { status: "available" };
+}
+
+function readInitialMobileRoute(): { screen: MobileScreen; invalidRoute: boolean } {
+  if (typeof window === "undefined") {
+    return { screen: "home", invalidRoute: false };
+  }
+  const route = parseRemoteRoute(window.location.search);
+  if (!route) {
+    return { screen: "home", invalidRoute: true };
+  }
+  if (route.taskId) return { screen: "task", invalidRoute: false };
+  if (route.projectId) return { screen: "project", invalidRoute: false };
+  return { screen: "home", invalidRoute: false };
 }
 
 function isTextInputElement(el: Element | null): boolean {
@@ -88,17 +174,24 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
 
   const { data: hub, isPending, isError, refetch } = useHubStateQuery();
   const [activeTab, setActiveTab] = useState<MobileTopTab>("inbox");
-  const [screen, setScreen] = useState<MobileScreen>(initialMobileScreen);
+  const [initialRouteState] = useState(readInitialMobileRoute);
+  const [screen, setScreen] = useState<MobileScreen>(initialRouteState.screen);
+  const [invalidRoute, setInvalidRoute] = useState<boolean>(initialRouteState.invalidRoute);
   const [returnTo, setReturnTo] = useState<"home" | "project">("home");
   const softKeyboardOpen = useSoftKeyboardActive();
 
   useEffect(() => connectMangosteenWs(), []);
 
   useEffect(() => {
+    if (!invalidRoute) return;
+    useUiStore.getState().selectTask(null, null, { history: "none" });
+  }, [invalidRoute]);
+
+  useEffect(() => {
     if (!hub) return;
     const totalAttention = computeHubAttentionCount(hub);
     if (isDesktopApp()) {
-      void setDesktopBadgeCount(totalAttention);
+      void syncDesktopBadgeCount(totalAttention);
     } else {
       void syncAppBadge(totalAttention);
     }
@@ -106,7 +199,14 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
 
   useEffect(() => {
     const onPopState = () => {
-      const route = readCurrentTaskRoute();
+      const route = parseRemoteRoute(window.location.search);
+      if (!route) {
+        setInvalidRoute(true);
+        useUiStore.getState().selectTask(null, null, { history: "none" });
+        setScreen("home");
+        return;
+      }
+      setInvalidRoute(false);
       useUiStore.getState().selectTask(route.taskId, route.projectId, { history: "none" });
       if (route.taskId) setScreen("task");
       else if (route.projectId) setScreen("project");
@@ -118,12 +218,13 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
 
   // Automatically enter task view when a task is created in Composer or chosen in GlobalSearch.
   useEffect(() => {
+    if (invalidRoute) return;
     if (selectedTaskId) {
       setScreen("task");
     } else if (screen === "task") {
       setScreen(returnTo);
     }
-  }, [selectedTaskId, screen, returnTo]);
+  }, [invalidRoute, selectedTaskId, screen, returnTo]);
 
   const inboxAttentionCount = useMemo(() => {
     if (!hub) return 0;
@@ -143,17 +244,20 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
     null;
 
   const openTask = (projectId: string, taskId: string, from: "home" | "project") => {
+    setInvalidRoute(false);
     setReturnTo(from);
     selectTask(taskId, projectId, { history: "push" });
     setScreen("task");
   };
 
   const openProject = (projectId: string) => {
+    setInvalidRoute(false);
     selectTask(null, projectId, { history: "push" });
     setScreen("project");
   };
 
   const openCompose = (projectId?: string | null, from: "home" | "project" = "home") => {
+    setInvalidRoute(false);
     setReturnTo(from);
     const targetProject = projectId ?? defaultNewProjectId;
     if (targetProject) {
@@ -164,6 +268,7 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
   };
 
   const goHome = (tab?: MobileTopTab) => {
+    setInvalidRoute(false);
     if (tab) setActiveTab(tab);
     selectTask(null, null, { history: "push" });
     setScreen("home");
@@ -178,19 +283,30 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
     }
   };
 
-  const showWorkspace = screen === "task" || screen === "compose";
-  const showBottomNav = !showWorkspace && screen === "home" && !softKeyboardOpen;
+  const isRouteTargetScreen = screen === "task" || screen === "project";
+  const routeAvailability = resolveMobileRouteAvailability(
+    hub,
+    isRouteTargetScreen ? activeProjectId : null,
+    invalidRoute,
+  );
+
+  const showWorkspace =
+    !invalidRoute &&
+    ((screen === "task" && routeAvailability.status === "available") || screen === "compose");
+  const showBottomNav = !showWorkspace && !invalidRoute && screen === "home" && !softKeyboardOpen;
   const showPortalFab =
     showBottomNav && Boolean(hub) && (activeTab === "inbox" || activeTab === "projects");
 
   const headerTitle =
-    screen === "project"
-      ? activeProjectName
-      : activeTab === "projects"
-        ? "项目"
-        : activeTab === "settings"
-          ? "设置"
-          : "Mangosteen";
+    routeAvailability.status === "unavailable"
+      ? routeAvailability.title
+      : screen === "project"
+        ? activeProjectName
+        : activeTab === "projects"
+          ? "项目"
+          : activeTab === "settings"
+            ? "设置"
+            : "Mangosteen";
 
   return (
     <main
@@ -200,7 +316,18 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
     >
       {!showWorkspace && (
         <header className="mobile-nav flex shrink-0 items-center gap-1 border-b border-border/80 bg-[var(--surface-paper)] px-2 py-1.5">
-          {screen === "project" ? (
+          {routeAvailability.status === "unavailable" ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xl"
+              className="size-11 shrink-0 text-brand"
+              aria-label="返回首页"
+              onClick={() => goHome("inbox")}
+            >
+              <ChevronLeft className="size-6" />
+            </Button>
+          ) : screen === "project" ? (
             <Button
               type="button"
               variant="ghost"
@@ -244,7 +371,43 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
         </header>
       )}
 
-      {showWorkspace ? (
+      {routeAvailability.status === "unavailable" ? (
+        <div
+          role="alert"
+          data-testid={
+            routeAvailability.reason === "invalid_route"
+              ? "mobile-route-unavailable"
+              : "mobile-project-unavailable"
+          }
+          data-unavailable-reason={routeAvailability.reason}
+          className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center"
+        >
+          <span className="inline-flex size-11 items-center justify-center rounded-full bg-[var(--warning-soft)] text-warning-foreground">
+            <AlertTriangle aria-hidden="true" className="size-5" />
+          </span>
+          <h1 className="text-base font-semibold text-foreground">{routeAvailability.title}</h1>
+          <p className="max-w-sm text-sm text-muted-foreground">{routeAvailability.description}</p>
+          <div className="mt-1 flex items-center gap-2">
+            {routeAvailability.reason !== "invalid_route" && (
+              <Button
+                type="button"
+                variant="outline"
+                data-testid="mobile-unavailable-retry-btn"
+                onClick={() => void refetch()}
+              >
+                重试
+              </Button>
+            )}
+            <Button
+              type="button"
+              data-testid="mobile-unavailable-home-btn"
+              onClick={() => goHome("inbox")}
+            >
+              返回首页
+            </Button>
+          </div>
+        </div>
+      ) : showWorkspace ? (
         <MangosteenWorkspace
           mobileMode
           mobileCompose={screen === "compose"}

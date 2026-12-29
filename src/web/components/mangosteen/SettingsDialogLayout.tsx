@@ -42,6 +42,8 @@ export const REQUEST_CLOSE_SETTINGS_EVENT = "mgs:request-close-settings";
 export interface RequestCloseSettingsDetail {
   exceptTestId?: string;
   restoreFocus?: boolean;
+  onConfirmed?: () => void;
+  handled?: boolean;
 }
 
 export function dispatchRequestCloseSettings(detail?: RequestCloseSettingsDetail): void {
@@ -49,6 +51,26 @@ export function dispatchRequestCloseSettings(detail?: RequestCloseSettingsDetail
   window.dispatchEvent(
     new CustomEvent<RequestCloseSettingsDetail>(REQUEST_CLOSE_SETTINGS_EVENT, { detail }),
   );
+}
+
+/**
+ * Closes any open Settings canvas/dialog (prompting its dirty leave confirmation if unsaved edits exist)
+ * before running `onConfirmed`. If no Settings surface is mounted, runs `onConfirmed` immediately.
+ */
+export function requestCloseSettingsBeforeAction(onConfirmed: () => void): void {
+  if (typeof window === "undefined") {
+    onConfirmed();
+    return;
+  }
+  const detail: RequestCloseSettingsDetail = {
+    restoreFocus: false,
+    onConfirmed,
+    handled: false,
+  };
+  dispatchRequestCloseSettings(detail);
+  if (!detail.handled) {
+    onConfirmed();
+  }
 }
 
 const SettingsCloseContext = createContext<(() => void) | null>(null);
@@ -157,6 +179,7 @@ export function SettingsDialogLayout<T extends string>({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const closingFromDiscardRef = useRef(false);
   const handledByAlertDialogRef = useRef(false);
+  const pendingConfirmActionRef = useRef<(() => void) | null>(null);
   const shouldRestoreFocusRef = useRef(true);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const prevOpenRef = useRef(false);
@@ -184,8 +207,11 @@ export function SettingsDialogLayout<T extends string>({
   }, [isDesktopOrTablet, open]);
 
   useEffect(() => {
-    if (!open && confirmLeaveOpen) {
-      setConfirmLeaveOpen(false);
+    if (!open) {
+      pendingConfirmActionRef.current = null;
+      if (confirmLeaveOpen) {
+        setConfirmLeaveOpen(false);
+      }
     }
   }, [open, confirmLeaveOpen]);
 
@@ -208,9 +234,12 @@ export function SettingsDialogLayout<T extends string>({
   const handleConfirmDiscardAndClose = useCallback(() => {
     closingFromDiscardRef.current = true;
     handledByAlertDialogRef.current = true;
+    const nextAction = pendingConfirmActionRef.current;
+    pendingConfirmActionRef.current = null;
     setConfirmLeaveOpen(false);
     onDiscard?.();
     onOpenChange(false);
+    nextAction?.();
   }, [onDiscard, onOpenChange]);
 
   // Dismiss in-canvas Settings on Escape unless a nested dialog/alert/popover/select is open.
@@ -231,11 +260,19 @@ export function SettingsDialogLayout<T extends string>({
     const onRequestClose = (event: Event) => {
       const detail = (event as CustomEvent<RequestCloseSettingsDetail | undefined>).detail;
       if (detail?.exceptTestId && detail.exceptTestId === testId) return;
+      if (detail) detail.handled = true;
+      if (dirty) {
+        pendingConfirmActionRef.current = detail?.onConfirmed ?? null;
+        handleDialogOpenChange(false, { restoreFocus: detail?.restoreFocus ?? false });
+        return;
+      }
+      pendingConfirmActionRef.current = null;
       handleDialogOpenChange(false, { restoreFocus: detail?.restoreFocus ?? false });
+      detail?.onConfirmed?.();
     };
     window.addEventListener(REQUEST_CLOSE_SETTINGS_EVENT, onRequestClose);
     return () => window.removeEventListener(REQUEST_CLOSE_SETTINGS_EVENT, onRequestClose);
-  }, [open, testId, handleDialogOpenChange]);
+  }, [open, testId, dirty, handleDialogOpenChange]);
 
   // Manage focus entry and restoration for In-Canvas mode (Mobile Dialog handles focus natively via Base UI).
   useEffect(() => {
@@ -574,6 +611,7 @@ export function SettingsDialogLayout<T extends string>({
           if (!next) {
             setConfirmLeaveOpen(false);
             if (!closingFromDiscardRef.current) {
+              pendingConfirmActionRef.current = null;
               shouldRestoreFocusRef.current = true;
             }
           }

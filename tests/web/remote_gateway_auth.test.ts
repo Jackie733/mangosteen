@@ -1,12 +1,24 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { reqJson } from "../../src/web/api.ts";
 import { ApiError } from "../../src/web/api_error.ts";
-import { gatewayAuthRequired } from "../../src/web/lib/gatewayAuth.ts";
+import {
+  __resetGatewayAuthReloadForTest,
+  gatewayAuthRequired,
+  reloadForGatewayAuth,
+} from "../../src/web/lib/gatewayAuth.ts";
+import { parseRemoteRoute } from "../../src/web/lib/taskRoute.ts";
 
 const originalFetch = globalThis.fetch;
+const originalWindow = globalThis.window;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    writable: true,
+    value: originalWindow,
+  });
+  __resetGatewayAuthReloadForTest();
 });
 
 describe("remote gateway auth error classification", () => {
@@ -48,5 +60,30 @@ describe("remote gateway auth error classification", () => {
     expect(gatewayAuthRequired(caught)).toBe(false);
     expect((caught as ApiError).status).toBe(401);
     expect((caught as ApiError).code).toBe("unauthorized");
+  });
+
+  it("triggers single-shot reload preserving the exact remote-scoped task query string", () => {
+    const search = "?project=wsl%3A%3Ademo&task=task-abc123";
+    let reloadCount = 0;
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        location: {
+          search,
+          reload() {
+            reloadCount += 1;
+          },
+        },
+      },
+    });
+
+    reloadForGatewayAuth();
+    reloadForGatewayAuth();
+    expect(reloadCount).toBe(1);
+    expect(parseRemoteRoute(window.location.search)).toEqual({
+      projectId: "wsl::demo",
+      taskId: "task-abc123",
+    });
   });
 });

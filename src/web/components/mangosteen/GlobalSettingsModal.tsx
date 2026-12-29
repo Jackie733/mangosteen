@@ -52,6 +52,7 @@ import {
   type NodeOperationState,
 } from "./NodesSettingsSection.tsx";
 import {
+  requestCloseSettingsBeforeAction,
   SettingsDialogLayout,
   type SettingsNavGroup,
 } from "./SettingsDialogLayout.tsx";
@@ -877,7 +878,11 @@ export function GlobalSettingsModal() {
                 type="button"
                 size="xs"
                 variant="outline"
-                onClick={() => void openDesktopLauncher()}
+                onClick={() =>
+                  requestCloseSettingsBeforeAction(() => {
+                    void openDesktopLauncher();
+                  })
+                }
               >
                 切换主控服务器…
               </Button>

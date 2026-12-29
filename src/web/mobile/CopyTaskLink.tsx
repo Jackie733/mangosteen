@@ -2,13 +2,14 @@ import { useState } from "react";
 import { Link2 } from "lucide-react";
 import { Button } from "../components/ui/button.tsx";
 import { copyTextToClipboard } from "../lib/clipboard.ts";
-import { parseTaskRoute, remoteTaskUrl } from "../lib/taskRoute.ts";
+import { buildPublicTaskShareUrl, parseRemoteRoute } from "../lib/taskRoute.ts";
 
 export function CopyTaskLink({ compact = false }: { compact?: boolean }) {
   const [status, setStatus] = useState("");
-  const route = parseTaskRoute(window.location.search);
-  if (!route.taskId || !route.projectId) return null;
-  const url = new URL(remoteTaskUrl(route), window.location.origin).href;
+  const route = parseRemoteRoute(window.location.search);
+  if (!route?.taskId || !route.projectId) return null;
+  const url = buildPublicTaskShareUrl(route);
+  if (!url) return null;
   return (
     <div className="flex flex-col items-center gap-1">
       <Button

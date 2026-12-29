@@ -176,7 +176,7 @@ function isLocalOnlyCallbackUrl(rawUrl: string | null | undefined): boolean {
   if (isLoopbackHubUrl(rawUrl)) return true;
   try {
     const host = new URL(rawUrl).hostname.toLowerCase();
-    return host === "0.0.0.0" || host.startsWith("127.");
+    return host === "0.0.0.0";
   } catch {
     return false;
   }
@@ -680,9 +680,29 @@ export function NodesSettingsSection({
                   {versionMismatch && !nodeOp && (
                     <Badge size="sm" variant="warning">版本不一致</Badge>
                   )}
+                  {(node.duplicateRuntimeWarning ||
+                    (Boolean(node.runtimeId) &&
+                      nodes.filter((other) => other.runtimeId && other.runtimeId === node.runtimeId).length > 1)) && (
+                    <Badge
+                      size="sm"
+                      variant="warning"
+                      data-testid={`node-duplicate-runtime-warning-${node.id}`}
+                      title="检测到多个节点上报了相同的 runtimeId，请核对是否重复注册"
+                    >
+                      重复 Runtime
+                    </Badge>
+                  )}
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-xs text-muted-foreground">
                   <span>id: {node.id}</span>
+                  {node.runtimeId && (
+                    <span
+                      data-testid={`node-runtime-id-${node.id}`}
+                      title={`Runtime ID: ${node.runtimeId}`}
+                    >
+                      runtime: {node.runtimeId.slice(0, 8)}
+                    </span>
+                  )}
                   <span>{node.projectCount} 个项目</span>
                   {node.platform && <span>{node.platform}{node.arch ? `/${node.arch}` : ""}</span>}
                   {versionTag && <span>{versionTag}</span>}

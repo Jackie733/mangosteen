@@ -9,10 +9,10 @@ import type { ShellTier } from "./hooks/useActiveShell.ts";
 import {
   desktopWindowControl,
   isDesktopApp,
-  setDesktopBadgeCount,
   setDesktopNotificationsEnabled,
   subscribeDesktopMenuAction,
   subscribeDesktopNavigate,
+  syncDesktopBadgeCount,
 } from "./lib/desktopBridge.ts";
 import { computeHubAttentionCount, syncAppBadge } from "./lib/pwa.ts";
 import {
@@ -144,7 +144,7 @@ export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?
     if (!hub) return;
     const totalAttention = computeHubAttentionCount(hub);
     if (isDesktopApp()) {
-      void setDesktopBadgeCount(totalAttention);
+      void syncDesktopBadgeCount(totalAttention);
     } else {
       void syncAppBadge(totalAttention);
     }

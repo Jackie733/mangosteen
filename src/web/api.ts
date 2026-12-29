@@ -44,7 +44,7 @@ import type {
 import type { FeishuSettingsUpdate, FeishuSettingsView } from "../hub/channels/feishu_manager.ts";
 import type { ExternalCodeChangeReport } from "../hub/context_brief.ts";
 import type { McpServerTestResult, McpServerUpsertInput, SanitizedMcpServer } from "../core/mcp_types.ts";
-import type { NodeSummary } from "../hub/nodes/types.ts";
+import type { NodeSummary as BaseNodeSummary } from "../hub/nodes/types.ts";
 import type {
   HarnessInfo,
   HubModelVisibilityConfig,
@@ -53,9 +53,15 @@ import type {
 } from "../hub/types.ts";
 import { ApiError } from "./api_error.ts";
 import { isGatewayAuthResponse } from "./lib/gatewayAuth.ts";
+import type { InboxSnapshot } from "./lib/inbox.ts";
 import { LOCAL_NODE_ID, resolveNodeIdForProject } from "./lib/nodeScope.ts";
 
-export type { NodeSummary, ProjectBranchItem, ProjectBranchesResponse };
+export interface NodeSummary extends BaseNodeSummary {
+  runtimeId?: string;
+  duplicateRuntimeWarning?: boolean;
+}
+
+export type { ProjectBranchItem, ProjectBranchesResponse };
 
 export interface ProjectMcpResponse {
   ok: boolean;
@@ -82,6 +88,7 @@ export interface HubProjectSummary {
   nodeId?: string;
   nodeName?: string;
   nodeOnline?: boolean;
+  runtimeId?: string;
 }
 
 export interface LiveRunInfo {
@@ -121,8 +128,14 @@ export interface HubGeneralWorkspaceSummary {
   openTasks?: TaskSummary[];
 }
 
+export type HubStateScope = "local" | "all";
+
 export interface HubStateResponse {
   hubMode: boolean;
+  runtimeId?: string;
+  scope?: HubStateScope;
+  capabilities?: string[];
+  inbox?: InboxSnapshot;
   activeProjectId: string | null;
   generalWorkspace?: HubGeneralWorkspaceSummary | null;
   nodes?: NodeSummary[];
@@ -293,6 +306,7 @@ export interface HubAttentionTaskSummary extends TaskSummary {
   workspaceKind: WorkspaceKind;
   nodeId?: string;
   nodeName?: string;
+  runtimeId?: string;
 }
 
 export interface HubAttentionElicitation extends PendingElicitationItem {
@@ -300,9 +314,12 @@ export interface HubAttentionElicitation extends PendingElicitationItem {
   workspaceKind?: WorkspaceKind;
   nodeId?: string;
   nodeName?: string;
+  runtimeId?: string;
 }
 
 export interface HubAttentionResponse {
+  runtimeId?: string;
+  scope?: HubStateScope;
   tasks: HubAttentionTaskSummary[];
   elicitations: HubAttentionElicitation[];
 }
@@ -512,8 +529,15 @@ export const api = {
   }),
 
   // Hub
-  hubState: (stats = false) => reqJson<HubStateResponse>(`/api/hub/state${stats ? "?stats=1" : ""}`),
-  hubAttention: () => reqJson<HubAttentionResponse>("/api/hub/attention"),
+  hubState: (stats = false, scope?: HubStateScope) => {
+    const qs = new URLSearchParams();
+    if (stats) qs.set("stats", "1");
+    if (scope) qs.set("scope", scope);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return reqJson<HubStateResponse>(`/api/hub/state${suffix}`);
+  },
+  hubAttention: (scope?: HubStateScope) =>
+    reqJson<HubAttentionResponse>(`/api/hub/attention${scope ? `?scope=${encodeURIComponent(scope)}` : ""}`),
   hubVersion: () => reqJson<HubVersionInfoResponse>("/api/hub/version"),
   checkHubUpdate: () => reqJson<HubUpdateCheckResponse>("/api/hub/update-check"),
   restartHub: () =>
@@ -603,6 +627,8 @@ export const api = {
       version?: string;
       commit?: string;
       installMode?: "binary" | "source";
+      runtimeId?: string;
+      capabilities?: string[];
     }>(`/api/nodes/${encodeURIComponent(nodeId)}/api/health`, {
       cache: "no-store",
       ...(signal ? { signal } : {}),

@@ -8,12 +8,19 @@ export interface DesktopInfo {
   platform: "macos" | "windows" | "linux" | string;
   arch: string;
   bridgeUrl: string;
+  bridgePort?: number;
   activeProfileId: string | null;
   activeProfileName: string | null;
   activeHubUrl: string | null;
   activeProfileKind?: "manual_url" | "local_mac" | "local_wsl" | "remote_ssh" | null;
   activeProfileUsesSshTunnel?: boolean;
   activeProfileIsLocal?: boolean;
+  windowProfileId?: string | null;
+  windowRuntimeId?: string | null;
+  windowMode?: "bundled" | "local" | "aggregated" | null;
+  workspaceMode?: boolean;
+  badgeManagedByDesktop?: boolean;
+  nativeWatcherNotifications?: boolean;
   closeToTray: boolean;
   preferredEditor?: string | null;
   quickBarShortcut?: string;
@@ -26,6 +33,15 @@ export type DesktopMenuAction =
   | "global-search"
   | "close-or-hide";
 
+export type DesktopConnectionStatus =
+  | "idle"
+  | "connecting"
+  | "online"
+  | "offline"
+  | "auth_required"
+  | "identity_mismatch"
+  | "upgrade_required";
+
 export interface DesktopHubProfile {
   id: string;
   name: string;
@@ -37,6 +53,14 @@ export interface DesktopHubProfile {
   useSshTunnel?: boolean;
   hasPassword: boolean;
   isActive: boolean;
+  runtimeId?: string | null;
+  observedRuntimeId?: string | null;
+  includeInWorkspace?: boolean;
+  wslKeepaliveEnabled?: boolean;
+  bridgeHost?: string | null;
+  connectionStatus?: DesktopConnectionStatus;
+  lastSeenAt?: number | null;
+  lastError?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -75,6 +99,8 @@ export interface DesktopProvisionLogEvent {
 }
 
 export interface DesktopNavigatePayload {
+  profileId?: string | null;
+  runtimeId?: string | null;
   project?: string | null;
   task?: string | null;
 }
@@ -126,6 +152,8 @@ interface TauriGlobal {
   };
 }
 
+const desktopInfoCacheByRuntime = new WeakMap<TauriGlobal, DesktopInfo>();
+
 function getTauriGlobal(): TauriGlobal | null {
   if (typeof window === "undefined") return null;
   const g = window as unknown as { __TAURI__?: TauriGlobal; __TAURI_INTERNALS__?: unknown };
@@ -137,6 +165,12 @@ export function isDesktopApp(): boolean {
   return getTauriGlobal() !== null;
 }
 
+export function getCachedDesktopInfo(): DesktopInfo | null {
+  const tauri = getTauriGlobal();
+  if (!tauri) return null;
+  return desktopInfoCacheByRuntime.get(tauri) ?? null;
+}
+
 async function invokeDesktop<T>(cmd: string, args?: Record<string, unknown>): Promise<T | null> {
   const tauri = getTauriGlobal();
   if (!tauri?.core?.invoke) return null;
@@ -144,7 +178,13 @@ async function invokeDesktop<T>(cmd: string, args?: Record<string, unknown>): Pr
 }
 
 export function getDesktopInfo(): Promise<DesktopInfo | null> {
-  return invokeDesktop<DesktopInfo>("desktop_get_info");
+  const tauri = getTauriGlobal();
+  return invokeDesktop<DesktopInfo>("desktop_get_info").then((info) => {
+    if (tauri && info) {
+      desktopInfoCacheByRuntime.set(tauri, info);
+    }
+    return info;
+  });
 }
 
 export function listDesktopProfiles(): Promise<DesktopHubProfile[]> {
@@ -155,12 +195,42 @@ export function switchDesktopProfile(id: string): Promise<DesktopInfo | null> {
   return invokeDesktop<DesktopInfo>("desktop_switch_profile", { id, navigate: true });
 }
 
+/** Navigates the Desktop main window back to the built-in Workspace Home overview (`launcher_url()`). */
+export function openDesktopOverview(): Promise<void> {
+  return invokeDesktop<void>("desktop_open_overview").then(() => undefined);
+}
+
+/** Navigates the Desktop main window to the built-in `#manage` connection management screen. */
 export function openDesktopLauncher(): Promise<void> {
   return invokeDesktop<void>("desktop_open_launcher").then(() => undefined);
 }
 
+/**
+ * In M4 multi-connection workspace mode, the native Rust desktop layer computes a deduplicated
+ * tray badge across all online runtimes. Detail views must NOT overwrite it with a single-runtime count.
+ */
+export function shouldSyncDesktopBadgeFromWeb(info: DesktopInfo | null | undefined): boolean {
+  if (!info) return true;
+  return info.badgeManagedByDesktop !== true && info.workspaceMode !== true;
+}
+
+export function shouldSuppressWebDesktopNotifications(info: DesktopInfo | null | undefined): boolean {
+  return info?.nativeWatcherNotifications === true;
+}
+
 export function setDesktopBadgeCount(count: number): Promise<void> {
   return invokeDesktop<void>("desktop_set_badge_count", { count: Math.max(0, Math.floor(count)) }).then(() => undefined);
+}
+
+export async function syncDesktopBadgeCount(
+  count: number,
+  info?: DesktopInfo | null,
+): Promise<boolean> {
+  if (!isDesktopApp()) return false;
+  const resolved = info !== undefined ? info : (getCachedDesktopInfo() ?? (await getDesktopInfo()));
+  if (!shouldSyncDesktopBadgeFromWeb(resolved)) return false;
+  await setDesktopBadgeCount(count);
+  return true;
 }
 
 export function sendDesktopNotification(title: string, body?: string): Promise<void> {
@@ -171,19 +241,34 @@ export function setDesktopNotificationsEnabled(enabled: boolean): Promise<void> 
   return invokeDesktop<boolean>("desktop_set_notifications_enabled", { enabled }).then(() => undefined);
 }
 
-export function focusDesktopTask(projectId?: string | null, taskId?: string | null): Promise<void> {
-  return invokeDesktop<void>("desktop_focus_task", {
+export function focusDesktopTask(
+  projectId?: string | null,
+  taskId?: string | null,
+  scope?: { profileId?: string | null; runtimeId?: string | null },
+): Promise<void> {
+  const args: Record<string, unknown> = {
     projectId: projectId ?? null,
     taskId: taskId ?? null,
-  }).then(() => undefined);
+  };
+  if (scope?.profileId !== undefined) args.profileId = scope.profileId;
+  if (scope?.runtimeId !== undefined) args.runtimeId = scope.runtimeId;
+  return invokeDesktop<void>("desktop_focus_task", args).then(() => undefined);
 }
+
+const LOOPBACK_IPV4_RE = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 
 export function isLoopbackHubUrl(url: string | null | undefined): boolean {
   if (!url) return false;
   try {
     const parsed = new URL(url);
     const host = parsed.hostname.toLowerCase();
-    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    return (
+      LOOPBACK_IPV4_RE.test(host) ||
+      host === "localhost" ||
+      (host.length > ".localhost".length && host.endsWith(".localhost") && !host.startsWith(".")) ||
+      host === "::1" ||
+      host === "[::1]"
+    );
   } catch {
     return false;
   }

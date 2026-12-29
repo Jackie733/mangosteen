@@ -7,6 +7,8 @@ import { appendTaskMessage, createTask, createTaskWorktree, initProject, writeTa
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
+import { NodeTunnelClient } from "../../src/hub/nodes/node_tunnel_client.ts";
+import type { NodeRuntimeSnapshot } from "../../src/hub/nodes/types.ts";
 import { registerHubProject } from "../../src/hub/registry.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { startMangosteenServer } from "../../src/server/index.ts";
@@ -903,6 +905,288 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
 
       expect(pageErrors).toEqual([]);
     } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
+  runTest("M1 remote-scoped deep link, gateway 401 re-auth round-trip restoration, and unavailable remote project guard (never falls back to same-named local project)", async () => {
+    if (!browserEnv) throw new Error("Chromium browser required");
+    const localDemoRoot = makeTempGitRepo();
+    await initProject(localDemoRoot, { name: "demo" });
+    const localProject = registerHubProject(localDemoRoot, { name: "demo", activate: true }).project;
+    const localTask = await createTask(localDemoRoot, { title: "本地 Ubuntu 同名项目任务" });
+    await appendTaskMessage(localDemoRoot, localTask.id, { role: "assistant", text: "这是本机 Ubuntu 的同名任务内容" });
+
+    const hub = await startMangosteenServer({
+      root: localDemoRoot,
+      hubMode: true,
+      port: 0,
+      writeDiscovery: false,
+      executor: new HubExecutor({
+        initialHarnesses: [],
+        driverRegistry: new RunDriverRegistry([]),
+      }),
+    });
+    handles.push(hub);
+
+    // Register a remote "wsl" node via Hub API and attach a simulated NodeTunnelClient exposing remote project "demo".
+    const createNodeRes = await fetch(`${hub.url}/api/hub/nodes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: "wsl", name: "Windows WSL" }),
+    });
+    expect(createNodeRes.status).toBe(201);
+    const createdNode = (await createNodeRes.json()) as { token: string };
+
+    const now = Date.now();
+    const remoteTaskId = "task-wsl001";
+    const remoteSnapshot: NodeRuntimeSnapshot = {
+      projects: [
+        {
+          id: "demo",
+          name: "demo",
+          root: "/home/wsl/demo",
+          initialized: true,
+          isGitRepo: true,
+          openCount: 1,
+          attentionCount: 0,
+          runningCount: 0,
+        },
+      ],
+      harnesses: [],
+      activeRuns: [],
+      pendingElicitations: [],
+      activeCooldowns: [],
+      poolCooldowns: {},
+    };
+
+    let tunnelClient: NodeTunnelClient | null = new NodeTunnelClient({
+      hubUrl: hub.url,
+      nodeId: "wsl",
+      token: createdNode.token,
+      version: "7.0.0",
+      baseReconnectMs: 100,
+      maxReconnectMs: 300,
+      getSnapshot: () => remoteSnapshot,
+      handleHttp: async (_req, url) => {
+        if (url.pathname === `/api/tasks/${remoteTaskId}`) {
+          return new Response(
+            JSON.stringify({
+              detail: {
+                state: {
+                  schemaVersion: 1,
+                  id: remoteTaskId,
+                  title: "WSL 远端深链任务",
+                  status: "open",
+                  mode: "auto",
+                  tier: "standard",
+                  worktree: {
+                    enabled: false,
+                    branch: "main",
+                    baseBranch: "main",
+                    branchMode: "main_dir",
+                    path: "/home/wsl/demo",
+                  },
+                  messages: [
+                    { id: "msg-u1", role: "user", text: "请确认 WSL 深链任务", at: now - 2_000 },
+                    { id: "msg-a1", role: "assistant", text: "来自 WSL 远端任务的独有回复", at: now - 1_000 },
+                  ],
+                  runs: [],
+                  queuedTurns: [],
+                  createdAt: now - 3_000,
+                  updatedAt: now - 1_000,
+                  revision: 1,
+                },
+                planMarkdown: null,
+                derivedStatus: "idle",
+                isRunning: false,
+                waitingElicitationCount: 0,
+                diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+                checksStale: false,
+                reviewStale: false,
+              },
+              activeRun: null,
+              preview: { taskId: remoteTaskId, state: "idle" },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.pathname === `/api/tasks/${remoteTaskId}/diff`) {
+          return new Response(
+            JSON.stringify({
+              taskId: remoteTaskId,
+              codeRoot: "/home/wsl/demo",
+              isWorktree: false,
+              branch: "main",
+              baseBranch: "main",
+              baseHead: null,
+              observation: { files: [], patch: "", truncated: false, untrackedFiles: [] },
+              diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+              wipCheckpoints: [],
+              remoteProvider: null,
+              remoteRepo: null,
+              suggestedCommitMessage: "",
+              suggestedPrTitle: "",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.pathname === "/api/project") {
+          return new Response(
+            JSON.stringify({
+              initialized: true,
+              root: "/home/wsl/demo",
+              project: {
+                schemaVersion: 1,
+                projectId: "demo",
+                name: "demo",
+                privacyMode: "local",
+                outputLanguage: "zh-CN",
+              },
+              currentBranch: "main",
+              defaultBranch: "main",
+              skills: [],
+              activeRuns: [],
+              pendingElicitations: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.pathname === "/api/tasks") {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: remoteTaskId,
+                  title: "WSL 远端深链任务",
+                  status: "open",
+                  tier: "standard",
+                  branch: "main",
+                  worktreePath: "/home/wsl/demo",
+                  hasPlan: false,
+                  messageCount: 2,
+                  queuedCount: 0,
+                  checksAllPassed: null,
+                  reviewVerdict: null,
+                  hasDelivery: false,
+                  attentionReason: null,
+                  derivedStatus: "idle",
+                  isRunning: false,
+                  waitingElicitationCount: 0,
+                  createdAt: now - 3_000,
+                  updatedAt: now - 1_000,
+                  diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+      },
+    });
+    tunnelClient.start();
+    await tunnelClient.waitUntilConnected(5_000);
+
+    const puppeteer = (await import(browserEnv.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv.chromePath,
+      headless: browserEnv.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+      page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+
+      const scopedDeepLink = `${hub.url}/?project=${encodeURIComponent("wsl::demo")}&task=${encodeURIComponent(remoteTaskId)}`;
+
+      // 1. Gateway 401 re-auth round-trip on scoped deep link: first /api/auth/status returns 401 + X-Mgs-Gateway-Auth: required.
+      let expireGatewayOnce = true;
+      await page.setRequestInterception(true);
+      page.on("request", (req) => {
+        if (expireGatewayOnce && new URL(req.url()).pathname === "/api/auth/status") {
+          expireGatewayOnce = false;
+          void req.respond({
+            status: 401,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Mgs-Gateway-Auth": "required",
+            },
+            body: JSON.stringify({ error: { message: "gateway session expired" } }),
+          });
+          return;
+        }
+        void req.continue();
+      });
+
+      await page.goto(scopedDeepLink, { waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() => document.body.innerText.includes("网关身份验证已过期"), { timeout: 10_000 });
+      // URL must preserve the exact scoped deep link while gated!
+      expect(page.url()).toContain("project=wsl%3A%3Ademo");
+      expect(page.url()).toContain(`task=${remoteTaskId}`);
+
+      // Click re-verify button -> reloads and restores the exact scoped remote task!
+      await Promise.all([
+        page.waitForNavigation({ waitUntil: "domcontentloaded" }),
+        page.evaluate(() => {
+          const btn = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+            b.textContent?.includes("重新验证"),
+          );
+          btn?.click();
+        }),
+      ]);
+      await page.waitForSelector('[data-testid="mobile-task-view"]', { timeout: 10_000 });
+      await page.waitForFunction(() => document.body.innerText.includes("来自 WSL 远端任务的独有回复"), {
+        timeout: 10_000,
+      });
+      expect(await page.$eval('[data-testid="mobile-task-view"]', (el) => el.textContent ?? "")).not.toContain(
+        "本地 Ubuntu 同名项目任务",
+      );
+
+      // 2. Missing remote project that shares the local project's ID must show unavailable and NEVER open local project!
+      const missingRemoteLink = `${hub.url}/?project=${encodeURIComponent(`wsl::${localProject.id}`)}&task=${encodeURIComponent(localTask.id)}`;
+      await page.goto(missingRemoteLink, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector('[data-testid="mobile-project-unavailable"]', { timeout: 10_000 });
+      expect(await page.$('[data-testid="mobile-task-view"]')).toBeNull();
+      const unavailableText = await page.$eval('[data-testid="mobile-project-unavailable"]', (el) => el.textContent ?? "");
+      expect(unavailableText).toContain("不可用");
+      expect(await page.evaluate(() => document.body.innerText)).not.toContain("这是本机 Ubuntu 的同名任务内容");
+
+      // 3. Invalid remote routes (local:: prefix, task without project) show mobile-route-unavailable and NEVER fall back!
+      for (const badSearch of [
+        `?project=${encodeURIComponent(`local::${localProject.id}`)}&task=${encodeURIComponent(localTask.id)}`,
+        `?task=${encodeURIComponent(localTask.id)}`,
+        `?project=a::b::c&task=${encodeURIComponent(localTask.id)}`,
+      ]) {
+        await page.goto(`${hub.url}/${badSearch}`, { waitUntil: "domcontentloaded" });
+        await page.waitForSelector('[data-testid="mobile-route-unavailable"]', { timeout: 10_000 });
+        expect(await page.$('[data-testid="mobile-task-view"]')).toBeNull();
+        expect(await page.$eval('[data-testid="mobile-route-unavailable"]', (el) => el.textContent ?? "")).toContain(
+          "不可用",
+        );
+      }
+
+      // 4. Remote node goes offline -> scoped link shows unavailable instead of falling back to local same-named "demo"!
+      tunnelClient.stop();
+      tunnelClient = null;
+      await new Promise((r) => setTimeout(r, 250));
+      await page.goto(scopedDeepLink, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector('[data-testid="mobile-project-unavailable"]', { timeout: 10_000 });
+      expect(await page.$('[data-testid="mobile-task-view"]')).toBeNull();
+      const offlineText = await page.$eval('[data-testid="mobile-project-unavailable"]', (el) => el.textContent ?? "");
+      expect(offlineText).toContain("离线");
+      expect(offlineText).toContain("不可用");
+
+      // Return home button cleanly exits unavailable screen to Inbox home.
+      await page.click('[data-testid="mobile-unavailable-home-btn"]');
+      await page.waitForSelector('[data-testid="mobile-overview"]', { timeout: 10_000 });
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      tunnelClient?.stop();
       await browser.close();
     }
   }, 60_000);

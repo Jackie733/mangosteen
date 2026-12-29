@@ -2,6 +2,7 @@ import { useQueries } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import {
   Archive,
+  ArrowLeft,
   Bell,
   BellOff,
   ChevronDown,
@@ -31,8 +32,9 @@ import {
 } from "lucide-react";
 import { GENERAL_WORKSPACE_ID, type TaskDerivedStatus, type TaskSummary } from "../../../core/types.ts";
 import { api, type HubGeneralWorkspaceSummary, type HubProjectSummary, type HubStateResponse, type NodeSummary } from "../../api.ts";
+import { isDesktopApp, openDesktopOverview } from "../../lib/desktopBridge.ts";
 import { getBrowserNotificationPermission } from "../../lib/desktopNotifications.ts";
-import { hasOpenFloatingPopup, hasOpenModalDialog, trapTabKey } from "../../lib/focusTrap.ts";
+import { hasOpenFloatingPopup, hasOpenModalDialog, resolveSafeDialogFinalFocus, trapTabKey } from "../../lib/focusTrap.ts";
 import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
 import {
   focusComposerInput,
@@ -52,6 +54,7 @@ import {
   useTasksQuery,
   useWorktreeOverlapsQuery,
 } from "../../queries.ts";
+import { hasUnsentDraftContent, useDraftStore } from "../../stores/draftStore.ts";
 import { useStreamStore } from "../../stores/streamStore.ts";
 import {
   SIDEBAR_MAX_WIDTH,
@@ -79,6 +82,7 @@ import { HubStateErrorState, HubStateLoadingState, TaskListErrorState } from "./
 import { MangosteenPanel } from "./MangosteenPanel.tsx";
 import { TaskRow, type TaskOverlapInfo } from "./navigation/TaskRow.tsx";
 import { countSidebarInboxFromTaskKeys } from "./navigation/taskRowModel.ts";
+import { requestCloseSettingsBeforeAction } from "./SettingsDialogLayout.tsx";
 
 const GENERAL_PREVIEW_LIMIT = 5;
 
@@ -166,6 +170,7 @@ interface SidebarProjectView {
   nodeId: string;
   nodeName: string;
   nodeOnline: boolean;
+  runtimeId?: string;
 }
 
 function AttentionCountPill({ count, title }: { count: number; title?: string }) {
@@ -723,6 +728,10 @@ function SidebarProjectItem({
     </>
   );
 
+  const projectTooltip = proj.runtimeId
+    ? `${proj.name} (runtime: ${proj.runtimeId})`
+    : proj.name;
+
   return (
     <Collapsible
       open={!isCollapsed}
@@ -741,7 +750,7 @@ function SidebarProjectItem({
             type="button"
             data-testid={`project-toggle-${key}`}
             data-empty-state="empty"
-            title={proj.nodeOnline ? `在 ${proj.name} 新建任务` : proj.name}
+            title={proj.nodeOnline ? `在 ${projectTooltip} 新建任务` : projectTooltip}
             onClick={() => void handleOpenNewTask()}
             className={projectHeaderButtonClass}
           >
@@ -753,6 +762,7 @@ function SidebarProjectItem({
               <button
                 type="button"
                 data-testid={`project-toggle-${key}`}
+                title={proj.runtimeId ? projectTooltip : undefined}
                 className={projectHeaderButtonClass}
               />
             }
@@ -1086,12 +1096,35 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
   const [dirtyCloseTarget, setDirtyCloseTarget] = useState<{ task: TaskSummary; projectId: string | null } | null>(null);
   const [forceDeleteTarget, setForceDeleteTarget] = useState<{ task: TaskSummary; projectId: string | null } | null>(null);
   const [removeProjectTarget, setRemoveProjectTarget] = useState<{ id: string; name: string } | null>(null);
+  const [leaveWorkspaceConfirm, setLeaveWorkspaceConfirm] = useState<{ hasDraft: boolean; hasPlanEdit: boolean } | null>(
+    null,
+  );
   const panelRef = useRef<HTMLDivElement | null>(null);
   const collapseButtonRef = useRef<HTMLButtonElement | null>(null);
+  const backToWorkspaceBtnRef = useRef<HTMLButtonElement | null>(null);
   const lastRevealedSelectionRef = useRef(0);
+  const isDesktop = isDesktopApp();
   const isNarrowViewport = useIsNarrowViewport();
   const isDrawerOverlay = isNarrowViewport || tabletDrawerMode;
   const isMobileOverlay = isDrawerOverlay && sidebarOpen;
+
+  const handleBackToWorkspace = () => {
+    const proceedAfterSettings = () => {
+      const hasDraft = Object.values(useDraftStore.getState().draftsByKey).some(hasUnsentDraftContent);
+      const hasPlanEdit = useUiStore.getState().hasUnsavedPlanEdit;
+      if (hasDraft || hasPlanEdit) {
+        setLeaveWorkspaceConfirm({ hasDraft, hasPlanEdit });
+        return;
+      }
+      void openDesktopOverview();
+    };
+    requestCloseSettingsBeforeAction(proceedAfterSettings);
+  };
+
+  const confirmLeaveToWorkspace = () => {
+    setLeaveWorkspaceConfirm(null);
+    void openDesktopOverview();
+  };
 
   useEffect(() => {
     if (!isDrawerOverlay || sidebarToggleFocus !== "collapse") return;
@@ -1167,6 +1200,7 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
           nodeId: p.nodeId ?? LOCAL_NODE_ID,
           nodeName: p.nodeName ?? "本机",
           nodeOnline: p.nodeOnline !== false,
+          runtimeId: p.runtimeId,
         }))
       : [
           {
@@ -1313,6 +1347,19 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
 
         {/* Primary Navigation — Flush on --surface-navigator, starts directly below AppTopBar */}
         <div className="flex flex-col gap-0.5 px-2 pb-2 pt-1">
+          {isDesktop && (
+            <button
+              ref={backToWorkspaceBtnRef}
+              type="button"
+              data-testid="sidebar-back-to-workspace-btn"
+              title="返回桌面工作空间总览"
+              onClick={handleBackToWorkspace}
+              className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-[13px] font-medium text-foreground/80 transition-colors outline-none hover:bg-accent/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+            >
+              <ArrowLeft aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="truncate">返回工作空间</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={quickNewTaskDisabled}
@@ -1651,6 +1698,49 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
               <AlertDialogClose render={<Button variant="ghost" />}>取消</AlertDialogClose>
               <Button variant="destructive" onClick={() => void confirmForceDelete()}>
                 强制删除
+              </Button>
+            </AlertDialogFooter>
+          </AlertDialogPopup>
+        </AlertDialog>
+
+        {/* coss AlertDialog: Unsaved Edits Guard Before Leaving Desktop Detail View */}
+        <AlertDialog
+          open={Boolean(leaveWorkspaceConfirm)}
+          onOpenChange={(next) => !next && setLeaveWorkspaceConfirm(null)}
+        >
+          <AlertDialogPopup
+            data-testid="sidebar-leave-workspace-dialog"
+            finalFocus={() => resolveSafeDialogFinalFocus(backToWorkspaceBtnRef.current)}
+          >
+            <AlertDialogHeader>
+              <AlertDialogTitle>放弃未保存的编辑并返回工作空间？</AlertDialogTitle>
+              <AlertDialogDescription>
+                {leaveWorkspaceConfirm?.hasPlanEdit && leaveWorkspaceConfirm?.hasDraft
+                  ? "当前有未保存的计划编辑与未发送的输入草稿，返回工作空间后这些内容将会丢失。"
+                  : leaveWorkspaceConfirm?.hasPlanEdit
+                    ? "当前有未保存的计划文档编辑，返回工作空间后这些修改将会丢失。"
+                    : "当前有未发送的输入草稿，返回工作空间后这些内容将会丢失。"}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogClose
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    data-testid="sidebar-leave-workspace-stay-btn"
+                  />
+                }
+              >
+                继续编辑
+              </AlertDialogClose>
+              <Button
+                type="button"
+                variant="destructive"
+                data-testid="sidebar-leave-workspace-confirm-btn"
+                onClick={confirmLeaveToWorkspace}
+              >
+                返回工作空间
               </Button>
             </AlertDialogFooter>
           </AlertDialogPopup>

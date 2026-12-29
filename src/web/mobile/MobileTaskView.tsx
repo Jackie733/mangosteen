@@ -70,7 +70,7 @@ import { buildPasteBlockHint, splitMessageWithPasteBlocks } from "../lib/compose
 import { formatDiffCommentsPrompt } from "../lib/diffComments.ts";
 import { resolveDiffScopeStats } from "../lib/diffLabels.ts";
 import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../lib/nodeScope.ts";
-import { remoteTaskUrl } from "../lib/taskRoute.ts";
+import { buildPublicTaskShareUrl } from "../lib/taskRoute.ts";
 import { resolveTaskRuntimeState } from "../lib/taskRuntimeState.ts";
 import { cn } from "../lib/utils.ts";
 import {
@@ -844,13 +844,14 @@ export function MobileTaskView({
     }
   };
 
+  const shareTaskUrl =
+    activeProjectId && selectedTaskId
+      ? buildPublicTaskShareUrl({ projectId: activeProjectId, taskId: selectedTaskId })
+      : null;
+
   const handleCopyLink = async () => {
-    if (!activeProjectId || !selectedTaskId) return;
-    const url = new URL(
-      remoteTaskUrl({ projectId: activeProjectId, taskId: selectedTaskId }),
-      window.location.origin,
-    ).href;
-    const ok = await copyTextToClipboard(url);
+    if (!shareTaskUrl) return;
+    const ok = await copyTextToClipboard(shareTaskUrl);
     setMoreOpen(false);
     showToast(ok ? "任务链接已复制" : "复制失败，请手动复制地址栏链接", ok ? "success" : "warning");
   };
@@ -1719,15 +1720,17 @@ export function MobileTaskView({
               打开工作区终端
             </Button>
           )}
-          <Button
-            type="button"
-            variant="ghost"
-            className="h-12 justify-start gap-3 text-base"
-            onClick={() => void handleCopyLink()}
-          >
-            <Link2 className="size-5 text-muted-foreground" />
-            复制任务链接
-          </Button>
+          {shareTaskUrl && (
+            <Button
+              type="button"
+              variant="ghost"
+              className="h-12 justify-start gap-3 text-base"
+              onClick={() => void handleCopyLink()}
+            >
+              <Link2 className="size-5 text-muted-foreground" />
+              复制任务链接
+            </Button>
+          )}
           {detail && (
             <Button
               type="button"

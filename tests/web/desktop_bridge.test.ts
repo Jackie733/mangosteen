@@ -4,7 +4,9 @@ import {
   checkDesktopAppUpdate,
   desktopWindowControl,
   detectDesktopEnvironment,
+  focusDesktopTask,
   formatDesktopShortcut,
+  getCachedDesktopInfo,
   getDesktopInfo,
   isDesktopApp,
   isDesktopLocalHub,
@@ -14,17 +16,21 @@ import {
   listDesktopEditors,
   listDesktopProfiles,
   openDesktopLauncher,
+  openDesktopOverview,
   openInDesktopEditor,
   pickDesktopDirectory,
   provisionDesktopLocalNode,
   provisionDesktopSshNode,
   provisionDesktopWslNode,
   setDesktopBadgeCount,
+  shouldSuppressWebDesktopNotifications,
+  shouldSyncDesktopBadgeFromWeb,
   subscribeDesktopFullscreen,
   subscribeDesktopMenuAction,
   subscribeDesktopNavigate,
   subscribeDesktopProvisionLogs,
   switchDesktopProfile,
+  syncDesktopBadgeCount,
 } from "../../src/web/lib/desktopBridge.ts";
 
 const originalWindow = globalThis.window;
@@ -54,8 +60,11 @@ describe("desktopBridge", () => {
     expect(await switchDesktopProfile("p1")).toBeNull();
     expect(await isDesktopWindowFullscreen()).toBe(false);
     await desktopWindowControl("minimize");
+    await openDesktopOverview();
     await openDesktopLauncher();
     await setDesktopBadgeCount(3);
+    expect(await syncDesktopBadgeCount(3)).toBe(false);
+    expect(getCachedDesktopInfo()).toBeNull();
     const unsub = subscribeDesktopNavigate(() => {});
     expect(() => unsub()).not.toThrow();
     const unsubFs = subscribeDesktopFullscreen(() => {});
@@ -361,5 +370,110 @@ describe("desktopBridge", () => {
 
     expect(fsEvents).toEqual([true, false]);
     expect(menuEvents).toEqual(["open-settings", "close-or-hide"]);
+  });
+
+  test("M4 desktop overview command, subdomain loopback checks, and aggregated badge/notification guards", async () => {
+    expect(isLoopbackHubUrl("http://p-abc12345.localhost:43180")).toBe(true);
+    expect(isLoopbackHubUrl("http://agg-abc12345.localhost:43180")).toBe(true);
+    expect(isLoopbackHubUrl("http://127.0.0.2:4318")).toBe(true);
+    expect(isLoopbackHubUrl("http://127.255.255.254:4318")).toBe(true);
+    expect(isLoopbackHubUrl("http://[::1]:4318")).toBe(true);
+    expect(isLoopbackHubUrl("http://127.evil.com:4318")).toBe(false);
+    expect(isLoopbackHubUrl("http://127.0.0.1.evil.com:4318")).toBe(false);
+    expect(isLoopbackHubUrl("http://localhost.evil.com:4318")).toBe(false);
+    expect(isLoopbackHubUrl("https://mgs.example.com")).toBe(false);
+    expect(
+      canOpenPathLocally({
+        hubUrl: "http://127.evil.com:4318",
+        platform: "macos",
+        nodeId: "local",
+        path: "/Users/dev/project",
+      }),
+    ).toBe(false);
+
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    setMockWindow({
+      __TAURI__: {
+        core: {
+          async invoke(cmd: string, args?: Record<string, unknown>) {
+            calls.push({ cmd, args });
+            if (cmd === "desktop_get_info") {
+              return {
+                version: "0.3.0",
+                platform: "windows",
+                arch: "x86_64",
+                bridgeUrl: "http://p-11223344.localhost:43180",
+                bridgePort: 43180,
+                activeProfileId: "wsl-1",
+                activeProfileName: "WSL",
+                activeHubUrl: "http://127.0.0.1:4318",
+                windowProfileId: "wsl-1",
+                windowRuntimeId: "rt-wsl-1",
+                windowMode: "local",
+                workspaceMode: true,
+                badgeManagedByDesktop: true,
+                nativeWatcherNotifications: true,
+                closeToTray: true,
+              };
+            }
+            return null;
+          },
+        },
+      },
+    });
+
+    await openDesktopOverview();
+    await openDesktopLauncher();
+    await focusDesktopTask("demo", "task-abc123");
+    await focusDesktopTask("demo", "task-abc123", { profileId: "wsl-1", runtimeId: "rt-wsl-1" });
+
+    // Aggregated desktop workspace mode: web detail page MUST NOT call desktop_set_badge_count.
+    const syncedAggregated = await syncDesktopBadgeCount(7);
+    expect(syncedAggregated).toBe(false);
+    expect(getCachedDesktopInfo()?.workspaceMode).toBe(true);
+    expect(shouldSyncDesktopBadgeFromWeb(getCachedDesktopInfo())).toBe(false);
+    expect(shouldSuppressWebDesktopNotifications(getCachedDesktopInfo())).toBe(true);
+
+    expect(calls).toEqual([
+      { cmd: "desktop_open_overview", args: undefined },
+      { cmd: "desktop_open_launcher", args: undefined },
+      { cmd: "desktop_focus_task", args: { projectId: "demo", taskId: "task-abc123" } },
+      {
+        cmd: "desktop_focus_task",
+        args: { projectId: "demo", taskId: "task-abc123", profileId: "wsl-1", runtimeId: "rt-wsl-1" },
+      },
+      { cmd: "desktop_get_info", args: undefined },
+    ]);
+
+    // Legacy single-hub desktop (no workspaceMode/badgeManagedByDesktop) still syncs badge count.
+    const legacyCalls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    setMockWindow({
+      __TAURI__: {
+        core: {
+          async invoke(cmd: string, args?: Record<string, unknown>) {
+            legacyCalls.push({ cmd, args });
+            if (cmd === "desktop_get_info") {
+              return {
+                version: "0.2.0",
+                platform: "macos",
+                arch: "aarch64",
+                bridgeUrl: "http://127.0.0.1:43180",
+                activeProfileId: "hub-1",
+                activeProfileName: "Legacy Hub",
+                activeHubUrl: "http://127.0.0.1:4318",
+                closeToTray: true,
+              };
+            }
+            return null;
+          },
+        },
+      },
+    });
+    expect(await syncDesktopBadgeCount(4)).toBe(true);
+    expect(shouldSuppressWebDesktopNotifications(getCachedDesktopInfo())).toBe(false);
+    expect(legacyCalls).toEqual([
+      { cmd: "desktop_get_info", args: undefined },
+      { cmd: "desktop_set_badge_count", args: { count: 4 } },
+    ]);
   });
 });

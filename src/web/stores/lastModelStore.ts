@@ -1,6 +1,12 @@
 import { create } from "zustand";
 import { HARNESS_IDS, REASONING_EFFORTS, type ModelTarget, type ReasoningEffort } from "../../core/types.ts";
-import { browserStorage, readPrefixedStorageEntries, type StorageLike } from "./storageHelpers.ts";
+import {
+  browserStorage,
+  normalizeRuntimeStorageId,
+  readRuntimeScopedPrefixedEntries,
+  scopedStoragePrefix,
+  type StorageLike,
+} from "./storageHelpers.ts";
 
 /** 按项目记住 Composer 上次显式选择的模型，仅保存在本地浏览器。 */
 export const LAST_MODEL_KEY_PREFIX = "mgs-composer-last-model::";
@@ -16,11 +22,13 @@ export const MODEL_EFFORT_KEY_PREFIX = "mgs-model-effort::";
 export type RememberedModelEffort = ReasoningEffort | "default";
 
 export interface LastModelState {
+  runtimeId: string | null;
   targetsByProject: Record<string, ModelTarget>;
   reviewerTargetsByProject: Record<string, ModelTarget>;
   summarizerTargetsByProject: Record<string, ModelTarget>;
   oracleTargetsByProject: Record<string, ModelTarget>;
   effortByModelKey: Record<string, RememberedModelEffort>;
+  setRuntimeId: (runtimeId: string | null) => void;
   rememberModel: (projectKey: string, target: ModelTarget) => void;
   rememberReviewerModel: (projectKey: string, target: ModelTarget) => void;
   rememberSummarizerModel: (projectKey: string, target: ModelTarget) => void;
@@ -60,8 +68,12 @@ export function normalizeLastModelTarget(raw: unknown): ModelTarget | null {
   return { harness, model, reasoningEffort };
 }
 
-function readScopedModels(storage: StorageLike | null, prefix: string): Record<string, ModelTarget> | null {
-  const entries = readPrefixedStorageEntries(storage, prefix);
+function readScopedModels(
+  storage: StorageLike | null,
+  prefix: string,
+  runtimeId: string | null,
+): Record<string, ModelTarget> | null {
+  const entries = readRuntimeScopedPrefixedEntries(storage, prefix, runtimeId);
   if (entries === null) return null;
   const targets: Record<string, ModelTarget> = {};
   for (const [projectKey, raw] of entries) {
@@ -78,8 +90,11 @@ function readScopedModels(storage: StorageLike | null, prefix: string): Record<s
   return targets;
 }
 
-function readModelEfforts(storage: StorageLike | null): Record<string, RememberedModelEffort> | null {
-  const entries = readPrefixedStorageEntries(storage, MODEL_EFFORT_KEY_PREFIX);
+function readModelEfforts(
+  storage: StorageLike | null,
+  runtimeId: string | null,
+): Record<string, RememberedModelEffort> | null {
+  const entries = readRuntimeScopedPrefixedEntries(storage, MODEL_EFFORT_KEY_PREFIX, runtimeId);
   if (entries === null) return null;
   const efforts: Record<string, RememberedModelEffort> = {};
   for (const [rawKey, raw] of entries) {
@@ -95,13 +110,14 @@ function persistScopedModel(
   prefix: string,
   projectKey: string,
   target: ModelTarget,
+  runtimeId: string | null,
   storage: StorageLike | null = browserStorage(),
 ): boolean {
   if (!projectKey || !storage) return false;
   const normalized = normalizeLastModelTarget(target);
   if (!normalized) return false;
   try {
-    storage.setItem(`${prefix}${projectKey}`, JSON.stringify(normalized));
+    storage.setItem(`${scopedStoragePrefix(prefix, runtimeId)}${projectKey}`, JSON.stringify(normalized));
     return true;
   } catch {
     return false;
@@ -111,20 +127,36 @@ function persistScopedModel(
 function persistModelEffort(
   modelKey: string,
   effort: RememberedModelEffort,
+  runtimeId: string | null,
   storage: StorageLike | null = browserStorage(),
 ): boolean {
   const normalizedKey = normalizeModelEffortKey(modelKey);
   const normalizedEffort = normalizeRememberedModelEffort(effort);
   if (!normalizedKey || !normalizedEffort || !storage) return false;
   try {
-    storage.setItem(`${MODEL_EFFORT_KEY_PREFIX}${normalizedKey}`, normalizedEffort);
+    storage.setItem(`${scopedStoragePrefix(MODEL_EFFORT_KEY_PREFIX, runtimeId)}${normalizedKey}`, normalizedEffort);
     return true;
   } catch {
     return false;
   }
 }
 
-export function createLastModelStore(storage: StorageLike | null = browserStorage()) {
+function hydrateAll(storage: StorageLike | null, runtimeId: string | null) {
+  return {
+    targetsByProject: readScopedModels(storage, LAST_MODEL_KEY_PREFIX, runtimeId) ?? {},
+    reviewerTargetsByProject: readScopedModels(storage, REVIEWER_MODEL_KEY_PREFIX, runtimeId) ?? {},
+    summarizerTargetsByProject: readScopedModels(storage, SUMMARIZER_MODEL_KEY_PREFIX, runtimeId) ?? {},
+    oracleTargetsByProject: readScopedModels(storage, ORACLE_MODEL_KEY_PREFIX, runtimeId) ?? {},
+    effortByModelKey: readModelEfforts(storage, runtimeId) ?? {},
+  };
+}
+
+export function createLastModelStore(
+  storage: StorageLike | null = browserStorage(),
+  initialRuntimeId: string | null = null,
+) {
+  const normalizedInitial = normalizeRuntimeStorageId(initialRuntimeId);
+
   const rememberScoped = (
     prefix: string,
     field: "targetsByProject" | "reviewerTargetsByProject" | "summarizerTargetsByProject" | "oracleTargetsByProject",
@@ -133,8 +165,9 @@ export function createLastModelStore(storage: StorageLike | null = browserStorag
   ) => (projectKey: string, target: ModelTarget) => {
     const normalized = normalizeLastModelTarget(target);
     if (!normalized) return;
-    const persisted = persistScopedModel(prefix, projectKey, normalized, storage);
-    const latest = persisted ? readScopedModels(storage, prefix) : null;
+    const runtimeId = get().runtimeId;
+    const persisted = persistScopedModel(prefix, projectKey, normalized, runtimeId, storage);
+    const latest = persisted ? readScopedModels(storage, prefix, runtimeId) : null;
     if (latest) {
       set({ [field]: latest });
       return;
@@ -143,11 +176,16 @@ export function createLastModelStore(storage: StorageLike | null = browserStorag
   };
 
   return create<LastModelState>((set, get) => ({
-    targetsByProject: readScopedModels(storage, LAST_MODEL_KEY_PREFIX) ?? {},
-    reviewerTargetsByProject: readScopedModels(storage, REVIEWER_MODEL_KEY_PREFIX) ?? {},
-    summarizerTargetsByProject: readScopedModels(storage, SUMMARIZER_MODEL_KEY_PREFIX) ?? {},
-    oracleTargetsByProject: readScopedModels(storage, ORACLE_MODEL_KEY_PREFIX) ?? {},
-    effortByModelKey: readModelEfforts(storage) ?? {},
+    runtimeId: normalizedInitial,
+    ...hydrateAll(storage, normalizedInitial),
+    setRuntimeId: (nextRuntimeId) => {
+      const normalized = normalizeRuntimeStorageId(nextRuntimeId);
+      if (normalized === get().runtimeId) return;
+      set({
+        runtimeId: normalized,
+        ...hydrateAll(storage, normalized),
+      });
+    },
     rememberModel: rememberScoped(LAST_MODEL_KEY_PREFIX, "targetsByProject", set, get),
     rememberReviewerModel: rememberScoped(REVIEWER_MODEL_KEY_PREFIX, "reviewerTargetsByProject", set, get),
     rememberSummarizerModel: rememberScoped(SUMMARIZER_MODEL_KEY_PREFIX, "summarizerTargetsByProject", set, get),
@@ -157,8 +195,9 @@ export function createLastModelStore(storage: StorageLike | null = browserStorag
       const storedEffort: RememberedModelEffort | null =
         effort === undefined ? "default" : normalizeRememberedModelEffort(effort);
       if (!normalizedKey || !storedEffort) return;
-      const persisted = persistModelEffort(normalizedKey, storedEffort, storage);
-      const latest = persisted ? readModelEfforts(storage) : null;
+      const runtimeId = get().runtimeId;
+      const persisted = persistModelEffort(normalizedKey, storedEffort, runtimeId, storage);
+      const latest = persisted ? readModelEfforts(storage, runtimeId) : null;
       if (latest) {
         set({ effortByModelKey: latest });
         return;
@@ -173,24 +212,28 @@ export const useLastModelStore = createLastModelStore();
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("storage", (event) => {
     const storage = browserStorage();
-    if (event.key === null || (typeof event.key === "string" && event.key.startsWith(LAST_MODEL_KEY_PREFIX))) {
-      const latest = readScopedModels(storage, LAST_MODEL_KEY_PREFIX);
+    const runtimeId = useLastModelStore.getState().runtimeId;
+    const matches = (basePrefix: string) =>
+      event.key === null ||
+      (typeof event.key === "string" && event.key.startsWith(scopedStoragePrefix(basePrefix, runtimeId)));
+    if (matches(LAST_MODEL_KEY_PREFIX)) {
+      const latest = readScopedModels(storage, LAST_MODEL_KEY_PREFIX, runtimeId);
       if (latest !== null) useLastModelStore.setState({ targetsByProject: latest });
     }
-    if (event.key === null || (typeof event.key === "string" && event.key.startsWith(REVIEWER_MODEL_KEY_PREFIX))) {
-      const latest = readScopedModels(storage, REVIEWER_MODEL_KEY_PREFIX);
+    if (matches(REVIEWER_MODEL_KEY_PREFIX)) {
+      const latest = readScopedModels(storage, REVIEWER_MODEL_KEY_PREFIX, runtimeId);
       if (latest !== null) useLastModelStore.setState({ reviewerTargetsByProject: latest });
     }
-    if (event.key === null || (typeof event.key === "string" && event.key.startsWith(SUMMARIZER_MODEL_KEY_PREFIX))) {
-      const latest = readScopedModels(storage, SUMMARIZER_MODEL_KEY_PREFIX);
+    if (matches(SUMMARIZER_MODEL_KEY_PREFIX)) {
+      const latest = readScopedModels(storage, SUMMARIZER_MODEL_KEY_PREFIX, runtimeId);
       if (latest !== null) useLastModelStore.setState({ summarizerTargetsByProject: latest });
     }
-    if (event.key === null || (typeof event.key === "string" && event.key.startsWith(ORACLE_MODEL_KEY_PREFIX))) {
-      const latest = readScopedModels(storage, ORACLE_MODEL_KEY_PREFIX);
+    if (matches(ORACLE_MODEL_KEY_PREFIX)) {
+      const latest = readScopedModels(storage, ORACLE_MODEL_KEY_PREFIX, runtimeId);
       if (latest !== null) useLastModelStore.setState({ oracleTargetsByProject: latest });
     }
-    if (event.key === null || (typeof event.key === "string" && event.key.startsWith(MODEL_EFFORT_KEY_PREFIX))) {
-      const latest = readModelEfforts(storage);
+    if (matches(MODEL_EFFORT_KEY_PREFIX)) {
+      const latest = readModelEfforts(storage, runtimeId);
       if (latest !== null) useLastModelStore.setState({ effortByModelKey: latest });
     }
   });

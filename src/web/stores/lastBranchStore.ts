@@ -6,7 +6,13 @@ import {
   type ProjectBranchesResponse,
   type TaskBranchMode,
 } from "../../core/types.ts";
-import { browserStorage, readPrefixedStorageEntries, type StorageLike } from "./storageHelpers.ts";
+import {
+  browserStorage,
+  normalizeRuntimeStorageId,
+  readRuntimeScopedPrefixedEntries,
+  scopedStoragePrefix,
+  type StorageLike,
+} from "./storageHelpers.ts";
 
 /** 按项目记住 Composer 上次显式选择的分支执行模式与分支，仅保存在本地浏览器。 */
 export const LAST_BRANCH_KEY_PREFIX = "mgs-composer-last-branch::";
@@ -18,7 +24,9 @@ export interface BranchSelection {
 }
 
 export interface LastBranchState {
+  runtimeId: string | null;
   selectionsByProject: Record<string, BranchSelection>;
+  setRuntimeId: (runtimeId: string | null) => void;
   rememberBranch: (projectKey: string, selection: BranchSelection) => void;
   clearRememberedBranch: (projectKey: string) => void;
 }
@@ -39,8 +47,11 @@ export function normalizeBranchSelection(raw: unknown): BranchSelection | null {
   return { branchMode, branch, branchSource };
 }
 
-function readAllSelections(storage: StorageLike | null): Record<string, BranchSelection> | null {
-  const entries = readPrefixedStorageEntries(storage, LAST_BRANCH_KEY_PREFIX);
+function readAllSelections(
+  storage: StorageLike | null,
+  runtimeId: string | null,
+): Record<string, BranchSelection> | null {
+  const entries = readRuntimeScopedPrefixedEntries(storage, LAST_BRANCH_KEY_PREFIX, runtimeId);
   if (entries === null) return null;
   const out: Record<string, BranchSelection> = {};
   for (const [projectKey, raw] of entries) {
@@ -55,14 +66,31 @@ function readAllSelections(storage: StorageLike | null): Record<string, BranchSe
   return out;
 }
 
-export function createLastBranchStore(storage: StorageLike | null = browserStorage()) {
+export function createLastBranchStore(
+  storage: StorageLike | null = browserStorage(),
+  initialRuntimeId: string | null = null,
+) {
+  const normalizedInitial = normalizeRuntimeStorageId(initialRuntimeId);
   return create<LastBranchState>((set, get) => ({
-    selectionsByProject: readAllSelections(storage) ?? {},
+    runtimeId: normalizedInitial,
+    selectionsByProject: readAllSelections(storage, normalizedInitial) ?? {},
+    setRuntimeId: (nextRuntimeId) => {
+      const normalized = normalizeRuntimeStorageId(nextRuntimeId);
+      if (normalized === get().runtimeId) return;
+      set({
+        runtimeId: normalized,
+        selectionsByProject: readAllSelections(storage, normalized) ?? {},
+      });
+    },
     rememberBranch: (projectKey, selection) => {
       const normalized = normalizeBranchSelection(selection);
       if (!projectKey || !normalized) return;
+      const runtimeId = get().runtimeId;
       try {
-        storage?.setItem(`${LAST_BRANCH_KEY_PREFIX}${projectKey}`, JSON.stringify(normalized));
+        storage?.setItem(
+          `${scopedStoragePrefix(LAST_BRANCH_KEY_PREFIX, runtimeId)}${projectKey}`,
+          JSON.stringify(normalized),
+        );
       } catch {
         // Ignore quota / sandbox errors.
       }
@@ -75,8 +103,9 @@ export function createLastBranchStore(storage: StorageLike | null = browserStora
     },
     clearRememberedBranch: (projectKey) => {
       if (!projectKey) return;
+      const runtimeId = get().runtimeId;
       try {
-        storage?.removeItem(`${LAST_BRANCH_KEY_PREFIX}${projectKey}`);
+        storage?.removeItem(`${scopedStoragePrefix(LAST_BRANCH_KEY_PREFIX, runtimeId)}${projectKey}`);
       } catch {
         // Ignore.
       }
@@ -88,6 +117,17 @@ export function createLastBranchStore(storage: StorageLike | null = browserStora
 }
 
 export const useLastBranchStore = createLastBranchStore();
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", (event) => {
+    const runtimeId = useLastBranchStore.getState().runtimeId;
+    const activePrefix = scopedStoragePrefix(LAST_BRANCH_KEY_PREFIX, runtimeId);
+    if (event.key === null || (typeof event.key === "string" && event.key.startsWith(activePrefix))) {
+      const latest = readAllSelections(browserStorage(), runtimeId);
+      if (latest !== null) useLastBranchStore.setState({ selectionsByProject: latest });
+    }
+  });
+}
 
 export interface BranchSelectionValidation {
   valid: boolean;

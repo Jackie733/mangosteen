@@ -1,5 +1,11 @@
 import type { AgentAction, PendingElicitationItem } from "../../core/types.ts";
-import { focusDesktopTask, isDesktopApp, sendDesktopNotification } from "./desktopBridge.ts";
+import {
+  focusDesktopTask,
+  getCachedDesktopInfo,
+  isDesktopApp,
+  sendDesktopNotification,
+  shouldSuppressWebDesktopNotifications,
+} from "./desktopBridge.ts";
 import { buildTaskRouteUrl } from "./taskRoute.ts";
 
 export interface DesktopNotificationPayload {
@@ -118,6 +124,9 @@ export function deliverDesktopNotification(
   if (typeof document === "undefined" || typeof window === "undefined") return false;
   if (isDesktopApp()) {
     if (!options.enabled || !document.hidden) return false;
+    // In M4 multi-connection workspace mode, per-profile native Rust watchers own OS notifications
+    // with device names so detail views do not fire duplicate notifications.
+    if (shouldSuppressWebDesktopNotifications(getCachedDesktopInfo())) return false;
     // task.attention is already dispatched natively by the Rust background Hub watcher
     // (which mirrors uiStore.desktopNotifications via desktop_set_notifications_enabled).
     if (payload.tag.startsWith("mgs-attention-")) return false;

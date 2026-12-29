@@ -307,6 +307,7 @@ export function RightPanel({
   const setRightPanelOpen = useUiStore((s) => s.setRightPanelOpen);
   const setRightTab = useUiStore((s) => s.setRightTab);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
+  const setHasUnsavedPlanEdit = useUiStore((s) => s.setHasUnsavedPlanEdit);
   const selectTask = useUiStore((s) => s.selectTask);
   const showToast = useUiStore((s) => s.showToast);
 
@@ -354,6 +355,11 @@ export function RightPanel({
   const busyAction = busyState?.key ?? null;
   const [editingPlan, setEditingPlan] = useState(false);
   const [planDraft, setPlanDraft] = useState("");
+  useEffect(() => {
+    const dirty = editingPlan && planDraft !== (taskData?.detail.planMarkdown ?? "");
+    setHasUnsavedPlanEdit(dirty);
+    return () => setHasUnsavedPlanEdit(false);
+  }, [editingPlan, planDraft, taskData?.detail.planMarkdown, setHasUnsavedPlanEdit]);
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const [dualTerminalOpen, setDualTerminalOpen] = useState(false);
   const [dualTerminalHeight, setDualTerminalHeight] = useState(DUAL_TERMINAL_DEFAULT_HEIGHT);
