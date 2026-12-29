@@ -1,8 +1,9 @@
+import { RUNTIME_PROTOCOL_VERSION } from "../../core/runtime_lease.ts";
 import type { PendingElicitationItem, TaskSummary } from "../../core/types.ts";
 import type { HarnessInfo, HubModelVisibilityConfig, HubTerminalConfig } from "../types.ts";
 
 export const LOCAL_NODE_ID = "local";
-export const NODE_PROTOCOL_VERSION = 1;
+export const NODE_PROTOCOL_VERSION = RUNTIME_PROTOCOL_VERSION;
 export const NODE_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const NODE_TOKEN_PREFIX = "mgsn_";
 
@@ -72,6 +73,9 @@ export interface NodeLiveRunSnapshot {
 }
 
 export interface NodeRuntimeSnapshot {
+  runtimeId?: string;
+  protocolVersion?: number;
+  capabilities?: string[];
   projects: NodeProjectSnapshot[];
   harnesses: HarnessInfo[];
   activeRuns: NodeLiveRunSnapshot[];
@@ -87,6 +91,10 @@ export interface NodeSummary {
   name: string;
   isLocal: boolean;
   online: boolean;
+  runtimeId?: string;
+  protocolVersion?: number;
+  capabilities?: string[];
+  duplicateRuntimeWarning?: boolean;
   platform?: string;
   arch?: string;
   version?: string;
@@ -101,6 +109,14 @@ export interface NodeSummary {
   poolCooldowns: Record<string, number>;
   modelVisibility?: HubModelVisibilityConfig;
   terminal?: HubTerminalConfig;
+}
+
+export interface NodeExportStatus {
+  enabled: boolean;
+  connected: boolean;
+  nodeId: string | null;
+  hubUrl: string | null;
+  error: string | null;
 }
 
 export interface StoredCachedProject {
@@ -124,6 +140,9 @@ export interface StoredNodeRecord {
     hostname?: string;
     version?: string;
     commit?: string;
+    runtimeId?: string;
+    protocolVersion?: number;
+    capabilities?: string[];
   };
   cachedProjects?: StoredCachedProject[];
 }
@@ -145,8 +164,10 @@ export interface NodeClientConfig {
 export type NodeToHubFrame =
   | {
       type: "hello";
-      protocolVersion: number;
+      protocolVersion?: number;
       nodeId: string;
+      runtimeId?: string;
+      capabilities?: string[];
       version: string;
       commit?: string;
       platform: string;
@@ -205,6 +226,8 @@ export type HubToNodeFrame =
       type: "hello_ack";
       protocolVersion: number;
       hubVersion: string;
+      hubRuntimeId?: string;
+      capabilities?: string[];
       nodeId: string;
       nodeName: string;
       heartbeatMs: number;

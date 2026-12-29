@@ -82,11 +82,20 @@ describe("Node registry & scoped project IDs", () => {
     expect(verifyRegisteredNodeToken("wsl", "wrong-token", hubDir)).toBeNull();
     expect(verifyRegisteredNodeToken("unknown", created.token, hubDir)).toBeNull();
 
+    const metaWithRuntime = {
+      platform: "linux",
+      arch: "x64",
+      hostname: "win-wsl",
+      version: "7.0.0",
+      runtimeId: "11111111-2222-4333-8444-555555555555",
+      protocolVersion: 1,
+      capabilities: ["runtime-id", "attached-runtime", "scope-local"],
+    };
     updateRegisteredNodeCache(
       "wsl",
       {
         lastSeenAt: 1700000000000,
-        meta: { platform: "linux", arch: "x64", hostname: "win-wsl", version: "7.0.0" },
+        meta: metaWithRuntime,
         projects: [
           {
             id: "demo-11223344",
@@ -107,6 +116,9 @@ describe("Node registry & scoped project IDs", () => {
     expect(listed).toHaveLength(1);
     expect(listed[0]?.cachedProjects?.[0]?.id).toBe("demo-11223344");
     expect(listed[0]?.lastMeta?.hostname).toBe("win-wsl");
+    expect(listed[0]?.lastMeta?.runtimeId).toBe("11111111-2222-4333-8444-555555555555");
+    expect(listed[0]?.lastMeta?.protocolVersion).toBe(1);
+    expect(listed[0]?.lastMeta?.capabilities).toEqual(["runtime-id", "attached-runtime", "scope-local"]);
 
     const rotated = rotateRegisteredNodeToken("wsl", hubDir);
     expect(rotated.token).not.toBe(created.token);

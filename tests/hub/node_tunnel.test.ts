@@ -633,4 +633,273 @@ describe("Multi-Node Outbound WS Tunnel & Hub Proxy", () => {
       else process.env.MANGOSTEEN_HUB_DIR = prevHub;
     }
   });
+
+  test("supports mixed-version node handshakes (legacy omit, unknown capabilities, incompatible protocol) and warns on duplicate runtimeId without deduplicating projects", async () => {
+    const hubDir = setupIsolatedHubDir();
+    const localRoot = makeTempDir("mgs-mixed-ver-local-");
+    const executor = new HubExecutor({ initialHarnesses: [] });
+    const server: MangosteenServerHandle = await startMangosteenServer({
+      root: localRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: true,
+      executor,
+    });
+    stopCallbacks.push(() => server.stop());
+
+    const health = (await (await fetch(`${server.url}/api/health`)).json()) as {
+      runtimeId: string;
+      capabilities: string[];
+    };
+    expect(typeof health.runtimeId).toBe("string");
+    expect(health.capabilities).toContain("runtime-id");
+    expect(health.capabilities).toContain("attached-runtime");
+    expect(health.capabilities).toContain("scope-local");
+
+    const legacyReg = createRegisteredNode({ id: "legacy-node", name: "Legacy Headless" }, hubDir);
+    const dupA = createRegisteredNode({ id: "wsl-a", name: "WSL Alias A" }, hubDir);
+    const dupB = createRegisteredNode({ id: "wsl-b", name: "WSL Alias B" }, hubDir);
+    const selfDup = createRegisteredNode({ id: "self-clone", name: "Local Clone" }, hubDir);
+    const badProto = createRegisteredNode({ id: "future-v99", name: "Future v99" }, hubDir);
+
+    const wsBase = server.url.replace("http://", "ws://");
+
+    // 1. Legacy headless node omitting protocolVersion, runtimeId, and capabilities connects cleanly.
+    const legacyWs = new WebSocket(`${wsBase}/ws/node`, {
+      headers: {
+        Authorization: `Bearer ${legacyReg.token}`,
+        "X-Mangosteen-Node-Id": "legacy-node",
+      },
+    } as unknown as string[]);
+    stopCallbacks.push(() => legacyWs.close());
+    const legacyAck = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for legacy hello_ack")), 5_000);
+      legacyWs.addEventListener("open", () => {
+        legacyWs.send(
+          JSON.stringify({
+            type: "hello",
+            nodeId: "legacy-node",
+            version: "6.9.0",
+            platform: "linux",
+            arch: "x64",
+            hostname: "legacy-host",
+            snapshot: {
+              projects: [
+                {
+                  id: "legacy-proj",
+                  name: "legacy-proj",
+                  root: "/srv/legacy-proj",
+                  initialized: true,
+                  isGitRepo: true,
+                  openCount: 0,
+                  attentionCount: 0,
+                  runningCount: 0,
+                },
+              ],
+              harnesses: [],
+              activeRuns: [],
+              pendingElicitations: [],
+              activeCooldowns: [],
+              poolCooldowns: {},
+            },
+          }),
+        );
+      });
+      legacyWs.addEventListener("message", (evt) => {
+        const msg = JSON.parse(String(evt.data)) as Record<string, unknown>;
+        if (msg.type === "hello_ack") {
+          clearTimeout(timer);
+          resolve(msg);
+        }
+      });
+    });
+    expect(legacyAck.protocolVersion).toBe(1);
+    expect(legacyAck.hubRuntimeId).toBe(health.runtimeId);
+
+    // 2. Incompatible protocolVersion (99) is rejected with 4026.
+    const badProtoCloseCode = await new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for 4026 close")), 5_000);
+      const ws = new WebSocket(`${wsBase}/ws/node`, {
+        headers: {
+          Authorization: `Bearer ${badProto.token}`,
+          "X-Mangosteen-Node-Id": "future-v99",
+        },
+      } as unknown as string[]);
+      ws.addEventListener("open", () => {
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            protocolVersion: 99,
+            nodeId: "future-v99",
+            version: "99.0.0",
+            platform: "linux",
+            arch: "x64",
+            hostname: "future-host",
+            snapshot: {
+              projects: [],
+              harnesses: [],
+              activeRuns: [],
+              pendingElicitations: [],
+              activeCooldowns: [],
+              poolCooldowns: {},
+            },
+          }),
+        );
+      });
+      ws.addEventListener("close", (evt) => {
+        clearTimeout(timer);
+        resolve(evt.code);
+      });
+    });
+    expect(badProtoCloseCode).toBe(4026);
+
+    // 3. Two attached nodes reporting the SAME runtimeId + unknown future capability trigger warning
+    //    without deduplicating remote projects on Ubuntu.
+    const sharedRuntimeId = "11111111-2222-4333-8444-555555555555";
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map((a) => String(a)).join(" "));
+    };
+
+    try {
+      const makeSnapshot = (projId: string): NodeRuntimeSnapshot => ({
+        runtimeId: sharedRuntimeId,
+        protocolVersion: 1,
+        capabilities: ["runtime-id", "attached-runtime", "scope-local", "future-unknown-cap-v9"],
+        projects: [
+          {
+            id: projId,
+            name: "demo",
+            root: "/home/wsl/demo",
+            initialized: true,
+            isGitRepo: true,
+            openCount: 1,
+            attentionCount: 0,
+            runningCount: 0,
+          },
+        ],
+        harnesses: [],
+        activeRuns: [],
+        pendingElicitations: [],
+        activeCooldowns: [],
+        poolCooldowns: {},
+      });
+
+      const clientA = new NodeTunnelClient({
+        hubUrl: server.url,
+        nodeId: "wsl-a",
+        token: dupA.token,
+        version: "7.5.0",
+        runtimeId: sharedRuntimeId,
+        capabilities: ["runtime-id", "attached-runtime", "scope-local", "future-unknown-cap-v9"],
+        getSnapshot: () => makeSnapshot("demo-1111"),
+        handleHttp: async () => new Response("ok"),
+      });
+      stopCallbacks.push(() => clientA.stop());
+      clientA.start();
+      await clientA.waitUntilConnected(5_000);
+
+      const clientB = new NodeTunnelClient({
+        hubUrl: server.url,
+        nodeId: "wsl-b",
+        token: dupB.token,
+        version: "7.5.0",
+        runtimeId: sharedRuntimeId,
+        capabilities: ["runtime-id", "attached-runtime", "scope-local"],
+        getSnapshot: () => makeSnapshot("demo-1111"),
+        handleHttp: async () => new Response("ok"),
+      });
+      stopCallbacks.push(() => clientB.stop());
+      clientB.start();
+      await clientB.waitUntilConnected(5_000);
+
+      // 4. Remote node reporting the SAME runtimeId as local Ubuntu also triggers duplicateRuntimeWarning.
+      const clientSelf = new NodeTunnelClient({
+        hubUrl: server.url,
+        nodeId: "self-clone",
+        token: selfDup.token,
+        version: "7.5.0",
+        runtimeId: health.runtimeId,
+        capabilities: ["runtime-id", "attached-runtime"],
+        getSnapshot: () => ({
+          projects: [],
+          harnesses: [],
+          activeRuns: [],
+          pendingElicitations: [],
+          activeCooldowns: [],
+          poolCooldowns: {},
+        }),
+        handleHttp: async () => new Response("ok"),
+      });
+      stopCallbacks.push(() => clientSelf.stop());
+      clientSelf.start();
+      await clientSelf.waitUntilConnected(5_000);
+
+      expect(warnings.some((w) => w.includes(sharedRuntimeId) && w.includes("wsl-b"))).toBe(true);
+      expect(warnings.some((w) => w.includes(health.runtimeId) && w.includes("self-clone"))).toBe(true);
+
+      const state = (await (await fetch(`${server.url}/api/hub/state`)).json()) as {
+        runtimeId: string;
+        capabilities: string[];
+        nodes: Array<{
+          id: string;
+          online: boolean;
+          runtimeId?: string;
+          capabilities?: string[];
+          duplicateRuntimeWarning?: boolean;
+        }>;
+        projects: Array<{ id: string; nodeId: string; runtimeId?: string }>;
+      };
+
+      expect(state.runtimeId).toBe(health.runtimeId);
+      expect(state.capabilities).toEqual(health.capabilities);
+
+      const legacySummary = state.nodes.find((n) => n.id === "legacy-node");
+      expect(legacySummary?.online).toBe(true);
+      expect(legacySummary?.runtimeId).toBeUndefined();
+      expect(legacySummary?.duplicateRuntimeWarning).toBeUndefined();
+
+      const aSummary = state.nodes.find((n) => n.id === "wsl-a");
+      const bSummary = state.nodes.find((n) => n.id === "wsl-b");
+      const selfSummary = state.nodes.find((n) => n.id === "self-clone");
+      const localSummary = state.nodes.find((n) => n.id === "local");
+      expect(aSummary?.runtimeId).toBe(sharedRuntimeId);
+      expect(aSummary?.capabilities).toContain("future-unknown-cap-v9");
+      expect(aSummary?.duplicateRuntimeWarning).toBe(true);
+      expect(bSummary?.runtimeId).toBe(sharedRuntimeId);
+      expect(bSummary?.duplicateRuntimeWarning).toBe(true);
+      expect(selfSummary?.duplicateRuntimeWarning).toBe(true);
+      expect(localSummary?.duplicateRuntimeWarning).toBe(true);
+
+      // Remote projects MUST be annotated with runtimeId and NEVER deduplicated on Ubuntu.
+      const projA = state.projects.find((p) => p.id === "wsl-a::demo-1111");
+      const projB = state.projects.find((p) => p.id === "wsl-b::demo-1111");
+      const projLegacy = state.projects.find((p) => p.id === "legacy-node::legacy-proj");
+      expect(projA?.runtimeId).toBe(sharedRuntimeId);
+      expect(projB?.runtimeId).toBe(sharedRuntimeId);
+      expect(projLegacy).toBeTruthy();
+      expect(projLegacy?.runtimeId).toBeUndefined();
+
+      // Even after wsl-a goes offline, its cached project keeps its persisted runtimeId annotation
+      // and duplicateRuntimeWarning stays active across registered nodes.
+      clientA.stop();
+      await new Promise((r) => setTimeout(r, 100));
+      const afterDisconnect = (await (await fetch(`${server.url}/api/hub/state`)).json()) as {
+        nodes: Array<{ id: string; online: boolean; runtimeId?: string; duplicateRuntimeWarning?: boolean }>;
+        projects: Array<{ id: string; nodeOnline: boolean; runtimeId?: string }>;
+      };
+      expect(afterDisconnect.nodes.find((n) => n.id === "wsl-a")).toMatchObject({
+        online: false,
+        runtimeId: sharedRuntimeId,
+        duplicateRuntimeWarning: true,
+      });
+      expect(afterDisconnect.projects.find((p) => p.id === "wsl-a::demo-1111")).toMatchObject({
+        nodeOnline: false,
+        runtimeId: sharedRuntimeId,
+      });
+    } finally {
+      console.warn = origWarn;
+    }
+  }, 15_000);
 });

@@ -1,26 +1,90 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isGeneralWorkspacePath } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
 import { canonicalRoot } from "../../core/fs.ts";
 import type { GitHubCommandDeps } from "../../core/github.ts";
 import { getRuntimeBuildMetadata } from "../../core/runtime_binary.ts";
+import {
+  buildRuntimeCapabilities,
+  ensureRuntimeId,
+  RUNTIME_PROTOCOL_VERSION,
+} from "../../core/runtime_lease.ts";
 import { HubExecutor } from "../executor.ts";
 import { PreviewManager } from "../preview.ts";
 import { createProjectWatchers } from "../project_watchers.ts";
 import { PrWatcher } from "../pr_watcher.ts";
-import { findHubProjectIdByRoot, readHubConfig } from "../registry.ts";
+import { findHubProjectIdByRoot, readHubConfig, resolveHubDir } from "../registry.ts";
 import { summarizeTelemetry } from "../telemetry.ts";
 import { TerminalManager } from "../terminal.ts";
-import { createHubApiHandler, findProjectId } from "../../server/hub_api.ts";
-import { buildLocalProjectSnapshot, createProjectApiHandler, httpStatusForError, jsonResponse } from "../../server/project_api.ts";
+import {
+  createNodeExportEventFilter,
+  RuntimeEventBus,
+  type RuntimeEventFilter,
+} from "../../server/event_bus.ts";
+import { createHubApiHandler } from "../../server/hub_api.ts";
+import {
+  buildLocalProjectSnapshot,
+  createProjectApiHandler,
+  httpStatusForError,
+  jsonResponse,
+} from "../../server/project_api.ts";
 import { NodeTunnelClient, type NodeClientStatus } from "./node_tunnel_client.ts";
 import type { NodeRuntimeSnapshot } from "./types.ts";
+
+export interface AttachNodeTransportOptions {
+  hubUrl: string;
+  nodeId: string;
+  token: string;
+  runtimeId: string;
+  hubDir?: string;
+  defaultRoot: string;
+  /**
+   * `true` when attached to a full local TCP Runtime (`startMangosteenServer`):
+   * enforces strict non-local tunnel boundary (`isLocal: false`) and disables remote restart/upgrade.
+   * `false` for legacy headless `startMangosteenNode` deployments.
+   * Defaults to `true`.
+   */
+  attachedMode?: boolean;
+  executor: HubExecutor;
+  previewManager: PreviewManager;
+  terminalManager: TerminalManager;
+  handleProjectApi: (req: Request, url: URL, root: string, reqCtx?: { isLocal?: boolean }) => Promise<Response | null>;
+  ensureWatcherFor: (projectRoot: string) => void;
+  closeWatcherFor?: (projectRoot: string) => void;
+  stopProjectPreviews?: (projectRoot: string) => void;
+  /** Publish local mutations handled via the tunnel back into the host's RuntimeEventBus. */
+  publishEvent: (event: Record<string, unknown>) => void;
+  /** Subscribe to local outbound-exportable events from the host's RuntimeEventBus. */
+  subscribeEvents: (handler: (event: Record<string, unknown>) => void) => () => void;
+  /** Only honored in non-attached legacy headless mode (`attachedMode: false`). */
+  shutdownSelf?: () => void;
+  version?: string;
+  commit?: string;
+  protocolVersion?: number;
+  capabilities?: string[];
+  baseReconnectMs?: number;
+  maxReconnectMs?: number;
+  onStatusChange?: (status: NodeClientStatus, detail?: string) => void;
+}
+
+export interface AttachedNodeTransportHandle {
+  nodeId: string;
+  hubUrl: string;
+  getStatus(): NodeClientStatus;
+  waitUntilConnected(timeoutMs?: number): Promise<void>;
+  closeRemoteTerminalStreams(reason?: string): void;
+  scheduleSnapshotPush(delayMs?: number): void;
+  stop(): void;
+}
 
 export interface StartMangosteenNodeOptions {
   hubUrl: string;
   nodeId: string;
   token: string;
   root?: string;
+  hubDir?: string;
+  runtimeId?: string;
   executor?: HubExecutor;
   githubDeps?: GitHubCommandDeps;
   baseReconnectMs?: number;
@@ -37,167 +101,106 @@ export interface MangosteenNodeHandle {
   waitForShutdown?(): Promise<void>;
 }
 
+const STRUCTURAL_SNAPSHOT_EVENTS = new Set([
+  "hub.updated",
+  "project.updated",
+  "run.started",
+  "run.ended",
+  "elicitation.pending",
+  "elicitation.resolved",
+  "task.updated",
+  "task.deleted",
+]);
+
+function isNodeTerminalHttpPath(pathname: string): boolean {
+  return /^\/api\/tasks\/[^/]+\/terminals(?:\/.*)?$/.test(pathname);
+}
+
 /**
- * Starts a headless Mangosteen execution node without binding any TCP port.
- * All project APIs, streaming run events, and PTY terminals are served in-process
- * over a single outbound WebSocket tunnel to the Primary Hub.
+ * Shared filter for outbound node-export bus subscriptions:
+ * forwards ONLY local events for registered projects/hub metadata, excluding remote echoes,
+ * the local `__general__` workspace, purely local UI/channel events, and unregistered roots.
  */
-export async function startMangosteenNode(options: StartMangosteenNodeOptions): Promise<MangosteenNodeHandle> {
-  const defaultRoot = canonicalRoot(options.root ?? process.cwd());
-  const executor =
-    options.executor ??
-    new HubExecutor({
-      getHubPreferences: () => {
-        const cfg = readHubConfig();
-        return { outputLanguage: cfg.outputLanguage, observability: cfg.observability };
-      },
-    });
-
-  const getManagedRoots = () => {
-    const roots = readHubConfig().projects.map((p) => p.root);
-    return Array.from(new Set(roots));
-  };
-
-  let tunnelClient: NodeTunnelClient | null = null;
-
-  const STREAM_BATCH_MS = 32;
-  const pendingStreamEvents = new Map<string, Record<string, unknown>>();
-  let streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const flushPendingStreamEvents = () => {
-    if (streamFlushTimer) {
-      clearTimeout(streamFlushTimer);
-      streamFlushTimer = null;
-    }
-    if (pendingStreamEvents.size === 0) return;
-    for (const ev of pendingStreamEvents.values()) {
-      tunnelClient?.sendEvent(ev);
-    }
-    pendingStreamEvents.clear();
-  };
-
-  const broadcastUi = (event: Record<string, unknown>) => {
-    const hasProjectId = typeof event.projectId === "string" && event.projectId.length > 0;
-    const projectId = hasProjectId
-      ? (event.projectId as string)
-      : typeof event.root === "string"
-        ? findHubProjectIdByRoot(event.root)
-        : undefined;
-    const enriched: Record<string, unknown> =
-      !hasProjectId && projectId
-        ? { ...event, projectId, at: event.at ?? Date.now() }
-        : { ...event, at: event.at ?? Date.now() };
-
-    const eventType = enriched.type;
-    if (
-      (eventType === "run.delta" && typeof enriched.runId === "string" && typeof enriched.text === "string") ||
-      (eventType === "run.log" && typeof enriched.runId === "string" && typeof enriched.chunk === "string")
-    ) {
-      const kind = typeof enriched.kind === "string" ? enriched.kind : "";
-      const key = `${eventType}:${enriched.runId}:${kind}`;
-      const existing = pendingStreamEvents.get(key);
-      if (existing) {
-        if (eventType === "run.delta") {
-          existing.text = String(existing.text ?? "") + String(enriched.text);
-        } else {
-          existing.chunk = String(existing.chunk ?? "") + String(enriched.chunk);
-        }
-        existing.at = enriched.at;
-      } else {
-        pendingStreamEvents.set(key, { ...enriched });
+export function buildOutboundNodeEventFilter(): RuntimeEventFilter {
+  return {
+    ...createNodeExportEventFilter({
+      isGeneralWorkspaceRoot: (root) => isGeneralWorkspacePath(root),
+    }),
+    predicate: (event) => {
+      if (event.type === "web.reloaded" || event.type === "channel.updated") return false;
+      if (event.type === "hub.updated" && event.reason === "node_export.updated") return false;
+      if (typeof event.root === "string" && event.root.length > 0 && typeof event.projectId !== "string") {
+        return false;
       }
-      if (!streamFlushTimer) {
-        streamFlushTimer = setTimeout(flushPendingStreamEvents, STREAM_BATCH_MS);
-      }
-      return;
-    }
-
-    if (pendingStreamEvents.size > 0) {
-      flushPendingStreamEvents();
-    }
-    tunnelClient?.sendEvent(enriched);
-
-    if (
-      eventType === "hub.updated" ||
-      eventType === "project.updated" ||
-      eventType === "run.started" ||
-      eventType === "run.ended" ||
-      eventType === "elicitation.pending" ||
-      eventType === "elicitation.resolved" ||
-      eventType === "task.updated" ||
-      eventType === "task.deleted"
-    ) {
-      tunnelClient?.scheduleSnapshotPush();
-    }
-  };
-
-  await executor.recoverOrphanedRuns(getManagedRoots()).catch((err) => {
-    console.error(`[mangosteen-node] orphan run recovery warning: ${err instanceof Error ? err.message : String(err)}`);
-  });
-
-  executor.startBackgroundSweep(getManagedRoots);
-
-  const unsubExecutor = executor.subscribe((ev) => {
-    broadcastUi(ev);
-  });
-
-  const { ensureWatcherFor, closeWatcherFor, closeAll: closeAllWatchers } = createProjectWatchers((ev) => {
-    broadcastUi(ev);
-  });
-
-  for (const root of getManagedRoots()) {
-    ensureWatcherFor(root);
-  }
-
-  const previewManager = new PreviewManager({
-    onChange: (info) => {
-      broadcastUi({
-        type: "task.updated",
-        reason: "preview.updated",
-        root: info.projectRoot,
-        taskId: info.taskId,
-        previewState: info.state,
-        previewPort: info.port,
-        at: Date.now(),
-      });
+      return true;
     },
-  });
+  };
+}
 
-  const terminalManager = new TerminalManager();
+/**
+ * Attaches an outbound WebSocket node transport to an existing Runtime without constructing
+ * or owning `HubExecutor`, `PrWatcher`, `PreviewManager`, `TerminalManager`, or project watchers.
+ * Stopping or losing the upstream connection tears down ONLY tunnel streams and the event bus
+ * subscription; local runs, PTYs, previews, watchers, and local Web keep running undisturbed.
+ */
+export function attachNodeTransport(options: AttachNodeTransportOptions): AttachedNodeTransportHandle {
+  const attachedMode = options.attachedMode !== false;
+  const hubDir = options.hubDir ?? resolveHubDir();
+  const buildMeta = getRuntimeBuildMetadata();
+  const version = options.version ?? buildMeta.version;
+  const commit = options.commit ?? (buildMeta.commit || undefined);
+  const protocolVersion = options.protocolVersion ?? RUNTIME_PROTOCOL_VERSION;
+  const capabilities =
+    options.capabilities ?? buildRuntimeCapabilities({ scopeLocal: true, attachedRuntime: attachedMode });
 
-  const handleProjectApi = createProjectApiHandler({
-    executor,
-    previewManager,
-    terminalManager,
-    broadcastUi,
-    ensureWatcherFor,
-    githubDeps: options.githubDeps,
-  });
+  const { executor, previewManager, terminalManager } = options;
 
-  let stopRuntime: (() => void) | null = null;
+  let tunnelClient!: NodeTunnelClient;
+  let unsubEvents: (() => void) | null = null;
+  let stopped = false;
+
+  const detachEventSubscription = () => {
+    if (unsubEvents) {
+      unsubEvents();
+      unsubEvents = null;
+    }
+  };
+
+  const attachEventSubscription = () => {
+    if (stopped || unsubEvents) return;
+    unsubEvents = options.subscribeEvents((ev) => {
+      tunnelClient.sendEvent(ev);
+      if (typeof ev.type === "string" && STRUCTURAL_SNAPSHOT_EVENTS.has(ev.type)) {
+        tunnelClient.scheduleSnapshotPush();
+      }
+    });
+  };
 
   const handleApi = createHubApiHandler({
-    defaultRoot,
+    defaultRoot: options.defaultRoot,
+    hubDir,
     hubMode: true,
     runtimeRole: "node",
-    shutdownSelf: () => stopRuntime?.(),
+    attachedMode,
+    runtimeId: options.runtimeId,
+    capabilities,
+    shutdownSelf: attachedMode ? undefined : options.shutdownSelf,
     executor,
     reloadWebBundle: async () => ({ reloaded: false }),
-    broadcastUi,
-    ensureWatcherFor,
-    closeWatcherFor,
-    stopProjectPreviews: (projectRoot) => {
-      previewManager.stopProjectPreviews(projectRoot);
-      terminalManager.closeByProject(projectRoot);
-    },
+    broadcastUi: options.publishEvent,
+    ensureWatcherFor: options.ensureWatcherFor,
+    closeWatcherFor: options.closeWatcherFor,
+    stopProjectPreviews: options.stopProjectPreviews,
     onDisableRemoteTerminal: () => {
-      tunnelClient?.scheduleSnapshotPush(0);
+      tunnelClient.closeStreamsByKind("terminal", 4003, "remote terminal disabled");
+      tunnelClient.scheduleSnapshotPush(0);
     },
-    handleProjectApi,
+    handleProjectApi: options.handleProjectApi,
   });
 
   const buildSnapshot = (): NodeRuntimeSnapshot => {
     const cfg = readHubConfig();
+    const registeredProjectIdByRoot = new Map(cfg.projects.map((p) => [p.root, p.id]));
     const activeRuns = executor.listActiveRuns();
     const runCountByRoot = new Map<string, number>();
     for (const run of activeRuns) {
@@ -231,16 +234,24 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
 
     const telemetry = summarizeTelemetry();
     return {
+      runtimeId: options.runtimeId,
+      protocolVersion,
+      capabilities,
       projects,
       harnesses: executor.getHarnessesSnapshot(),
-      activeRuns: activeRuns.map((run) => ({
-        ...run,
-        projectId: findProjectId(cfg, run.root),
-      })),
-      pendingElicitations: executor.listPendingElicitations().map((item) => ({
-        ...item,
-        projectId: findProjectId(cfg, item.root),
-      })),
+      activeRuns: activeRuns
+        .filter((run) => registeredProjectIdByRoot.has(run.root) && !isGeneralWorkspacePath(run.root))
+        .map((run) => ({
+          ...run,
+          projectId: registeredProjectIdByRoot.get(run.root),
+        })),
+      pendingElicitations: executor
+        .listPendingElicitations()
+        .filter((item) => registeredProjectIdByRoot.has(item.root) && !isGeneralWorkspacePath(item.root))
+        .map((item) => ({
+          ...item,
+          projectId: registeredProjectIdByRoot.get(item.root),
+        })),
       activeCooldowns: telemetry.activeCooldowns,
       poolCooldowns: telemetry.poolCooldowns,
       modelVisibility: cfg.modelVisibility,
@@ -248,20 +259,37 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
     };
   };
 
-  const buildMeta = getRuntimeBuildMetadata();
-
   tunnelClient = new NodeTunnelClient({
     hubUrl: options.hubUrl,
     nodeId: options.nodeId,
     token: options.token,
-    version: buildMeta.version,
-    commit: buildMeta.commit || undefined,
+    version,
+    commit,
+    runtimeId: options.runtimeId,
+    protocolVersion,
+    capabilities,
     baseReconnectMs: options.baseReconnectMs,
     maxReconnectMs: options.maxReconnectMs,
     getSnapshot: buildSnapshot,
     handleHttp: async (req, url, ctx) => {
+      // In attached mode, ALL tunnel requests are strictly non-local — NEVER trust forwarded `isLocal`
+      // even when WSL->Ubuntu traverses SSH loopback forwarding.
+      const effectiveIsLocal = attachedMode ? false : ctx.isLocal === true;
+      if (!effectiveIsLocal && isNodeTerminalHttpPath(url.pathname)) {
+        if (readHubConfig().terminal?.allowRemote !== true) {
+          return jsonResponse(
+            {
+              error: {
+                code: "forbidden",
+                message: "远程终端默认关闭；如需在局域网或远端使用，请在本机全局设置中显式开启远程终端",
+              },
+            },
+            403,
+          );
+        }
+      }
       try {
-        return await handleApi(req, url, { isLocal: ctx.isLocal });
+        return await handleApi(req, url, { isLocal: effectiveIsLocal });
       } catch (error) {
         if (error instanceof MangosteenError) {
           return jsonResponse({ error: error.toJSON() }, httpStatusForError(error));
@@ -289,7 +317,9 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       const upstreamHeaders = new Headers();
       req.headers.forEach((value, key) => {
         const lower = key.toLowerCase();
-        if (lower === "host" || lower === "connection" || lower === "content-length" || lower === "transfer-encoding") return;
+        if (lower === "host" || lower === "connection" || lower === "content-length" || lower === "transfer-encoding") {
+          return;
+        }
         upstreamHeaders.append(key, value);
       });
       upstreamHeaders.set("host", hostAuthority);
@@ -423,6 +453,10 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       };
     },
     openTerminal: (termId, cursor, callbacks) => {
+      if (readHubConfig().terminal?.allowRemote !== true) {
+        callbacks.onClose(4003, "remote terminal disabled");
+        return null;
+      }
       const replayed = terminalManager.replay(termId, cursor);
       if (!replayed) return null;
       callbacks.onMessage(
@@ -442,6 +476,11 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       });
       return {
         write: (raw) => {
+          if (readHubConfig().terminal?.allowRemote !== true) {
+            unsubscribe();
+            callbacks.onClose(4003, "remote terminal disabled");
+            return;
+          }
           let parsed: Record<string, unknown>;
           try {
             parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -464,10 +503,159 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
           }
         },
         close: () => {
+          // Detach ONLY the remote listener; never kill the underlying local PTY session.
           unsubscribe();
         },
       };
     },
+    onStatusChange: (status, detail) => {
+      if (status === "connected") {
+        attachEventSubscription();
+      } else {
+        detachEventSubscription();
+      }
+      options.onStatusChange?.(status, detail);
+    },
+  });
+
+  tunnelClient.start();
+
+  return {
+    nodeId: options.nodeId,
+    hubUrl: options.hubUrl,
+    getStatus: () => tunnelClient.getStatus(),
+    waitUntilConnected: (timeoutMs) => tunnelClient.waitUntilConnected(timeoutMs),
+    closeRemoteTerminalStreams: (reason = "remote terminal disabled") => {
+      tunnelClient.closeStreamsByKind("terminal", 4003, reason);
+    },
+    scheduleSnapshotPush: (delayMs = 200) => {
+      tunnelClient.scheduleSnapshotPush(delayMs);
+    },
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      detachEventSubscription();
+      tunnelClient.stop();
+      handleApi.stop();
+    },
+  };
+}
+
+/**
+ * Starts a legacy headless Mangosteen execution node without binding any TCP port.
+ * Owns its execution resources and delegates the outbound tunnel transport to `attachNodeTransport`
+ * with `attachedMode: false` so headless service-management contracts remain intact.
+ */
+export async function startMangosteenNode(options: StartMangosteenNodeOptions): Promise<MangosteenNodeHandle> {
+  const defaultRoot = canonicalRoot(options.root ?? process.cwd());
+  const hubDir = options.hubDir ?? resolveHubDir();
+  const runtimeId = options.runtimeId ?? ensureRuntimeId(hubDir);
+
+  const executor =
+    options.executor ??
+    new HubExecutor({
+      getHubPreferences: () => {
+        const cfg = readHubConfig();
+        return { outputLanguage: cfg.outputLanguage, observability: cfg.observability };
+      },
+    });
+
+  const getManagedRoots = () => {
+    const roots = readHubConfig().projects.map((p) => p.root);
+    return Array.from(new Set(roots));
+  };
+
+  const eventBus = new RuntimeEventBus({
+    resolveProjectIdByRoot: (root) => findHubProjectIdByRoot(root),
+    isGeneralWorkspaceRoot: (root) => isGeneralWorkspacePath(root),
+  });
+
+  const publishLocalEvent = (event: Record<string, unknown>) => {
+    if (
+      event.type === "elicitation.pending" &&
+      event.item &&
+      typeof event.item === "object" &&
+      !Array.isArray(event.item)
+    ) {
+      const item = event.item as { root?: unknown; projectId?: unknown };
+      if (typeof item.root === "string" && !event.root) {
+        eventBus.publish({ ...event, root: item.root }, "local");
+        return;
+      }
+    }
+    eventBus.publish(event, "local");
+  };
+
+  await executor.recoverOrphanedRuns(getManagedRoots()).catch((err) => {
+    console.error(`[mangosteen-node] orphan run recovery warning: ${err instanceof Error ? err.message : String(err)}`);
+  });
+
+  executor.startBackgroundSweep(getManagedRoots);
+
+  const unsubExecutor = executor.subscribe((ev) => {
+    publishLocalEvent(ev);
+  });
+
+  const { ensureWatcherFor, closeWatcherFor, closeAll: closeAllWatchers } = createProjectWatchers((ev) => {
+    publishLocalEvent(ev);
+  });
+
+  for (const root of getManagedRoots()) {
+    ensureWatcherFor(root);
+  }
+
+  const previewManager = new PreviewManager({
+    onChange: (info) => {
+      publishLocalEvent({
+        type: "task.updated",
+        reason: "preview.updated",
+        root: info.projectRoot,
+        taskId: info.taskId,
+        previewState: info.state,
+        previewPort: info.port,
+        at: Date.now(),
+      });
+    },
+  });
+
+  const terminalManager = new TerminalManager();
+
+  const handleProjectApi = createProjectApiHandler({
+    executor,
+    previewManager,
+    terminalManager,
+    broadcastUi: publishLocalEvent,
+    ensureWatcherFor,
+    githubDeps: options.githubDeps,
+  });
+
+  let stopRuntime: (() => void) | null = null;
+  const exportFilter = buildOutboundNodeEventFilter();
+
+  const transport = attachNodeTransport({
+    hubUrl: options.hubUrl,
+    nodeId: options.nodeId,
+    token: options.token,
+    runtimeId,
+    hubDir,
+    defaultRoot,
+    attachedMode: false,
+    executor,
+    previewManager,
+    terminalManager,
+    handleProjectApi,
+    ensureWatcherFor,
+    closeWatcherFor,
+    stopProjectPreviews: (projectRoot) => {
+      previewManager.stopProjectPreviews(projectRoot);
+      terminalManager.closeByProject(projectRoot);
+    },
+    publishEvent: publishLocalEvent,
+    subscribeEvents: (handler) => eventBus.subscribe(exportFilter, (ev) => handler(ev)),
+    shutdownSelf: () => stopRuntime?.(),
+    capabilities: buildRuntimeCapabilities({ scopeLocal: true, attachedRuntime: false }),
+    baseReconnectMs: options.baseReconnectMs,
+    maxReconnectMs: options.maxReconnectMs,
     onStatusChange: options.onStatusChange,
   });
 
@@ -478,7 +666,7 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
     withExclusiveTaskLock: (root, taskId, busyMessage, fn) =>
       executor.withExclusiveTaskLock(root, taskId, busyMessage, fn),
     onTaskUpdated: (root, taskId) => {
-      broadcastUi({ type: "task.updated", root, taskId });
+      publishLocalEvent({ type: "task.updated", root, taskId });
     },
     onWorktreeCleaned: (root, taskId) => {
       executor.evictTaskWorkers(root, taskId, "pr_cleanup");
@@ -486,7 +674,7 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       terminalManager.closeByTask(root, taskId);
     },
     onAttention: (ev) => {
-      broadcastUi({
+      publishLocalEvent({
         type: "task.attention",
         root: ev.root,
         taskId: ev.taskId,
@@ -502,36 +690,29 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
   executor.startHarnessDiscovery();
   // Push updated harnesses once initial discovery finishes.
   const harnessRefreshTimer = setTimeout(() => {
-    tunnelClient?.scheduleSnapshotPush(50);
+    transport.scheduleSnapshotPush(50);
   }, 1500);
   harnessRefreshTimer.unref?.();
-
-  tunnelClient.start();
 
   let shutdownPromise: Promise<void> | null = null;
   const stop = () => {
     clearTimeout(harnessRefreshTimer);
-    tunnelClient?.stop();
-    handleApi.stop();
+    transport.stop();
     unsubExecutor();
     prWatcher.stop();
     shutdownPromise ??= executor.shutdownAll();
     previewManager.stopAll();
     terminalManager.closeAll();
     closeAllWatchers();
-    if (streamFlushTimer) {
-      clearTimeout(streamFlushTimer);
-      streamFlushTimer = null;
-    }
-    pendingStreamEvents.clear();
+    eventBus.dispose();
   };
   stopRuntime = stop;
 
   return {
     nodeId: options.nodeId,
     hubUrl: options.hubUrl,
-    getStatus: () => tunnelClient!.getStatus(),
-    waitUntilConnected: (timeoutMs) => tunnelClient!.waitUntilConnected(timeoutMs),
+    getStatus: () => transport.getStatus(),
+    waitUntilConnected: (timeoutMs) => transport.waitUntilConnected(timeoutMs),
     stop,
     waitForShutdown() {
       return shutdownPromise ?? Promise.resolve();

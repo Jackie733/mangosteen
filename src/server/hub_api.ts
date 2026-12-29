@@ -1,4 +1,5 @@
 import packageInfo from "../../package.json";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,7 +15,14 @@ import {
 } from "../core/engine.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
+import { collectInboxTasks } from "../core/inbox_triage.ts";
 import { DEFAULT_OUTPUT_LANGUAGE, normalizeOutputLanguage } from "../core/language.ts";
+import {
+  buildRuntimeCapabilities,
+  ensureRuntimeId,
+  readRuntimeLockRecord,
+  RUNTIME_PROTOCOL_VERSION,
+} from "../core/runtime_lease.ts";
 import {
   GENERAL_WORKSPACE_ID,
   GENERAL_WORKSPACE_NAME,
@@ -38,6 +46,7 @@ import {
   formatScopedProjectId,
   LOCAL_NODE_ID,
   parseScopedProjectId,
+  type NodeExportStatus,
   type NodeSummary,
 } from "../hub/nodes/types.ts";
 import {
@@ -104,6 +113,13 @@ interface HubApiContext {
   hubDir?: string;
   hubMode: boolean;
   runtimeRole?: "hub" | "node";
+  /** True when serving `runtimeRole: "node"` attached to a full local TCP Runtime. */
+  attachedMode?: boolean;
+  runtimeId?: string;
+  instanceNonce?: string;
+  capabilities?: string[];
+  getNodeExportStatus?: () => NodeExportStatus;
+  reloadNodeExport?: () => Promise<NodeExportStatus>;
   getBindTarget?: () => { hostname: string; port: number };
   shutdownSelf?: () => void;
   executor: HubExecutor;
@@ -132,6 +148,9 @@ export function createHubApiHandler(context: HubApiContext) {
     defaultRoot,
     hubMode,
     runtimeRole = "hub",
+    attachedMode = false,
+    getNodeExportStatus,
+    reloadNodeExport,
     getBindTarget,
     shutdownSelf,
     executor,
@@ -144,6 +163,16 @@ export function createHubApiHandler(context: HubApiContext) {
     handleProjectApi,
   } = context;
 
+  const resolvedRuntimeId = context.runtimeId ?? ensureRuntimeId(hubDir);
+  const resolvedInstanceNonce =
+    context.instanceNonce ?? readRuntimeLockRecord(hubDir)?.instanceNonce ?? randomUUID();
+  const resolvedCapabilities =
+    context.capabilities ??
+    buildRuntimeCapabilities({
+      scopeLocal: true,
+      attachedRuntime: runtimeRole === "hub" || attachedMode,
+    });
+
   const localNodeName = (): string => os.hostname() || "本机";
 
   const buildLocalNodeSummary = (localProjectCount: number): NodeSummary => {
@@ -155,6 +184,9 @@ export function createHubApiHandler(context: HubApiContext) {
       name: localNodeName(),
       isLocal: true,
       online: true,
+      runtimeId: resolvedRuntimeId,
+      protocolVersion: RUNTIME_PROTOCOL_VERSION,
+      capabilities: resolvedCapabilities,
       platform: process.platform,
       arch: process.arch,
       version: versionInfo.version || packageInfo.version,
@@ -353,6 +385,7 @@ export function createHubApiHandler(context: HubApiContext) {
       nodeId: LOCAL_NODE_ID,
       nodeName: hostName,
       nodeOnline: true,
+      runtimeId: resolvedRuntimeId,
     }));
     const projects = hubMode && nodeTunnel ? [...annotatedLocal, ...nodeTunnel.listRemoteProjects()] : annotatedLocal;
     return { cfg, projects };
@@ -377,6 +410,9 @@ export function createHubApiHandler(context: HubApiContext) {
         commit: versionInfo.commit,
         installMode: versionInfo.installMode,
         protocolVersion: versionInfo.protocolVersion,
+        runtimeId: resolvedRuntimeId,
+        instanceNonce: resolvedInstanceNonce,
+        capabilities: resolvedCapabilities,
       });
     }
 
@@ -393,6 +429,9 @@ export function createHubApiHandler(context: HubApiContext) {
     }
 
     if (method === "POST" && pathname === "/api/hub/restart") {
+      if (runtimeRole === "node" && attachedMode) {
+        throw new MangosteenError("capability_unsupported", "挂载共享模式下请直连所属设备执行服务重启");
+      }
       if (!hubMode && runtimeRole !== "node") {
         throw new MangosteenError("capability_unsupported", "仅 Hub 或节点模式支持重启主控服务");
       }
@@ -409,6 +448,9 @@ export function createHubApiHandler(context: HubApiContext) {
     }
 
     if (method === "POST" && pathname === "/api/hub/upgrade") {
+      if (runtimeRole === "node" && attachedMode) {
+        throw new MangosteenError("capability_unsupported", "挂载共享模式下请直连所属设备执行服务升级");
+      }
       if (!hubMode && runtimeRole !== "node") {
         throw new MangosteenError("capability_unsupported", "仅 Hub 或节点模式支持升级主控服务");
       }
@@ -422,6 +464,55 @@ export function createHubApiHandler(context: HubApiContext) {
         onShutdown: shutdownSelf,
       });
       return jsonResponse(result, result.restarting ? 202 : 200);
+    }
+
+    // Node-view security boundary: never allow two-hop proxying, nested node selection,
+    // node management, or outbound export management over a node tunnel.
+    if (runtimeRole === "node") {
+      if (pathname === "/api/nodes" || pathname.startsWith("/api/nodes/")) {
+        throw new MangosteenError("capability_unsupported", "节点视图不支持多跳或嵌套节点代理");
+      }
+      if (pathname === "/api/hub/nodes" || pathname.startsWith("/api/hub/nodes/")) {
+        throw new MangosteenError("capability_unsupported", "节点视图不支持多设备节点管理");
+      }
+      if (pathname === "/api/hub/node-export" || pathname === "/api/hub/node-export/reload") {
+        throw new MangosteenError("capability_unsupported", "节点视图不支持管理出站共享配置");
+      }
+      const nestedNodeParam = url.searchParams.get("node")?.trim() || req.headers.get("x-mangosteen-node")?.trim();
+      if (nestedNodeParam) {
+        throw new MangosteenError("capability_unsupported", "节点视图不支持嵌套选择远端节点");
+      }
+      const queryProject = url.searchParams.get("project")?.trim() ?? "";
+      const headerProject = req.headers.get("x-mangosteen-project")?.trim() ?? "";
+      if (
+        (queryProject && parseScopedProjectId(queryProject).isRemote) ||
+        (headerProject && parseScopedProjectId(headerProject).isRemote)
+      ) {
+        throw new MangosteenError("capability_unsupported", "节点视图不支持二跳访问其他远端节点项目");
+      }
+    }
+
+    if (pathname === "/api/hub/node-export" || pathname === "/api/hub/node-export/reload") {
+      if (!isLocal) {
+        throw new MangosteenError("forbidden", "仅允许在本机查看或重新加载节点共享配置");
+      }
+      if (method === "GET" && pathname === "/api/hub/node-export") {
+        return jsonResponse(
+          getNodeExportStatus?.() ?? {
+            enabled: false,
+            connected: false,
+            nodeId: null,
+            hubUrl: null,
+            error: null,
+          },
+        );
+      }
+      if (method === "POST" && pathname === "/api/hub/node-export/reload") {
+        if (!hubMode || !reloadNodeExport) {
+          throw new MangosteenError("capability_unsupported", "仅多项目 Hub 模式支持重新加载节点共享配置");
+        }
+        return jsonResponse(await reloadNodeExport());
+      }
     }
 
     // Explicit node proxy prefix: /api/nodes/:nodeId/... (reject nested node prefixes)
@@ -446,7 +537,7 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "POST" && pathname === "/api/uploads") {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal, stripNodeHeader: true });
       }
       const contentLength = Number(req.headers.get("content-length") ?? "0");
       if (Number.isFinite(contentLength) && contentLength > MAX_ATTACHMENT_TOTAL_BYTES) {
@@ -478,7 +569,7 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "GET" && stagedAttachmentMatch) {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal, stripNodeHeader: true });
       }
       const served = readStagedAttachmentForServe(decodeURIComponent(stagedAttachmentMatch[1]!));
       return new Response(new Uint8Array(served.bytes), { status: 200, headers: served.headers });
@@ -540,6 +631,7 @@ export function createHubApiHandler(context: HubApiContext) {
     }
 
     if (method === "GET" && pathname === "/api/hub/state") {
+      const isLocalScope = url.searchParams.get("scope") === "local";
       const forceStats = url.searchParams.get("stats") === "1";
       const { cfg, projects: localProjects } = buildHubProjectsSnapshot({ forceRefresh: forceStats });
       const generalWorkspace = buildGeneralWorkspaceSummary({ forceRefresh: forceStats });
@@ -551,7 +643,66 @@ export function createHubApiHandler(context: HubApiContext) {
         nodeId: LOCAL_NODE_ID,
         nodeName: hostName,
         nodeOnline: true,
+        runtimeId: resolvedRuntimeId,
       }));
+      const localActiveRuns = executor.listActiveRuns().map((run) => ({
+        ...run,
+        projectId: findProjectId(cfg, run.root),
+        nodeId: LOCAL_NODE_ID,
+        nodeName: hostName,
+      }));
+      const localElicitations = executor.listPendingElicitations().map((item) => ({
+        ...item,
+        projectId: findProjectId(cfg, item.root),
+        nodeId: LOCAL_NODE_ID,
+        nodeName: hostName,
+      }));
+
+      if (isLocalScope) {
+        const localScopeProjects = hubMode ? taggedLocalProjects : [];
+        const localActiveId = hubMode
+          ? cfg.activeProjectId === GENERAL_WORKSPACE_ID
+            ? GENERAL_WORKSPACE_ID
+            : cfg.activeProjectId &&
+                !parseScopedProjectId(cfg.activeProjectId).isRemote &&
+                localScopeProjects.some((p) => p.id === cfg.activeProjectId)
+              ? cfg.activeProjectId
+              : (localScopeProjects[0]?.id ?? GENERAL_WORKSPACE_ID)
+          : null;
+        const inbox = collectInboxTasks(
+          {
+            generalWorkspace,
+            projects: localScopeProjects,
+            activeRuns: localActiveRuns,
+            pendingElicitations: localElicitations,
+          },
+          {},
+          [],
+        );
+
+        return jsonResponse({
+          scope: "local",
+          runtimeId: resolvedRuntimeId,
+          capabilities: resolvedCapabilities,
+          hubMode,
+          activeProjectId: localActiveId,
+          generalWorkspace,
+          nodes: [buildLocalNodeSummary(localProjects.length)],
+          projects: localScopeProjects,
+          inbox,
+          harnesses,
+          outputLanguage: cfg.outputLanguage ?? DEFAULT_OUTPUT_LANGUAGE,
+          modelVisibility: cfg.modelVisibility ?? {},
+          notifications: cfg.notifications ?? {},
+          terminal: cfg.terminal ?? {},
+          activeRuns: localActiveRuns,
+          pendingElicitations: localElicitations,
+          cooldownCount: telemetry.activeCooldowns.length,
+          activeCooldowns: telemetry.activeCooldowns,
+          poolCooldowns: telemetry.poolCooldowns,
+        });
+      }
+
       const remoteProjects = hubMode && nodeTunnel ? nodeTunnel.listRemoteProjects() : [];
       const allProjects = hubMode ? [...taggedLocalProjects, ...remoteProjects] : [];
       const nodes = buildAllNodeSummaries(localProjects.length);
@@ -562,22 +713,12 @@ export function createHubApiHandler(context: HubApiContext) {
             ? cfg.activeProjectId
             : (allProjects[0]?.id ?? GENERAL_WORKSPACE_ID)
         : null;
-      const localActiveRuns = executor.listActiveRuns().map((run) => ({
-        ...run,
-        projectId: findProjectId(cfg, run.root),
-        nodeId: LOCAL_NODE_ID,
-        nodeName: hostName,
-      }));
       const remoteActiveRuns = hubMode && nodeTunnel ? nodeTunnel.listRemoteActiveRuns() : [];
-      const localElicitations = executor.listPendingElicitations().map((item) => ({
-        ...item,
-        projectId: findProjectId(cfg, item.root),
-        nodeId: LOCAL_NODE_ID,
-        nodeName: hostName,
-      }));
       const remoteElicitations = hubMode && nodeTunnel ? nodeTunnel.listRemotePendingElicitations() : [];
 
       return jsonResponse({
+        runtimeId: resolvedRuntimeId,
+        capabilities: resolvedCapabilities,
         hubMode,
         activeProjectId: activeId,
         generalWorkspace,
@@ -608,7 +749,10 @@ export function createHubApiHandler(context: HubApiContext) {
           headers: req.headers,
           body: JSON.stringify(body),
         });
-        const res = await nodeTunnel.proxyHttp(remoteNodeId, forwardedReq, stripNodeQuery(url), { isLocal });
+        const res = await nodeTunnel.proxyHttp(remoteNodeId, forwardedReq, stripNodeQuery(url), {
+          isLocal,
+          stripNodeHeader: true,
+        });
         if (res.ok) {
           if (body.terminal !== undefined) {
             const allowRemote =
@@ -754,7 +898,10 @@ export function createHubApiHandler(context: HubApiContext) {
         typeof body.nodeId === "string" && body.nodeId.trim() && body.nodeId.trim() !== LOCAL_NODE_ID
           ? body.nodeId.trim()
           : resolveExplicitRemoteNodeId(req, url);
-      if (targetNodeId && nodeTunnel) {
+      if (targetNodeId) {
+        if (runtimeRole === "node" || !nodeTunnel) {
+          throw new MangosteenError("capability_unsupported", "节点视图不支持二跳注册远端节点项目");
+        }
         const forwardedBody = { ...body };
         delete forwardedBody.nodeId;
         const remoteRes = await nodeTunnel.requestJson<{ project: { id: string; name: string; root: string } }>(
@@ -808,7 +955,10 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "POST" && hubActivateMatch) {
       const projectId = decodeURIComponent(hubActivateMatch[1]!);
       const scoped = parseScopedProjectId(projectId);
-      if (scoped.isRemote && nodeTunnel) {
+      if (scoped.isRemote) {
+        if (runtimeRole === "node" || !nodeTunnel) {
+          throw new MangosteenError("capability_unsupported", "节点视图不支持二跳激活其他远端节点项目");
+        }
         await nodeTunnel.requestJson(
           scoped.nodeId,
           "POST",
@@ -855,7 +1005,10 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "PATCH" && hubProjectMatch) {
       const projectId = decodeURIComponent(hubProjectMatch[1]!);
       const scoped = parseScopedProjectId(projectId);
-      if (scoped.isRemote && nodeTunnel) {
+      if (scoped.isRemote) {
+        if (runtimeRole === "node" || !nodeTunnel) {
+          throw new MangosteenError("capability_unsupported", "节点视图不支持二跳修改其他远端节点项目");
+        }
         const body = await readBody(req);
         const res = await nodeTunnel.requestJson<{ project: { id: string; name: string; root: string }; rootChanged?: boolean }>(
           scoped.nodeId,
@@ -905,7 +1058,10 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "DELETE" && hubProjectMatch) {
       const projectId = decodeURIComponent(hubProjectMatch[1]!);
       const scoped = parseScopedProjectId(projectId);
-      if (scoped.isRemote && nodeTunnel) {
+      if (scoped.isRemote) {
+        if (runtimeRole === "node" || !nodeTunnel) {
+          throw new MangosteenError("capability_unsupported", "节点视图不支持二跳移除其他远端节点项目");
+        }
         await nodeTunnel.requestJson(
           scoped.nodeId,
           "DELETE",
@@ -941,7 +1097,7 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "GET" && pathname === "/api/fs/browse") {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal, stripNodeHeader: true });
       }
       return jsonResponse(browseDirectory(url.searchParams.get("path") ?? undefined));
     }
@@ -952,7 +1108,7 @@ export function createHubApiHandler(context: HubApiContext) {
       }
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal, stripNodeHeader: true });
       }
       if (method === "GET") {
         const status = tryReadAcpConfigStatus();
@@ -992,7 +1148,7 @@ export function createHubApiHandler(context: HubApiContext) {
       }
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal, stripNodeHeader: true });
       }
       const agentId = acpAgentMatch[1]!;
       const subAction = acpAgentMatch[2];
@@ -1024,7 +1180,7 @@ export function createHubApiHandler(context: HubApiContext) {
     if (pathname === "/api/hub/mcp") {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal, stripNodeHeader: true });
       }
       if (method === "GET") {
         const cfg = readGlobalMcpConfig();
@@ -1062,7 +1218,7 @@ export function createHubApiHandler(context: HubApiContext) {
     if (hubMcpMatch) {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal, stripNodeHeader: true });
       }
       const serverId = hubMcpMatch[1]!;
       const subAction = hubMcpMatch[2];
@@ -1093,7 +1249,7 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "POST" && pathname === "/api/hub/harnesses/refresh") {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal, stripNodeHeader: true });
       }
       const harnesses = await executor.refreshHarnesses();
       broadcastUi({ type: "hub.updated", reason: "harnesses.refreshed", at: Date.now() });
@@ -1103,7 +1259,7 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "POST" && pathname === "/api/hub/telemetry/clear-cooldown") {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal, stripNodeHeader: true });
       }
       const body = await readBody(req);
       clearModelCooldown(
@@ -1125,6 +1281,7 @@ export function createHubApiHandler(context: HubApiContext) {
 
     // Hub-wide cross-workspace attention queue (general workspace + all registered projects)
     if (method === "GET" && pathname === "/api/hub/attention") {
+      const isLocalScope = url.searchParams.get("scope") === "local";
       const cfg = hubMode ? readHubConfig() : null;
       const workspaces: Array<{
         projectId: string | null;
@@ -1133,13 +1290,15 @@ export function createHubApiHandler(context: HubApiContext) {
         root: string;
       }> = [];
       if (hubMode && cfg) {
-        const { root: generalRoot } = ensureGeneralWorkspaceInitializedSync();
-        workspaces.push({
-          projectId: GENERAL_WORKSPACE_ID,
-          projectName: GENERAL_WORKSPACE_NAME,
-          workspaceKind: "general",
-          root: generalRoot,
-        });
+        if (runtimeRole !== "node") {
+          const { root: generalRoot } = ensureGeneralWorkspaceInitializedSync();
+          workspaces.push({
+            projectId: GENERAL_WORKSPACE_ID,
+            projectName: GENERAL_WORKSPACE_NAME,
+            workspaceKind: "general",
+            root: generalRoot,
+          });
+        }
         for (const proj of cfg.projects) {
           workspaces.push({
             projectId: proj.id,
@@ -1204,17 +1363,29 @@ export function createHubApiHandler(context: HubApiContext) {
           nodeId: string;
           nodeName: string;
         }
-      > = executor.listPendingElicitations().map((item) => {
-        const ws = workspaceByRoot.get(item.root);
-        return {
-          ...item,
-          projectId: ws ? ws.projectId : (cfg ? findProjectId(cfg, item.root) : undefined),
-          projectName: ws?.projectName,
-          workspaceKind: ws?.workspaceKind,
-          nodeId: LOCAL_NODE_ID,
-          nodeName: hostName,
-        };
-      });
+      > = executor
+        .listPendingElicitations()
+        .filter((item) => runtimeRole !== "node" || !isGeneralWorkspacePath(item.root))
+        .map((item) => {
+          const ws = workspaceByRoot.get(item.root);
+          return {
+            ...item,
+            projectId: ws ? ws.projectId : (cfg ? findProjectId(cfg, item.root) : undefined),
+            projectName: ws?.projectName,
+            workspaceKind: ws?.workspaceKind,
+            nodeId: LOCAL_NODE_ID,
+            nodeName: hostName,
+          };
+        });
+
+      if (isLocalScope) {
+        return jsonResponse({
+          scope: "local",
+          runtimeId: resolvedRuntimeId,
+          tasks,
+          elicitations,
+        });
+      }
 
       if (hubMode && nodeTunnel) {
         const onlineNodeIds = nodeTunnel.listOnlineNodeIds();
@@ -1257,7 +1428,7 @@ export function createHubApiHandler(context: HubApiContext) {
         }
       }
 
-      return jsonResponse({ tasks, elicitations });
+      return jsonResponse({ runtimeId: resolvedRuntimeId, tasks, elicitations });
     }
 
     // Promote a general conversation into a project task (cross-root)
@@ -1282,6 +1453,9 @@ export function createHubApiHandler(context: HubApiContext) {
       const targetProjectId = typeof body.targetProjectId === "string" ? body.targetProjectId.trim() : "";
       if (!targetProjectId || targetProjectId === GENERAL_WORKSPACE_ID) {
         throw new MangosteenError("invalid_input", "请选择有效的目标本地项目");
+      }
+      if (runtimeRole === "node" && parseScopedProjectId(targetProjectId).isRemote) {
+        throw new MangosteenError("capability_unsupported", "节点视图不支持二跳转入其他远端节点项目");
       }
 
       const promoted = await orchestratePromoteGeneralTask(
@@ -1383,7 +1557,11 @@ export function createHubApiHandler(context: HubApiContext) {
         const rewrittenPath = parsedProject.isRemote
           ? rewriteScopedProjectPath(url, parsedProject.localProjectId)
           : stripNodeQuery(url);
-        return nodeTunnel.proxyHttp(remoteNodeId, req, rewrittenPath, { isLocal });
+        return nodeTunnel.proxyHttp(remoteNodeId, req, rewrittenPath, {
+          isLocal,
+          stripNodeHeader: true,
+          stripProjectHeader: parsedProject.isRemote,
+        });
       }
     }
 
@@ -1399,10 +1577,18 @@ export function createHubApiHandler(context: HubApiContext) {
           const isPreviewRoute = remotePreviewMatch[2] === "preview";
           if (isPreviewRoute && method === "DELETE") {
             remotePreviewProxy.closeForTask(scoped.nodeId, scoped.localProjectId, taskId);
-            return nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath, { isLocal });
+            return nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath, {
+              isLocal,
+              stripNodeHeader: true,
+              stripProjectHeader: true,
+            });
           }
           if ((isPreviewRoute && (method === "GET" || method === "POST")) || (!isPreviewRoute && method === "GET")) {
-            const upstreamRes = await nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath, { isLocal });
+            const upstreamRes = await nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath, {
+              isLocal,
+              stripNodeHeader: true,
+              stripProjectHeader: true,
+            });
             if (!upstreamRes.ok) return upstreamRes;
             const parsed = (await upstreamRes.json().catch(() => null)) as Record<string, unknown> | null;
             if (!parsed || typeof parsed !== "object") return upstreamRes;
@@ -1418,7 +1604,11 @@ export function createHubApiHandler(context: HubApiContext) {
             return jsonResponse(parsed, upstreamRes.status);
           }
         }
-        return nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath, { isLocal });
+        return nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath, {
+          isLocal,
+          stripNodeHeader: true,
+          stripProjectHeader: true,
+        });
       }
     }
 

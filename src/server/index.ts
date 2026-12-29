@@ -1,4 +1,5 @@
 import packageInfo from "../../package.json";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ServerWebSocket } from "bun";
@@ -11,14 +12,35 @@ import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
 import type { GitHubCommandDeps } from "../core/github.ts";
 import { hubBindUrl } from "../core/net.ts";
-import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME, MANGOSTEEN_DIR } from "../core/types.ts";
+import {
+  readNodeExportConfig,
+  validateNodeExportAgainstClient,
+  type NodeExportConfig,
+} from "../core/node_export.ts";
+import {
+  buildRuntimeCapabilities,
+  ensureRuntimeId,
+  readRuntimeLockRecord,
+} from "../core/runtime_lease.ts";
+import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../core/types.ts";
 import { appendHubLifecycleEvent, isPidAlive } from "../hub/diagnostics.ts";
 import { HubExecutor } from "../hub/executor.ts";
 import { createFeishuChannelManager } from "../hub/channels/feishu_manager.ts";
 import { createHubChannelBackend } from "../hub/channels/workspace_backend.ts";
+import { readNodeClientConfig } from "../hub/nodes/node_registry.ts";
+import {
+  attachNodeTransport,
+  buildOutboundNodeEventFilter,
+  type AttachedNodeTransportHandle,
+} from "../hub/nodes/node_runtime.ts";
 import { NodeTunnelServer, type TunnelStreamHandle } from "../hub/nodes/node_tunnel_server.ts";
 import { RemotePreviewProxyManager } from "../hub/nodes/remote_preview_proxy.ts";
-import { LOCAL_NODE_ID, parseScopedProjectId } from "../hub/nodes/types.ts";
+import {
+  LOCAL_NODE_ID,
+  parseScopedProjectId,
+  type NodeClientConfig,
+  type NodeExportStatus,
+} from "../hub/nodes/types.ts";
 import { sendWebhookNotification, type AttentionNotificationKind } from "../hub/notifications.ts";
 import { PreviewManager } from "../hub/preview.ts";
 import { createProjectWatchers } from "../hub/project_watchers.ts";
@@ -51,15 +73,38 @@ import {
   sessionCookieHeader,
   verifyLoginPassword,
 } from "./auth.ts";
+import {
+  createUiScopeFilter,
+  RuntimeEventBus,
+  type RuntimeEventScope,
+  type RuntimeEventSource,
+} from "./event_bus.ts";
 import { createHubApiHandler } from "./hub_api.ts";
 import { createProjectApiHandler, httpStatusForError, jsonResponse, readBody } from "./project_api.ts";
 import { createWebAssets } from "./web_assets.ts";
 
 type WsClientData =
-  | { kind: "ui" }
+  | { kind: "ui"; scope: RuntimeEventScope; unsubscribe?: () => void }
   | { kind: "node"; nodeId: string; nodeName: string; tokenHash: string }
   | { kind: "terminal"; termId: string; cursor?: number; isLocal?: boolean; unsubscribe?: () => void }
   | { kind: "remote_terminal"; nodeId: string; termId: string; cursor?: number; isLocal?: boolean; tunnelStream?: TunnelStreamHandle };
+
+export interface StartMangosteenServerOptions {
+  root: string;
+  port?: number;
+  hostname?: string;
+  writeDiscovery?: boolean;
+  hubMode?: boolean;
+  webDir?: string;
+  executor?: HubExecutor;
+  githubDeps?: GitHubCommandDeps;
+  /** Extra browser origins allowed to call the API (defaults to `MANGOSTEEN_ALLOW_ORIGINS`). */
+  allowedOrigins?: string[];
+  /** Optional pre-resolved runtimeId (defaults to `ensureRuntimeId(hubDir)`). */
+  runtimeId?: string;
+  /** Optional pre-resolved instanceNonce (defaults to `readRuntimeLockRecord(hubDir)?.instanceNonce ?? randomUUID()`). */
+  instanceNonce?: string;
+}
 
 export interface MangosteenServerHandle {
   port: number;
@@ -99,22 +144,14 @@ export function resolveTerminalTargetNode(req: Request, url: URL): { targetNodeI
   return { targetNodeId: parseScopedProjectId(projectParam.trim()).nodeId };
 }
 
-export async function startMangosteenServer(options: {
-  root: string;
-  port?: number;
-  hostname?: string;
-  writeDiscovery?: boolean;
-  hubMode?: boolean;
-  webDir?: string;
-  executor?: HubExecutor;
-  githubDeps?: GitHubCommandDeps;
-  /** Extra browser origins allowed to call the API (defaults to `MANGOSTEEN_ALLOW_ORIGINS`). */
-  allowedOrigins?: string[];
-}): Promise<MangosteenServerHandle> {
+export async function startMangosteenServer(options: StartMangosteenServerOptions): Promise<MangosteenServerHandle> {
   const defaultRoot = canonicalRoot(options.root);
   const hubMode = options.hubMode === true;
   const hostname = options.hostname ?? "127.0.0.1";
   const hubDir = resolveHubDir();
+  const runtimeId = options.runtimeId ?? ensureRuntimeId(hubDir);
+  const instanceNonce = options.instanceNonce ?? readRuntimeLockRecord(hubDir)?.instanceNonce ?? randomUUID();
+  const runtimeCapabilities = buildRuntimeCapabilities({ scopeLocal: true, attachedRuntime: true });
   if (!isLoopbackBind(hostname)) ensureAuthCredentials(hubDir);
   const isAuthenticated = createSessionVerifier(hubDir);
   const isHubAuthHeader = createHubAuthorizationMatcher(hubDir);
@@ -159,77 +196,13 @@ export async function startMangosteenServer(options: {
   const uiSockets = new Set<ServerWebSocket<WsClientData>>();
   const remoteClientTerminalSockets = new Set<ServerWebSocket<WsClientData>>();
 
-  const STREAM_BATCH_MS = 32;
-  const pendingStreamEvents = new Map<string, Record<string, unknown>>();
-  let streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  const eventBus = new RuntimeEventBus({
+    resolveProjectIdByRoot: (root) => (hubMode ? findHubProjectIdByRoot(root) : undefined),
+    isGeneralWorkspaceRoot: (root) => hubMode && isGeneralWorkspacePath(root),
+  });
 
-  const sendPayloadToUi = (payload: string) => {
-    for (const ws of uiSockets) {
-      try {
-        ws.send(payload);
-      } catch {
-        uiSockets.delete(ws);
-      }
-    }
-  };
-
-  const flushPendingStreamEvents = () => {
-    if (streamFlushTimer) {
-      clearTimeout(streamFlushTimer);
-      streamFlushTimer = null;
-    }
-    if (pendingStreamEvents.size === 0) return;
-    if (uiSockets.size === 0) {
-      pendingStreamEvents.clear();
-      return;
-    }
-    for (const ev of pendingStreamEvents.values()) {
-      sendPayloadToUi(JSON.stringify(ev));
-    }
-    pendingStreamEvents.clear();
-  };
-
-  const broadcastUi = (event: Record<string, unknown>, _source: "local" | "node" = "local") => {
-    if (uiSockets.size === 0) return;
-    const hasProjectId = typeof event.projectId === "string" && event.projectId.length > 0;
-    const projectId = hasProjectId
-      ? (event.projectId as string)
-      : typeof event.root === "string" && hubMode
-        ? findHubProjectIdByRoot(event.root)
-        : undefined;
-    const enriched: Record<string, unknown> =
-      !hasProjectId && projectId
-        ? { ...event, projectId, at: event.at ?? Date.now() }
-        : { ...event, at: event.at ?? Date.now() };
-
-    const eventType = enriched.type;
-    if (
-      (eventType === "run.delta" && typeof enriched.runId === "string" && typeof enriched.text === "string") ||
-      (eventType === "run.log" && typeof enriched.runId === "string" && typeof enriched.chunk === "string")
-    ) {
-      const kind = typeof enriched.kind === "string" ? enriched.kind : "";
-      const key = `${eventType}:${enriched.runId}:${kind}`;
-      const existing = pendingStreamEvents.get(key);
-      if (existing) {
-        if (eventType === "run.delta") {
-          existing.text = String(existing.text ?? "") + String(enriched.text);
-        } else {
-          existing.chunk = String(existing.chunk ?? "") + String(enriched.chunk);
-        }
-        existing.at = enriched.at;
-      } else {
-        pendingStreamEvents.set(key, { ...enriched });
-      }
-      if (!streamFlushTimer) {
-        streamFlushTimer = setTimeout(flushPendingStreamEvents, STREAM_BATCH_MS);
-      }
-      return;
-    }
-
-    if (pendingStreamEvents.size > 0) {
-      flushPendingStreamEvents();
-    }
-    sendPayloadToUi(JSON.stringify(enriched));
+  const broadcastUi = (event: Record<string, unknown>, source: RuntimeEventSource = "local") => {
+    eventBus.publish(event, source);
   };
 
   const [webAssets] = await Promise.all([
@@ -292,13 +265,24 @@ export async function startMangosteenServer(options: {
   };
 
   const unsubExecutor = executor.subscribe((ev) => {
-    broadcastUi(ev);
-    emitHubEvent({ ...ev, nodeId: LOCAL_NODE_ID });
-    dispatchAttentionWebhook(ev);
+    let enrichedEv = ev;
+    if (
+      ev.type === "elicitation.pending" &&
+      ev.item &&
+      typeof ev.item === "object" &&
+      !Array.isArray(ev.item) &&
+      typeof (ev.item as { root?: unknown }).root === "string" &&
+      !ev.root
+    ) {
+      enrichedEv = { ...ev, root: (ev.item as { root: string }).root };
+    }
+    broadcastUi(enrichedEv, "local");
+    emitHubEvent({ ...enrichedEv, nodeId: LOCAL_NODE_ID });
+    dispatchAttentionWebhook(enrichedEv);
   });
 
   const { ensureWatcherFor, closeWatcherFor, closeAll: closeAllWatchers } = createProjectWatchers((ev) => {
-    broadcastUi(ev);
+    broadcastUi(ev, "local");
   });
 
   for (const root of getManagedRoots()) {
@@ -308,13 +292,18 @@ export async function startMangosteenServer(options: {
   const previewManager = new PreviewManager({
     getExcludedPorts: () => (actualBoundPort > 0 ? new Set([actualBoundPort]) : new Set()),
     onChange: (info) => {
-      broadcastUi({
-        type: "task.updated",
-        reason: "preview.updated",
-        root: info.projectRoot,
-        taskId: info.taskId,
-        at: Date.now(),
-      });
+      broadcastUi(
+        {
+          type: "task.updated",
+          reason: "preview.updated",
+          root: info.projectRoot,
+          taskId: info.taskId,
+          previewState: info.state,
+          previewPort: info.port,
+          at: Date.now(),
+        },
+        "local",
+      );
     },
   });
 
@@ -360,6 +349,8 @@ export async function startMangosteenServer(options: {
     ? new NodeTunnelServer({
         hubDir,
         hubVersion: packageInfo.version,
+        localRuntimeId: runtimeId,
+        capabilities: runtimeCapabilities,
         onNodeEvent: (nodeId, ev) => {
           if (
             ev.type === "task.updated" &&
@@ -436,6 +427,195 @@ export async function startMangosteenServer(options: {
   let actualBoundPort = options.port ?? 0;
   let shutdownSelfHandle: (() => void) | undefined;
 
+  // Outbound node export manager (active ONLY in multi-project hubMode; explicit config + reload API,
+  // zero file watching and zero polling timers).
+  const outboundEventFilter = buildOutboundNodeEventFilter();
+  let exportStopped = false;
+  let exportAttemptGen = 0;
+  let activeExportTransport: AttachedNodeTransportHandle | null = null;
+  let activeExportKey: { hubUrl: string; nodeId: string; token: string } | null = null;
+  let exportMeta: { enabled: boolean; nodeId: string | null; hubUrl: string | null; error: string | null } = {
+    enabled: false,
+    nodeId: null,
+    hubUrl: null,
+    error: null,
+  };
+  let exportTransportError: string | null = null;
+  let exportReloadQueue: Promise<NodeExportStatus> = Promise.resolve({
+    enabled: false,
+    connected: false,
+    nodeId: null,
+    hubUrl: null,
+    error: null,
+  });
+
+  const teardownExportTransport = () => {
+    exportAttemptGen += 1;
+    if (activeExportTransport) {
+      try {
+        activeExportTransport.stop();
+      } catch {
+        // Ignore teardown errors.
+      }
+      activeExportTransport = null;
+    }
+    activeExportKey = null;
+    exportTransportError = null;
+  };
+
+  const getNodeExportStatus = (): NodeExportStatus => {
+    const connected = activeExportTransport?.getStatus() === "connected";
+    return {
+      enabled: exportMeta.enabled,
+      connected,
+      nodeId: exportMeta.nodeId,
+      hubUrl: exportMeta.hubUrl,
+      error: exportMeta.error ?? (connected ? null : exportTransportError),
+    };
+  };
+
+  const reloadNodeExportInternal = async (opts: { waitForConnect: boolean }): Promise<NodeExportStatus> => {
+    if (!hubMode || exportStopped) {
+      teardownExportTransport();
+      exportMeta = { enabled: false, nodeId: null, hubUrl: null, error: null };
+      return getNodeExportStatus();
+    }
+
+    let exportCfg: NodeExportConfig | null = null;
+    try {
+      exportCfg = readNodeExportConfig(hubDir);
+    } catch (err) {
+      teardownExportTransport();
+      exportMeta = {
+        enabled: false,
+        nodeId: null,
+        hubUrl: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+      return getNodeExportStatus();
+    }
+
+    if (!exportCfg) {
+      teardownExportTransport();
+      exportMeta = { enabled: false, nodeId: null, hubUrl: null, error: null };
+      return getNodeExportStatus();
+    }
+
+    let clientCfg: NodeClientConfig | null = null;
+    try {
+      clientCfg = readNodeClientConfig(hubDir);
+    } catch (err) {
+      teardownExportTransport();
+      exportMeta = {
+        enabled: true,
+        nodeId: exportCfg.nodeId,
+        hubUrl: exportCfg.hubUrl,
+        error: err instanceof Error ? err.message : String(err),
+      };
+      return getNodeExportStatus();
+    }
+
+    const validation = validateNodeExportAgainstClient(exportCfg, clientCfg);
+    if (!validation.ok) {
+      teardownExportTransport();
+      exportMeta = {
+        enabled: true,
+        nodeId: exportCfg.nodeId,
+        hubUrl: exportCfg.hubUrl,
+        error: validation.message,
+      };
+      return getNodeExportStatus();
+    }
+
+    const token = clientCfg!.token;
+    const sameConfig =
+      activeExportTransport !== null &&
+      activeExportKey !== null &&
+      activeExportKey.hubUrl === validation.hubUrl &&
+      activeExportKey.nodeId === validation.nodeId &&
+      activeExportKey.token === token;
+
+    if (sameConfig && activeExportTransport!.getStatus() === "connected") {
+      exportMeta = { enabled: true, nodeId: validation.nodeId, hubUrl: validation.hubUrl, error: null };
+      exportTransportError = null;
+      return getNodeExportStatus();
+    }
+
+    teardownExportTransport();
+    const attemptGen = ++exportAttemptGen;
+    exportMeta = { enabled: true, nodeId: validation.nodeId, hubUrl: validation.hubUrl, error: null };
+    exportTransportError = null;
+
+    let settleInitialAttempt: (() => void) | null = null;
+    const initialAttemptDone = new Promise<void>((resolve) => {
+      settleInitialAttempt = resolve;
+    });
+
+    const transport = attachNodeTransport({
+      hubUrl: validation.hubUrl,
+      nodeId: validation.nodeId,
+      token,
+      runtimeId,
+      hubDir,
+      defaultRoot,
+      attachedMode: true,
+      executor,
+      previewManager,
+      terminalManager,
+      handleProjectApi,
+      ensureWatcherFor,
+      closeWatcherFor,
+      stopProjectPreviews: (projectRoot) => {
+        previewManager.stopProjectPreviews(projectRoot);
+        terminalManager.closeByProject(projectRoot);
+      },
+      publishEvent: (ev) => broadcastUi(ev, "local"),
+      subscribeEvents: (handler) => eventBus.subscribe(outboundEventFilter, (ev) => handler(ev)),
+      capabilities: runtimeCapabilities,
+      onStatusChange: (status, detail) => {
+        if (attemptGen !== exportAttemptGen) return;
+        if (status === "connected") {
+          exportTransportError = null;
+        } else if (status === "auth_failed" || status === "reconnecting") {
+          exportTransportError = detail ?? null;
+        }
+        if (status !== "connecting") {
+          settleInitialAttempt?.();
+          settleInitialAttempt = null;
+        }
+        broadcastUi({ type: "hub.updated", reason: "node_export.updated", at: Date.now() }, "local");
+      },
+    });
+
+    activeExportTransport = transport;
+    activeExportKey = { hubUrl: validation.hubUrl, nodeId: validation.nodeId, token };
+
+    if (exportStopped) {
+      teardownExportTransport();
+      return getNodeExportStatus();
+    }
+
+    if (opts.waitForConnect && transport.getStatus() === "connecting") {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        initialAttemptDone,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 1_500);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+
+    return getNodeExportStatus();
+  };
+
+  const reloadNodeExport = (opts: { waitForConnect: boolean }): Promise<NodeExportStatus> => {
+    const next = exportReloadQueue.then(() => reloadNodeExportInternal(opts));
+    exportReloadQueue = next.catch(() => getNodeExportStatus());
+    return next;
+  };
+
   const handleApi = createHubApiHandler({
     feishu,
     nodeTunnel,
@@ -443,6 +623,11 @@ export async function startMangosteenServer(options: {
     hubDir,
     defaultRoot,
     hubMode,
+    runtimeId,
+    instanceNonce,
+    capabilities: runtimeCapabilities,
+    getNodeExportStatus,
+    reloadNodeExport: () => reloadNodeExport({ waitForConnect: true }),
     getBindTarget: () => ({ hostname, port: actualBoundPort }),
     shutdownSelf: () => shutdownSelfHandle?.(),
     executor,
@@ -454,7 +639,13 @@ export async function startMangosteenServer(options: {
       previewManager.stopProjectPreviews(projectRoot);
       terminalManager.closeByProject(projectRoot);
     },
-    onDisableRemoteTerminal: closeRemoteClientTerminals,
+    onDisableRemoteTerminal: (nodeId) => {
+      closeRemoteClientTerminals(nodeId);
+      if (!nodeId && activeExportTransport) {
+        activeExportTransport.closeRemoteTerminalStreams("remote terminal disabled");
+        activeExportTransport.scheduleSnapshotPush(0);
+      }
+    },
     handleProjectApi,
   });
 
@@ -572,7 +763,8 @@ export async function startMangosteenServer(options: {
       }
 
       if (url.pathname === "/ws") {
-        const upgraded = bunServer.upgrade(req, { data: { kind: "ui" } });
+        const scope: RuntimeEventScope = url.searchParams.get("scope") === "local" ? "local" : "all";
+        const upgraded = bunServer.upgrade(req, { data: { kind: "ui", scope } });
         if (upgraded) return undefined;
         return new Response("WebSocket upgrade failed", { status: 400 });
       }
@@ -721,6 +913,16 @@ export async function startMangosteenServer(options: {
           return;
         }
         uiSockets.add(ws);
+        const uiData = ws.data;
+        uiData.unsubscribe = eventBus.subscribe(createUiScopeFilter(uiData.scope), (event) => {
+          try {
+            ws.send(JSON.stringify(event));
+          } catch {
+            uiData.unsubscribe?.();
+            uiData.unsubscribe = undefined;
+            uiSockets.delete(ws);
+          }
+        });
       },
       message(ws, message) {
         if (ws.data.kind === "node") {
@@ -744,6 +946,8 @@ export async function startMangosteenServer(options: {
             try {
               ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
             } catch {
+              ws.data.unsubscribe?.();
+              ws.data.unsubscribe = undefined;
               uiSockets.delete(ws);
             }
           }
@@ -793,6 +997,8 @@ export async function startMangosteenServer(options: {
           ws.data.unsubscribe = undefined;
           return;
         }
+        ws.data.unsubscribe?.();
+        ws.data.unsubscribe = undefined;
         uiSockets.delete(ws);
       },
     },
@@ -859,12 +1065,20 @@ export async function startMangosteenServer(options: {
 
   void feishu?.start();
 
+  // In multi-project Hub mode only, load `<hubDir>/node_export.json` once at startup.
+  // Never blocks on upstream network availability or crashes local startup on missing/corrupt/mismatched config.
+  if (hubMode) {
+    await reloadNodeExport({ waitForConnect: false });
+  }
+
   let shutdownPromise: Promise<void> | null = null;
   const serverHandle: MangosteenServerHandle = {
     port: actualPort,
     url: serverUrl,
     root: defaultRoot,
     stop() {
+      exportStopped = true;
+      teardownExportTransport();
       feishu?.stop();
       remotePreviewProxy?.stopAll();
       nodeTunnel?.stop();
@@ -875,11 +1089,7 @@ export async function startMangosteenServer(options: {
       previewManager.stopAll();
       terminalManager.closeAll();
       closeAllWatchers();
-      if (streamFlushTimer) {
-        clearTimeout(streamFlushTimer);
-        streamFlushTimer = null;
-      }
-      pendingStreamEvents.clear();
+      eventBus.dispose();
       if (hubMode) {
         removeDaemonInfo(process.pid);
       }

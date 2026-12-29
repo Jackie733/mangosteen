@@ -1,6 +1,6 @@
 import * as os from "node:os";
+import { RUNTIME_PROTOCOL_VERSION } from "../../core/runtime_lease.ts";
 import {
-  NODE_PROTOCOL_VERSION,
   type HubToNodeFrame,
   type NodeRuntimeSnapshot,
   type NodeToHubFrame,
@@ -25,6 +25,9 @@ export interface NodeTunnelClientOptions {
   token: string;
   version: string;
   commit?: string;
+  runtimeId?: string;
+  protocolVersion?: number;
+  capabilities?: string[];
   baseReconnectMs?: number;
   maxReconnectMs?: number;
   getSnapshot: () => NodeRuntimeSnapshot;
@@ -84,7 +87,7 @@ export class NodeTunnelClient {
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
   private incomingHttp = new Map<string, IncomingHttpRequest>();
   private abortedRequests = new Set<string>();
-  private terminalStreams = new Map<string, NodeTerminalStreamHandle>();
+  private activeStreams = new Map<string, { kind: "terminal" | "preview_ws"; handle: NodeTerminalStreamHandle }>();
   private connectedWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
   constructor(options: NodeTunnelClientOptions) {
@@ -134,11 +137,24 @@ export class NodeTunnelClient {
       this.snapshotTimer = null;
       if (this.status !== "connected" || this.stopped) return;
       try {
-        this.sendFrame({ type: "snapshot", snapshot: this.options.getSnapshot() });
+        this.sendFrame({ type: "snapshot", snapshot: this.buildEnrichedSnapshot() });
       } catch {
         // Ignore transient snapshot errors.
       }
     }, delayMs);
+  }
+
+  closeStreamsByKind(kind: "terminal" | "preview_ws", code = 4003, reason = "stream closed"): void {
+    for (const [streamId, entry] of Array.from(this.activeStreams.entries())) {
+      if (entry.kind !== kind) continue;
+      this.activeStreams.delete(streamId);
+      try {
+        entry.handle.close();
+      } catch {
+        // Ignore stream close errors.
+      }
+      this.sendFrame({ type: "stream_close", streamId, code, reason });
+    }
   }
 
   stop(): void {
@@ -169,6 +185,26 @@ export class NodeTunnelClient {
     this.options.onStatusChange?.(next, detail);
   }
 
+  private buildEnrichedSnapshot(): NodeRuntimeSnapshot {
+    const raw = this.options.getSnapshot();
+    const runtimeId = raw.runtimeId ?? this.options.runtimeId;
+    const protocolVersion = raw.protocolVersion ?? this.options.protocolVersion;
+    const capabilities = raw.capabilities ?? this.options.capabilities;
+    if (
+      runtimeId === raw.runtimeId &&
+      protocolVersion === raw.protocolVersion &&
+      capabilities === raw.capabilities
+    ) {
+      return raw;
+    }
+    return {
+      ...raw,
+      ...(runtimeId ? { runtimeId } : {}),
+      ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+      ...(capabilities ? { capabilities } : {}),
+    };
+  }
+
   private connect(): void {
     if (this.stopped) return;
     const url = hubWsUrl(this.options.hubUrl);
@@ -191,16 +227,22 @@ export class NodeTunnelClient {
         }
         return;
       }
+      const snapshot = this.buildEnrichedSnapshot();
+      const runtimeId = this.options.runtimeId ?? snapshot.runtimeId;
+      const capabilities = this.options.capabilities ?? snapshot.capabilities;
+      const protocolVersion = this.options.protocolVersion ?? snapshot.protocolVersion ?? RUNTIME_PROTOCOL_VERSION;
       this.sendFrame({
         type: "hello",
-        protocolVersion: NODE_PROTOCOL_VERSION,
+        protocolVersion,
         nodeId: this.options.nodeId,
+        ...(runtimeId ? { runtimeId } : {}),
+        ...(capabilities ? { capabilities } : {}),
         version: this.options.version,
         ...(this.options.commit ? { commit: this.options.commit } : {}),
         platform: process.platform,
         arch: process.arch,
         hostname: os.hostname(),
-        snapshot: this.options.getSnapshot(),
+        snapshot,
       });
     });
 
@@ -258,14 +300,14 @@ export class NodeTunnelClient {
   private closeActiveResources(): void {
     this.incomingHttp.clear();
     this.abortedRequests.clear();
-    for (const handle of this.terminalStreams.values()) {
+    for (const entry of this.activeStreams.values()) {
       try {
-        handle.close();
+        entry.handle.close();
       } catch {
         // Ignore.
       }
     }
-    this.terminalStreams.clear();
+    this.activeStreams.clear();
   }
 
   private sendFrame(frame: NodeToHubFrame): void {
@@ -412,7 +454,7 @@ export class NodeTunnelClient {
                 });
               },
               onClose: (code, reason) => {
-                this.terminalStreams.delete(frame.streamId);
+                this.activeStreams.delete(frame.streamId);
                 this.sendFrame({ type: "stream_close", streamId: frame.streamId, code, reason });
               },
             },
@@ -422,34 +464,38 @@ export class NodeTunnelClient {
             this.sendFrame({ type: "stream_close", streamId: frame.streamId, code: 1008, reason: "preview not active" });
             return;
           }
-          this.terminalStreams.set(frame.streamId, handle);
+          this.activeStreams.set(frame.streamId, { kind: "preview_ws", handle });
           break;
         }
         if (frame.kind !== "terminal" || !this.options.openTerminal) {
           this.sendFrame({ type: "stream_close", streamId: frame.streamId, code: 1008, reason: "unsupported stream" });
           return;
         }
+        let closedSynchronously = false;
         const handle = this.options.openTerminal(frame.termId, frame.cursor, {
           onMessage: (text) => {
             this.sendFrame({ type: "stream_data", streamId: frame.streamId, text });
           },
           onClose: (code, reason) => {
-            this.terminalStreams.delete(frame.streamId);
+            closedSynchronously = true;
+            this.activeStreams.delete(frame.streamId);
             this.sendFrame({ type: "stream_close", streamId: frame.streamId, code, reason });
           },
         });
+        if (closedSynchronously) return;
         if (!handle) {
           this.sendFrame({ type: "stream_close", streamId: frame.streamId, code: 1008, reason: "terminal not found" });
           return;
         }
-        this.terminalStreams.set(frame.streamId, handle);
+        this.activeStreams.set(frame.streamId, { kind: "terminal", handle });
         this.sendFrame({ type: "stream_opened", streamId: frame.streamId });
         break;
       }
 
       case "stream_data": {
-        const handle = this.terminalStreams.get(frame.streamId);
-        if (!handle) return;
+        const entry = this.activeStreams.get(frame.streamId);
+        if (!entry) return;
+        const { handle } = entry;
         if (typeof frame.dataBase64 === "string" && handle.writeBinary) {
           handle.writeBinary(new Uint8Array(Buffer.from(frame.dataBase64, "base64")));
           break;
@@ -465,10 +511,10 @@ export class NodeTunnelClient {
       }
 
       case "stream_close": {
-        const handle = this.terminalStreams.get(frame.streamId);
-        if (!handle) return;
-        this.terminalStreams.delete(frame.streamId);
-        handle.close();
+        const entry = this.activeStreams.get(frame.streamId);
+        if (!entry) return;
+        this.activeStreams.delete(frame.streamId);
+        entry.handle.close();
         break;
       }
     }

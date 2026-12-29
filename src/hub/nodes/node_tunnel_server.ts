@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import type { ServerWebSocket } from "bun";
 import { MangosteenError } from "../../core/errors.ts";
+import { RUNTIME_PROTOCOL_VERSION } from "../../core/runtime_lease.ts";
 import type { PendingElicitationItem } from "../../core/types.ts";
 import { SESSION_COOKIE } from "../../server/auth.ts";
 import { resolveHubDir } from "../registry.ts";
@@ -102,6 +103,7 @@ export interface AggregatedProjectSummary extends NodeProjectSnapshot {
   nodeId: string;
   nodeName: string;
   nodeOnline: boolean;
+  runtimeId?: string;
 }
 
 export interface TunnelStreamCallbacks {
@@ -143,6 +145,9 @@ interface ConnectedNodeSession {
     hostname?: string;
     version?: string;
     commit?: string;
+    runtimeId?: string;
+    protocolVersion?: number;
+    capabilities?: string[];
   };
   snapshot: NodeRuntimeSnapshot;
   cachedProjectsSig: string;
@@ -153,12 +158,34 @@ interface ConnectedNodeSession {
 export interface NodeTunnelServerOptions {
   hubDir?: string;
   hubVersion: string;
+  localRuntimeId?: string;
+  capabilities?: string[];
   heartbeatMs?: number;
   heartbeatTimeoutMs?: number;
   defaultHttpTimeoutMs?: number;
   onNodeEvent?: (nodeId: string, event: Record<string, unknown>) => void;
   onNodeStateChange?: (nodeId: string, online: boolean) => void;
   onNodeTerminalDisabled?: (nodeId: string) => void;
+}
+
+function normalizeOptionalRuntimeId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeOptionalCapabilities(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
 }
 
 function emptySnapshot(): NodeRuntimeSnapshot {
@@ -217,6 +244,8 @@ function scopeEventForNode(
 export class NodeTunnelServer {
   private readonly hubDir: string;
   private readonly hubVersion: string;
+  private readonly localRuntimeId?: string;
+  private readonly capabilities?: string[];
   private readonly heartbeatMs: number;
   private readonly heartbeatTimeoutMs: number;
   private readonly defaultHttpTimeoutMs: number;
@@ -232,6 +261,8 @@ export class NodeTunnelServer {
   constructor(options: NodeTunnelServerOptions) {
     this.hubDir = options.hubDir ?? resolveHubDir();
     this.hubVersion = options.hubVersion;
+    this.localRuntimeId = normalizeOptionalRuntimeId(options.localRuntimeId);
+    this.capabilities = normalizeOptionalCapabilities(options.capabilities);
     this.heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS;
     this.defaultHttpTimeoutMs = options.defaultHttpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
@@ -333,7 +364,10 @@ export class NodeTunnelServer {
 
     switch (frame.type) {
       case "hello": {
-        if (frame.protocolVersion !== NODE_PROTOCOL_VERSION) {
+        // Legacy headless nodes may omit protocolVersion; default to protocol v1 while rejecting mismatched versions.
+        const protoVersion =
+          frame.protocolVersion === undefined ? RUNTIME_PROTOCOL_VERSION : frame.protocolVersion;
+        if (protoVersion !== NODE_PROTOCOL_VERSION) {
           this.cleanupSession(session, 4026, "protocol_mismatch", true);
           try {
             ws.close(4026, `protocol_mismatch:${NODE_PROTOCOL_VERSION}`);
@@ -342,6 +376,12 @@ export class NodeTunnelServer {
           }
           return;
         }
+        const reportedRuntimeId =
+          normalizeOptionalRuntimeId(frame.runtimeId) ??
+          normalizeOptionalRuntimeId(frame.snapshot?.runtimeId);
+        const reportedCapabilities =
+          normalizeOptionalCapabilities(frame.capabilities) ??
+          normalizeOptionalCapabilities(frame.snapshot?.capabilities);
         session.handshaked = true;
         session.meta = {
           platform: frame.platform,
@@ -349,12 +389,20 @@ export class NodeTunnelServer {
           hostname: frame.hostname,
           version: frame.version,
           ...(typeof frame.commit === "string" && frame.commit.trim() ? { commit: frame.commit.trim() } : {}),
+          ...(reportedRuntimeId ? { runtimeId: reportedRuntimeId } : {}),
+          ...(frame.protocolVersion !== undefined ? { protocolVersion: protoVersion } : {}),
+          ...(reportedCapabilities ? { capabilities: reportedCapabilities } : {}),
         };
+        if (reportedRuntimeId) {
+          this.warnIfDuplicateRuntimeId(session.nodeId, reportedRuntimeId);
+        }
         this.applySnapshot(session, frame.snapshot, true);
         this.sendFrame(session, {
           type: "hello_ack",
           protocolVersion: NODE_PROTOCOL_VERSION,
           hubVersion: this.hubVersion,
+          ...(this.localRuntimeId ? { hubRuntimeId: this.localRuntimeId } : {}),
+          ...(this.capabilities ? { capabilities: this.capabilities } : {}),
           nodeId: session.nodeId,
           nodeName: session.name,
           heartbeatMs: this.heartbeatMs,
@@ -608,16 +656,77 @@ export class NodeTunnelServer {
     return ids;
   }
 
+  private warnIfDuplicateRuntimeId(nodeId: string, runtimeId: string): void {
+    const conflicts: string[] = [];
+    if (this.localRuntimeId && this.localRuntimeId === runtimeId) {
+      conflicts.push(LOCAL_NODE_ID);
+    }
+    try {
+      for (const rec of listRegisteredNodes(this.hubDir)) {
+        if (rec.id === nodeId) continue;
+        const otherSession = this.sessions.get(rec.id);
+        const otherRuntimeId =
+          otherSession?.meta.runtimeId ??
+          otherSession?.snapshot.runtimeId ??
+          rec.lastMeta?.runtimeId;
+        if (otherRuntimeId && otherRuntimeId === runtimeId) {
+          conflicts.push(rec.id);
+        }
+      }
+    } catch {
+      // Non-fatal registry read error.
+    }
+    if (conflicts.length > 0) {
+      console.warn(
+        `[mangosteen] duplicate runtimeId warning: node "${nodeId}" shares runtimeId ${runtimeId} with ${conflicts.join(", ")}`,
+      );
+    }
+  }
+
   listNodeSummaries(localNode: NodeSummary): NodeSummary[] {
     const registered = listRegisteredNodes(this.hubDir);
-    const remotes: NodeSummary[] = registered.map((rec) => {
+    const resolvedLocalRuntimeId = normalizeOptionalRuntimeId(localNode.runtimeId) ?? this.localRuntimeId;
+    const runtimeIdCounts = new Map<string, number>();
+    if (resolvedLocalRuntimeId) {
+      runtimeIdCounts.set(resolvedLocalRuntimeId, 1);
+    }
+
+    const remoteMeta = registered.map((rec) => {
       const session = this.sessions.get(rec.id);
       const online = Boolean(session?.handshaked);
+      const runtimeId =
+        (online && session ? (session.meta.runtimeId ?? session.snapshot.runtimeId) : undefined) ??
+        rec.lastMeta?.runtimeId;
+      const protocolVersion =
+        (online && session ? (session.meta.protocolVersion ?? session.snapshot.protocolVersion) : undefined) ??
+        rec.lastMeta?.protocolVersion;
+      const capabilities =
+        (online && session ? (session.meta.capabilities ?? session.snapshot.capabilities) : undefined) ??
+        rec.lastMeta?.capabilities;
+      if (runtimeId) {
+        runtimeIdCounts.set(runtimeId, (runtimeIdCounts.get(runtimeId) ?? 0) + 1);
+      }
+      return { rec, session, online, runtimeId, protocolVersion, capabilities };
+    });
+
+    const localDuplicate = Boolean(resolvedLocalRuntimeId && (runtimeIdCounts.get(resolvedLocalRuntimeId) ?? 0) > 1);
+    const localSummary: NodeSummary = {
+      ...localNode,
+      ...(resolvedLocalRuntimeId ? { runtimeId: resolvedLocalRuntimeId } : {}),
+      ...(localDuplicate ? { duplicateRuntimeWarning: true } : {}),
+    };
+
+    const remotes: NodeSummary[] = remoteMeta.map(({ rec, session, online, runtimeId, protocolVersion, capabilities }) => {
+      const duplicateRuntimeWarning = Boolean(runtimeId && (runtimeIdCounts.get(runtimeId) ?? 0) > 1);
       return {
         id: rec.id,
         name: rec.name,
         isLocal: false,
         online,
+        ...(runtimeId ? { runtimeId } : {}),
+        ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+        ...(capabilities ? { capabilities } : {}),
+        ...(duplicateRuntimeWarning ? { duplicateRuntimeWarning: true } : {}),
         platform: session?.meta.platform ?? rec.lastMeta?.platform,
         arch: session?.meta.arch ?? rec.lastMeta?.arch,
         version: session?.meta.version ?? rec.lastMeta?.version,
@@ -634,7 +743,7 @@ export class NodeTunnelServer {
         terminal: online ? session!.snapshot.terminal : undefined,
       };
     });
-    return [localNode, ...remotes];
+    return [localSummary, ...remotes];
   }
 
   listRemoteProjects(): AggregatedProjectSummary[] {
@@ -643,6 +752,9 @@ export class NodeTunnelServer {
     for (const rec of registered) {
       const session = this.sessions.get(rec.id);
       const online = Boolean(session?.handshaked);
+      const runtimeId =
+        (online && session ? (session.meta.runtimeId ?? session.snapshot.runtimeId) : undefined) ??
+        rec.lastMeta?.runtimeId;
       if (online && session) {
         for (const p of session.snapshot.projects) {
           out.push({
@@ -651,6 +763,7 @@ export class NodeTunnelServer {
             nodeId: rec.id,
             nodeName: rec.name,
             nodeOnline: true,
+            ...(runtimeId ? { runtimeId } : {}),
           });
         }
       } else if (rec.cachedProjects && rec.cachedProjects.length > 0) {
@@ -664,6 +777,7 @@ export class NodeTunnelServer {
             nodeId: rec.id,
             nodeName: rec.name,
             nodeOnline: false,
+            ...(runtimeId ? { runtimeId } : {}),
           });
         }
       }
@@ -786,7 +900,7 @@ export class NodeTunnelServer {
     nodeId: string,
     req: Request,
     targetPath: string,
-    options: { timeoutMs?: number; isLocal?: boolean } = {},
+    options: { timeoutMs?: number; isLocal?: boolean; stripNodeHeader?: boolean; stripProjectHeader?: boolean } = {},
   ): Promise<Response> {
     const session = this.sessions.get(nodeId);
     if (!session || !session.handshaked) {
@@ -799,7 +913,10 @@ export class NodeTunnelServer {
     const method = req.method.toUpperCase();
     const headers: Array<[string, string]> = [];
     req.headers.forEach((value, key) => {
-      if (HOP_BY_HOP_REQUEST_HEADERS.has(key.toLowerCase())) return;
+      const lower = key.toLowerCase();
+      if (HOP_BY_HOP_REQUEST_HEADERS.has(lower)) return;
+      if (options.stripNodeHeader && lower === "x-mangosteen-node") return;
+      if (options.stripProjectHeader && lower === "x-mangosteen-project") return;
       headers.push([key, value]);
     });
     const hasBody = method !== "GET" && method !== "HEAD" && req.body !== null;
@@ -1067,7 +1184,32 @@ export class NodeTunnelServer {
   }
 
   private applySnapshot(session: ConnectedNodeSession, snapshot: NodeRuntimeSnapshot, persistMeta: boolean): void {
+    const snapRuntimeId = normalizeOptionalRuntimeId(snapshot.runtimeId) ?? session.meta.runtimeId;
+    const snapProtocolVersion =
+      typeof snapshot.protocolVersion === "number" ? snapshot.protocolVersion : session.meta.protocolVersion;
+    const snapCapabilities = normalizeOptionalCapabilities(snapshot.capabilities) ?? session.meta.capabilities;
+    let metaChanged = false;
+    if (snapRuntimeId && snapRuntimeId !== session.meta.runtimeId) {
+      session.meta.runtimeId = snapRuntimeId;
+      metaChanged = true;
+      this.warnIfDuplicateRuntimeId(session.nodeId, snapRuntimeId);
+    }
+    if (snapProtocolVersion !== undefined && snapProtocolVersion !== session.meta.protocolVersion) {
+      session.meta.protocolVersion = snapProtocolVersion;
+      metaChanged = true;
+    }
+    if (
+      snapCapabilities &&
+      JSON.stringify(snapCapabilities) !== JSON.stringify(session.meta.capabilities)
+    ) {
+      session.meta.capabilities = snapCapabilities;
+      metaChanged = true;
+    }
+
     session.snapshot = {
+      ...(snapRuntimeId ? { runtimeId: snapRuntimeId } : {}),
+      ...(snapProtocolVersion !== undefined ? { protocolVersion: snapProtocolVersion } : {}),
+      ...(snapCapabilities ? { capabilities: snapCapabilities } : {}),
       projects: Array.isArray(snapshot.projects) ? snapshot.projects : [],
       harnesses: Array.isArray(snapshot.harnesses) ? snapshot.harnesses : [],
       activeRuns: Array.isArray(snapshot.activeRuns) ? snapshot.activeRuns : [],
@@ -1091,14 +1233,14 @@ export class NodeTunnelServer {
       this.onNodeTerminalDisabled?.(session.nodeId);
     }
     const sig = projectsSignature(session.snapshot.projects);
-    if (persistMeta || sig !== session.cachedProjectsSig) {
+    if (persistMeta || metaChanged || sig !== session.cachedProjectsSig) {
       session.cachedProjectsSig = sig;
       try {
         updateRegisteredNodeCache(
           session.nodeId,
           {
             lastSeenAt: Date.now(),
-            ...(persistMeta ? { meta: session.meta } : {}),
+            ...(persistMeta || metaChanged ? { meta: session.meta } : {}),
             projects: session.snapshot.projects,
           },
           this.hubDir,
