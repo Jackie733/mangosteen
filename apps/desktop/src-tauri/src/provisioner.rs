@@ -1,10 +1,12 @@
 use crate::editors::detect_wsl_distros;
+use crate::profiles::{profile_short_hash, profile_url_port};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use url::Url;
@@ -68,6 +70,49 @@ pub struct DesktopUpdateCheckResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CliStatusProbe {
+    pub running: bool,
+    pub url: Option<String>,
+    pub runtime_id: Option<String>,
+    pub capabilities: Vec<String>,
+    pub version: Option<String>,
+    pub pid: Option<u32>,
+    pub mgs_path: Option<String>,
+    pub raw_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HttpHubProbe {
+    pub reachable: bool,
+    pub authenticated: bool,
+    pub auth_required: bool,
+    pub hub_version: Option<String>,
+    pub runtime_id: Option<String>,
+    pub instance_nonce: Option<String>,
+    pub capabilities: Vec<String>,
+    pub pid: Option<u32>,
+    pub error: Option<String>,
+}
+
+impl HttpHubProbe {
+    pub fn supports_scope_local(&self) -> bool {
+        self.capabilities.iter().any(|c| c == "scope-local")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WslKeepaliveStatus {
+    pub supported: bool,
+    pub enabled: bool,
+    pub active: bool,
+    pub task_name: Option<String>,
+    pub distro: Option<String>,
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BootstrapJsonLine {
@@ -80,6 +125,12 @@ struct BootstrapJsonLine {
 pub struct ResolvedHubReleaseInstaller {
     pub tag_name: String,
     pub install_script_url: String,
+}
+
+/// Pure policy check (M1): remote GitHub release lookup must ONLY run when the user
+/// explicitly requested deploy/upgrade AND `mgs` is not already installed on the target.
+pub fn should_fetch_remote_installer(has_installed_mgs: bool, allow_remote_download: bool) -> bool {
+    !has_installed_mgs && allow_remote_download
 }
 
 /// Strictly validates an SSH target (`alias`, `user@host`, or `host`) and blocks OpenSSH option injection.
@@ -117,6 +168,23 @@ pub fn validate_wsl_distro_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+pub fn validate_wsl_abs_binary_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') || trimmed.len() > 200 {
+        return Err("无效的 WSL mgs 绝对路径".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+    {
+        return Err("WSL mgs 路径包含不支持的特殊字符".to_string());
+    }
+    if trimmed.contains("..") {
+        return Err("WSL mgs 路径不能包含相对上级目录".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn validate_node_identifier(raw: &str, label: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 256 || trimmed.starts_with('-') {
@@ -135,10 +203,17 @@ pub fn is_loopback_hub_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url) else {
         return false;
     };
-    match parsed.host_str().map(str::to_ascii_lowercase).as_deref() {
-        Some("127.0.0.1" | "localhost" | "::1" | "[::1]" | "0.0.0.0") => true,
-        Some(host) if host.starts_with("127.") => true,
-        _ => false,
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Domain(host)) => {
+            let lower = host.to_ascii_lowercase();
+            lower == "localhost"
+                || (lower.ends_with(".localhost")
+                    && !lower.starts_with('.')
+                    && !lower.contains(".."))
+        }
+        None => false,
     }
 }
 
@@ -215,8 +290,6 @@ pub fn find_local_mgs_binary() -> Option<PathBuf> {
                 return Some(p);
             }
         }
-        // macOS GUI apps inherit a minimal PATH and users default to zsh, so probe the user's
-        // login shell (e.g. /bin/zsh) before falling back to /bin/sh.
         let mut shells: Vec<String> = Vec::new();
         if let Ok(sh) = std::env::var("SHELL") {
             let trimmed = sh.trim();
@@ -248,6 +321,543 @@ pub fn find_local_mgs_binary() -> Option<PathBuf> {
     }
     None
 }
+
+// ---------- M1 & M2: CLI `mgs status --json`, Offline Binary Discovery & Identity Cross-Check ----------
+
+pub fn parse_cli_status_json(raw: &str) -> Result<CliStatusProbe, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("mgs status --json 返回为空".to_string());
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).or_else(|_| {
+        // Fallback: find the last JSON object line in case login scripts printed banners.
+        trimmed
+            .lines()
+            .rev()
+            .find_map(|line| {
+                let l = line.trim();
+                if l.starts_with('{') && l.ends_with('}') {
+                    serde_json::from_str::<serde_json::Value>(l).ok()
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| "无法解析 mgs status --json 输出".to_string())
+    })?;
+
+    let running = val
+        .get("running")
+        .and_then(|v| v.as_bool())
+        .or_else(|| val.get("ok").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    let url = val
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let runtime_id = val
+        .get("runtimeId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let capabilities = val
+        .get("capabilities")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let version = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let pid = val
+        .get("pid")
+        .or_else(|| val.get("serverPid"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    let raw_error = val
+        .get("reason")
+        .or_else(|| val.get("error"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+
+    Ok(CliStatusProbe {
+        running,
+        url,
+        runtime_id,
+        capabilities,
+        version,
+        pid,
+        mgs_path: None,
+        raw_error,
+    })
+}
+
+/// Cross-checks `runtimeId` (and optional port) reported by CLI (`wsl.exe`/`ssh mgs status --json`)
+/// against the HTTP loopback `/api/health` / `/api/hub/state` response (M2).
+pub fn cross_check_runtime_identity(
+    cli_probe: Option<&CliStatusProbe>,
+    expected_port: u16,
+    http_runtime_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    let clean_http = http_runtime_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let clean_cli = cli_probe
+        .and_then(|p| p.runtime_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if let Some(cli) = cli_probe {
+        if cli.running {
+            if let Some(ref cli_url) = cli.url {
+                let actual_port = profile_url_port(cli_url);
+                if actual_port != expected_port {
+                    return Err(format!(
+                        "目标环境服务监听端口为 {actual_port}，与当前配置端口 {expected_port} 不一致（可能连接到了错误的发行版或实例）"
+                    ));
+                }
+            }
+        }
+    }
+
+    match (clean_cli, clean_http) {
+        (Some(cli_id), Some(http_id)) => {
+            if !cli_id.eq_ignore_ascii_case(&http_id) {
+                return Err(format!(
+                    "身份交叉核验失败：目标端口返回的 runtimeId ({http_id}) 与环境 CLI 上报 ({cli_id}) 不一致（可能是错误的 WSL 发行版或端口冲突）"
+                ));
+            }
+            Ok(Some(http_id))
+        }
+        (Some(cli_id), None) => Ok(Some(cli_id)),
+        (None, Some(http_id)) => Ok(Some(http_id)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Offline check for an installed `mgs` binary inside a WSL distro (never touches the internet).
+pub fn probe_wsl_mgs_binary(distro: &str) -> Result<Option<String>, String> {
+    let clean_distro = validate_wsl_distro_name(distro)?;
+    let mut cmd = Command::new("wsl.exe");
+    configure_hidden(&mut cmd);
+    cmd.args([
+        "-d",
+        &clean_distro,
+        "--",
+        "sh",
+        "-lc",
+        r#"export PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"; command -v mgs 2>/dev/null || { [ -x "$HOME/.local/bin/mgs" ] && echo "$HOME/.local/bin/mgs"; }"#,
+    ])
+    .stdin(Stdio::null());
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("无法调用 wsl.exe 检测发行版「{clean_distro}」: {e}"))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with('/'))
+        .map(ToString::to_string);
+    match path {
+        Some(p) => Ok(Some(validate_wsl_abs_binary_path(&p)?)),
+        None => Ok(None),
+    }
+}
+
+/// Offline check for an installed `mgs` binary on an SSH host (never touches GitHub).
+pub fn probe_ssh_mgs_binary(ssh_target: &str) -> Result<Option<String>, String> {
+    let clean_target = validate_ssh_target(ssh_target)?;
+    let mut cmd = Command::new("ssh");
+    configure_hidden(&mut cmd);
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "--",
+        &clean_target,
+        r#"sh -lc 'export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; command -v mgs 2>/dev/null || { [ -x "$HOME/.local/bin/mgs" ] && echo "$HOME/.local/bin/mgs"; }'"#,
+    ])
+    .stdin(Stdio::null());
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("无法通过 SSH 检测远端 mgs: {e}"))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with('/'))
+        .map(ToString::to_string);
+    Ok(path)
+}
+
+/// Executes `wsl.exe -d <distro> --exec mgs status --json` (waking the WSL distro on demand
+/// and reading its `runtimeId` / `capabilities`). Falls back to the resolved absolute path
+/// if `mgs` lives in `~/.local/bin` outside Windows-spawned non-login PATH.
+pub fn probe_wsl_cli_status(distro: &str) -> Result<CliStatusProbe, String> {
+    let clean_distro = validate_wsl_distro_name(distro)?;
+    let mut direct = Command::new("wsl.exe");
+    configure_hidden(&mut direct);
+    direct
+        .args(["-d", &clean_distro, "--exec", "mgs", "status", "--json"])
+        .stdin(Stdio::null());
+
+    if let Ok(out) = direct.output() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Ok(parsed) = parse_cli_status_json(&stdout) {
+            return Ok(parsed);
+        }
+    }
+
+    // Fallback when `mgs` is installed in `$HOME/.local/bin` (outside default `--exec` PATH).
+    let Some(abs_path) = probe_wsl_mgs_binary(&clean_distro)? else {
+        return Err(format!(
+            "WSL 发行版「{clean_distro}」未检测到已安装的 mgs，请确认发行版名称或先部署服务"
+        ));
+    };
+    let mut exec_abs = Command::new("wsl.exe");
+    configure_hidden(&mut exec_abs);
+    exec_abs
+        .args(["-d", &clean_distro, "--exec", &abs_path, "status", "--json"])
+        .stdin(Stdio::null());
+
+    let out = exec_abs
+        .output()
+        .map_err(|e| format!("在 WSL「{clean_distro}」中执行 mgs status 失败: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut parsed = parse_cli_status_json(&stdout).map_err(|e| {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            format!("WSL「{clean_distro}」状态探测失败: {e}")
+        } else {
+            format!("WSL「{clean_distro}」状态探测失败: {stderr}")
+        }
+    })?;
+    parsed.mgs_path = Some(abs_path);
+    Ok(parsed)
+}
+
+/// Runs `mgs status --json` on an authenticated SSH target for M2 identity cross-checking.
+pub fn probe_ssh_cli_status(ssh_target: &str) -> Result<CliStatusProbe, String> {
+    let clean_target = validate_ssh_target(ssh_target)?;
+    let mut cmd = Command::new("ssh");
+    configure_hidden(&mut cmd);
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "--",
+        &clean_target,
+        r#"sh -lc 'export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; mgs status --json'"#,
+    ])
+    .stdin(Stdio::null());
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("无法通过 SSH 执行 mgs status: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_cli_status_json(&stdout).map_err(|e| {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            format!("SSH 主机 {clean_target} 状态探测失败: {e}")
+        } else {
+            format!("SSH 主机 {clean_target} 状态探测失败: {stderr}")
+        }
+    })
+}
+
+pub fn probe_local_cli_status() -> Result<CliStatusProbe, String> {
+    let Some(bin) = find_local_mgs_binary() else {
+        return Err("本机未找到 mgs 可执行文件".to_string());
+    };
+    let mut cmd = Command::new(&bin);
+    configure_hidden(&mut cmd);
+    cmd.args(["status", "--json"]).stdin(Stdio::null());
+    let out = cmd
+        .output()
+        .map_err(|e| format!("执行本机 mgs status 失败: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut parsed = parse_cli_status_json(&stdout)?;
+    parsed.mgs_path = Some(bin.to_string_lossy().to_string());
+    Ok(parsed)
+}
+
+// ---------- M1: Opt-in Windows WSL Logon Keepalive (schtasks.exe, NEVER edits .wslconfig) ----------
+
+/// Builds a deterministic, safe Windows Scheduled Task name for a WSL distro.
+pub fn wsl_keepalive_task_name(distro: &str) -> Result<String, String> {
+    let clean = validate_wsl_distro_name(distro)?;
+    let sanitized: String = clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(36)
+        .collect();
+    let short = &profile_short_hash(&clean.to_ascii_lowercase())[..6];
+    Ok(format!("MangosteenWslKeepalive-{sanitized}-{short}"))
+}
+
+/// Builds the exact `schtasks.exe` `/Create` arguments for a per-user windowless ONLOGON task
+/// running `wsl.exe -d <distro> --exec <abs_mgs_path> service hold`.
+/// Never modifies `%USERPROFILE%\.wslconfig`.
+pub fn build_schtasks_create_args(distro: &str, abs_mgs_path: &str) -> Result<Vec<String>, String> {
+    let clean_distro = validate_wsl_distro_name(distro)?;
+    let clean_bin = validate_wsl_abs_binary_path(abs_mgs_path)?;
+    let task_name = wsl_keepalive_task_name(&clean_distro)?;
+    let distro_arg = if clean_distro.contains(' ') {
+        format!("\"{clean_distro}\"")
+    } else {
+        clean_distro
+    };
+    let tr_cmd = format!(
+        "conhost.exe --headless wsl.exe -d {distro_arg} --exec {clean_bin} service hold"
+    );
+    if tr_cmd.len() > 260 {
+        return Err("生成的 Windows 计划任务命令超过 260 字符限制".to_string());
+    }
+    Ok(vec![
+        "/Create".to_string(),
+        "/F".to_string(),
+        "/SC".to_string(),
+        "ONLOGON".to_string(),
+        "/RL".to_string(),
+        "LIMITED".to_string(),
+        "/TN".to_string(),
+        task_name,
+        "/TR".to_string(),
+        tr_cmd,
+    ])
+}
+
+pub fn build_schtasks_delete_args(distro: &str) -> Result<Vec<String>, String> {
+    let task_name = wsl_keepalive_task_name(distro)?;
+    Ok(vec![
+        "/Delete".to_string(),
+        "/TN".to_string(),
+        task_name,
+        "/F".to_string(),
+    ])
+}
+
+pub fn build_schtasks_query_args(distro: &str) -> Result<Vec<String>, String> {
+    let task_name = wsl_keepalive_task_name(distro)?;
+    Ok(vec![
+        "/Query".to_string(),
+        "/TN".to_string(),
+        task_name,
+        "/FO".to_string(),
+        "LIST".to_string(),
+    ])
+}
+
+/// Parses `schtasks.exe /Query /TN ... /FO LIST` output into `(registered, active_running, status_label)`.
+pub fn parse_schtasks_query_output(output: &str) -> (bool, bool, Option<String>) {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return (false, false, None);
+    }
+    let mut found_task = false;
+    let mut active = false;
+    let mut status_text = None;
+    for line in trimmed.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("taskname:") || line.starts_with("任务名:") {
+            found_task = true;
+        }
+        if lower.starts_with("status:") || line.starts_with("状态:") {
+            if let Some((_, rhs)) = line.split_once(':') {
+                let val = rhs.trim();
+                status_text = Some(val.to_string());
+                let vl = val.to_ascii_lowercase();
+                if vl.contains("running") || val.contains("正在运行") {
+                    active = true;
+                }
+            }
+        }
+    }
+    (found_task || status_text.is_some(), active, status_text)
+}
+
+pub fn query_wsl_keepalive_status(distro: Option<&str>, configured_enabled: bool) -> WslKeepaliveStatus {
+    let Some(raw_distro) = distro.map(str::trim).filter(|s| !s.is_empty()) else {
+        return WslKeepaliveStatus {
+            supported: false,
+            enabled: false,
+            active: false,
+            task_name: None,
+            distro: None,
+            detail: None,
+        };
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let task_name = wsl_keepalive_task_name(raw_distro).ok();
+        WslKeepaliveStatus {
+            supported: false,
+            enabled: configured_enabled,
+            active: false,
+            task_name,
+            distro: Some(raw_distro.to_string()),
+            detail: Some("仅 Windows 主机支持 WSL 登录保活任务".to_string()),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(task_name) = wsl_keepalive_task_name(raw_distro) else {
+            return WslKeepaliveStatus {
+                supported: false,
+                enabled: false,
+                active: false,
+                task_name: None,
+                distro: Some(raw_distro.to_string()),
+                detail: Some("无效的 WSL 发行版名称".to_string()),
+            };
+        };
+        let Ok(args) = build_schtasks_query_args(raw_distro) else {
+            return WslKeepaliveStatus {
+                supported: true,
+                enabled: configured_enabled,
+                active: false,
+                task_name: Some(task_name),
+                distro: Some(raw_distro.to_string()),
+                detail: Some("查询登录保活任务失败".to_string()),
+            };
+        };
+        let mut cmd = Command::new("schtasks.exe");
+        configure_hidden(&mut cmd);
+        cmd.args(&args).stdin(Stdio::null());
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let (registered, active, status_label) = parse_schtasks_query_output(&text);
+                WslKeepaliveStatus {
+                    supported: true,
+                    enabled: registered,
+                    active,
+                    task_name: Some(task_name),
+                    distro: Some(raw_distro.to_string()),
+                    detail: if active {
+                        Some("保活任务正在运行".to_string())
+                    } else if registered {
+                        Some(format!(
+                            "已注册登录任务（{}）",
+                            status_label.unwrap_or_else(|| "就绪".to_string())
+                        ))
+                    } else {
+                        Some("未开启".to_string())
+                    },
+                }
+            }
+            _ => WslKeepaliveStatus {
+                supported: true,
+                enabled: false,
+                active: false,
+                task_name: Some(task_name),
+                distro: Some(raw_distro.to_string()),
+                detail: Some(if configured_enabled {
+                    "计划任务未注册，可重新开启".to_string()
+                } else {
+                    "未开启".to_string()
+                }),
+            },
+        }
+    }
+}
+
+pub fn set_wsl_keepalive(distro: &str, enabled: bool) -> Result<WslKeepaliveStatus, String> {
+    let clean_distro = validate_wsl_distro_name(distro)?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (clean_distro, enabled);
+        Err("WSL 登录后保活任务仅支持在 Windows 主机上配置".to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let task_name = wsl_keepalive_task_name(&clean_distro)?;
+        if enabled {
+            let abs_mgs = probe_wsl_mgs_binary(&clean_distro)?.ok_or_else(|| {
+                format!("无法在 WSL「{clean_distro}」中解析 mgs 绝对路径，请先安装 mgs")
+            })?;
+            let args = build_schtasks_create_args(&clean_distro, &abs_mgs)?;
+            let mut cmd = Command::new("schtasks.exe");
+            configure_hidden(&mut cmd);
+            cmd.args(&args).stdin(Stdio::null());
+            let out = cmd
+                .output()
+                .map_err(|e| format!("调用 schtasks.exe 注册登录任务失败: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Err(format!(
+                    "注册 Windows 登录保活任务失败: {}",
+                    if !err.is_empty() { err } else { stdout }
+                ));
+            }
+            // Start the scheduled task immediately for the current session as well (best-effort).
+            let mut run_now = Command::new("schtasks.exe");
+            configure_hidden(&mut run_now);
+            let _ = run_now
+                .args(["/Run", "/TN", &task_name])
+                .stdin(Stdio::null())
+                .output();
+            Ok(query_wsl_keepalive_status(Some(&clean_distro), true))
+        } else {
+            let mut end_now = Command::new("schtasks.exe");
+            configure_hidden(&mut end_now);
+            let _ = end_now
+                .args(["/End", "/TN", &task_name])
+                .stdin(Stdio::null())
+                .output();
+
+            let args = build_schtasks_delete_args(&clean_distro)?;
+            let mut cmd = Command::new("schtasks.exe");
+            configure_hidden(&mut cmd);
+            cmd.args(&args).stdin(Stdio::null());
+            let out = cmd
+                .output()
+                .map_err(|e| format!("调用 schtasks.exe 删除登录任务失败: {e}"))?;
+            if !out.status.success() {
+                let combined = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .to_ascii_lowercase();
+                // Idempotent when already deleted.
+                if !combined.contains("cannot find") && !combined.contains("找不到") {
+                    return Err(format!("删除 Windows 登录保活任务失败: {}", combined.trim()));
+                }
+            }
+            Ok(query_wsl_keepalive_status(Some(&clean_distro), false))
+        }
+    }
+}
+
+// ---------- Hub Release Installer Lookup (ONLY invoked on explicit deploy/upgrade) ----------
 
 /// Selects the newest non-draft Hub release (never `desktop-v*`) that includes `install.sh`.
 pub fn select_latest_hub_release_installer(
@@ -316,6 +926,153 @@ pub async fn resolve_latest_hub_installer(repo: &str) -> Result<ResolvedHubRelea
         .ok_or_else(|| format!("未在 {repo} 找到已发布的 Hub 独立版本（非 desktop-v*）"))
 }
 
+// ---------- HTTP Hub Health, Auth, RuntimeId & Capability Probing ----------
+
+pub async fn probe_hub_http(base_url: &str, bearer: Option<&str>) -> HttpHubProbe {
+    let clean_base = base_url.trim_end_matches('/');
+    let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(4));
+    if is_loopback_hub_url(clean_base) {
+        client_builder = client_builder.no_proxy();
+    }
+    let client = match client_builder.build() {
+        Ok(c) => c,
+        Err(e) => {
+            return HttpHubProbe {
+                error: Some(format!("创建网络客户端失败: {e}")),
+                ..Default::default()
+            };
+        }
+    };
+
+    let mut auth_req = client.get(format!("{clean_base}/api/auth/status"));
+    if let Some(tok) = bearer.filter(|t| !t.is_empty()) {
+        auth_req = auth_req.header("Authorization", format!("Bearer {tok}"));
+    }
+
+    let auth_res = match auth_req.send().await {
+        Ok(res) => res,
+        Err(err) => {
+            return HttpHubProbe {
+                error: Some(format!("无法连接到 Hub：{err}")),
+                ..Default::default()
+            };
+        }
+    };
+
+    if !auth_res.status().is_success() {
+        return HttpHubProbe {
+            error: Some(format!("目标服务返回 HTTP {}", auth_res.status().as_u16())),
+            ..Default::default()
+        };
+    }
+
+    let auth_json = auth_res.json::<serde_json::Value>().await.unwrap_or_default();
+    let required = auth_json
+        .get("required")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let authenticated = auth_json
+        .get("authenticated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(!required);
+
+    if required && !authenticated {
+        return HttpHubProbe {
+            reachable: true,
+            authenticated: false,
+            auth_required: true,
+            error: Some("该 Hub 开启了访问密码，请输入正确密码".to_string()),
+            ..Default::default()
+        };
+    }
+
+    let mut health_req = client.get(format!("{clean_base}/api/health"));
+    if let Some(tok) = bearer.filter(|t| !t.is_empty()) {
+        health_req = health_req.header("Authorization", format!("Bearer {tok}"));
+    }
+
+    let mut hub_version = None;
+    let mut runtime_id = None;
+    let mut instance_nonce = None;
+    let mut capabilities: Vec<String> = Vec::new();
+    let mut pid = None;
+
+    if let Ok(res) = health_req.send().await {
+        if res.status().is_success() {
+            if let Ok(v) = res.json::<serde_json::Value>().await {
+                hub_version = v
+                    .get("version")
+                    .and_then(|s| s.as_str())
+                    .map(ToString::to_string);
+                runtime_id = v
+                    .get("runtimeId")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                instance_nonce = v
+                    .get("instanceNonce")
+                    .and_then(|s| s.as_str())
+                    .map(ToString::to_string);
+                pid = v
+                    .get("serverPid")
+                    .or_else(|| v.get("pid"))
+                    .and_then(|n| n.as_u64())
+                    .and_then(|n| u32::try_from(n).ok());
+                if let Some(arr) = v.get("capabilities").and_then(|c| c.as_array()) {
+                    capabilities = arr
+                        .iter()
+                        .filter_map(|item| item.as_str().map(ToString::to_string))
+                        .collect();
+                }
+            }
+        }
+    }
+
+    // If `/api/health` omitted `capabilities` or `runtimeId`, verify via `/api/hub/state?scope=local`
+    // (still relying strictly on explicitly declared `capabilities`, never version guessing).
+    if capabilities.is_empty() || runtime_id.is_none() {
+        let mut state_req = client.get(format!("{clean_base}/api/hub/state?scope=local"));
+        if let Some(tok) = bearer.filter(|t| !t.is_empty()) {
+            state_req = state_req.header("Authorization", format!("Bearer {tok}"));
+        }
+        if let Ok(res) = state_req.send().await {
+            if res.status().is_success() {
+                if let Ok(v) = res.json::<serde_json::Value>().await {
+                    if runtime_id.is_none() {
+                        runtime_id = v
+                            .get("runtimeId")
+                            .and_then(|s| s.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                    }
+                    if capabilities.is_empty() {
+                        if let Some(arr) = v.get("capabilities").and_then(|c| c.as_array()) {
+                            capabilities = arr
+                                .iter()
+                                .filter_map(|item| item.as_str().map(ToString::to_string))
+                                .collect();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    HttpHubProbe {
+        reachable: true,
+        authenticated: true,
+        auth_required: required,
+        hub_version,
+        runtime_id,
+        instance_nonce,
+        capabilities,
+        pid,
+        error: None,
+    }
+}
+
 pub async fn probe_hub_health(base_url: &str) -> Option<String> {
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(2));
     if is_loopback_hub_url(base_url) {
@@ -338,7 +1095,7 @@ pub async fn probe_hub_health(base_url: &str) -> Option<String> {
     Some(version.unwrap_or_else(|| "unknown".to_string()))
 }
 
-/// Checks if a Hub is reachable (either `/api/health` 200 OK or `/api/auth/status` 200 OK for LAN-password Hubs).
+/// Checks if a Hub is reachable (either `/api/health` 200 OK or `/api/auth/status` 200 OK for password-protected Hubs).
 pub async fn probe_hub_reachable(base_url: &str) -> Option<Option<String>> {
     if let Some(v) = probe_hub_health(base_url).await {
         return Some(Some(v));
@@ -358,6 +1115,63 @@ pub async fn probe_hub_reachable(base_url: &str) -> Option<Option<String>> {
         return Some(None);
     }
     None
+}
+
+/// M1 WSL on-demand wakeup: if loopback is unreachable, executes `wsl.exe -d <distro> --exec mgs status --json`
+/// to wake the distro & resolve its `runtimeId`, then retries loopback. Never hits GitHub/remote installer.
+pub async fn wake_wsl_and_probe(
+    distro: &str,
+    base_url: &str,
+    bearer: Option<&str>,
+    always_cli_crosscheck: bool,
+) -> (HttpHubProbe, Option<CliStatusProbe>, Option<String>) {
+    let initial = probe_hub_http(base_url, bearer).await;
+    if initial.reachable {
+        if always_cli_crosscheck {
+            let d = distro.to_string();
+            let cli = tauri::async_runtime::spawn_blocking(move || probe_wsl_cli_status(&d))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            return (initial, cli, None);
+        }
+        return (initial, None, None);
+    }
+
+    // Loopback unreachable: wake WSL via `wsl.exe -d <distro> --exec mgs status --json`.
+    let d = distro.to_string();
+    let cli_res = tauri::async_runtime::spawn_blocking(move || probe_wsl_cli_status(&d))
+        .await
+        .map_err(|e| format!("WSL 唤醒任务异常: {e}"))
+        .and_then(|r| r);
+
+    let (cli_probe, wake_err) = match cli_res {
+        Ok(p) => (Some(p), None),
+        Err(e) => (None, Some(e)),
+    };
+
+    // Retry loopback briefly to allow systemd/localhost forwarding to finish warming up.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut last_probe = initial;
+    while Instant::now() < deadline {
+        let retry = probe_hub_http(base_url, bearer).await;
+        if retry.reachable {
+            return (retry, cli_probe, None);
+        }
+        last_probe = retry;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+
+    let detail = wake_err.or_else(|| {
+        if cli_probe.as_ref().is_some_and(|c| !c.running) {
+            Some(format!(
+                "WSL「{distro}」已唤醒，但 Mangosteen 服务未在运行，请检查 `mgs service status`"
+            ))
+        } else {
+            last_probe.error.clone()
+        }
+    });
+    (last_probe, cli_probe, detail)
 }
 
 pub async fn detect_environment() -> DesktopEnvironmentInfo {
@@ -423,7 +1237,7 @@ pub fn build_hub_bootstrap_script(
   fi"#
         )
     } else {
-        r#"  echo "未找到已安装的 mgs，且无法获取已发布的 Hub 独立版本，请先在目标机器手动安装 mgs。" >&2
+        r#"  echo "未找到已安装的 mgs，且当前未获取远端安装包，请先在目标机器手动安装 mgs 或联网后重试部署。" >&2
   exit 1"#
             .to_string()
     };
@@ -452,7 +1266,6 @@ printf '{{"ok":true,"mode":"hub","url":%s,"serviceMode":"%s"}}\n' {q_json_url} "
 }
 
 /// Builds an idempotent POSIX shell script (sent via `sh -s` stdin) that installs `mgs` if absent and connects a remote Node.
-/// All dynamic values (including `hub_url`) are single-quoted and pre-serialized to JSON so no shell syntax can ever execute.
 pub fn build_node_bootstrap_script(
     hub_url: &str,
     node_id: &str,
@@ -539,15 +1352,16 @@ fn run_command_streaming(
         .spawn()
         .map_err(|e| format!("无法启动外部命令: {e}"))?;
 
-    let stdin_handle = if let (Some(mut stdin_pipe), Some(payload)) = (child.stdin.take(), stdin_payload) {
-        Some(std::thread::spawn(move || {
-            let _ = stdin_pipe.write_all(payload.as_bytes());
-            let _ = stdin_pipe.flush();
-            drop(stdin_pipe);
-        }))
-    } else {
-        None
-    };
+    let stdin_handle =
+        if let (Some(mut stdin_pipe), Some(payload)) = (child.stdin.take(), stdin_payload) {
+            Some(std::thread::spawn(move || {
+                let _ = stdin_pipe.write_all(payload.as_bytes());
+                let _ = stdin_pipe.flush();
+                drop(stdin_pipe);
+            }))
+        } else {
+            None
+        };
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -629,10 +1443,11 @@ pub async fn provision_local_mac_hub(app: &AppHandle, port: u16) -> Result<Provi
     }
 
     let repo = release_repo();
-    let installer = if find_local_mgs_binary().is_some() {
-        None
-    } else {
+    let has_mgs = find_local_mgs_binary().is_some();
+    let installer = if should_fetch_remote_installer(has_mgs, true) {
         resolve_latest_hub_installer(&repo).await.ok()
+    } else {
+        None
     };
     let script = build_hub_bootstrap_script("127.0.0.1", port, &repo, installer.as_ref());
     let app_clone = app.clone();
@@ -651,7 +1466,10 @@ pub async fn provision_local_mac_hub(app: &AppHandle, port: u16) -> Result<Provi
     };
     Ok(ProvisionResult {
         ok: true,
-        url: parsed.as_ref().and_then(|p| p.url.clone()).unwrap_or(target_url),
+        url: parsed
+            .as_ref()
+            .and_then(|p| p.url.clone())
+            .unwrap_or(target_url),
         version: Some(version),
         service_mode: parsed.and_then(|p| p.service_mode),
         logs,
@@ -662,23 +1480,51 @@ pub async fn provision_wsl_hub(
     app: &AppHandle,
     distro: &str,
     port: u16,
+    allow_remote_download: bool,
 ) -> Result<ProvisionResult, String> {
     let clean_distro = validate_wsl_distro_name(distro)?;
     let target_url = format!("http://127.0.0.1:{port}");
-    if let Some(version) = probe_hub_health(&target_url).await {
-        emit_log(app, &format!("检测到 WSL2 Hub 已就绪 (v{version})"), "stdout");
+
+    // M1: First probe & wake offline — never query GitHub releases if WSL Hub is already reachable or `mgs` is installed.
+    let (probe, _cli, _err) = wake_wsl_and_probe(&clean_distro, &target_url, None, false).await;
+    if probe.reachable {
+        let version = probe.hub_version.unwrap_or_else(|| "unknown".to_string());
+        emit_log(
+            app,
+            &format!("检测到 WSL2「{clean_distro}」Hub 已就绪 (v{version})"),
+            "stdout",
+        );
         return Ok(ProvisionResult {
             ok: true,
             url: target_url,
             version: Some(version),
             service_mode: Some("existing".to_string()),
-            logs: vec!["已复用运行中的 WSL2 Hub".to_string()],
+            logs: vec!["已复用运行中的 WSL2 Hub（离线可用）".to_string()],
         });
     }
 
-    emit_log(app, &format!("正在 WSL2 发行版「{clean_distro}」中准备 Mangosteen Hub..."), "stdout");
+    emit_log(
+        app,
+        &format!("正在 WSL2 发行版「{clean_distro}」中检查并启动 Mangosteen Hub..."),
+        "stdout",
+    );
+
+    let d_probe = clean_distro.clone();
+    let has_mgs = tauri::async_runtime::spawn_blocking(move || probe_wsl_mgs_binary(&d_probe))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .is_some();
+
     let repo = release_repo();
-    let installer = resolve_latest_hub_installer(&repo).await.ok();
+    let installer = if should_fetch_remote_installer(has_mgs, allow_remote_download) {
+        emit_log(app, "未检测到本地 mgs，正在查询最新 Hub 安装包...", "stdout");
+        resolve_latest_hub_installer(&repo).await.ok()
+    } else {
+        None
+    };
+
     let script = build_hub_bootstrap_script("127.0.0.1", port, &repo, installer.as_ref());
     let app_clone = app.clone();
     let distro_owned = clean_distro.clone();
@@ -692,12 +1538,15 @@ pub async fn provision_wsl_hub(
 
     let Some(version) = wait_for_hub_health(&target_url, Duration::from_secs(15)).await else {
         return Err(format!(
-            "WSL2「{clean_distro}」部署完成，但 {target_url}/api/health 仍无法访问，请检查 WSL2 systemd 与 localhost 端口转发"
+            "WSL2「{clean_distro}」启动完成，但 {target_url}/api/health 仍无法访问，请检查 WSL2 systemd 与 localhost 端口转发"
         ));
     };
     Ok(ProvisionResult {
         ok: true,
-        url: parsed.as_ref().and_then(|p| p.url.clone()).unwrap_or(target_url),
+        url: parsed
+            .as_ref()
+            .and_then(|p| p.url.clone())
+            .unwrap_or(target_url),
         version: Some(version),
         service_mode: parsed.and_then(|p| p.service_mode),
         logs,
@@ -718,8 +1567,20 @@ pub async fn provision_ssh_hub(
         "stdout",
     );
 
+    let t_probe = clean_target.clone();
+    let has_mgs = tauri::async_runtime::spawn_blocking(move || probe_ssh_mgs_binary(&t_probe))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .is_some();
+
     let repo = release_repo();
-    let installer = resolve_latest_hub_installer(&repo).await.ok();
+    let installer = if should_fetch_remote_installer(has_mgs, true) {
+        resolve_latest_hub_installer(&repo).await.ok()
+    } else {
+        None
+    };
     let script = build_hub_bootstrap_script(bind_host, remote_port, &repo, installer.as_ref());
     let app_clone = app.clone();
     let target_owned = clean_target.clone();
@@ -777,9 +1638,22 @@ pub async fn provision_wsl_node(
         "stdout",
     );
 
+    let d_probe = clean_distro.clone();
+    let has_mgs = tauri::async_runtime::spawn_blocking(move || probe_wsl_mgs_binary(&d_probe))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .is_some();
+
     let repo = release_repo();
-    let installer = resolve_latest_hub_installer(&repo).await.ok();
-    let script = build_node_bootstrap_script(hub_url, &clean_id, &clean_token, &repo, installer.as_ref());
+    let installer = if should_fetch_remote_installer(has_mgs, true) {
+        resolve_latest_hub_installer(&repo).await.ok()
+    } else {
+        None
+    };
+    let script =
+        build_node_bootstrap_script(hub_url, &clean_id, &clean_token, &repo, installer.as_ref());
     let app_clone = app.clone();
     let distro_owned = clean_distro.clone();
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
@@ -818,9 +1692,22 @@ pub async fn provision_ssh_node(
         "stdout",
     );
 
+    let t_probe = clean_target.clone();
+    let has_mgs = tauri::async_runtime::spawn_blocking(move || probe_ssh_mgs_binary(&t_probe))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .is_some();
+
     let repo = release_repo();
-    let installer = resolve_latest_hub_installer(&repo).await.ok();
-    let script = build_node_bootstrap_script(hub_url, &clean_id, &clean_token, &repo, installer.as_ref());
+    let installer = if should_fetch_remote_installer(has_mgs, true) {
+        resolve_latest_hub_installer(&repo).await.ok()
+    } else {
+        None
+    };
+    let script =
+        build_node_bootstrap_script(hub_url, &clean_id, &clean_token, &repo, installer.as_ref());
     let app_clone = app.clone();
     let target_owned = clean_target.clone();
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
@@ -871,12 +1758,14 @@ pub async fn provision_local_node(
     );
 
     let repo = release_repo();
-    let installer = if find_local_mgs_binary().is_some() {
-        None
-    } else {
+    let has_mgs = find_local_mgs_binary().is_some();
+    let installer = if should_fetch_remote_installer(has_mgs, true) {
         resolve_latest_hub_installer(&repo).await.ok()
+    } else {
+        None
     };
-    let script = build_node_bootstrap_script(hub_url, &clean_id, &clean_token, &repo, installer.as_ref());
+    let script =
+        build_node_bootstrap_script(hub_url, &clean_id, &clean_token, &repo, installer.as_ref());
     let app_clone = app.clone();
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("sh");
@@ -917,44 +1806,148 @@ pub async fn wait_for_hub_reachable(url: &str, timeout: Duration) -> Option<Opti
     None
 }
 
-/// Manages an active local `ssh -L` tunnel for the current `RemoteSsh` Hub profile.
+// ---------- M3 §2: Per-Profile SshTunnelManager (serialized per profile, concurrent across profiles) ----------
+
 struct ActiveTunnel {
-    profile_id: String,
     ssh_target: String,
     remote_port: u16,
     local_port: u16,
     child: Child,
 }
 
-pub struct SshTunnelManager {
-    inner: Mutex<Option<ActiveTunnel>>,
+impl ActiveTunnel {
+    fn terminate(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
-impl Default for SshTunnelManager {
-    fn default() -> Self {
-        Self {
-            inner: Mutex::new(None),
-        }
+pub fn classify_ssh_tunnel_error(stderr: &str, ssh_target: &str, remote_port: u16) -> String {
+    let reason = stderr.trim();
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("publickey")
+        || lower.contains("host key verification")
+        || lower.contains("identity file")
+    {
+        return format!(
+            "SSH 密钥认证失败（{ssh_target}）：请检查本机 ~/.ssh/config 与免密公钥配置。详情：{reason}"
+        );
     }
+    if lower.contains("address already in use")
+        || lower.contains("could not request local forwarding")
+        || lower.contains("bind:")
+    {
+        return format!(
+            "本地回环端口被占用，无法为 {ssh_target}:{remote_port} 建立转发。详情：{reason}"
+        );
+    }
+    if lower.contains("could not resolve hostname")
+        || lower.contains("connection refused")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("timed out")
+    {
+        return format!(
+            "无法通过 SSH 到达 {ssh_target}（远端端口 {remote_port}）：主机离线或网络不可达。详情：{reason}"
+        );
+    }
+    if reason.is_empty() {
+        format!("SSH 隧道进程提前退出（{ssh_target} -> 127.0.0.1:{remote_port}）")
+    } else {
+        format!("SSH 隧道建立失败（{ssh_target}）: {reason}")
+    }
+}
+
+/// Manages independent per-profile `ssh -L` port-forward tunnels.
+/// Operations on the same `profile_id` are serialized via a per-profile mutex,
+/// while distinct profiles connect, test, and run concurrently without interfering with one another.
+#[derive(Default)]
+pub struct SshTunnelManager {
+    slots: Mutex<HashMap<String, Arc<Mutex<Option<ActiveTunnel>>>>>,
 }
 
 impl Drop for SshTunnelManager {
     fn drop(&mut self) {
-        self.stop_active();
+        self.stop_all();
     }
 }
 
 impl SshTunnelManager {
-    pub fn stop_active(&self) {
-        let mut guard = self.inner.lock().unwrap();
-        if let Some(mut active) = guard.take() {
-            let _ = active.child.kill();
-            let _ = active.child.wait();
+    fn slot_for(&self, profile_id: &str) -> Arc<Mutex<Option<ActiveTunnel>>> {
+        let mut map = self.slots.lock().unwrap();
+        map.entry(profile_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    }
+
+    /// Stops and removes ONLY the tunnel belonging to `profile_id`.
+    /// Never affects any other profile's active tunnel.
+    pub fn stop_profile(&self, profile_id: &str) {
+        let slot = {
+            let map = self.slots.lock().unwrap();
+            map.get(profile_id).cloned()
+        };
+        if let Some(slot) = slot {
+            let mut guard = slot.lock().unwrap();
+            if let Some(mut active) = guard.take() {
+                active.terminate();
+            }
         }
     }
 
-    /// Ensures a live SSH port-forward tunnel exists matching `(profile_id, ssh_target, remote_port)`.
-    /// Reuses an active tunnel only when all three match; otherwise tears down the old tunnel first.
+    /// Stops all tunnels created by this application (called on app exit).
+    pub fn stop_all(&self) {
+        let slots: Vec<Arc<Mutex<Option<ActiveTunnel>>>> = {
+            let mut map = self.slots.lock().unwrap();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for slot in slots {
+            let mut guard = slot.lock().unwrap();
+            if let Some(mut active) = guard.take() {
+                active.terminate();
+            }
+        }
+    }
+
+    /// Returns the currently active tunnel loopback URL for `profile_id` if alive.
+    pub fn active_url(&self, profile_id: &str) -> Option<String> {
+        let slot = {
+            let map = self.slots.lock().unwrap();
+            map.get(profile_id).cloned()
+        }?;
+        let mut guard = slot.lock().unwrap();
+        if let Some(active) = guard.as_mut() {
+            if matches!(active.child.try_wait(), Ok(None)) {
+                return Some(format!("http://127.0.0.1:{}", active.local_port));
+            }
+        }
+        if let Some(mut dead) = guard.take() {
+            dead.terminate();
+        }
+        None
+    }
+
+    pub fn active_profile_ids(&self) -> Vec<String> {
+        let entries: Vec<(String, Arc<Mutex<Option<ActiveTunnel>>>)> = {
+            let map = self.slots.lock().unwrap();
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let mut out = Vec::new();
+        for (pid, slot) in entries {
+            let mut guard = slot.lock().unwrap();
+            if let Some(active) = guard.as_mut() {
+                if matches!(active.child.try_wait(), Ok(None)) {
+                    out.push(pid);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Ensures a live SSH port-forward tunnel exists for `profile_id` matching `(ssh_target, remote_port)`.
+    /// Always binds strictly to `127.0.0.1:<ephemeral>` (never `0.0.0.0`) and never falls back to a bare URL.
     pub fn ensure_tunnel(
         &self,
         profile_id: &str,
@@ -962,25 +1955,23 @@ impl SshTunnelManager {
         remote_port: u16,
     ) -> Result<String, String> {
         let clean_target = validate_ssh_target(ssh_target)?;
-        {
-            let mut guard = self.inner.lock().unwrap();
-            if let Some(active) = guard.as_mut() {
-                if active.profile_id == profile_id
-                    && active.ssh_target == clean_target
-                    && active.remote_port == remote_port
-                    && matches!(active.child.try_wait(), Ok(None))
-                {
-                    return Ok(format!("http://127.0.0.1:{}", active.local_port));
-                }
+        let slot = self.slot_for(profile_id);
+        let mut guard = slot.lock().unwrap();
+
+        if let Some(active) = guard.as_mut() {
+            if active.ssh_target == clean_target
+                && active.remote_port == remote_port
+                && matches!(active.child.try_wait(), Ok(None))
+            {
+                return Ok(format!("http://127.0.0.1:{}", active.local_port));
             }
-            if let Some(mut prev) = guard.take() {
-                let _ = prev.child.kill();
-                let _ = prev.child.wait();
-            }
+        }
+        if let Some(mut prev) = guard.take() {
+            prev.terminate();
         }
 
         let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("分配本地 SSH 隧道端口失败: {e}"))?;
+            .map_err(|e| format!("分配本地 SSH 隧道端口失败（回环端口不可用）: {e}"))?;
         let local_port = listener
             .local_addr()
             .map_err(|e| format!("读取本地隧道端口失败: {e}"))?
@@ -1018,17 +2009,16 @@ impl SshTunnelManager {
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut ready = false;
         while Instant::now() < deadline {
-            if let Ok(Some(status)) = child.try_wait() {
+            if let Ok(Some(_status)) = child.try_wait() {
                 let mut err_msg = String::new();
                 if let Some(mut stderr) = child.stderr.take() {
                     let _ = std::io::Read::read_to_string(&mut stderr, &mut err_msg);
                 }
-                let reason = err_msg.trim();
-                return Err(if reason.is_empty() {
-                    format!("SSH 隧道进程提前退出 ({status})")
-                } else {
-                    format!("SSH 隧道建立失败: {reason}")
-                });
+                return Err(classify_ssh_tunnel_error(
+                    &err_msg,
+                    &clean_target,
+                    remote_port,
+                ));
             }
             if TcpStream::connect_timeout(
                 &std::net::SocketAddr::from(([127, 0, 0, 1], local_port)),
@@ -1045,12 +2035,12 @@ impl SshTunnelManager {
         if !ready {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("等待 SSH 隧道 ({clean_target} -> 127.0.0.1:{remote_port}) 超时"));
+            return Err(format!(
+                "等待 SSH 隧道 ({clean_target} -> 127.0.0.1:{remote_port}) 超时，请检查远端主机网络或 SSH 密钥"
+            ));
         }
 
-        let mut guard = self.inner.lock().unwrap();
         *guard = Some(ActiveTunnel {
-            profile_id: profile_id.to_string(),
             ssh_target: clean_target,
             remote_port,
             local_port,
@@ -1058,6 +2048,29 @@ impl SshTunnelManager {
         });
 
         Ok(format!("http://127.0.0.1:{local_port}"))
+    }
+
+    /// Test helper: injects a dummy child handle to verify per-profile concurrency and isolation.
+    #[cfg(test)]
+    fn insert_test_tunnel(
+        &self,
+        profile_id: &str,
+        ssh_target: &str,
+        remote_port: u16,
+        local_port: u16,
+        child: Child,
+    ) {
+        let slot = self.slot_for(profile_id);
+        let mut guard = slot.lock().unwrap();
+        if let Some(mut prev) = guard.take() {
+            prev.terminate();
+        }
+        *guard = Some(ActiveTunnel {
+            ssh_target: ssh_target.to_string(),
+            remote_port,
+            local_port,
+            child,
+        });
     }
 }
 
@@ -1219,7 +2232,10 @@ mod tests {
 
     #[test]
     fn validates_ssh_targets_and_blocks_option_injection() {
-        assert_eq!(validate_ssh_target("tsien@192.168.1.116").unwrap(), "tsien@192.168.1.116");
+        assert_eq!(
+            validate_ssh_target("tsien@192.168.1.116").unwrap(),
+            "tsien@192.168.1.116"
+        );
         assert_eq!(validate_ssh_target("my-dev-box").unwrap(), "my-dev-box");
         assert!(validate_ssh_target("").is_err());
         assert!(validate_ssh_target("-oProxyCommand=evil").is_err());
@@ -1230,9 +2246,14 @@ mod tests {
     #[test]
     fn detects_loopback_hub_urls_strictly() {
         assert!(is_loopback_hub_url("http://127.0.0.1:4318"));
+        assert!(is_loopback_hub_url("http://127.0.0.2:4318"));
         assert!(is_loopback_hub_url("http://localhost:4318"));
+        assert!(is_loopback_hub_url("http://p-abc123.localhost:43180"));
         assert!(is_loopback_hub_url("http://[::1]:4318"));
         assert!(is_loopback_hub_url("http://0.0.0.0:4318"));
+        assert!(!is_loopback_hub_url("http://127.evil.com:4318"));
+        assert!(!is_loopback_hub_url("http://localhost.evil.com:4318"));
+        assert!(!is_loopback_hub_url("http://.localhost:4318"));
         assert!(!is_loopback_hub_url("http://192.168.1.116:4318"));
         assert!(!is_loopback_hub_url("https://hub.example.com"));
     }
@@ -1264,6 +2285,162 @@ Host dev_mac
     }
 
     #[test]
+    fn offline_installer_guard_never_fetches_when_mgs_installed_or_connect_only() {
+        assert!(!should_fetch_remote_installer(true, true));
+        assert!(!should_fetch_remote_installer(true, false));
+        assert!(!should_fetch_remote_installer(false, false));
+        assert!(should_fetch_remote_installer(false, true));
+    }
+
+    #[test]
+    fn parses_cli_status_json_and_cross_checks_wrong_distro_or_port_collision() {
+        let raw = "welcome banner\n{\"running\":true,\"url\":\"http://127.0.0.1:4318\",\"runtimeId\":\"11111111-1111-4111-8111-111111111111\",\"capabilities\":[\"scope-local\"],\"version\":\"7.2.0\",\"pid\":912}\n";
+        let cli = parse_cli_status_json(raw).unwrap();
+        assert!(cli.running);
+        assert_eq!(
+            cli.runtime_id.as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        assert_eq!(cli.capabilities, vec!["scope-local"]);
+        assert_eq!(cli.pid, Some(912));
+
+        // Exact match succeeds.
+        assert_eq!(
+            cross_check_runtime_identity(
+                Some(&cli),
+                4318,
+                Some("11111111-1111-4111-8111-111111111111")
+            )
+            .unwrap()
+            .as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+
+        // Wrong distro / mismatched runtimeId fails immediately!
+        let mismatch = cross_check_runtime_identity(
+            Some(&cli),
+            4318,
+            Some("22222222-2222-4222-8222-222222222222"),
+        );
+        assert!(mismatch.is_err());
+        assert!(mismatch.unwrap_err().contains("身份交叉核验失败"));
+
+        // Same host different port mismatch fails immediately!
+        let wrong_port = cross_check_runtime_identity(
+            Some(&cli),
+            4319,
+            Some("11111111-1111-4111-8111-111111111111"),
+        );
+        assert!(wrong_port.is_err());
+        assert!(wrong_port.unwrap_err().contains("4319"));
+
+        // Uninitialized runtime returns runtimeId: null cleanly.
+        let uninit = parse_cli_status_json(r#"{"running":false,"runtimeId":null,"reason":"not_initialized"}"#).unwrap();
+        assert!(!uninit.running);
+        assert_eq!(uninit.runtime_id, None);
+        assert_eq!(uninit.raw_error.as_deref(), Some("not_initialized"));
+    }
+
+    #[test]
+    fn builds_and_parses_windows_schtasks_keepalive_commands_safely() {
+        let args = build_schtasks_create_args("Ubuntu-22.04", "/home/tsien/.local/bin/mgs").unwrap();
+        assert_eq!(args[0], "/Create");
+        assert!(args.contains(&"ONLOGON".to_string()));
+        assert!(args.contains(&"LIMITED".to_string()));
+        let tr = args.last().unwrap();
+        assert_eq!(
+            tr,
+            "conhost.exe --headless wsl.exe -d Ubuntu-22.04 --exec /home/tsien/.local/bin/mgs service hold"
+        );
+        assert!(!tr.contains(".wslconfig"));
+
+        // Reject relative/unsafe mgs paths and malicious distro names.
+        assert!(build_schtasks_create_args("Ubuntu", "mgs").is_err());
+        assert!(build_schtasks_create_args("Ubuntu", "/home/tsien/../bin/mgs").is_err());
+        assert!(build_schtasks_create_args("Ubuntu;calc", "/usr/bin/mgs").is_err());
+
+        let del = build_schtasks_delete_args("Ubuntu-22.04").unwrap();
+        assert_eq!(del[0], "/Delete");
+        assert_eq!(del[2], wsl_keepalive_task_name("Ubuntu-22.04").unwrap());
+
+        let sample_query = "HostName: WIN-DEV\nTaskName: \\MangosteenWslKeepalive-Ubuntu-22_04-123456\nStatus: Running\n";
+        let (reg, active, status) = parse_schtasks_query_output(sample_query);
+        assert!(reg);
+        assert!(active);
+        assert_eq!(status.as_deref(), Some("Running"));
+
+        let sample_zh = "主机名: WIN-DEV\n任务名: \\MangosteenWslKeepalive-Ubuntu\n状态: 就绪\n";
+        let (reg2, active2, status2) = parse_schtasks_query_output(sample_zh);
+        assert!(reg2);
+        assert!(!active2);
+        assert_eq!(status2.as_deref(), Some("就绪"));
+    }
+
+    #[test]
+    fn per_profile_ssh_tunnel_manager_supports_concurrent_profiles_and_isolated_stop() {
+        #[cfg(unix)]
+        {
+            let mgr = SshTunnelManager::default();
+            let c1 = Command::new("sleep").arg("30").spawn().unwrap();
+            let c2 = Command::new("sleep").arg("30").spawn().unwrap();
+            let c_probe = Command::new("sleep").arg("30").spawn().unwrap();
+
+            mgr.insert_test_tunnel("hub-ubuntu-4318", "tsien@192.168.1.116", 4318, 51001, c1);
+            mgr.insert_test_tunnel("hub-ubuntu-4319", "tsien@192.168.1.116", 4319, 51002, c2);
+            mgr.insert_test_tunnel("probe:inactive", "tsien@10.0.0.9", 4318, 51003, c_probe);
+
+            // Dual targets on same host different ports stay concurrently active!
+            assert_eq!(
+                mgr.active_url("hub-ubuntu-4318").as_deref(),
+                Some("http://127.0.0.1:51001")
+            );
+            assert_eq!(
+                mgr.active_url("hub-ubuntu-4319").as_deref(),
+                Some("http://127.0.0.1:51002")
+            );
+            assert_eq!(
+                mgr.active_profile_ids(),
+                vec!["hub-ubuntu-4318", "hub-ubuntu-4319", "probe:inactive"]
+            );
+
+            // Stopping an inactive/test tunnel NEVER kills either active tunnel!
+            mgr.stop_profile("probe:inactive");
+            assert!(mgr.active_url("probe:inactive").is_none());
+            assert_eq!(
+                mgr.active_url("hub-ubuntu-4318").as_deref(),
+                Some("http://127.0.0.1:51001")
+            );
+            assert_eq!(
+                mgr.active_url("hub-ubuntu-4319").as_deref(),
+                Some("http://127.0.0.1:51002")
+            );
+
+            // Stopping one profile leaves the other intact.
+            mgr.stop_profile("hub-ubuntu-4318");
+            assert!(mgr.active_url("hub-ubuntu-4318").is_none());
+            assert_eq!(
+                mgr.active_url("hub-ubuntu-4319").as_deref(),
+                Some("http://127.0.0.1:51002")
+            );
+
+            mgr.stop_all();
+            assert!(mgr.active_profile_ids().is_empty());
+        }
+    }
+
+    #[test]
+    fn classifies_ssh_tunnel_errors_with_distinct_actionable_diagnostics() {
+        let key_err = classify_ssh_tunnel_error("Permission denied (publickey).", "ubuntu", 4318);
+        assert!(key_err.contains("密钥认证失败"));
+
+        let port_err = classify_ssh_tunnel_error("bind: Address already in use", "ubuntu", 4318);
+        assert!(port_err.contains("端口被占用"));
+
+        let net_err = classify_ssh_tunnel_error("ssh: connect to host ubuntu: Connection refused", "ubuntu", 4318);
+        assert!(net_err.contains("离线或网络不可达"));
+    }
+
+    #[test]
     fn selects_latest_non_desktop_hub_release_installer() {
         let releases = vec![
             serde_json::json!({
@@ -1284,12 +2461,18 @@ Host dev_mac
         ];
         let picked = select_latest_hub_release_installer(&releases).unwrap();
         assert_eq!(picked.tag_name, "hub-v7.1.0");
-        assert_eq!(picked.install_script_url, "https://example.com/hub-v7.1.0/install.sh");
+        assert_eq!(
+            picked.install_script_url,
+            "https://example.com/hub-v7.1.0/install.sh"
+        );
     }
 
     #[test]
     fn compares_desktop_semver_correctly() {
-        assert_eq!(compare_semver("desktop-v0.3.0", "0.2.0"), std::cmp::Ordering::Greater);
+        assert_eq!(
+            compare_semver("desktop-v0.3.0", "0.2.0"),
+            std::cmp::Ordering::Greater
+        );
         assert_eq!(compare_semver("0.2.0", "0.2.0"), std::cmp::Ordering::Equal);
         assert_eq!(compare_semver("0.1.9", "0.2.0"), std::cmp::Ordering::Less);
     }
@@ -1298,15 +2481,27 @@ Host dev_mac
     fn builds_hub_and_node_bootstrap_scripts_safely_without_raw_url_interpolation() {
         let installer = ResolvedHubReleaseInstaller {
             tag_name: "hub-v7.1.0".into(),
-            install_script_url: "https://github.com/tsien-dev/mangosteen/releases/download/hub-v7.1.0/install.sh".into(),
+            install_script_url:
+                "https://github.com/tsien-dev/mangosteen/releases/download/hub-v7.1.0/install.sh"
+                    .into(),
         };
-        let hub_script = build_hub_bootstrap_script("127.0.0.1", 4318, "tsien-dev/mangosteen", Some(&installer));
+        let hub_script = build_hub_bootstrap_script(
+            "127.0.0.1",
+            4318,
+            "tsien-dev/mangosteen",
+            Some(&installer),
+        );
         assert!(hub_script.contains("service install --host '127.0.0.1' --port 4318"));
         assert!(hub_script.contains("--version 'hub-v7.1.0'"));
 
-        // Malicious URL path with shell command substitution and double quotes must stay single-quoted!
         let tricky_url = "http://192.168.1.116:4318/$(whoami)\"`id`";
-        let node_script = build_node_bootstrap_script(tricky_url, "wsl-1", "tok_abc", "tsien-dev/mangosteen", Some(&installer));
+        let node_script = build_node_bootstrap_script(
+            tricky_url,
+            "wsl-1",
+            "tok_abc",
+            "tsien-dev/mangosteen",
+            Some(&installer),
+        );
         assert!(node_script.contains("--version 'hub-v7.1.0'"));
         assert!(node_script.contains("node install"));
         assert!(!node_script.contains("node service install"));

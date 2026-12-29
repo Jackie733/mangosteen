@@ -7,22 +7,26 @@ pub mod keychain;
 pub mod menu;
 pub mod profiles;
 pub mod provisioner;
+pub mod registry;
 pub mod tray;
 pub mod windows;
 
-use bridge::{start_local_bridge, BridgeState, BridgeTarget};
-use commands::sync_bridge_to_active_profile;
-use deeplink::{parse_mangosteen_deeplink, DeepLinkTarget};
-use hub_watcher::spawn_hub_watcher;
-use keychain::load_hub_password;
-use profiles::{desktop_config_dir, load_config, save_config, DesktopConfig, HubProfileKind};
+use bridge::{detect_bridge_routing_strategy, start_local_bridge, BridgeRouteMode, BridgeState};
+use commands::{navigate_main_to_profile_route, NavigatePayload};
+use deeplink::{
+    parse_mangosteen_deeplink, resolve_deeplink, DeepLinkResolution, DeepLinkTarget, DeeplinkNotice,
+};
+use hub_watcher::spawn_joined_watchers;
+use profiles::{desktop_config_dir, load_config, save_config, DesktopConfig};
 use provisioner::SshTunnelManager;
+use registry::ConnectionRegistry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_deep_link::DeepLinkExt;
-use tokio::sync::watch;
 use tray::{init_tray, show_main_window};
 use url::Url;
 use windows::{
@@ -33,20 +37,23 @@ pub struct DesktopAppState {
     pub config_dir: PathBuf,
     pub config: Mutex<DesktopConfig>,
     pub bridge: BridgeState,
-    pub bridge_url: String,
-    pub pending_deeplink: Mutex<Option<DeepLinkTarget>>,
-    pub watcher_gen_tx: watch::Sender<u64>,
+    pub bridge_port: u16,
+    pub registry: Arc<ConnectionRegistry>,
     pub ssh_tunnel: Arc<SshTunnelManager>,
+    pub pending_deeplink: Mutex<Option<DeepLinkTarget>>,
+    pub pending_overview_notice: Mutex<Option<DeeplinkNotice>>,
     pub main_fullscreen: AtomicBool,
 }
 
-impl DesktopAppState {
-    pub fn bump_watcher_generation(&self) {
-        let next = self.watcher_gen_tx.borrow().wrapping_add(1);
-        let _ = self.watcher_gen_tx.send(next);
+pub fn is_bundled_tauri_url(url: &Url) -> bool {
+    match (url.scheme(), url.host_str()) {
+        ("tauri", Some("localhost")) => true,
+        ("http" | "https", Some("tauri.localhost")) => true,
+        _ => false,
     }
 }
 
+/// Workspace Home (default overview built into the desktop bundle).
 pub fn launcher_url() -> Url {
     #[cfg(target_os = "windows")]
     let raw = "http://tauri.localhost/";
@@ -55,6 +62,7 @@ pub fn launcher_url() -> Url {
     Url::parse(raw).expect("valid tauri launcher url")
 }
 
+/// Connection management view (`#manage`) built into the desktop bundle.
 pub fn launcher_manage_url() -> Url {
     #[cfg(target_os = "windows")]
     let raw = "http://tauri.localhost/#manage";
@@ -88,25 +96,77 @@ pub fn ensure_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     win_builder.build()
 }
 
-fn route_deeplink(app: &AppHandle, raw_url: &str) {
+pub fn route_deeplink(app: &AppHandle, raw_url: &str) {
     let Some(target) = parse_mangosteen_deeplink(raw_url) else {
         return;
     };
     show_main_window(app);
     let state = app.state::<DesktopAppState>();
-    let current_is_bridge = app
-        .get_webview_window("main")
-        .and_then(|w| w.url().ok())
-        .is_some_and(|u| u.as_str().starts_with(&state.bridge_url));
+    let cfg = state.config.lock().unwrap().clone();
+    let sources = state
+        .registry
+        .build_joined_source_snapshots(&cfg, &state.bridge);
+    let aliases = state.registry.collect_node_runtime_aliases();
 
-    if current_is_bridge {
-        let _ = app.emit("desktop:navigate", &target);
-    } else {
-        *state.pending_deeplink.lock().unwrap() = Some(target.clone());
-        if let Some(win) = app.get_webview_window("main") {
-            let route = target.to_relative_route();
-            if let Ok(url) = Url::parse(&format!("{}{}", state.bridge_url, route)) {
-                let _ = win.navigate(url);
+    match resolve_deeplink(&target, &cfg.profiles, &sources, &aliases) {
+        DeepLinkResolution::OpenDirect {
+            profile_id,
+            runtime_id,
+            project,
+            task,
+        } => {
+            let nav_target = DeepLinkTarget {
+                runtime: Some(runtime_id.clone()),
+                project: project.clone(),
+                task: task.clone(),
+            };
+            let current_route = app
+                .get_webview_window("main")
+                .and_then(|w| w.url().ok())
+                .and_then(|u| state.bridge.resolve_window_route(&u));
+
+            if current_route.as_ref().is_some_and(|r| {
+                r.profile_id == profile_id && r.mode == BridgeRouteMode::Local
+            }) {
+                let _ = app.emit_to(
+                    "main",
+                    "desktop:navigate",
+                    NavigatePayload {
+                        profile_id: Some(profile_id),
+                        runtime_id: Some(runtime_id),
+                        project,
+                        task,
+                    },
+                );
+            } else if let Some(route_snap) = state
+                .bridge
+                .route_for(&profile_id, BridgeRouteMode::Local)
+            {
+                *state.pending_deeplink.lock().unwrap() = Some(nav_target.clone());
+                {
+                    let mut cfg_mut = state.config.lock().unwrap();
+                    if cfg_mut.profiles.iter().any(|p| p.id == profile_id) {
+                        cfg_mut.active_profile_id = Some(profile_id.clone());
+                        let _ = save_config(&state.config_dir, &cfg_mut);
+                    }
+                }
+                if let Some(win) = app.get_webview_window("main") {
+                    let rel = nav_target.to_relative_route();
+                    if let Ok(url) = Url::parse(&format!("{}{}", route_snap.origin_url(), rel)) {
+                        let _ = win.navigate(url);
+                    }
+                }
+            }
+        }
+        DeepLinkResolution::ReturnToOverview(notice) => {
+            *state.pending_overview_notice.lock().unwrap() = Some(notice.clone());
+            if let Some(win) = app.get_webview_window("main") {
+                let on_bundled = win.url().ok().is_some_and(|u| is_bundled_tauri_url(&u));
+                if on_bundled {
+                    let _ = app.emit_to("main", "desktop:deeplink-notice", &notice);
+                } else {
+                    let _ = win.navigate(launcher_url());
+                }
             }
         }
     }
@@ -115,32 +175,27 @@ fn route_deeplink(app: &AppHandle, raw_url: &str) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let config_dir = desktop_config_dir();
-    let cfg = load_config(&config_dir);
-    // Fail closed for tunneled SSH profiles until the SSH tunnel is explicitly established.
-    let initial_target = cfg
-        .active_profile_id
-        .as_deref()
-        .and_then(|id| cfg.profiles.iter().find(|p| p.id == id))
-        .filter(|p| !(p.kind == HubProfileKind::RemoteSsh && p.use_ssh_tunnel))
-        .map(|p| BridgeTarget {
-            profile_id: p.id.clone(),
-            profile_name: p.name.clone(),
-            base_url: p.url.clone(),
-            bearer_token: load_hub_password(&config_dir, &p.id),
-        });
+    let mut cfg = load_config(&config_dir);
 
-    let started_bridge = tauri::async_runtime::block_on(start_local_bridge(initial_target))
+    let strategy = detect_bridge_routing_strategy();
+    let started_bridge = tauri::async_runtime::block_on(start_local_bridge(cfg.bridge_port, strategy))
         .expect("failed to start Mangosteen local loopback bridge");
-    let (watcher_gen_tx, watcher_gen_rx) = watch::channel(0u64);
+
+    // Persist the fixed single-listener bridge port (only changes if previous port was occupied).
+    if cfg.bridge_port != Some(started_bridge.port) {
+        cfg.bridge_port = Some(started_bridge.port);
+        let _ = save_config(&config_dir, &cfg);
+    }
 
     let app_state = DesktopAppState {
         config_dir,
         config: Mutex::new(cfg.clone()),
         bridge: started_bridge.state.clone(),
-        bridge_url: started_bridge.url.clone(),
-        pending_deeplink: Mutex::new(None),
-        watcher_gen_tx,
+        bridge_port: started_bridge.port,
+        registry: Arc::new(ConnectionRegistry::default()),
         ssh_tunnel: Arc::new(SshTunnelManager::default()),
+        pending_deeplink: Mutex::new(None),
+        pending_overview_notice: Mutex::new(None),
         main_fullscreen: AtomicBool::new(false),
     };
 
@@ -179,6 +234,7 @@ pub fn run() {
             commands::desktop_delete_profile,
             commands::desktop_switch_profile,
             commands::desktop_test_hub,
+            commands::desktop_open_overview,
             commands::desktop_open_launcher,
             commands::desktop_open_workspace,
             commands::desktop_focus_task,
@@ -187,15 +243,24 @@ pub fn run() {
             commands::desktop_set_notifications_enabled,
             commands::desktop_set_close_to_tray,
             commands::desktop_take_pending_deeplink,
+            commands::desktop_take_overview_notice,
             commands::desktop_open_external_url,
-            // M2: Editors & WSL
+            // M1–M4: Multi-device Workspace, Identity Binding & WSL Keepalive
+            commands::desktop_workspace_snapshot,
+            commands::desktop_refresh_workspace,
+            commands::desktop_join_workspace,
+            commands::desktop_leave_workspace,
+            commands::desktop_rebind_runtime,
+            commands::desktop_set_wsl_keepalive,
+            commands::desktop_connect_wsl_profile,
+            // Editors & WSL
             commands::desktop_list_editors,
             commands::desktop_set_preferred_editor,
             commands::desktop_set_node_wsl_distro,
             commands::desktop_open_in_editor,
             commands::desktop_open_in_terminal,
             commands::desktop_reveal_in_file_manager,
-            // M2: Quick Command Bar & Tray Popover
+            // Quick Command Bar & Tray Popover
             commands::desktop_open_quickbar,
             commands::desktop_hide_quickbar,
             commands::desktop_hide_tray_popover,
@@ -204,9 +269,9 @@ pub fn run() {
             commands::desktop_quick_dispatch_task,
             commands::desktop_tray_snapshot,
             commands::desktop_tray_answer_elicitation,
-            // M2: Native Dialog
+            // Native Dialog
             commands::desktop_pick_directory,
-            // Unified Provisioning, SSH Tunnel & Auto-Update
+            // Unified Provisioning & Auto-Update
             commands::desktop_detect_environment,
             commands::desktop_provision_local_hub,
             commands::desktop_provision_wsl_hub,
@@ -225,50 +290,46 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
 
-            // Build frameless main window with OS-appropriate native chrome.
+            // Build frameless main window loading Workspace Home (`index.html`).
             let _main_win = ensure_main_window(&handle)?;
 
-            // Install a native macOS menu bar with standard Edit/View/Window items + Mangosteen actions.
-            let cfg_snapshot = handle.state::<DesktopAppState>().config.lock().unwrap().clone();
+            let cfg_snapshot = handle
+                .state::<DesktopAppState>()
+                .config
+                .lock()
+                .unwrap()
+                .clone();
             #[cfg(target_os = "macos")]
             if let Ok(app_menu) = menu::build_macos_app_menu(&handle, &cfg_snapshot) {
                 let _ = app.set_menu(app_menu);
             }
 
-            // Pre-warm hidden Quick Command Bar and Tray Popover windows for instant pop-up.
             prewarm_auxiliary_windows(&handle);
-
-            // Register global shortcut for Quick Command Bar (ignore conflict errors gracefully).
             let _ = register_quickbar_shortcut(&handle, &cfg_snapshot.quick_bar_shortcut, None);
 
-            // System tray with live multi-Hub switcher + Tray Popover on left click.
+            // System tray with multi-device switcher navigating directly to each profile's isolated bridge origin.
             let _tray = init_tray(&handle, &cfg_snapshot, |app_handle, profile_id| {
                 let app_clone = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app_clone.state::<DesktopAppState>();
-                    {
-                        let mut cfg = state.config.lock().unwrap();
-                        if cfg.profiles.iter().any(|p| p.id == profile_id) {
-                            cfg.active_profile_id = Some(profile_id);
-                            let _ = save_config(&state.config_dir, &cfg);
-                        }
-                    }
-                    let sync_res = sync_bridge_to_active_profile(&app_clone, &state).await;
+                    let nav_res = navigate_main_to_profile_route(
+                        &app_clone,
+                        &state,
+                        &profile_id,
+                        BridgeRouteMode::Local,
+                        "/",
+                    )
+                    .await;
                     show_main_window(&app_clone);
-                    if let Some(win) = app_clone.get_webview_window("main") {
-                        let dest = if sync_res.is_ok() {
-                            Url::parse(&format!("{}/", state.bridge_url)).ok()
-                        } else {
-                            Some(launcher_manage_url())
-                        };
-                        if let Some(url) = dest {
-                            let _ = win.navigate(url);
+                    if nav_res.is_err() {
+                        if let Some(win) = app_clone.get_webview_window("main") {
+                            let _ = win.navigate(launcher_manage_url());
                         }
                     }
                 });
             })?;
 
-            // Register deep-link listener (`mangosteen://open?project=...&task=...`).
+            // Register deep-link listener (`mangosteen://open?runtime=...&project=...&task=...`).
             let dl_handle = handle.clone();
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
@@ -281,8 +342,9 @@ pub fn run() {
                 }
             }
 
-            // Start background Hub WS watcher for reliable native notifications while in tray.
-            spawn_hub_watcher(handle, started_bridge.state.clone(), watcher_gen_rx);
+            // Concurrently restore watchers ONLY for profiles explicitly joined to the workspace.
+            // Unjoined legacy profiles are never auto-dialed on startup.
+            spawn_joined_watchers(&handle);
 
             Ok(())
         })
@@ -313,7 +375,6 @@ pub fn run() {
                             api.prevent_close();
                             let _ = window.hide();
                         } else {
-                            // Exit cleanly so pre-warmed hidden auxiliary windows don't keep a zombie process alive.
                             window.app_handle().exit(0);
                         }
                     }
@@ -330,7 +391,8 @@ pub fn run() {
             }
             if let tauri::RunEvent::Exit = event {
                 let state = app_handle.state::<DesktopAppState>();
-                state.ssh_tunnel.stop_active();
+                state.registry.stop_all_watchers();
+                state.ssh_tunnel.stop_all();
             }
         });
 }

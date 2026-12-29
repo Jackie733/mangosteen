@@ -20,7 +20,9 @@ pub fn format_shortcut_for_os(shortcut: &str, is_macos: bool) -> String {
         let token = raw.trim();
         let lower = token.to_ascii_lowercase();
         match lower.as_str() {
-            "commandorcontrol" | "cmdorctrl" | "command" | "cmd" | "super" | "meta" => out.push('⌘'),
+            "commandorcontrol" | "cmdorctrl" | "command" | "cmd" | "super" | "meta" => {
+                out.push('⌘')
+            }
             "shift" => out.push('⇧'),
             "alt" | "option" => out.push('⌥'),
             "control" | "ctrl" => out.push('⌃'),
@@ -36,25 +38,41 @@ pub fn format_shortcut_for_os(shortcut: &str, is_macos: bool) -> String {
 pub fn build_tray_menu(app: &AppHandle, cfg: &DesktopConfig) -> tauri::Result<Menu<tauri::Wry>> {
     let mut builder = MenuBuilder::new(app);
     let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
-    let shortcut_display = format_shortcut_for_os(&cfg.quick_bar_shortcut, cfg!(target_os = "macos"));
+    let overview_item =
+        MenuItem::with_id(app, "tray_overview", "工作空间总览", true, None::<&str>)?;
+    let shortcut_display =
+        format_shortcut_for_os(&cfg.quick_bar_shortcut, cfg!(target_os = "macos"));
     let quickbar_label = format!("快速派发任务 ({shortcut_display})");
-    let quickbar_item = MenuItem::with_id(app, "tray_quickbar", quickbar_label, true, None::<&str>)?;
-    let launcher_item = MenuItem::with_id(app, "tray_launcher", "管理主控服务器（Hub）…", true, None::<&str>)?;
+    let quickbar_item =
+        MenuItem::with_id(app, "tray_quickbar", quickbar_label, true, None::<&str>)?;
+    let launcher_item = MenuItem::with_id(app, "tray_launcher", "连接管理…", true, None::<&str>)?;
     builder = builder
         .item(&show_item)
+        .item(&overview_item)
         .item(&quickbar_item)
-        .item(&launcher_item)
-        .separator();
+        .item(&launcher_item);
 
-    for profile in &cfg.profiles {
-        let is_active = cfg.active_profile_id.as_deref() == Some(profile.id.as_str());
-        let label = if is_active {
-            format!("✓ {}", profile.name)
-        } else {
-            format!("   {}", profile.name)
-        };
-        let item = MenuItem::with_id(app, format!("profile:{}", profile.id), label, true, None::<&str>)?;
-        builder = builder.item(&item);
+    if !cfg.profiles.is_empty() {
+        builder = builder.separator();
+        for profile in &cfg.profiles {
+            let is_active = cfg.active_profile_id.as_deref() == Some(profile.id.as_str());
+            let prefix = if is_active {
+                "✓ "
+            } else if profile.include_in_workspace {
+                "• "
+            } else {
+                "   "
+            };
+            let label = format!("{prefix}{}", profile.name);
+            let item = MenuItem::with_id(
+                app,
+                format!("profile:{}", profile.id),
+                label,
+                true,
+                None::<&str>,
+            )?;
+            builder = builder.item(&item);
+        }
     }
 
     let quit_item = MenuItem::with_id(app, "tray_quit", "退出 Mangosteen", true, None::<&str>)?;
@@ -70,7 +88,11 @@ pub fn show_main_window(app: &AppHandle) {
     }
 }
 
-pub fn init_tray<F>(app: &AppHandle, cfg: &DesktopConfig, on_switch_profile: F) -> tauri::Result<TrayIcon>
+pub fn init_tray<F>(
+    app: &AppHandle,
+    cfg: &DesktopConfig,
+    on_switch_profile: F,
+) -> tauri::Result<TrayIcon>
 where
     F: Fn(&AppHandle, String) + Send + Sync + 'static,
 {
@@ -83,6 +105,11 @@ where
             let id = event.id().as_ref();
             if id == "tray_show" {
                 show_main_window(app_handle);
+            } else if id == "tray_overview" {
+                show_main_window(app_handle);
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.navigate(crate::launcher_url());
+                }
             } else if id == "tray_quickbar" {
                 show_quickbar(app_handle);
             } else if id == "tray_launcher" {
@@ -155,8 +182,14 @@ mod tests {
 
     #[test]
     fn formats_shortcuts_with_macos_glyphs_and_keeps_windows_readable() {
-        assert_eq!(format_shortcut_for_os("CommandOrControl+Shift+M", true), "⌘⇧M");
-        assert_eq!(format_shortcut_for_os("Alt+Shift+Space", true), "⌥⇧Space");
+        assert_eq!(
+            format_shortcut_for_os("CommandOrControl+Shift+M", true),
+            "⌘⇧M"
+        );
+        assert_eq!(
+            format_shortcut_for_os("Alt+Shift+Space", true),
+            "⌥⇧Space"
+        );
         assert_eq!(
             format_shortcut_for_os("CommandOrControl+Shift+M", false),
             "CommandOrControl+Shift+M"

@@ -1,25 +1,33 @@
-use crate::bridge::BridgeTarget;
-use crate::deeplink::DeepLinkTarget;
+use crate::bridge::{BridgeRouteMode, BridgeRouteRegistration, BridgeRouteSnapshot};
+use crate::deeplink::{DeepLinkTarget, DeeplinkNotice};
 use crate::editors::{
     detect_installed_editors, detect_wsl_distros, launch_in_editor, launch_in_file_manager,
     launch_in_terminal, EditorEnvironmentInfo, OpenInEditorRequest,
 };
+use crate::hub_watcher::{emit_workspace_changed_and_badge, spawn_profile_watcher};
 use crate::keychain::{delete_hub_password, has_hub_password, load_hub_password, store_hub_password};
 use crate::profiles::{
-    delete_profile, normalize_hub_url, save_config, upsert_profile, upsert_profile_with_meta,
+    delete_profile, find_profile_by_runtime_id, matches_ssh_profile, matches_wsl_profile,
+    normalize_hub_url, profile_url_port, save_config, upsert_profile_with_meta, DesktopConfig,
     HubProfile, HubProfileKind, ProfileMetadataPatch,
 };
 use crate::provisioner::{
-    check_desktop_update, detect_environment, is_loopback_hub_url, provision_local_mac_hub,
+    check_desktop_update, cross_check_runtime_identity, detect_environment, is_loopback_hub_url,
+    probe_hub_http, probe_local_cli_status, probe_ssh_cli_status, provision_local_mac_hub,
     provision_local_node, provision_ssh_hub, provision_ssh_node, provision_wsl_hub,
-    provision_wsl_node, validate_ssh_target, validate_wsl_distro_name, wait_for_hub_reachable,
-    DesktopEnvironmentInfo, DesktopUpdateCheckResult, ProvisionResult,
+    provision_wsl_node, set_wsl_keepalive, validate_ssh_target, validate_wsl_distro_name,
+    wait_for_hub_reachable, wake_wsl_and_probe, CliStatusProbe, DesktopEnvironmentInfo,
+    DesktopUpdateCheckResult, HttpHubProbe, ProvisionResult, WslKeepaliveStatus,
+};
+use crate::registry::{
+    compute_deduplicated_badge_count, merge_workspace_items, now_ms, ConnectionStatus,
+    WorkspaceElicitationItem, WorkspaceInboxTaskItem, WorkspaceSourceSnapshot,
 };
 use crate::tray::{refresh_tray_menu, show_main_window, update_tray_badge};
 use crate::windows::{
     hide_quickbar, hide_tray_popover, register_quickbar_shortcut, show_quickbar,
 };
-use crate::{launcher_manage_url, DesktopAppState};
+use crate::{is_bundled_tauri_url, launcher_manage_url, launcher_url, DesktopAppState};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,6 +37,21 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
+
+#[derive(Debug, Clone)]
+pub enum CallerOrigin {
+    Bundled,
+    Bridge(BridgeRouteSnapshot),
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigatePayload {
+    pub profile_id: Option<String>,
+    pub runtime_id: Option<String>,
+    pub project: Option<String>,
+    pub task: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +66,14 @@ pub struct HubProfileView {
     pub use_ssh_tunnel: bool,
     pub has_password: bool,
     pub is_active: bool,
+    pub runtime_id: Option<String>,
+    pub observed_runtime_id: Option<String>,
+    pub include_in_workspace: bool,
+    pub wsl_keepalive_enabled: bool,
+    pub bridge_host: String,
+    pub connection_status: ConnectionStatus,
+    pub last_seen_at: Option<u64>,
+    pub last_error: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -54,21 +85,57 @@ pub struct DesktopInfo {
     pub platform: String,
     pub arch: String,
     pub bridge_url: String,
+    pub bridge_port: u16,
     pub active_profile_id: Option<String>,
     pub active_profile_name: Option<String>,
     pub active_hub_url: Option<String>,
     pub active_profile_kind: Option<HubProfileKind>,
     pub active_profile_uses_ssh_tunnel: bool,
     pub active_profile_is_local: bool,
+    pub window_profile_id: Option<String>,
+    pub window_runtime_id: Option<String>,
+    pub window_mode: Option<String>,
+    pub workspace_mode: bool,
+    pub badge_managed_by_desktop: bool,
+    pub native_watcher_notifications: bool,
     pub close_to_tray: bool,
     pub preferred_editor: Option<String>,
     pub quick_bar_shortcut: String,
 }
 
-pub fn is_profile_local_hub(profile: &HubProfile) -> bool {
-    profile.kind != HubProfileKind::RemoteSsh
-        && !profile.use_ssh_tunnel
-        && is_loopback_hub_url(&profile.url)
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSnapshot {
+    pub sources: Vec<WorkspaceSourceSnapshot>,
+    pub merged_attention: Vec<WorkspaceInboxTaskItem>,
+    pub merged_running: Vec<WorkspaceInboxTaskItem>,
+    pub merged_elicitations: Vec<WorkspaceElicitationItem>,
+    pub unjoined_profiles: Vec<HubProfileView>,
+    pub active_profile_id: Option<String>,
+    pub badge_count: u32,
+    pub generated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinWorkspaceResponse {
+    pub profile: HubProfileView,
+    pub profiles: Vec<HubProfileView>,
+    pub snapshot: WorkspaceSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaveWorkspaceResponse {
+    pub profiles: Vec<HubProfileView>,
+    pub snapshot: WorkspaceSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetWslKeepaliveResponse {
+    pub profile: HubProfileView,
+    pub keepalive_status: WslKeepaliveStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +145,13 @@ pub struct HubProbeResult {
     pub authenticated: bool,
     pub auth_required: bool,
     pub hub_version: Option<String>,
+    pub runtime_id: Option<String>,
+    pub capabilities: Vec<String>,
+    pub supports_scope_local: bool,
+    pub cli_runtime_id: Option<String>,
+    pub identity_mismatch: bool,
+    pub duplicate_profile_id: Option<String>,
+    pub duplicate_profile_name: Option<String>,
     pub error: Option<String>,
 }
 
@@ -90,17 +164,37 @@ pub struct SaveProfileInput {
     pub password: Option<String>,
     pub clear_password: Option<bool>,
     pub activate: Option<bool>,
+    pub kind: Option<HubProfileKind>,
+    pub wsl_distro: Option<String>,
+    pub ssh_target: Option<String>,
+    pub ssh_remote_port: Option<u16>,
+    pub use_ssh_tunnel: Option<bool>,
+    pub include_in_workspace: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectWslProfileInput {
+    pub distro: String,
+    pub port: Option<u16>,
+    pub name: Option<String>,
+    pub join_workspace: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickProjectOption {
+    pub profile_id: String,
+    pub runtime_id: Option<String>,
+    pub profile_name: String,
+    pub generation: u64,
     pub id: String,
     pub name: String,
     pub root: String,
     pub node_id: String,
     pub node_name: Option<String>,
     pub online: bool,
+    pub stale: bool,
     pub is_general: bool,
 }
 
@@ -108,7 +202,10 @@ pub struct QuickProjectOption {
 #[serde(rename_all = "camelCase")]
 pub struct QuickProjectsResponse {
     pub connected: bool,
+    pub online_source_count: usize,
+    pub total_source_count: usize,
     pub hub_name: Option<String>,
+    pub active_profile_id: Option<String>,
     pub active_project_id: Option<String>,
     pub projects: Vec<QuickProjectOption>,
     pub error: Option<String>,
@@ -125,6 +222,9 @@ pub struct InlineAttachmentInput {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickDispatchInput {
+    pub profile_id: String,
+    pub runtime_id: Option<String>,
+    pub generation: Option<u64>,
     pub project_id: String,
     pub node_id: Option<String>,
     pub prompt: String,
@@ -136,6 +236,8 @@ pub struct QuickDispatchInput {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickDispatchResult {
+    pub profile_id: String,
+    pub runtime_id: String,
     pub task_id: String,
     pub project_id: String,
     pub title: String,
@@ -145,116 +247,100 @@ pub struct QuickDispatchResult {
 #[serde(rename_all = "camelCase")]
 pub struct TraySnapshot {
     pub connected: bool,
+    pub online_source_count: usize,
+    pub total_source_count: usize,
     pub hub_name: Option<String>,
     pub hub_url: Option<String>,
-    pub tasks: Vec<Value>,
-    pub elicitations: Vec<Value>,
+    pub badge_count: u32,
+    pub sources: Vec<WorkspaceSourceSnapshot>,
+    pub tasks: Vec<WorkspaceInboxTaskItem>,
+    pub elicitations: Vec<WorkspaceElicitationItem>,
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerElicitationInput {
+    pub profile_id: String,
+    pub runtime_id: Option<String>,
+    pub generation: Option<u64>,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
     pub run_id: String,
     pub elicitation_id: String,
-    pub project_id: Option<String>,
     pub action: String,
     pub content: Option<Value>,
 }
 
-fn build_profile_views(state: &DesktopAppState) -> Vec<HubProfileView> {
-    let cfg = state.config.lock().unwrap();
-    cfg.profiles
-        .iter()
-        .map(|p| HubProfileView {
-            id: p.id.clone(),
-            name: p.name.clone(),
-            url: p.url.clone(),
-            kind: p.kind.clone(),
-            wsl_distro: p.wsl_distro.clone(),
-            ssh_target: p.ssh_target.clone(),
-            ssh_remote_port: p.ssh_remote_port,
-            use_ssh_tunnel: p.use_ssh_tunnel,
-            has_password: has_hub_password(&state.config_dir, &p.id),
-            is_active: cfg.active_profile_id.as_deref() == Some(p.id.as_str()),
-            created_at: p.created_at,
-            updated_at: p.updated_at,
-        })
-        .collect()
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerElicitationResult {
+    pub ok: bool,
+    pub conflict: bool,
+    pub unknown_outcome: bool,
+    pub message: Option<String>,
 }
 
-pub async fn resolve_effective_profile_url(
-    state: &DesktopAppState,
-    profile: &HubProfile,
-) -> Result<String, String> {
-    if profile.kind == HubProfileKind::RemoteSsh && profile.use_ssh_tunnel {
-        let Some(ssh_target) = profile.ssh_target.clone() else {
-            return Err("该 SSH 隧道配置缺少 SSH 主机信息".to_string());
-        };
-        let remote_port = profile.ssh_remote_port.unwrap_or(4318);
-        let tunnel_mgr = state.ssh_tunnel.clone();
-        let profile_id = profile.id.clone();
-        // Always delegate to ensure_tunnel() so changes in ssh_target or remote_port
-        // tear down stale listeners instead of reusing by profile_id alone.
-        return tauri::async_runtime::spawn_blocking(move || {
-            tunnel_mgr.ensure_tunnel(&profile_id, &ssh_target, remote_port)
-        })
-        .await
-        .map_err(|e| format!("SSH 隧道任务异常: {e}"))?;
-    }
-    state.ssh_tunnel.stop_active();
-    Ok(profile.url.clone())
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionWslHubInput {
+    pub distro: String,
+    pub port: Option<u16>,
+    pub name: Option<String>,
+    pub allow_download: Option<bool>,
+    pub join_workspace: Option<bool>,
 }
 
-pub async fn sync_bridge_to_active_profile(
-    app: &AppHandle,
-    state: &DesktopAppState,
-) -> Result<Option<HubProfile>, String> {
-    let active = {
-        let cfg = state.config.lock().unwrap();
-        cfg.active_profile_id
-            .as_deref()
-            .and_then(|id| cfg.profiles.iter().find(|p| p.id == id))
-            .cloned()
-    };
-
-    let target_res: Result<Option<BridgeTarget>, String> = if let Some(p) = active.as_ref() {
-        match resolve_effective_profile_url(state, p).await {
-            Ok(effective_url) => Ok(Some(BridgeTarget {
-                profile_id: p.id.clone(),
-                profile_name: p.name.clone(),
-                base_url: effective_url,
-                bearer_token: load_hub_password(&state.config_dir, &p.id),
-            })),
-            Err(err) => {
-                // Fail closed: disconnect the bridge completely so bearer credentials
-                // and requests can never leak to an unrelated local loopback listener.
-                state.bridge.set_target(None).await;
-                state.bump_watcher_generation();
-                let cfg_clone = state.config.lock().unwrap().clone();
-                refresh_tray_menu(app, &cfg_clone);
-                return Err(err);
-            }
-        }
-    } else {
-        state.ssh_tunnel.stop_active();
-        Ok(None)
-    };
-
-    let target = target_res?;
-    state.bridge.set_target(target).await;
-    state.bump_watcher_generation();
-    let cfg_clone = state.config.lock().unwrap().clone();
-    refresh_tray_menu(app, &cfg_clone);
-    Ok(active)
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionSshHubInput {
+    pub ssh_target: String,
+    pub name: Option<String>,
+    pub remote_port: Option<u16>,
+    pub use_tunnel: Option<bool>,
+    pub join_workspace: Option<bool>,
 }
 
-fn is_bundled_tauri_url(url: &Url) -> bool {
-    match (url.scheme(), url.host_str()) {
-        ("tauri", Some("localhost")) => true,
-        ("http" | "https", Some("tauri.localhost")) => true,
-        _ => false,
-    }
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionWslNodeInput {
+    pub distro: String,
+    pub hub_url: String,
+    pub node_id: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionSshNodeInput {
+    pub ssh_target: String,
+    pub hub_url: String,
+    pub node_id: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionLocalNodeInput {
+    pub hub_url: String,
+    pub node_id: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionHubResponse {
+    pub provision: ProvisionResult,
+    pub profile: HubProfileView,
+    pub profiles: Vec<HubProfileView>,
+}
+
+// ---------- Origin Validation & Identity Helpers ----------
+
+pub fn is_profile_local_hub(profile: &HubProfile) -> bool {
+    profile.kind != HubProfileKind::RemoteSsh
+        && !profile.use_ssh_tunnel
+        && is_loopback_hub_url(&profile.url)
 }
 
 fn require_bundled_origin(window: &WebviewWindow) -> Result<(), String> {
@@ -267,17 +353,65 @@ fn require_bundled_origin(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
-fn require_trusted_desktop_origin(
+fn resolve_caller_origin(
     window: &WebviewWindow,
     state: &DesktopAppState,
-) -> Result<(), String> {
+) -> Result<CallerOrigin, String> {
     let url = window
         .url()
         .map_err(|_| "无法验证当前窗口来源".to_string())?;
-    if is_bundled_tauri_url(&url) || same_url_origin(url.as_str(), &state.bridge_url) {
-        return Ok(());
+    if is_bundled_tauri_url(&url) {
+        return Ok(CallerOrigin::Bundled);
+    }
+    if let Some(route) = state.bridge.resolve_window_route(&url) {
+        return Ok(CallerOrigin::Bridge(route));
     }
     Err("安全限制：仅 Mangosteen 桌面端受信任页面可调用此命令".to_string())
+}
+
+/// Validates target `(profile_id, runtime_id)` against the calling window's origin.
+/// Detail pages are locked strictly to their own bound bridge host and can NEVER target another profile.
+pub fn validate_detail_window_target(
+    caller: &CallerOrigin,
+    requested_profile_id: Option<&str>,
+    requested_runtime_id: Option<&str>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let clean_pid = requested_profile_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let clean_rt = requested_runtime_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    match caller {
+        CallerOrigin::Bundled => Ok((clean_pid, clean_rt)),
+        CallerOrigin::Bridge(route) => {
+            if let Some(ref pid) = clean_pid {
+                if pid != &route.profile_id {
+                    return Err("安全限制：设备详情页禁止访问或切换至其他设备配置".to_string());
+                }
+            }
+            if let Some(ref rt) = clean_rt {
+                if route
+                    .runtime_id
+                    .as_deref()
+                    .is_none_or(|bound| !bound.eq_ignore_ascii_case(rt))
+                {
+                    return Err("安全限制：设备详情页禁止指定其他运行时身份".to_string());
+                }
+            }
+            Ok((Some(route.profile_id.clone()), route.runtime_id.clone()))
+        }
+    }
+}
+
+pub fn should_ignore_detail_badge_override(
+    caller_is_bundled: bool,
+    has_joined_workspace: bool,
+) -> bool {
+    has_joined_workspace && !caller_is_bundled
 }
 
 fn same_url_origin(a: &str, b: &str) -> bool {
@@ -289,40 +423,575 @@ fn same_url_origin(a: &str, b: &str) -> bool {
         && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
-fn apply_hub_auth(
+fn apply_bearer_and_origin(
     mut req: reqwest::RequestBuilder,
-    target: &BridgeTarget,
+    base_url: &str,
+    bearer_token: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    if let Ok(parsed) = Url::parse(&target.base_url) {
+    if let Ok(parsed) = Url::parse(base_url) {
         if let Some(host) = parsed.host_str() {
             let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-            req = req.header("Origin", format!("{}://{}{}", parsed.scheme(), host, port_part));
+            req = req.header(
+                "Origin",
+                format!("{}://{}{}", parsed.scheme(), host, port_part),
+            );
         }
     }
-    if let Some(token) = target.bearer_token.as_deref().filter(|t| !t.is_empty()) {
+    if let Some(token) = bearer_token.filter(|t| !t.is_empty()) {
         req = req.header("Authorization", format!("Bearer {token}"));
     }
     req
 }
 
+fn parse_route_mode(raw: Option<&str>) -> BridgeRouteMode {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("aggregated" | "legacy") => BridgeRouteMode::Aggregated,
+        _ => BridgeRouteMode::Local,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityCheckOutcome {
+    Verified(String),
+    UpgradeRequired(String),
+    DuplicateRuntime {
+        existing_profile_id: String,
+        existing_profile_name: String,
+        runtime_id: String,
+    },
+    IdentityMismatch {
+        observed_runtime_id: Option<String>,
+        message: String,
+    },
+}
+
+/// Pure identity & capability verification policy shared by join, rebind, and probe commands.
+pub fn evaluate_identity_and_capability(
+    cfg: &DesktopConfig,
+    profile: &HubProfile,
+    http_probe: &HttpHubProbe,
+    cli_probe: Option<&CliStatusProbe>,
+    allow_rebind: bool,
+) -> IdentityCheckOutcome {
+    if !http_probe.supports_scope_local() {
+        return IdentityCheckOutcome::UpgradeRequired(
+            "该服务未声明 scope-local 能力，暂不支持加入多设备工作空间，请先升级服务或使用「打开原聚合视图」".to_string(),
+        );
+    }
+
+    let expected_port = if profile.kind == HubProfileKind::RemoteSsh && profile.use_ssh_tunnel {
+        profile.ssh_remote_port.unwrap_or(4318)
+    } else {
+        profile_url_port(&profile.url)
+    };
+
+    let verified_rt = match cross_check_runtime_identity(
+        cli_probe,
+        expected_port,
+        http_probe.runtime_id.as_deref(),
+    ) {
+        Ok(Some(rid)) => rid,
+        Ok(None) => {
+            return IdentityCheckOutcome::IdentityMismatch {
+                observed_runtime_id: None,
+                message: "目标服务未返回 runtimeId，无法完成设备身份绑定".to_string(),
+            };
+        }
+        Err(msg) => {
+            return IdentityCheckOutcome::IdentityMismatch {
+                observed_runtime_id: http_probe.runtime_id.clone(),
+                message: msg,
+            };
+        }
+    };
+
+    if let Some(dup) = find_profile_by_runtime_id(cfg, &verified_rt, Some(&profile.id)) {
+        return IdentityCheckOutcome::DuplicateRuntime {
+            existing_profile_id: dup.id.clone(),
+            existing_profile_name: dup.name.clone(),
+            runtime_id: verified_rt,
+        };
+    }
+
+    if !allow_rebind {
+        if let Some(ref bound) = profile.runtime_id {
+            if !bound.eq_ignore_ascii_case(&verified_rt) {
+                return IdentityCheckOutcome::IdentityMismatch {
+                    observed_runtime_id: Some(verified_rt.clone()),
+                    message: format!(
+                        "设备身份不匹配：已绑定 {bound}，当前目标返回 {verified_rt}。请前往连接管理显式重新绑定。"
+                    ),
+                };
+            }
+        }
+    }
+
+    IdentityCheckOutcome::Verified(verified_rt)
+}
+
+/// Enforces M2 bound-identity check even when opening `BridgeRouteMode::Aggregated` (legacy view).
+/// Unbound legacy profiles (`profile.runtime_id == None`) remain allowed to open legacy aggregated view,
+/// whereas a profile already bound to a `runtimeId` MUST block all operations if the observed target mismatches.
+pub fn check_aggregated_mode_bound_identity(
+    profile: &HubProfile,
+    http_probe: &HttpHubProbe,
+    cli_probe: Option<&CliStatusProbe>,
+) -> Result<(), (Option<String>, String)> {
+    let Some(ref bound) = profile.runtime_id else {
+        return Ok(());
+    };
+    let expected_port = if profile.kind == HubProfileKind::RemoteSsh && profile.use_ssh_tunnel {
+        profile.ssh_remote_port.unwrap_or(4318)
+    } else {
+        profile_url_port(&profile.url)
+    };
+    let verified_rt = cross_check_runtime_identity(
+        cli_probe,
+        expected_port,
+        http_probe.runtime_id.as_deref(),
+    )
+    .map_err(|msg| (http_probe.runtime_id.clone(), msg))?;
+
+    match verified_rt {
+        Some(obs) if bound.eq_ignore_ascii_case(&obs) => Ok(()),
+        Some(obs) => Err((
+            Some(obs.clone()),
+            format!(
+                "设备身份不匹配：已绑定 {bound}，当前目标返回 {obs}。已阻断打开操作，请前往连接管理显式重新绑定。"
+            ),
+        )),
+        None => Err((
+            None,
+            format!(
+                "设备身份校验失败：已绑定 {bound}，但当前目标未上报 runtimeId，已阻断打开操作，请前往连接管理显式重新绑定。"
+            ),
+        )),
+    }
+}
+
+pub fn classify_elicitation_http_response(
+    status: u16,
+    body_text: &str,
+) -> Result<AnswerElicitationResult, String> {
+    if (200..300).contains(&status) {
+        return Ok(AnswerElicitationResult {
+            ok: true,
+            conflict: false,
+            unknown_outcome: false,
+            message: None,
+        });
+    }
+    let lower = body_text.to_ascii_lowercase();
+    if status == 409
+        || status == 404
+        || lower.contains("revision_conflict")
+        || lower.contains("already")
+        || lower.contains("expired")
+        || lower.contains("not_found")
+    {
+        return Ok(AnswerElicitationResult {
+            ok: false,
+            conflict: true,
+            unknown_outcome: false,
+            message: Some("该确认项已在其他端处理，已刷新状态".to_string()),
+        });
+    }
+    Err(format!("提交确认失败 (HTTP {status})：{body_text}"))
+}
+
+fn build_profile_view(
+    state: &DesktopAppState,
+    cfg: &DesktopConfig,
+    p: &HubProfile,
+) -> HubProfileView {
+    let meta = state.registry.get_meta(&p.id);
+    let connection_status = meta
+        .as_ref()
+        .map(|m| m.status)
+        .unwrap_or(if p.include_in_workspace {
+            ConnectionStatus::Connecting
+        } else {
+            ConnectionStatus::Idle
+        });
+    HubProfileView {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        url: p.url.clone(),
+        kind: p.kind.clone(),
+        wsl_distro: p.wsl_distro.clone(),
+        ssh_target: p.ssh_target.clone(),
+        ssh_remote_port: p.ssh_remote_port,
+        use_ssh_tunnel: p.use_ssh_tunnel,
+        has_password: has_hub_password(&state.config_dir, &p.id),
+        is_active: cfg.active_profile_id.as_deref() == Some(p.id.as_str()),
+        runtime_id: meta
+            .as_ref()
+            .and_then(|m| m.runtime_id.clone())
+            .or_else(|| p.runtime_id.clone()),
+        observed_runtime_id: meta.as_ref().and_then(|m| m.observed_runtime_id.clone()),
+        include_in_workspace: p.include_in_workspace,
+        wsl_keepalive_enabled: p.wsl_keepalive_enabled,
+        bridge_host: state.bridge.planned_host_with_port(
+            &p.id,
+            BridgeRouteMode::Local,
+            p.fallback_bridge_port,
+        ),
+        connection_status,
+        last_seen_at: meta.as_ref().and_then(|m| m.last_seen_at),
+        last_error: meta.as_ref().and_then(|m| m.error.clone()),
+        created_at: p.created_at,
+        updated_at: p.updated_at,
+    }
+}
+
+fn build_profile_views(state: &DesktopAppState) -> Vec<HubProfileView> {
+    let cfg = state.config.lock().unwrap().clone();
+    cfg.profiles
+        .iter()
+        .map(|p| build_profile_view(state, &cfg, p))
+        .collect()
+}
+
+fn build_workspace_snapshot(state: &DesktopAppState) -> WorkspaceSnapshot {
+    let cfg = state.config.lock().unwrap().clone();
+    let sources = state
+        .registry
+        .build_joined_source_snapshots(&cfg, &state.bridge);
+    let (merged_attention, merged_running, merged_elicitations) = merge_workspace_items(&sources);
+    let badge_count = compute_deduplicated_badge_count(&sources);
+    let unjoined_profiles = cfg
+        .profiles
+        .iter()
+        .filter(|p| !p.include_in_workspace)
+        .map(|p| build_profile_view(state, &cfg, p))
+        .collect();
+    WorkspaceSnapshot {
+        sources,
+        merged_attention,
+        merged_running,
+        merged_elicitations,
+        unjoined_profiles,
+        active_profile_id: cfg.active_profile_id,
+        badge_count,
+        generated_at: now_ms(),
+    }
+}
+
+/// Resolves an effective loopback/direct URL for `profile` WITHOUT disturbing any other profile's SSH tunnel!
+/// SSH tunnel failures NEVER fall back to bare `profile.url`.
+pub async fn resolve_effective_profile_url(
+    state: &DesktopAppState,
+    profile: &HubProfile,
+    ephemeral_slot: Option<&str>,
+) -> Result<String, String> {
+    if profile.kind == HubProfileKind::RemoteSsh && profile.use_ssh_tunnel {
+        let Some(ssh_target) = profile.ssh_target.clone() else {
+            return Err("该 SSH 隧道配置缺少 SSH 主机信息".to_string());
+        };
+        let remote_port = profile.ssh_remote_port.unwrap_or(4318);
+        let tunnel_mgr = state.ssh_tunnel.clone();
+        let slot_key = ephemeral_slot
+            .map(ToString::to_string)
+            .unwrap_or_else(|| profile.id.clone());
+        return tauri::async_runtime::spawn_blocking(move || {
+            tunnel_mgr.ensure_tunnel(&slot_key, &ssh_target, remote_port)
+        })
+        .await
+        .map_err(|e| format!("SSH 隧道任务异常: {e}"))?;
+    }
+    Ok(profile.url.clone())
+}
+
+async fn probe_profile_cli_and_http(
+    state: &DesktopAppState,
+    profile: &HubProfile,
+    bearer: Option<&str>,
+    ephemeral_tunnel_slot: Option<&str>,
+) -> Result<(String, HttpHubProbe, Option<CliStatusProbe>), String> {
+    let effective_url = resolve_effective_profile_url(state, profile, ephemeral_tunnel_slot).await?;
+
+    if profile.kind == HubProfileKind::LocalWsl {
+        if let Some(ref distro) = profile.wsl_distro {
+            let (http_probe, cli_probe, wake_err) =
+                wake_wsl_and_probe(distro, &effective_url, bearer, true).await;
+            let mut probe = http_probe;
+            if !probe.reachable && wake_err.is_some() {
+                probe.error = wake_err;
+            }
+            return Ok((effective_url, probe, cli_probe));
+        }
+    }
+
+    let http_probe = probe_hub_http(&effective_url, bearer).await;
+    let cli_probe = if http_probe.reachable {
+        match profile.kind {
+            HubProfileKind::RemoteSsh => {
+                if let Some(target) = profile.ssh_target.clone() {
+                    tauri::async_runtime::spawn_blocking(move || probe_ssh_cli_status(&target))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                } else {
+                    None
+                }
+            }
+            HubProfileKind::LocalMac => {
+                tauri::async_runtime::spawn_blocking(probe_local_cli_status)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    Ok((effective_url, http_probe, cli_probe))
+}
+
+/// Ensures a route exists for `(profile_id, mode)` and navigates `"main"` cleanly to it.
+/// Blocks `IdentityMismatch` and refuses `Local` mode on `UpgradeRequired` legacy servers.
+pub async fn navigate_main_to_profile_route(
+    app: &AppHandle,
+    state: &DesktopAppState,
+    profile_id: &str,
+    mode: BridgeRouteMode,
+    relative_route: &str,
+) -> Result<BridgeRouteSnapshot, String> {
+    let profile = {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| "未找到目标 Hub 配置".to_string())?
+    };
+
+    let meta = state.registry.get_meta(profile_id);
+    if let Some(ref m) = meta {
+        if m.status == ConnectionStatus::IdentityMismatch {
+            return Err("该设备存在身份校验冲突，已阻断打开，请先在连接管理重新绑定".to_string());
+        }
+        if mode == BridgeRouteMode::Local && m.status == ConnectionStatus::UpgradeRequired {
+            return Err("该服务缺少 scope-local 能力，请升级或点击「打开原聚合视图」".to_string());
+        }
+    }
+
+    let route_snap = if let Some(existing) = state.bridge.route_for(profile_id, mode) {
+        existing
+    } else {
+        // On-demand route registration (for unjoined profiles or explicit legacy aggregated view).
+        let bearer = load_hub_password(&state.config_dir, &profile.id);
+        let (effective_url, http_probe, cli_probe) =
+            probe_profile_cli_and_http(state, &profile, bearer.as_deref(), None).await?;
+        if !http_probe.reachable {
+            return Err(http_probe
+                .error
+                .unwrap_or_else(|| "无法连接到目标设备".to_string()));
+        }
+        if http_probe.auth_required && !http_probe.authenticated {
+            return Err(http_probe
+                .error
+                .unwrap_or_else(|| "访问密码无效，请先在连接管理更新密码".to_string()));
+        }
+
+        if mode == BridgeRouteMode::Local {
+            let cfg_snap = state.config.lock().unwrap().clone();
+            match evaluate_identity_and_capability(
+                &cfg_snap,
+                &profile,
+                &http_probe,
+                cli_probe.as_ref(),
+                false,
+            ) {
+                IdentityCheckOutcome::Verified(rt) => {
+                    let mut cfg_mut = state.config.lock().unwrap();
+                    if let Some(p) = cfg_mut.profiles.iter_mut().find(|p| p.id == profile.id) {
+                        if p.runtime_id.is_none() {
+                            p.runtime_id = Some(rt);
+                            let _ = save_config(&state.config_dir, &cfg_mut);
+                        }
+                    }
+                }
+                IdentityCheckOutcome::UpgradeRequired(msg) => {
+                    // Register aggregated route so user can choose legacy single-server view.
+                    let gen = state.registry.current_generation(&profile.id).max(1);
+                    let _ = state
+                        .bridge
+                        .register_route(BridgeRouteRegistration {
+                            profile_id: profile.id.clone(),
+                            profile_name: profile.name.clone(),
+                            runtime_id: http_probe.runtime_id.clone(),
+                            generation: gen,
+                            mode: BridgeRouteMode::Aggregated,
+                            base_url: effective_url,
+                            bearer_token: bearer,
+                            fallback_port: profile.fallback_bridge_port,
+                        })
+                        .await;
+                    return Err(msg);
+                }
+                IdentityCheckOutcome::DuplicateRuntime {
+                    existing_profile_name,
+                    ..
+                } => {
+                    return Err(format!(
+                        "该设备已绑定到已有配置「{existing_profile_name}」，请直接使用已有连接"
+                    ));
+                }
+                IdentityCheckOutcome::IdentityMismatch {
+                    observed_runtime_id,
+                    message,
+                } => {
+                    let cur_gen = state.registry.current_generation(&profile.id);
+                    state
+                        .bridge
+                        .revoke_profile(&profile.id, cur_gen.saturating_add(1));
+                    state.registry.mark_identity_mismatch(
+                        &profile.id,
+                        cur_gen,
+                        observed_runtime_id,
+                        message.clone(),
+                    );
+                    emit_workspace_changed_and_badge(app);
+                    return Err(message);
+                }
+            }
+        } else if let Err((observed_runtime_id, message)) =
+            check_aggregated_mode_bound_identity(&profile, &http_probe, cli_probe.as_ref())
+        {
+            let cur_gen = state.registry.current_generation(&profile.id);
+            state
+                .bridge
+                .revoke_profile(&profile.id, cur_gen.saturating_add(1));
+            state.registry.mark_identity_mismatch(
+                &profile.id,
+                cur_gen,
+                observed_runtime_id,
+                message.clone(),
+            );
+            emit_workspace_changed_and_badge(app);
+            return Err(message);
+        }
+
+        let generation = state.registry.current_generation(&profile.id).max(1);
+        let registered = state
+            .bridge
+            .register_route(BridgeRouteRegistration {
+                profile_id: profile.id.clone(),
+                profile_name: profile.name.clone(),
+                runtime_id: profile.runtime_id.clone().or(http_probe.runtime_id),
+                generation,
+                mode,
+                base_url: effective_url,
+                bearer_token: bearer,
+                fallback_port: profile.fallback_bridge_port,
+            })
+            .await?;
+
+        if state.bridge.strategy == crate::bridge::BridgeRoutingStrategy::PerProfilePortFallback
+            && mode == BridgeRouteMode::Local
+            && profile.fallback_bridge_port != Some(registered.port)
+        {
+            let mut cfg_mut = state.config.lock().unwrap();
+            if let Some(p) = cfg_mut.profiles.iter_mut().find(|p| p.id == profile.id) {
+                p.fallback_bridge_port = Some(registered.port);
+                let _ = save_config(&state.config_dir, &cfg_mut);
+            }
+        }
+        registered
+    };
+
+    // Update `active_profile_id` strictly as "last viewed" record.
+    let cfg_clone = {
+        let mut cfg = state.config.lock().unwrap();
+        if cfg.profiles.iter().any(|p| p.id == profile_id) {
+            cfg.active_profile_id = Some(profile_id.to_string());
+            let _ = save_config(&state.config_dir, &cfg);
+        }
+        cfg.clone()
+    };
+    refresh_tray_menu(app, &cfg_clone);
+
+    let suffix = if relative_route.starts_with('/') {
+        relative_route
+    } else {
+        "/"
+    };
+    let dest = Url::parse(&format!("{}{}", route_snap.origin_url(), suffix))
+        .map_err(|e| format!("构造设备工作台地址失败: {e}"))?;
+
+    hide_quickbar(app);
+    hide_tray_popover(app);
+    show_main_window(app);
+
+    if let Some(win) = app.get_webview_window("main") {
+        win.navigate(dest)
+            .map_err(|e| format!("打开设备工作台失败: {e}"))?;
+    }
+    Ok(route_snap)
+}
+
+// ---------- Basic Info & Profile Management Commands ----------
+
 #[tauri::command]
-pub fn desktop_get_info(state: State<'_, DesktopAppState>) -> DesktopInfo {
-    let cfg = state.config.lock().unwrap();
-    let active = cfg
-        .active_profile_id
-        .as_deref()
-        .and_then(|id| cfg.profiles.iter().find(|p| p.id == id));
+pub fn desktop_get_info(window: WebviewWindow, state: State<'_, DesktopAppState>) -> DesktopInfo {
+    let cfg = state.config.lock().unwrap().clone();
+    let has_joined = cfg.profiles.iter().any(|p| p.include_in_workspace);
+    let caller = resolve_caller_origin(&window, &state).ok();
+
+    let (window_route, window_mode) = match caller {
+        Some(CallerOrigin::Bridge(route)) => {
+            let mode_str = match route.mode {
+                BridgeRouteMode::Local => "local",
+                BridgeRouteMode::Aggregated => "aggregated",
+            };
+            (Some(route), Some(mode_str.to_string()))
+        }
+        Some(CallerOrigin::Bundled) => (None, Some("bundled".to_string())),
+        None => (None, None),
+    };
+
+    // When called from a detail page, reflect ONLY the calling window's bound profile!
+    let effective_profile = if let Some(ref route) = window_route {
+        cfg.profiles.iter().find(|p| p.id == route.profile_id)
+    } else {
+        cfg.active_profile_id
+            .as_deref()
+            .and_then(|id| cfg.profiles.iter().find(|p| p.id == id))
+    };
+
+    let native_watcher_notifications = if let Some(ref route) = window_route {
+        state
+            .registry
+            .get_meta(&route.profile_id)
+            .is_some_and(|m| m.has_active_watcher)
+    } else {
+        has_joined
+    };
+
     DesktopInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        bridge_url: state.bridge_url.clone(),
-        active_profile_id: active.map(|p| p.id.clone()),
-        active_profile_name: active.map(|p| p.name.clone()),
-        active_hub_url: active.map(|p| p.url.clone()),
-        active_profile_kind: active.map(|p| p.kind.clone()),
-        active_profile_uses_ssh_tunnel: active.is_some_and(|p| p.use_ssh_tunnel),
-        active_profile_is_local: active.is_some_and(is_profile_local_hub),
+        bridge_url: window_route
+            .as_ref()
+            .map(|r| r.origin_url())
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}", state.bridge_port)),
+        bridge_port: state.bridge_port,
+        active_profile_id: effective_profile.map(|p| p.id.clone()),
+        active_profile_name: effective_profile.map(|p| p.name.clone()),
+        active_hub_url: effective_profile.map(|p| p.url.clone()),
+        active_profile_kind: effective_profile.map(|p| p.kind.clone()),
+        active_profile_uses_ssh_tunnel: effective_profile.is_some_and(|p| p.use_ssh_tunnel),
+        active_profile_is_local: effective_profile.is_some_and(is_profile_local_hub),
+        window_profile_id: window_route.as_ref().map(|r| r.profile_id.clone()),
+        window_runtime_id: window_route.as_ref().and_then(|r| r.runtime_id.clone()),
+        window_mode,
+        workspace_mode: has_joined,
+        badge_managed_by_desktop: has_joined,
+        native_watcher_notifications,
         close_to_tray: cfg.close_to_tray,
         preferred_editor: cfg.preferred_editor.clone(),
         quick_bar_shortcut: cfg.quick_bar_shortcut.clone(),
@@ -330,8 +999,25 @@ pub fn desktop_get_info(state: State<'_, DesktopAppState>) -> DesktopInfo {
 }
 
 #[tauri::command]
-pub fn desktop_list_profiles(state: State<'_, DesktopAppState>) -> Vec<HubProfileView> {
-    build_profile_views(&state)
+pub fn desktop_list_profiles(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Vec<HubProfileView> {
+    let cfg = state.config.lock().unwrap().clone();
+    match resolve_caller_origin(&window, &state) {
+        Ok(CallerOrigin::Bundled) => cfg
+            .profiles
+            .iter()
+            .map(|p| build_profile_view(&state, &cfg, p))
+            .collect(),
+        Ok(CallerOrigin::Bridge(route)) => cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == route.profile_id)
+            .map(|p| vec![build_profile_view(&state, &cfg, p)])
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
 }
 
 #[tauri::command]
@@ -342,32 +1028,79 @@ pub async fn desktop_save_profile(
     input: SaveProfileInput,
 ) -> Result<Vec<HubProfileView>, String> {
     require_bundled_origin(&window)?;
-    let activate = input.activate.unwrap_or(true);
-    let (saved, origin_changed) = {
+    let activate = input.activate.unwrap_or(false);
+    let (saved, target_changed, prev_joined) = {
         let mut cfg = state.config.lock().unwrap();
-        let previous_url = input
+        let prev = input
             .id
             .as_deref()
             .and_then(|id| cfg.profiles.iter().find(|p| p.id == id))
-            .map(|p| p.url.clone());
-        let profile = upsert_profile(&mut cfg, input.id, input.name, input.url, activate)?;
-        let changed = previous_url
-            .as_deref()
-            .is_some_and(|old| !same_url_origin(old, &profile.url));
+            .cloned();
+
+        let patch = ProfileMetadataPatch {
+            kind: input.kind,
+            wsl_distro: input.wsl_distro.map(|d| {
+                let t = d.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }),
+            ssh_target: input.ssh_target.map(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }),
+            ssh_remote_port: input.ssh_remote_port.map(Some),
+            use_ssh_tunnel: input.use_ssh_tunnel,
+            include_in_workspace: input.include_in_workspace,
+            ..Default::default()
+        };
+
+        let profile = upsert_profile_with_meta(
+            &mut cfg,
+            input.id,
+            input.name,
+            input.url,
+            activate,
+            patch,
+        )?;
+        let changed = prev.as_ref().is_some_and(|old| {
+            !same_url_origin(&old.url, &profile.url)
+                || old.ssh_target != profile.ssh_target
+                || old.ssh_remote_port != profile.ssh_remote_port
+                || old.wsl_distro != profile.wsl_distro
+                || old.use_ssh_tunnel != profile.use_ssh_tunnel
+        });
         save_config(&state.config_dir, &cfg)?;
-        (profile, changed)
+        (profile, changed, prev.is_some_and(|p| p.include_in_workspace))
     };
 
     if input.clear_password == Some(true) {
         delete_hub_password(&state.config_dir, &saved.id)?;
     } else if let Some(password) = input.password.filter(|p| !p.trim().is_empty()) {
         store_hub_password(&state.config_dir, &saved.id, &password)?;
-    } else if origin_changed {
-        // Never carry a stored password over to a different Hub host/port.
+    } else if target_changed {
+        // M3 §3: Never carry a stored password over to a different target host/port/distro.
         delete_hub_password(&state.config_dir, &saved.id)?;
     }
 
-    sync_bridge_to_active_profile(&app, &state).await?;
+    if target_changed {
+        let next_gen = state.registry.current_generation(&saved.id).saturating_add(1);
+        state.bridge.revoke_profile(&saved.id, next_gen);
+        state.ssh_tunnel.stop_profile(&saved.id);
+    }
+
+    if saved.include_in_workspace {
+        spawn_profile_watcher(app.clone(), saved.id.clone());
+    } else if prev_joined {
+        let next_gen = state.registry.stop_profile_watcher(&saved.id, true);
+        state.bridge.revoke_profile(&saved.id, next_gen);
+        state.ssh_tunnel.stop_profile(&saved.id);
+    } else {
+        // If credentials updated for an existing watcher, poke it.
+        let _ = state.registry.trigger_refresh(&saved.id);
+    }
+
+    let cfg_clone = state.config.lock().unwrap().clone();
+    refresh_tray_menu(&app, &cfg_clone);
+    emit_workspace_changed_and_badge(&app);
     Ok(build_profile_views(&state))
 }
 
@@ -379,15 +1112,480 @@ pub async fn desktop_delete_profile(
     id: String,
 ) -> Result<Vec<HubProfileView>, String> {
     require_bundled_origin(&window)?;
-    {
+    let cfg_clone = {
         let mut cfg = state.config.lock().unwrap();
         delete_profile(&mut cfg, &id)?;
         save_config(&state.config_dir, &cfg)?;
-    }
+        cfg.clone()
+    };
+    let next_gen = state.registry.remove_profile(&id);
+    state.bridge.revoke_profile(&id, next_gen);
+    state.ssh_tunnel.stop_profile(&id);
     let _ = delete_hub_password(&state.config_dir, &id);
-    let _ = sync_bridge_to_active_profile(&app, &state).await;
+    refresh_tray_menu(&app, &cfg_clone);
+    emit_workspace_changed_and_badge(&app);
     Ok(build_profile_views(&state))
 }
+
+// ---------- M1–M4 Multi-Device Workspace Commands ----------
+
+#[tauri::command]
+pub fn desktop_workspace_snapshot(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    require_bundled_origin(&window)?;
+    Ok(build_workspace_snapshot(&state))
+}
+
+#[tauri::command]
+pub async fn desktop_refresh_workspace(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    profile_id: Option<String>,
+) -> Result<WorkspaceSnapshot, String> {
+    require_bundled_origin(&window)?;
+    if let Some(pid) = profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let is_joined = {
+            let cfg = state.config.lock().unwrap();
+            cfg.profiles
+                .iter()
+                .find(|p| p.id == pid)
+                .is_some_and(|p| p.include_in_workspace)
+        };
+        if is_joined && !state.registry.trigger_refresh(pid) {
+            spawn_profile_watcher(app.clone(), pid.to_string());
+        }
+    } else {
+        let joined_ids: Vec<String> = {
+            let cfg = state.config.lock().unwrap();
+            cfg.profiles
+                .iter()
+                .filter(|p| p.include_in_workspace)
+                .map(|p| p.id.clone())
+                .collect()
+        };
+        for pid in joined_ids {
+            if !state.registry.trigger_refresh(&pid) {
+                spawn_profile_watcher(app.clone(), pid);
+            }
+        }
+    }
+    emit_workspace_changed_and_badge(&app);
+    Ok(build_workspace_snapshot(&state))
+}
+
+#[tauri::command]
+pub async fn desktop_join_workspace(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    profile_id: String,
+) -> Result<JoinWorkspaceResponse, String> {
+    require_bundled_origin(&window)?;
+    let profile = {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| "未找到目标 Hub 配置".to_string())?
+    };
+
+    let bearer = load_hub_password(&state.config_dir, &profile.id);
+    let (effective_url, http_probe, cli_probe) =
+        probe_profile_cli_and_http(&state, &profile, bearer.as_deref(), None).await?;
+
+    if !http_probe.reachable {
+        return Err(http_probe
+            .error
+            .unwrap_or_else(|| "无法连接到目标设备，请确认服务已启动".to_string()));
+    }
+    if http_probe.auth_required && !http_probe.authenticated {
+        return Err(http_probe
+            .error
+            .unwrap_or_else(|| "目标设备需要访问密码，请先填写并保存密码".to_string()));
+    }
+
+    let cfg_snap = state.config.lock().unwrap().clone();
+    let verified_rt = match evaluate_identity_and_capability(
+        &cfg_snap,
+        &profile,
+        &http_probe,
+        cli_probe.as_ref(),
+        false,
+    ) {
+        IdentityCheckOutcome::Verified(rt) => rt,
+        IdentityCheckOutcome::UpgradeRequired(msg) => {
+            let cur_gen = state.registry.current_generation(&profile.id);
+            let _ = state
+                .bridge
+                .register_route(BridgeRouteRegistration {
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
+                    runtime_id: http_probe.runtime_id.clone(),
+                    generation: cur_gen.max(1),
+                    mode: BridgeRouteMode::Aggregated,
+                    base_url: effective_url,
+                    bearer_token: bearer,
+                    fallback_port: profile.fallback_bridge_port,
+                })
+                .await;
+            state.registry.mark_status(
+                &profile.id,
+                cur_gen,
+                ConnectionStatus::UpgradeRequired,
+                Some(msg.clone()),
+                http_probe.hub_version.clone(),
+                Some(http_probe.capabilities.clone()),
+                None,
+            );
+            emit_workspace_changed_and_badge(&app);
+            return Err(msg);
+        }
+        IdentityCheckOutcome::DuplicateRuntime {
+            existing_profile_id,
+            existing_profile_name,
+            ..
+        } => {
+            return Err(format!(
+                "该设备已绑定至已有配置「{existing_profile_name}」({existing_profile_id})，不允许重复加入工作空间，请使用已有连接"
+            ));
+        }
+        IdentityCheckOutcome::IdentityMismatch {
+            observed_runtime_id,
+            message,
+        } => {
+            let gen = state.registry.current_generation(&profile.id);
+            state.bridge.revoke_profile(&profile.id, gen.saturating_add(1));
+            state
+                .registry
+                .mark_identity_mismatch(&profile.id, gen, observed_runtime_id, message.clone());
+            emit_workspace_changed_and_badge(&app);
+            return Err(message);
+        }
+    };
+
+    let cfg_clone = {
+        let mut cfg = state.config.lock().unwrap();
+        let item = cfg
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| "目标配置已被移除".to_string())?;
+        item.runtime_id = Some(verified_rt);
+        item.include_in_workspace = true;
+        save_config(&state.config_dir, &cfg)?;
+        cfg.clone()
+    };
+
+    spawn_profile_watcher(app.clone(), profile_id.clone());
+    refresh_tray_menu(&app, &cfg_clone);
+    emit_workspace_changed_and_badge(&app);
+
+    let profiles = build_profile_views(&state);
+    let view = profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .cloned()
+        .ok_or_else(|| "读取设备配置失败".to_string())?;
+    Ok(JoinWorkspaceResponse {
+        profile: view,
+        profiles,
+        snapshot: build_workspace_snapshot(&state),
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_leave_workspace(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    profile_id: String,
+) -> Result<LeaveWorkspaceResponse, String> {
+    require_bundled_origin(&window)?;
+    let cfg_clone = {
+        let mut cfg = state.config.lock().unwrap();
+        let item = cfg
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| "未找到目标 Hub 配置".to_string())?;
+        item.include_in_workspace = false;
+        save_config(&state.config_dir, &cfg)?;
+        cfg.clone()
+    };
+
+    let next_gen = state.registry.stop_profile_watcher(&profile_id, true);
+    state.bridge.revoke_profile(&profile_id, next_gen);
+    state.ssh_tunnel.stop_profile(&profile_id);
+    refresh_tray_menu(&app, &cfg_clone);
+    emit_workspace_changed_and_badge(&app);
+
+    Ok(LeaveWorkspaceResponse {
+        profiles: build_profile_views(&state),
+        snapshot: build_workspace_snapshot(&state),
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_rebind_runtime(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    profile_id: String,
+) -> Result<JoinWorkspaceResponse, String> {
+    require_bundled_origin(&window)?;
+    let profile = {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| "未找到目标 Hub 配置".to_string())?
+    };
+
+    let bearer = load_hub_password(&state.config_dir, &profile.id);
+    let (_effective_url, http_probe, cli_probe) =
+        probe_profile_cli_and_http(&state, &profile, bearer.as_deref(), None).await?;
+    if !http_probe.reachable {
+        return Err(http_probe
+            .error
+            .unwrap_or_else(|| "目标设备不可达，无法重新绑定身份".to_string()));
+    }
+    if http_probe.auth_required && !http_probe.authenticated {
+        return Err(http_probe
+            .error
+            .unwrap_or_else(|| "访问密码无效，请先更新密码后再重新绑定".to_string()));
+    }
+
+    let cfg_snap = state.config.lock().unwrap().clone();
+    let new_rt = match evaluate_identity_and_capability(
+        &cfg_snap,
+        &profile,
+        &http_probe,
+        cli_probe.as_ref(),
+        true,
+    ) {
+        IdentityCheckOutcome::Verified(rt) => rt,
+        IdentityCheckOutcome::UpgradeRequired(msg) => return Err(msg),
+        IdentityCheckOutcome::DuplicateRuntime {
+            existing_profile_name,
+            ..
+        } => {
+            return Err(format!(
+                "目标运行时已绑定至已有配置「{existing_profile_name}」，无法重复绑定"
+            ));
+        }
+        IdentityCheckOutcome::IdentityMismatch { message, .. } => return Err(message),
+    };
+
+    // Revoke previous bridge route & generation before binding the new runtimeId!
+    let next_gen = state.registry.stop_profile_watcher(&profile_id, false);
+    state.bridge.revoke_profile(&profile_id, next_gen);
+
+    let (rejoined, cfg_clone) = {
+        let mut cfg = state.config.lock().unwrap();
+        let item = cfg
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| "目标配置已被移除".to_string())?;
+        item.runtime_id = Some(new_rt);
+        let inc = item.include_in_workspace;
+        save_config(&state.config_dir, &cfg)?;
+        (inc, cfg.clone())
+    };
+
+    if rejoined {
+        spawn_profile_watcher(app.clone(), profile_id.clone());
+    }
+    refresh_tray_menu(&app, &cfg_clone);
+    emit_workspace_changed_and_badge(&app);
+
+    let profiles = build_profile_views(&state);
+    let view = profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .cloned()
+        .ok_or_else(|| "读取重新绑定后的配置失败".to_string())?;
+    Ok(JoinWorkspaceResponse {
+        profile: view,
+        profiles,
+        snapshot: build_workspace_snapshot(&state),
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_set_wsl_keepalive(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    profile_id: String,
+    enabled: bool,
+) -> Result<SetWslKeepaliveResponse, String> {
+    require_bundled_origin(&window)?;
+    let distro = {
+        let cfg = state.config.lock().unwrap();
+        let profile = cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| "未找到目标 WSL 配置".to_string())?;
+        if profile.kind != HubProfileKind::LocalWsl {
+            return Err("仅 WSL2 设备配置支持「登录后保持此 WSL 在线」".to_string());
+        }
+        profile
+            .wsl_distro
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "该 WSL2 配置缺少发行版名称".to_string())?
+    };
+
+    let distro_clone = distro.clone();
+    let keepalive_status = tauri::async_runtime::spawn_blocking(move || {
+        set_wsl_keepalive(&distro_clone, enabled)
+    })
+    .await
+    .map_err(|e| format!("配置 WSL 登录保活任务异常: {e}"))??;
+
+    {
+        let mut cfg = state.config.lock().unwrap();
+        if let Some(p) = cfg.profiles.iter_mut().find(|p| p.id == profile_id) {
+            p.wsl_keepalive_enabled = enabled;
+            save_config(&state.config_dir, &cfg)?;
+        }
+    }
+    state
+        .registry
+        .update_keepalive_status(&profile_id, keepalive_status.clone());
+    emit_workspace_changed_and_badge(&app);
+
+    let profiles = build_profile_views(&state);
+    let profile = profiles
+        .into_iter()
+        .find(|p| p.id == profile_id)
+        .ok_or_else(|| "读取更新后的 WSL 配置失败".to_string())?;
+    Ok(SetWslKeepaliveResponse {
+        profile,
+        keepalive_status,
+    })
+}
+
+/// Offline-safe WSL connect + wake: never fetches GitHub releases or remote installers.
+#[tauri::command]
+pub async fn desktop_connect_wsl_profile(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    input: ConnectWslProfileInput,
+) -> Result<JoinWorkspaceResponse, String> {
+    require_bundled_origin(&window)?;
+    let distro = validate_wsl_distro_name(&input.distro)?;
+    let port = input.port.unwrap_or(4318);
+    let url = format!("http://127.0.0.1:{port}");
+
+    let (http_probe, cli_probe, wake_err) = wake_wsl_and_probe(&distro, &url, None, true).await;
+    if !http_probe.reachable {
+        return Err(wake_err
+            .or(http_probe.error)
+            .unwrap_or_else(|| format!("WSL2「{distro}」端口 {port} 不可达，请确认已安装并启动 Mangosteen 服务")));
+    }
+
+    let display_name = input
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("本机 WSL ({distro})"));
+
+    let existing_id = {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles
+            .iter()
+            .find(|p| matches_wsl_profile(p, &distro, port))
+            .map(|p| p.id.clone())
+    };
+
+    let want_join = input.join_workspace.unwrap_or(true);
+    let saved_id = {
+        let mut cfg = state.config.lock().unwrap();
+        let created = upsert_profile_with_meta(
+            &mut cfg,
+            existing_id,
+            display_name,
+            url,
+            false,
+            ProfileMetadataPatch {
+                kind: Some(HubProfileKind::LocalWsl),
+                wsl_distro: Some(Some(distro)),
+                ssh_target: Some(None),
+                ssh_remote_port: Some(None),
+                use_ssh_tunnel: Some(false),
+                ..Default::default()
+            },
+        )?;
+        save_config(&state.config_dir, &cfg)?;
+        created.id
+    };
+
+    if want_join {
+        let cfg_snap = state.config.lock().unwrap().clone();
+        let prof = cfg_snap
+            .profiles
+            .iter()
+            .find(|p| p.id == saved_id)
+            .cloned()
+            .ok_or_else(|| "读取 WSL 配置失败".to_string())?;
+        match evaluate_identity_and_capability(
+            &cfg_snap,
+            &prof,
+            &http_probe,
+            cli_probe.as_ref(),
+            false,
+        ) {
+            IdentityCheckOutcome::Verified(rt) => {
+                let mut cfg = state.config.lock().unwrap();
+                if let Some(p) = cfg.profiles.iter_mut().find(|p| p.id == saved_id) {
+                    p.runtime_id = Some(rt);
+                    p.include_in_workspace = true;
+                    save_config(&state.config_dir, &cfg)?;
+                }
+                spawn_profile_watcher(app.clone(), saved_id.clone());
+            }
+            IdentityCheckOutcome::UpgradeRequired(msg) => return Err(msg),
+            IdentityCheckOutcome::DuplicateRuntime {
+                existing_profile_name,
+                ..
+            } => {
+                return Err(format!(
+                    "该 WSL 运行时已绑定至已有配置「{existing_profile_name}」，请直接使用已有连接"
+                ));
+            }
+            IdentityCheckOutcome::IdentityMismatch { message, .. } => return Err(message),
+        }
+    }
+
+    let cfg_clone = state.config.lock().unwrap().clone();
+    refresh_tray_menu(&app, &cfg_clone);
+    emit_workspace_changed_and_badge(&app);
+
+    let profiles = build_profile_views(&state);
+    let profile = profiles
+        .iter()
+        .find(|p| p.id == saved_id)
+        .cloned()
+        .ok_or_else(|| "读取 WSL 配置失败".to_string())?;
+    Ok(JoinWorkspaceResponse {
+        profile,
+        profiles,
+        snapshot: build_workspace_snapshot(&state),
+    })
+}
+
+// ---------- Profile Switch, Test, Navigation & Deeplinks ----------
 
 #[tauri::command]
 pub async fn desktop_switch_profile(
@@ -396,40 +1594,30 @@ pub async fn desktop_switch_profile(
     state: State<'_, DesktopAppState>,
     id: String,
     navigate: Option<bool>,
+    mode: Option<String>,
 ) -> Result<DesktopInfo, String> {
-    require_trusted_desktop_origin(&window, &state)?;
-    let previous_active = {
-        let mut cfg = state.config.lock().unwrap();
-        if !cfg.profiles.iter().any(|p| p.id == id) {
+    let caller = resolve_caller_origin(&window, &state)?;
+    let (validated_pid, _) = validate_detail_window_target(&caller, Some(&id), None)?;
+    let target_id = validated_pid.ok_or_else(|| "未指定目标 Hub 配置".to_string())?;
+    let route_mode = parse_route_mode(mode.as_deref());
+
+    {
+        let cfg = state.config.lock().unwrap();
+        if !cfg.profiles.iter().any(|p| p.id == target_id) {
             return Err("未找到目标 Hub 配置".to_string());
         }
-        let prev = cfg.active_profile_id.clone();
-        cfg.active_profile_id = Some(id);
-        save_config(&state.config_dir, &cfg)?;
-        prev
-    };
-
-    if let Err(err) = sync_bridge_to_active_profile(&app, &state).await {
-        // Restore previous active profile id if tunnel/sync failed, keeping bridge disconnected on failure.
-        if let Some(prev_id) = previous_active {
-            let mut cfg = state.config.lock().unwrap();
-            if cfg.profiles.iter().any(|p| p.id == prev_id) {
-                cfg.active_profile_id = Some(prev_id);
-                let _ = save_config(&state.config_dir, &cfg);
-            }
-        }
-        return Err(err);
     }
 
     if navigate.unwrap_or(true) {
-        if let Some(win) = app.get_webview_window("main") {
-            if let Ok(url) = Url::parse(&format!("{}/", state.bridge_url)) {
-                let _ = win.navigate(url);
-            }
-        }
+        navigate_main_to_profile_route(&app, &state, &target_id, route_mode, "/").await?;
+    } else {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.active_profile_id = Some(target_id);
+        save_config(&state.config_dir, &cfg)?;
+        refresh_tray_menu(&app, &cfg);
     }
 
-    Ok(desktop_get_info(state))
+    Ok(desktop_get_info(window, state))
 }
 
 #[tauri::command]
@@ -441,40 +1629,85 @@ pub async fn desktop_test_hub(
     password: Option<String>,
 ) -> Result<HubProbeResult, String> {
     require_bundled_origin(&window)?;
-    let tunnel_profile = profile_id.as_deref().and_then(|pid| {
+    let existing_profile = profile_id.as_deref().and_then(|pid| {
         let cfg = state.config.lock().unwrap();
-        cfg.profiles
-            .iter()
-            .find(|p| p.id == pid && p.kind == HubProfileKind::RemoteSsh && p.use_ssh_tunnel)
-            .cloned()
+        cfg.profiles.iter().find(|p| p.id == pid).cloned()
     });
-    let base_url = if let Some(tp) = tunnel_profile {
-        match resolve_effective_profile_url(&state, &tp).await {
-            Ok(u) => u,
-            Err(err) => {
-                return Ok(HubProbeResult {
-                    reachable: false,
-                    authenticated: false,
-                    auth_required: false,
-                    hub_version: None,
-                    error: Some(err),
-                });
+
+    // Use a dedicated ephemeral probe slot when testing an unjoined/inactive SSH profile
+    // so active SSH tunnels on other profiles are NEVER disturbed or torn down!
+    let mut ephemeral_slot_to_clean: Option<String> = None;
+    let (base_url, wsl_distro, ssh_target_for_cli) =
+        if let Some(ref prof) = existing_profile {
+            if prof.kind == HubProfileKind::RemoteSsh && prof.use_ssh_tunnel {
+                let slot = if prof.include_in_workspace {
+                    None
+                } else {
+                    let s = format!("probe:{}", prof.id);
+                    ephemeral_slot_to_clean = Some(s.clone());
+                    Some(s)
+                };
+                match resolve_effective_profile_url(&state, prof, slot.as_deref()).await {
+                    Ok(u) => (u, None, prof.ssh_target.clone()),
+                    Err(err) => {
+                        return Ok(HubProbeResult {
+                            reachable: false,
+                            authenticated: false,
+                            auth_required: false,
+                            hub_version: None,
+                            runtime_id: None,
+                            capabilities: Vec::new(),
+                            supports_scope_local: false,
+                            cli_runtime_id: None,
+                            identity_mismatch: false,
+                            duplicate_profile_id: None,
+                            duplicate_profile_name: None,
+                            error: Some(err),
+                        });
+                    }
+                }
+            } else {
+                match normalize_hub_url(&url) {
+                    Ok(u) => (u, prof.wsl_distro.clone(), None),
+                    Err(err) => {
+                        return Ok(HubProbeResult {
+                            reachable: false,
+                            authenticated: false,
+                            auth_required: false,
+                            hub_version: None,
+                            runtime_id: None,
+                            capabilities: Vec::new(),
+                            supports_scope_local: false,
+                            cli_runtime_id: None,
+                            identity_mismatch: false,
+                            duplicate_profile_id: None,
+                            duplicate_profile_name: None,
+                            error: Some(err),
+                        });
+                    }
+                }
             }
-        }
-    } else {
-        match normalize_hub_url(&url) {
-            Ok(u) => u,
-            Err(err) => {
-                return Ok(HubProbeResult {
-                    reachable: false,
-                    authenticated: false,
-                    auth_required: false,
-                    hub_version: None,
-                    error: Some(err),
-                });
+        } else {
+            match normalize_hub_url(&url) {
+                Ok(u) => (u, None, None),
+                Err(err) => {
+                    return Ok(HubProbeResult {
+                        reachable: false,
+                        authenticated: false,
+                        auth_required: false,
+                        hub_version: None,
+                        runtime_id: None,
+                        capabilities: Vec::new(),
+                        supports_scope_local: false,
+                        cli_runtime_id: None,
+                        identity_mismatch: false,
+                        duplicate_profile_id: None,
+                        duplicate_profile_name: None,
+                        error: Some(err),
+                    });
+                }
             }
-        }
-    };
+        };
 
     let explicit_bearer = password
         .as_deref()
@@ -482,100 +1715,121 @@ pub async fn desktop_test_hub(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    // Only reuse stored Keychain credentials when testing the SAME Hub origin.
+    // Only reuse stored Keychain credentials when testing the SAME Hub origin (or same SSH tunnel profile).
     let bearer = explicit_bearer.or_else(|| {
         let pid = profile_id.as_deref()?;
-        let stored_url = {
-            let cfg = state.config.lock().unwrap();
-            cfg.profiles.iter().find(|p| p.id == pid).map(|p| p.url.clone())
-        }?;
-        if !same_url_origin(&stored_url, &base_url) {
-            return None;
+        let prof = existing_profile.as_ref()?;
+        if (prof.kind == HubProfileKind::RemoteSsh && prof.use_ssh_tunnel)
+            || same_url_origin(&prof.url, &base_url)
+        {
+            load_hub_password(&state.config_dir, pid)
+        } else {
+            None
         }
-        load_hub_password(&state.config_dir, pid)
     });
 
-    let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(5));
-    if is_loopback_hub_url(&base_url) {
-        client_builder = client_builder.no_proxy();
-    }
-    let client = match client_builder.build() {
-        Ok(c) => c,
-        Err(e) => {
-            return Ok(HubProbeResult {
-                reachable: false,
-                authenticated: false,
-                auth_required: false,
-                hub_version: None,
-                error: Some(format!("创建网络客户端失败: {e}")),
-            });
+    let (http_probe, cli_probe) = if let Some(ref distro) = wsl_distro {
+        let (hp, cp, wake_err) = wake_wsl_and_probe(distro, &base_url, bearer.as_deref(), true).await;
+        let mut hp = hp;
+        if !hp.reachable && wake_err.is_some() {
+            hp.error = wake_err;
         }
+        (hp, cp)
+    } else {
+        let hp = probe_hub_http(&base_url, bearer.as_deref()).await;
+        let cp = if hp.reachable {
+            if let Some(target) = ssh_target_for_cli {
+                tauri::async_runtime::spawn_blocking(move || probe_ssh_cli_status(&target))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (hp, cp)
     };
 
-    let mut auth_req = client.get(format!("{base_url}/api/auth/status"));
-    if let Some(ref tok) = bearer {
-        auth_req = auth_req.header("Authorization", format!("Bearer {tok}"));
+    if let Some(slot) = ephemeral_slot_to_clean {
+        state.ssh_tunnel.stop_profile(&slot);
     }
 
-    let auth_res = match auth_req.send().await {
-        Ok(res) => res,
-        Err(err) => {
-            return Ok(HubProbeResult {
-                reachable: false,
-                authenticated: false,
-                auth_required: false,
-                hub_version: None,
-                error: Some(format!("无法连接到 Hub：{err}")),
-            });
+    let cli_runtime_id = cli_probe.as_ref().and_then(|c| c.runtime_id.clone());
+    let supports_scope_local = http_probe.supports_scope_local();
+    let mut identity_mismatch = false;
+    let mut duplicate_profile_id = None;
+    let mut duplicate_profile_name = None;
+    let mut final_error = http_probe.error.clone();
+
+    if http_probe.reachable && http_probe.authenticated {
+        let expected_port = existing_profile
+            .as_ref()
+            .filter(|p| p.kind == HubProfileKind::RemoteSsh && p.use_ssh_tunnel)
+            .and_then(|p| p.ssh_remote_port)
+            .unwrap_or_else(|| profile_url_port(&base_url));
+        if let Err(err) = cross_check_runtime_identity(
+            cli_probe.as_ref(),
+            expected_port,
+            http_probe.runtime_id.as_deref(),
+        ) {
+            identity_mismatch = true;
+            final_error = Some(err);
+        } else if let Some(ref rt) = http_probe.runtime_id {
+            let cfg = state.config.lock().unwrap();
+            if let Some(dup) = find_profile_by_runtime_id(&cfg, rt, profile_id.as_deref()) {
+                duplicate_profile_id = Some(dup.id.clone());
+                duplicate_profile_name = Some(dup.name.clone());
+            }
+            if let Some(ref prof) = existing_profile {
+                if let Some(ref bound) = prof.runtime_id {
+                    if !bound.eq_ignore_ascii_case(rt) {
+                        identity_mismatch = true;
+                        final_error = Some(format!(
+                            "设备身份冲突：已绑定 {bound}，探测返回 {rt}"
+                        ));
+                    }
+                }
+            }
         }
-    };
-
-    if !auth_res.status().is_success() {
-        return Ok(HubProbeResult {
-            reachable: false,
-            authenticated: false,
-            auth_required: false,
-            hub_version: None,
-            error: Some(format!("目标服务返回 HTTP {}", auth_res.status().as_u16())),
-        });
     }
-
-    let auth_json = auth_res.json::<Value>().await.unwrap_or_default();
-    let required = auth_json.get("required").and_then(|v| v.as_bool()).unwrap_or(false);
-    let authenticated = auth_json.get("authenticated").and_then(|v| v.as_bool()).unwrap_or(!required);
-
-    if required && !authenticated {
-        return Ok(HubProbeResult {
-            reachable: true,
-            authenticated: false,
-            auth_required: true,
-            hub_version: None,
-            error: Some("该 Hub 开启了局域网访问密码，请输入正确密码".to_string()),
-        });
-    }
-
-    let mut health_req = client.get(format!("{base_url}/api/health"));
-    if let Some(ref tok) = bearer {
-        health_req = health_req.header("Authorization", format!("Bearer {tok}"));
-    }
-    let hub_version = match health_req.send().await {
-        Ok(res) if res.status().is_success() => res
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(ToString::to_string)),
-        _ => None,
-    };
 
     Ok(HubProbeResult {
-        reachable: true,
-        authenticated: true,
-        auth_required: required,
-        hub_version,
-        error: None,
+        reachable: http_probe.reachable,
+        authenticated: http_probe.authenticated,
+        auth_required: http_probe.auth_required,
+        hub_version: http_probe.hub_version,
+        runtime_id: http_probe.runtime_id,
+        capabilities: http_probe.capabilities,
+        supports_scope_local,
+        cli_runtime_id,
+        identity_mismatch,
+        duplicate_profile_id,
+        duplicate_profile_name,
+        error: final_error,
     })
 }
 
+/// Navigates the main window to the built-in Workspace Home (`launcher_url()`).
+#[tauri::command]
+pub fn desktop_open_overview(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<(), String> {
+    let _ = resolve_caller_origin(&window, &state)?;
+    hide_quickbar(&app);
+    hide_tray_popover(&app);
+    show_main_window(&app);
+    if let Some(win) = app.get_webview_window("main") {
+        win.navigate(launcher_url())
+            .map_err(|e| format!("返回工作空间失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Navigates the main window to built-in connection management (`launcher_manage_url()` -> `#manage`).
 #[tauri::command]
 pub fn desktop_open_launcher(app: AppHandle) {
     hide_quickbar(&app);
@@ -587,65 +1841,198 @@ pub fn desktop_open_launcher(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn desktop_open_workspace(
+pub fn desktop_take_overview_notice(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<Option<DeeplinkNotice>, String> {
+    require_bundled_origin(&window)?;
+    Ok(state.pending_overview_notice.lock().unwrap().take())
+}
+
+#[tauri::command]
+pub async fn desktop_open_workspace(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     route: Option<String>,
+    profile_id: Option<String>,
+    runtime_id: Option<String>,
+    mode: Option<String>,
 ) -> Result<(), String> {
+    let caller = resolve_caller_origin(&window, &state)?;
+    let (target_pid, target_rt) = validate_detail_window_target(
+        &caller,
+        profile_id.as_deref(),
+        runtime_id.as_deref(),
+    )?;
+
+    let resolved_pid = if let Some(pid) = target_pid {
+        pid
+    } else if let Some(rt) = target_rt {
+        let cfg = state.config.lock().unwrap();
+        find_profile_by_runtime_id(&cfg, &rt, None)
+            .map(|p| p.id.clone())
+            .ok_or_else(|| format!("未找到已绑定运行时 {rt} 的设备配置"))?
+    } else {
+        // Never silently route to "last active" when target is unspecified — open Workspace Overview!
+        return desktop_open_overview(app, window, state);
+    };
+
+    let route_mode = parse_route_mode(mode.as_deref());
     let suffix = route
         .as_deref()
         .filter(|r| r.starts_with('/'))
         .unwrap_or("/");
-    let target = Url::parse(&format!("{}{}", state.bridge_url, suffix))
-        .map_err(|e| format!("无效的工作台地址: {e}"))?;
-    hide_quickbar(&app);
-    hide_tray_popover(&app);
-    show_main_window(&app);
-    if let Some(win) = app.get_webview_window("main") {
-        win.navigate(target).map_err(|e| format!("打开工作台失败: {e}"))?;
-    }
+    navigate_main_to_profile_route(&app, &state, &resolved_pid, route_mode, suffix).await?;
     Ok(())
 }
 
 #[tauri::command]
-pub fn desktop_focus_task(
+pub async fn desktop_focus_task(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, DesktopAppState>,
+    profile_id: Option<String>,
+    runtime_id: Option<String>,
     project_id: Option<String>,
     task_id: Option<String>,
 ) -> Result<(), String> {
+    let caller = resolve_caller_origin(&window, &state)?;
+    let (validated_pid, validated_rt) = validate_detail_window_target(
+        &caller,
+        profile_id.as_deref(),
+        runtime_id.as_deref(),
+    )?;
+
+    let target_profile = {
+        let cfg = state.config.lock().unwrap();
+        match (validated_pid, validated_rt) {
+            (Some(pid), Some(rt)) => {
+                let prof = cfg
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .cloned()
+                    .ok_or_else(|| "未找到目标设备配置".to_string())?;
+                if let Some(ref bound) = prof.runtime_id {
+                    if !bound.eq_ignore_ascii_case(&rt) {
+                        return Err("目标设备的 profileId 与 runtimeId 不一致".to_string());
+                    }
+                }
+                prof
+            }
+            (Some(pid), None) => cfg
+                .profiles
+                .iter()
+                .find(|p| p.id == pid)
+                .cloned()
+                .ok_or_else(|| "未找到目标设备配置".to_string())?,
+            (None, Some(rt)) => find_profile_by_runtime_id(&cfg, &rt, None)
+                .cloned()
+                .ok_or_else(|| format!("未找到已绑定运行时 {rt} 的设备配置"))?,
+            (None, None) => {
+                return Err("请明确指定目标设备（profileId 或 runtimeId）".to_string());
+            }
+        }
+    };
+
+    if state
+        .registry
+        .get_meta(&target_profile.id)
+        .is_some_and(|m| m.status == ConnectionStatus::IdentityMismatch)
+    {
+        return Err("目标设备存在身份校验冲突，已阻断跳转".to_string());
+    }
+
     hide_quickbar(&app);
     hide_tray_popover(&app);
     show_main_window(&app);
 
-    let target = DeepLinkTarget {
-        project: project_id.filter(|s| !s.trim().is_empty()),
-        task: task_id.filter(|s| !s.trim().is_empty()),
-    };
+    let clean_proj = project_id.filter(|s| !s.trim().is_empty());
+    let clean_task = task_id.filter(|s| !s.trim().is_empty());
 
-    let current_is_bridge = app
+    let current_main_route = app
         .get_webview_window("main")
         .and_then(|w| w.url().ok())
-        .is_some_and(|u| u.as_str().starts_with(&state.bridge_url));
+        .and_then(|u| state.bridge.resolve_window_route(&u));
 
-    if current_is_bridge {
-        let _ = app.emit("desktop:navigate", &target);
-    } else if let Some(win) = app.get_webview_window("main") {
-        let route = target.to_relative_route();
-        let url = Url::parse(&format!("{}{}", state.bridge_url, route))
-            .map_err(|e| format!("构造任务地址失败: {e}"))?;
-        let _ = win.navigate(url);
+    // Only emit `desktop:navigate` in-place if `"main"` is ALREADY on this exact profile's Local bridge origin!
+    if current_main_route.as_ref().is_some_and(|r| {
+        r.profile_id == target_profile.id && r.mode == BridgeRouteMode::Local
+    }) {
+        let _ = app.emit_to(
+            "main",
+            "desktop:navigate",
+            NavigatePayload {
+                profile_id: Some(target_profile.id),
+                runtime_id: target_profile.runtime_id,
+                project: clean_proj,
+                task: clean_task,
+            },
+        );
+        return Ok(());
     }
+
+    let dl = DeepLinkTarget {
+        runtime: target_profile.runtime_id.clone(),
+        project: clean_proj,
+        task: clean_task,
+    };
+    *state.pending_deeplink.lock().unwrap() = Some(dl.clone());
+    let rel = dl.to_relative_route();
+    navigate_main_to_profile_route(&app, &state, &target_profile.id, BridgeRouteMode::Local, &rel)
+        .await?;
     Ok(())
 }
 
 #[tauri::command]
-pub fn desktop_set_badge_count(app: AppHandle, count: u32) {
+pub fn desktop_set_badge_count(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    count: u32,
+) {
+    let cfg = state.config.lock().unwrap().clone();
+    let has_joined = cfg.profiles.iter().any(|p| p.include_in_workspace);
+    let caller_is_bundled = window
+        .url()
+        .ok()
+        .is_some_and(|u| is_bundled_tauri_url(&u));
+
+    if has_joined {
+        // M4 §4: Never let a single detail page clobber the aggregated deduplicated badge count!
+        if should_ignore_detail_badge_override(caller_is_bundled, has_joined) {
+            return;
+        }
+        let sources = state
+            .registry
+            .build_joined_source_snapshots(&cfg, &state.bridge);
+        let dedup = compute_deduplicated_badge_count(&sources);
+        update_tray_badge(&app, dedup);
+        return;
+    }
+
     update_tray_badge(&app, count);
 }
 
 #[tauri::command]
-pub fn desktop_send_notification(app: AppHandle, title: String, body: Option<String>) {
+pub fn desktop_send_notification(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    title: String,
+    body: Option<String>,
+) {
+    // M4 §4: Suppress duplicate notifications from detail pages whose profile already has a native watcher.
+    if let Ok(CallerOrigin::Bridge(route)) = resolve_caller_origin(&window, &state) {
+        if state
+            .registry
+            .get_meta(&route.profile_id)
+            .is_some_and(|m| m.has_active_watcher)
+        {
+            return;
+        }
+    }
     let mut builder = app.notification().builder().title(title);
     if let Some(text) = body.filter(|b| !b.trim().is_empty()) {
         builder = builder.body(text);
@@ -691,7 +2078,7 @@ pub fn desktop_open_external_url(
     state: State<'_, DesktopAppState>,
     url: String,
 ) -> Result<(), String> {
-    require_trusted_desktop_origin(&window, &state)?;
+    let _ = resolve_caller_origin(&window, &state)?;
     let parsed = Url::parse(url.trim()).map_err(|_| "无效的链接地址".to_string())?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
@@ -702,7 +2089,7 @@ pub fn desktop_open_external_url(
         .map_err(|e| format!("打开外部链接失败: {e}"))
 }
 
-// ---------- M2: Local Editors, Terminal & WSL Mapping ----------
+// ---------- Local Editors, Terminal & WSL Mapping ----------
 
 #[tauri::command]
 pub fn desktop_list_editors(state: State<'_, DesktopAppState>) -> EditorEnvironmentInfo {
@@ -721,9 +2108,11 @@ pub fn desktop_set_preferred_editor(
     state: State<'_, DesktopAppState>,
     editor_id: Option<String>,
 ) -> Result<Option<String>, String> {
-    require_trusted_desktop_origin(&window, &state)?;
+    let _ = resolve_caller_origin(&window, &state)?;
     let mut cfg = state.config.lock().unwrap();
-    cfg.preferred_editor = editor_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    cfg.preferred_editor = editor_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     save_config(&state.config_dir, &cfg)?;
     Ok(cfg.preferred_editor.clone())
 }
@@ -735,13 +2124,16 @@ pub fn desktop_set_node_wsl_distro(
     node_id: String,
     distro: Option<String>,
 ) -> Result<(), String> {
-    require_trusted_desktop_origin(&window, &state)?;
+    let _ = resolve_caller_origin(&window, &state)?;
     let nid = node_id.trim().to_string();
     if nid.is_empty() {
         return Err("节点 ID 不能为空".to_string());
     }
     let mut cfg = state.config.lock().unwrap();
-    match distro.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    match distro
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
         Some(d) => {
             cfg.node_wsl_map.insert(nid, d);
         }
@@ -752,15 +2144,44 @@ pub fn desktop_set_node_wsl_distro(
     save_config(&state.config_dir, &cfg)
 }
 
+fn infer_window_wsl_distro(
+    caller: &CallerOrigin,
+    cfg: &DesktopConfig,
+    explicit: Option<&str>,
+    node_id: Option<&str>,
+) -> Option<String> {
+    if let Some(d) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(d.to_string());
+    }
+    if node_id.is_none() || node_id == Some("local") {
+        if let CallerOrigin::Bridge(route) = caller {
+            if let Some(prof) = cfg.profiles.iter().find(|p| p.id == route.profile_id) {
+                if prof.kind == HubProfileKind::LocalWsl {
+                    return prof.wsl_distro.clone();
+                }
+            }
+        }
+    }
+    None
+}
+
 #[tauri::command]
 pub fn desktop_open_in_editor(
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
-    req: OpenInEditorRequest,
+    mut req: OpenInEditorRequest,
 ) -> Result<String, String> {
-    require_trusted_desktop_origin(&window, &state)?;
+    let caller = resolve_caller_origin(&window, &state)?;
     let (preferred, wsl_map) = {
         let cfg = state.config.lock().unwrap();
+        if req.wsl_distro.is_none() {
+            req.wsl_distro = infer_window_wsl_distro(
+                &caller,
+                &cfg,
+                req.wsl_distro.as_deref(),
+                req.node_id.as_deref(),
+            );
+        }
         (cfg.preferred_editor.clone(), cfg.node_wsl_map.clone())
     };
     launch_in_editor(&req, preferred.as_deref(), &wsl_map)
@@ -774,9 +2195,13 @@ pub fn desktop_open_in_terminal(
     node_id: Option<String>,
     wsl_distro: Option<String>,
 ) -> Result<(), String> {
-    require_trusted_desktop_origin(&window, &state)?;
-    let wsl_map = state.config.lock().unwrap().node_wsl_map.clone();
-    launch_in_terminal(&path, node_id.as_deref(), wsl_distro.as_deref(), &wsl_map)
+    let caller = resolve_caller_origin(&window, &state)?;
+    let (wsl_map, eff_distro) = {
+        let cfg = state.config.lock().unwrap();
+        let d = infer_window_wsl_distro(&caller, &cfg, wsl_distro.as_deref(), node_id.as_deref());
+        (cfg.node_wsl_map.clone(), d)
+    };
+    launch_in_terminal(&path, node_id.as_deref(), eff_distro.as_deref(), &wsl_map)
 }
 
 #[tauri::command]
@@ -787,12 +2212,16 @@ pub fn desktop_reveal_in_file_manager(
     node_id: Option<String>,
     wsl_distro: Option<String>,
 ) -> Result<(), String> {
-    require_trusted_desktop_origin(&window, &state)?;
-    let wsl_map = state.config.lock().unwrap().node_wsl_map.clone();
-    launch_in_file_manager(&path, node_id.as_deref(), wsl_distro.as_deref(), &wsl_map)
+    let caller = resolve_caller_origin(&window, &state)?;
+    let (wsl_map, eff_distro) = {
+        let cfg = state.config.lock().unwrap();
+        let d = infer_window_wsl_distro(&caller, &cfg, wsl_distro.as_deref(), node_id.as_deref());
+        (cfg.node_wsl_map.clone(), d)
+    };
+    launch_in_file_manager(&path, node_id.as_deref(), eff_distro.as_deref(), &wsl_map)
 }
 
-// ---------- M2: Global Quick Command Bar & Tray Popover ----------
+// ---------- Global Quick Command Bar & Tray Popover (M4 unified snapshot + structured IDs) ----------
 
 #[tauri::command]
 pub fn desktop_open_quickbar(app: AppHandle) {
@@ -832,106 +2261,63 @@ pub fn desktop_set_quickbar_shortcut(
 
 #[tauri::command]
 pub async fn desktop_quick_list_projects(
+    window: WebviewWindow,
     state: State<'_, DesktopAppState>,
 ) -> Result<QuickProjectsResponse, String> {
-    let Some(target) = state.bridge.get_target().await else {
-        return Ok(QuickProjectsResponse {
-            connected: false,
-            hub_name: None,
-            active_project_id: None,
-            projects: Vec::new(),
-            error: Some("尚未配置活动的 Hub 连接".to_string()),
-        });
-    };
-
-    let url = format!("{}/api/hub/state", target.base_url.trim_end_matches('/'));
-    let req = apply_hub_auth(state.bridge.client_for(&url).get(&url).timeout(Duration::from_secs(6)), &target);
-    let res = match req.send().await {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            return Ok(QuickProjectsResponse {
-                connected: false,
-                hub_name: Some(target.profile_name),
-                active_project_id: None,
-                projects: Vec::new(),
-                error: Some(format!("Hub 返回 HTTP {}", r.status().as_u16())),
-            });
-        }
-        Err(e) => {
-            return Ok(QuickProjectsResponse {
-                connected: false,
-                hub_name: Some(target.profile_name),
-                active_project_id: None,
-                projects: Vec::new(),
-                error: Some(format!("无法连接 Hub: {e}")),
-            });
-        }
-    };
-
-    let data = res.json::<Value>().await.unwrap_or_default();
-    let mut node_names = std::collections::HashMap::<String, (String, bool)>::new();
-    if let Some(nodes) = data.get("nodes").and_then(|v| v.as_array()) {
-        for n in nodes {
-            if let Some(id) = n.get("id").and_then(|v| v.as_str()) {
-                let name = n.get("name").and_then(|v| v.as_str()).unwrap_or(id).to_string();
-                let online = n.get("online").and_then(|v| v.as_bool()).unwrap_or(true);
-                node_names.insert(id.to_string(), (name, online));
-            }
-        }
-    }
+    require_bundled_origin(&window)?;
+    let snap = build_workspace_snapshot(&state);
+    let total_source_count = snap.sources.len();
+    let online_sources: Vec<&WorkspaceSourceSnapshot> = snap
+        .sources
+        .iter()
+        .filter(|s| s.status == ConnectionStatus::Online)
+        .collect();
+    let online_source_count = online_sources.len();
 
     let mut projects = Vec::new();
-    if let Some(gw) = data.get("generalWorkspace") {
-        let gw_id = gw.get("id").and_then(|v| v.as_str()).unwrap_or("__general__").to_string();
-        let gw_name = gw.get("name").and_then(|v| v.as_str()).unwrap_or("通用对话").to_string();
-        let gw_root = gw.get("root").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        projects.push(QuickProjectOption {
-            id: gw_id,
-            name: gw_name,
-            root: gw_root,
-            node_id: "local".to_string(),
-            node_name: Some("通用".to_string()),
-            online: true,
-            is_general: true,
-        });
-    }
-
-    if let Some(items) = data.get("projects").and_then(|v| v.as_array()) {
-        for p in items {
-            let Some(id) = p.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or(id).to_string();
-            let root = p.get("root").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let node_id = p.get("nodeId").and_then(|v| v.as_str()).unwrap_or("local").to_string();
-            let (node_name, online) = node_names
-                .get(&node_id)
-                .map(|(n, o)| (Some(n.clone()), *o))
-                .unwrap_or((None, true));
+    for src in &snap.sources {
+        let is_online = src.status == ConnectionStatus::Online;
+        for p in &src.projects {
             projects.push(QuickProjectOption {
-                id: id.to_string(),
-                name,
-                root,
-                node_id,
-                node_name,
-                online,
-                is_general: false,
+                profile_id: src.profile_id.clone(),
+                runtime_id: src.runtime_id.clone(),
+                profile_name: src.name.clone(),
+                generation: src.generation,
+                id: p.id.clone(),
+                name: p.name.clone(),
+                root: p.root.clone(),
+                node_id: "local".to_string(),
+                node_name: Some(src.name.clone()),
+                online: is_online && p.online && !p.stale,
+                stale: !is_online || p.stale,
+                is_general: p.is_general,
             });
         }
     }
 
-    let active_project_id = data
-        .get("activeProjectId")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string)
-        .or_else(|| projects.first().map(|p| p.id.clone()));
+    let hub_name = match online_source_count {
+        0 => None,
+        1 => Some(online_sources[0].name.clone()),
+        n => Some(format!("{n} 台设备在线")),
+    };
+    let error = if total_source_count == 0 {
+        Some("工作空间尚未加入任何设备，请在工作空间首页添加并连接设备".to_string())
+    } else if online_source_count == 0 {
+        Some("当前所有已加入设备均离线或未就绪".to_string())
+    } else {
+        None
+    };
 
+    // Never silently default `active_project_id` to a "last used" project when unspecified!
     Ok(QuickProjectsResponse {
-        connected: true,
-        hub_name: Some(target.profile_name),
-        active_project_id,
+        connected: online_source_count > 0,
+        online_source_count,
+        total_source_count,
+        hub_name,
+        active_profile_id: snap.active_profile_id,
+        active_project_id: None,
         projects,
-        error: None,
+        error,
     })
 }
 
@@ -942,38 +2328,66 @@ pub async fn desktop_quick_dispatch_task(
     state: State<'_, DesktopAppState>,
     input: QuickDispatchInput,
 ) -> Result<QuickDispatchResult, String> {
-    require_trusted_desktop_origin(&window, &state)?;
+    require_bundled_origin(&window)?;
+    let profile_id = input.profile_id.trim().to_string();
+    let project_id = input.project_id.trim().to_string();
+    if profile_id.is_empty() {
+        return Err("请明确选择目标设备，不允许默认写入最近设备".to_string());
+    }
+    if project_id.is_empty() {
+        return Err("请明确选择目标项目，不允许默认写入最近项目".to_string());
+    }
     let prompt = input.prompt.trim();
     if prompt.is_empty() && input.attachment.is_none() {
         return Err("请输入任务内容或粘贴图片".to_string());
     }
-    let Some(target) = state.bridge.get_target().await else {
-        return Err("尚未配置活动的 Hub 连接".to_string());
-    };
-    let base = target.base_url.trim_end_matches('/');
+
+    // Pin target `(base_url, runtime_id, generation)` + per-profile keychain token BEFORE writing.
+    let (base_url, bound_runtime_id, pinned_gen) = state.registry.validate_write_target(
+        &profile_id,
+        input.runtime_id.as_deref(),
+        input.generation,
+        Some(&project_id),
+        None,
+    )?;
+    let bearer = load_hub_password(&state.config_dir, &profile_id);
+    let base = base_url.trim_end_matches('/');
 
     let mut staged_attachment_ids: Vec<String> = Vec::new();
     if let Some(att) = input.attachment {
         let bytes = BASE64
             .decode(att.base64.trim())
             .map_err(|e| format!("解析粘贴图片失败: {e}"))?;
-        let upload_url = match input.node_id.as_deref() {
-            Some(nid) if !nid.is_empty() && nid != "local" => {
-                format!("{base}/api/uploads?node={}", url::form_urlencoded::byte_serialize(nid.as_bytes()).collect::<String>())
-            }
-            _ => format!("{base}/api/uploads"),
-        };
+        let upload_url = format!("{base}/api/uploads");
         let part = reqwest::multipart::Part::bytes(bytes)
             .file_name(att.file_name)
             .mime_str(&att.mime_type)
             .map_err(|e| format!("构造上传附件失败: {e}"))?;
         let form = reqwest::multipart::Form::new().part("files", part);
-        let up_res = apply_hub_auth(state.bridge.client_for(&upload_url).post(&upload_url).multipart(form), &target)
-            .send()
-            .await
-            .map_err(|e| format!("上传图片附件失败: {e}"))?;
+        let up_res = apply_bearer_and_origin(
+            state
+                .bridge
+                .client_for(&upload_url)
+                .post(&upload_url)
+                .timeout(Duration::from_secs(20))
+                .multipart(form),
+            base,
+            bearer.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                "结果未知，请刷新确认（上传附件超时）".to_string()
+            } else {
+                format!("上传图片附件失败: {e}")
+            }
+        })?;
         if !up_res.status().is_success() {
-            return Err(format!("上传图片附件返回 HTTP {}", up_res.status().as_u16()));
+            return Err(format!(
+                "上传图片附件返回 HTTP {}",
+                up_res.status().as_u16()
+            ));
         }
         let up_json = up_res.json::<Value>().await.unwrap_or_default();
         if let Some(arr) = up_json.get("attachments").and_then(|v| v.as_array()) {
@@ -985,7 +2399,12 @@ pub async fn desktop_quick_dispatch_task(
         }
     }
 
-    let proj_q: String = url::form_urlencoded::byte_serialize(input.project_id.as_bytes()).collect();
+    // Re-verify pinned generation before task creation so upload and dispatch stay atomically pinned to the same profile+generation!
+    if state.registry.current_generation(&profile_id) != pinned_gen {
+        return Err("目标设备连接代次已变更，已中止派发，请刷新后重试".to_string());
+    }
+
+    let proj_q: String = url::form_urlencoded::byte_serialize(project_id.as_bytes()).collect();
     let create_url = format!("{base}/api/tasks?project={proj_q}");
     let mode = match input.mode.as_deref() {
         Some("plan") => "plan",
@@ -999,14 +2418,31 @@ pub async fn desktop_quick_dispatch_task(
         payload["stagedAttachmentIds"] = serde_json::json!(staged_attachment_ids);
     }
 
-    let res = apply_hub_auth(state.bridge.client_for(&create_url).post(&create_url).json(&payload), &target)
-        .send()
-        .await
-        .map_err(|e| format!("派发任务失败: {e}"))?;
+    let res = apply_bearer_and_origin(
+        state
+            .bridge
+            .client_for(&create_url)
+            .post(&create_url)
+            .timeout(Duration::from_secs(20))
+            .json(&payload),
+        base,
+        bearer.as_deref(),
+    )
+    .send()
+    .await
+    .map_err(|e| {
+        if e.is_timeout() {
+            "结果未知，请刷新确认（任务派发请求超时）".to_string()
+        } else {
+            format!("派发任务失败: {e}")
+        }
+    })?;
+
     if !res.status().is_success() {
         let err_text = res.text().await.unwrap_or_default();
         return Err(format!("派发任务失败：{err_text}"));
     }
+
     let body = res.json::<Value>().await.unwrap_or_default();
     let task_id = body
         .pointer("/detail/state/id")
@@ -1019,85 +2455,95 @@ pub async fn desktop_quick_dispatch_task(
         .unwrap_or("新任务")
         .to_string();
 
+    let _ = state.registry.trigger_refresh(&profile_id);
     hide_quickbar(&app);
+
+    let profile_name = {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| profile_id.clone())
+    };
     let _ = app
         .notification()
         .builder()
-        .title("Mangosteen · 已异步派发任务")
+        .title(format!("[{profile_name}] Mangosteen · 已异步派发任务"))
         .body(&title)
         .show();
 
     if input.open_main_window.unwrap_or(false) && !task_id.is_empty() {
-        let _ = desktop_focus_task(app, state, Some(input.project_id.clone()), Some(task_id.clone()));
+        let _ = desktop_focus_task(
+            app,
+            window,
+            state,
+            Some(profile_id.clone()),
+            Some(bound_runtime_id.clone()),
+            Some(project_id.clone()),
+            Some(task_id.clone()),
+        )
+        .await;
     }
 
     Ok(QuickDispatchResult {
+        profile_id,
+        runtime_id: bound_runtime_id,
         task_id,
-        project_id: input.project_id,
+        project_id,
         title,
     })
 }
 
 #[tauri::command]
 pub async fn desktop_tray_snapshot(
+    window: WebviewWindow,
     state: State<'_, DesktopAppState>,
 ) -> Result<TraySnapshot, String> {
-    let Some(target) = state.bridge.get_target().await else {
-        return Ok(TraySnapshot {
-            connected: false,
-            hub_name: None,
-            hub_url: None,
-            tasks: Vec::new(),
-            elicitations: Vec::new(),
-            error: Some("尚未配置 Hub 连接".to_string()),
-        });
+    require_bundled_origin(&window)?;
+    let snap = build_workspace_snapshot(&state);
+    let total_source_count = snap.sources.len();
+    let online_sources: Vec<&WorkspaceSourceSnapshot> = snap
+        .sources
+        .iter()
+        .filter(|s| s.status == ConnectionStatus::Online)
+        .collect();
+    let online_source_count = online_sources.len();
+
+    let hub_name = match online_source_count {
+        0 => None,
+        1 => Some(online_sources[0].name.clone()),
+        n => Some(format!("{n} 台设备在线")),
+    };
+    let hub_url = if online_source_count == 1 {
+        Some(online_sources[0].url.clone())
+    } else {
+        None
     };
 
-    let url = format!("{}/api/hub/attention", target.base_url.trim_end_matches('/'));
-    let req = apply_hub_auth(state.bridge.client_for(&url).get(&url).timeout(Duration::from_secs(6)), &target);
-    let res = match req.send().await {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            return Ok(TraySnapshot {
-                connected: false,
-                hub_name: Some(target.profile_name),
-                hub_url: Some(target.base_url),
-                tasks: Vec::new(),
-                elicitations: Vec::new(),
-                error: Some(format!("Hub 返回 HTTP {}", r.status().as_u16())),
-            });
-        }
-        Err(e) => {
-            return Ok(TraySnapshot {
-                connected: false,
-                hub_name: Some(target.profile_name),
-                hub_url: Some(target.base_url),
-                tasks: Vec::new(),
-                elicitations: Vec::new(),
-                error: Some(format!("无法连接 Hub: {e}")),
-            });
-        }
-    };
+    let mut tasks = Vec::with_capacity(snap.merged_attention.len() + snap.merged_running.len());
+    tasks.extend(snap.merged_attention);
+    tasks.extend(snap.merged_running);
 
-    let data = res.json::<Value>().await.unwrap_or_default();
-    let tasks = data
-        .get("tasks")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let elicitations = data
-        .get("elicitations")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let error = if total_source_count == 0 {
+        Some("尚未加入任何设备到工作空间".to_string())
+    } else if online_source_count == 0 {
+        Some("当前没有在线设备".to_string())
+    } else {
+        None
+    };
 
     Ok(TraySnapshot {
-        connected: true,
-        hub_name: Some(target.profile_name),
-        hub_url: Some(target.base_url),
+        connected: online_source_count > 0,
+        online_source_count,
+        total_source_count,
+        hub_name,
+        hub_url,
+        badge_count: snap.badge_count,
+        sources: snap.sources,
         tasks,
-        elicitations,
-        error: None,
+        elicitations: snap.merged_elicitations,
+        error,
     })
 }
 
@@ -1106,14 +2552,38 @@ pub async fn desktop_tray_answer_elicitation(
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     input: AnswerElicitationInput,
-) -> Result<(), String> {
-    require_trusted_desktop_origin(&window, &state)?;
-    let Some(target) = state.bridge.get_target().await else {
-        return Err("尚未配置活动的 Hub 连接".to_string());
+) -> Result<AnswerElicitationResult, String> {
+    require_bundled_origin(&window)?;
+    let profile_id = input.profile_id.trim().to_string();
+    if profile_id.is_empty() {
+        return Err("缺少目标设备标识 profileId".to_string());
+    }
+
+    let (base_url, _bound_rt, _pinned_gen) = match state.registry.validate_write_target(
+        &profile_id,
+        input.runtime_id.as_deref(),
+        input.generation,
+        None,
+        Some((&input.run_id, &input.elicitation_id)),
+    ) {
+        Ok(target) => target,
+        Err(code) if code == "ELICITATION_ALREADY_RESOLVED" => {
+            let _ = state.registry.trigger_refresh(&profile_id);
+            return Ok(AnswerElicitationResult {
+                ok: false,
+                conflict: true,
+                unknown_outcome: false,
+                message: Some("该确认项已在其他端处理，已刷新状态".to_string()),
+            });
+        }
+        Err(err) => return Err(err),
     };
-    let base = target.base_url.trim_end_matches('/');
+
+    let bearer = load_hub_password(&state.config_dir, &profile_id);
+    let base = base_url.trim_end_matches('/');
     let run_id: String = url::form_urlencoded::byte_serialize(input.run_id.as_bytes()).collect();
-    let elicit_id: String = url::form_urlencoded::byte_serialize(input.elicitation_id.as_bytes()).collect();
+    let elicit_id: String =
+        url::form_urlencoded::byte_serialize(input.elicitation_id.as_bytes()).collect();
     let url = match input.project_id.as_deref().filter(|s| !s.is_empty()) {
         Some(pid) => {
             let pid_q: String = url::form_urlencoded::byte_serialize(pid.as_bytes()).collect();
@@ -1126,18 +2596,42 @@ pub async fn desktop_tray_answer_elicitation(
     if let Some(content) = input.content {
         payload["content"] = content;
     }
-    let res = apply_hub_auth(state.bridge.client_for(&url).post(&url).json(&payload), &target)
-        .send()
-        .await
-        .map_err(|e| format!("提交确认失败: {e}"))?;
-    if !res.status().is_success() {
-        let msg = res.text().await.unwrap_or_default();
-        return Err(format!("提交确认失败：{msg}"));
-    }
-    Ok(())
+
+    let res = match apply_bearer_and_origin(
+        state
+            .bridge
+            .client_for(&url)
+            .post(&url)
+            .timeout(Duration::from_secs(15))
+            .json(&payload),
+        base,
+        bearer.as_deref(),
+    )
+    .send()
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = state.registry.trigger_refresh(&profile_id);
+            if e.is_timeout() {
+                return Ok(AnswerElicitationResult {
+                    ok: false,
+                    conflict: false,
+                    unknown_outcome: true,
+                    message: Some("结果未知，请刷新确认".to_string()),
+                });
+            }
+            return Err(format!("提交确认失败: {e}"));
+        }
+    };
+
+    let status = res.status().as_u16();
+    let body_text = res.text().await.unwrap_or_default();
+    let _ = state.registry.trigger_refresh(&profile_id);
+    classify_elicitation_http_response(status, &body_text)
 }
 
-// ---------- M2: Native Dialog, Clipboard & Screenshot ----------
+// ---------- Native Dialog ----------
 
 #[tauri::command]
 pub async fn desktop_pick_directory(
@@ -1146,7 +2640,7 @@ pub async fn desktop_pick_directory(
     state: State<'_, DesktopAppState>,
     default_path: Option<String>,
 ) -> Result<Option<String>, String> {
-    require_trusted_desktop_origin(&window, &state)?;
+    let _ = resolve_caller_origin(&window, &state)?;
     let app_clone = app.clone();
     tokio::task::spawn_blocking(move || {
         let mut builder = app_clone.dialog().file().set_title("选择项目文件夹");
@@ -1159,63 +2653,14 @@ pub async fn desktop_pick_directory(
     .map_err(|e| format!("打开文件夹选择器失败: {e}"))?
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProvisionWslHubInput {
-    pub distro: String,
-    pub port: Option<u16>,
-    pub name: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProvisionSshHubInput {
-    pub ssh_target: String,
-    pub name: Option<String>,
-    pub remote_port: Option<u16>,
-    pub use_tunnel: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProvisionWslNodeInput {
-    pub distro: String,
-    pub hub_url: String,
-    pub node_id: String,
-    pub token: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProvisionSshNodeInput {
-    pub ssh_target: String,
-    pub hub_url: String,
-    pub node_id: String,
-    pub token: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProvisionLocalNodeInput {
-    pub hub_url: String,
-    pub node_id: String,
-    pub token: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProvisionHubResponse {
-    pub provision: ProvisionResult,
-    pub profile: HubProfileView,
-    pub profiles: Vec<HubProfileView>,
-}
+// ---------- Unified Provisioning & Auto-Update ----------
 
 #[tauri::command]
 pub async fn desktop_detect_environment(
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
 ) -> Result<DesktopEnvironmentInfo, String> {
-    require_trusted_desktop_origin(&window, &state)?;
+    let _ = resolve_caller_origin(&window, &state)?;
     Ok(detect_environment().await)
 }
 
@@ -1225,11 +2670,13 @@ async fn finish_provision_hub(
     provision: ProvisionResult,
     profile_id: Option<String>,
     name: String,
-    patch: ProfileMetadataPatch,
+    mut patch: ProfileMetadataPatch,
+    join_workspace: bool,
     save_err: &str,
 ) -> Result<ProvisionHubResponse, String> {
     let saved = {
         let mut cfg = state.config.lock().unwrap();
+        patch.include_in_workspace = Some(false);
         let profile = upsert_profile_with_meta(
             &mut cfg,
             profile_id,
@@ -1241,7 +2688,37 @@ async fn finish_provision_hub(
         save_config(&state.config_dir, &cfg)?;
         profile
     };
-    sync_bridge_to_active_profile(app, state).await?;
+
+    if join_workspace {
+        let bearer = load_hub_password(&state.config_dir, &saved.id);
+        if let Ok((_eff_url, http_probe, cli_probe)) =
+            probe_profile_cli_and_http(state, &saved, bearer.as_deref(), None).await
+        {
+            if http_probe.reachable && http_probe.authenticated {
+                let cfg_snap = state.config.lock().unwrap().clone();
+                if let IdentityCheckOutcome::Verified(rt) = evaluate_identity_and_capability(
+                    &cfg_snap,
+                    &saved,
+                    &http_probe,
+                    cli_probe.as_ref(),
+                    false,
+                ) {
+                    let mut cfg = state.config.lock().unwrap();
+                    if let Some(p) = cfg.profiles.iter_mut().find(|p| p.id == saved.id) {
+                        p.runtime_id = Some(rt);
+                        p.include_in_workspace = true;
+                        let _ = save_config(&state.config_dir, &cfg);
+                    }
+                    spawn_profile_watcher(app.clone(), saved.id.clone());
+                }
+            }
+        }
+    }
+
+    let cfg_clone = state.config.lock().unwrap().clone();
+    refresh_tray_menu(app, &cfg_clone);
+    emit_workspace_changed_and_badge(app);
+
     let profiles = build_profile_views(state);
     let view = profiles
         .iter()
@@ -1265,11 +2742,18 @@ pub async fn desktop_provision_local_hub(
     require_bundled_origin(&window)?;
     let port = port.unwrap_or(4318);
     let provision = provision_local_mac_hub(&app, port).await?;
+    let existing_id = {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles
+            .iter()
+            .find(|p| p.kind == HubProfileKind::LocalMac && profile_url_port(&p.url) == port)
+            .map(|p| p.id.clone())
+    };
     finish_provision_hub(
         &app,
         &state,
         provision,
-        Some("local-default".to_string()),
+        existing_id,
         "本机 Hub".to_string(),
         ProfileMetadataPatch {
             kind: Some(HubProfileKind::LocalMac),
@@ -1277,7 +2761,9 @@ pub async fn desktop_provision_local_hub(
             ssh_target: Some(None),
             ssh_remote_port: Some(None),
             use_ssh_tunnel: Some(false),
+            ..Default::default()
         },
+        true,
         "保存本机 Hub 配置失败",
     )
     .await
@@ -1293,7 +2779,8 @@ pub async fn desktop_provision_wsl_hub(
     require_bundled_origin(&window)?;
     let distro = validate_wsl_distro_name(&input.distro)?;
     let port = input.port.unwrap_or(4318);
-    let provision = provision_wsl_hub(&app, &distro, port).await?;
+    let allow_download = input.allow_download.unwrap_or(true);
+    let provision = provision_wsl_hub(&app, &distro, port, allow_download).await?;
     let name = input
         .name
         .as_deref()
@@ -1305,9 +2792,8 @@ pub async fn desktop_provision_wsl_hub(
         let cfg = state.config.lock().unwrap();
         cfg.profiles
             .iter()
-            .find(|p| p.kind == HubProfileKind::LocalWsl && p.wsl_distro.as_deref() == Some(distro.as_str()))
+            .find(|p| matches_wsl_profile(p, &distro, port))
             .map(|p| p.id.clone())
-            .or_else(|| Some("local-default".to_string()))
     };
     finish_provision_hub(
         &app,
@@ -1321,7 +2807,9 @@ pub async fn desktop_provision_wsl_hub(
             ssh_target: Some(None),
             ssh_remote_port: Some(None),
             use_ssh_tunnel: Some(false),
+            ..Default::default()
         },
+        input.join_workspace.unwrap_or(true),
         "保存 WSL Hub 配置失败",
     )
     .await
@@ -1348,18 +2836,18 @@ pub async fn desktop_provision_ssh_hub(
         .map(str::to_string)
         .unwrap_or_else(|| format!("SSH · {ssh_target}"));
 
+    // Match strictly by BOTH ssh_target and remote_port so same-host different-port deployments stay distinct!
     let existing_id = {
         let cfg = state.config.lock().unwrap();
         cfg.profiles
             .iter()
-            .find(|p| p.kind == HubProfileKind::RemoteSsh && p.ssh_target.as_deref() == Some(ssh_target.as_str()))
+            .find(|p| matches_ssh_profile(p, &ssh_target, remote_port))
             .map(|p| p.id.clone())
     };
     let candidate_id = existing_id
         .clone()
         .unwrap_or_else(|| format!("hub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
 
-    // Verify the remote Hub is actually reachable (via SSH tunnel or LAN) BEFORE persisting & activating!
     let effective_url = if use_tunnel {
         let tunnel_mgr = state.ssh_tunnel.clone();
         let target_clone = ssh_target.clone();
@@ -1373,9 +2861,11 @@ pub async fn desktop_provision_ssh_hub(
         provision.url.clone()
     };
 
-    let Some(_reachable) = wait_for_hub_reachable(&effective_url, Duration::from_secs(12)).await else {
+    let Some(_reachable) = wait_for_hub_reachable(&effective_url, Duration::from_secs(12)).await
+    else {
         if use_tunnel {
-            state.ssh_tunnel.stop_active();
+            // Stop ONLY this candidate's tunnel — never affect any other active profile!
+            state.ssh_tunnel.stop_profile(&candidate_id);
         }
         return Err(format!(
             "远端 SSH 部署已完成，但无法访问 Hub（{effective_url}）；请检查远端服务日志或防火墙配置"
@@ -1394,7 +2884,9 @@ pub async fn desktop_provision_ssh_hub(
             ssh_target: Some(Some(ssh_target)),
             ssh_remote_port: Some(Some(remote_port)),
             use_ssh_tunnel: Some(use_tunnel),
+            ..Default::default()
         },
+        input.join_workspace.unwrap_or(true),
         "保存 SSH Hub 配置失败",
     )
     .await
@@ -1437,7 +2929,7 @@ pub async fn desktop_provision_wsl_node(
     state: State<'_, DesktopAppState>,
     input: ProvisionWslNodeInput,
 ) -> Result<ProvisionResult, String> {
-    require_trusted_desktop_origin(&window, &state)?;
+    let _ = resolve_caller_origin(&window, &state)?;
     let clean_hub_url = normalize_hub_url(&input.hub_url)?;
     let distro = validate_wsl_distro_name(&input.distro)?;
     confirm_native_node_provisioning(
@@ -1447,11 +2939,12 @@ pub async fn desktop_provision_wsl_node(
         input.node_id.clone(),
     )
     .await?;
-    let result = provision_wsl_node(&app, &distro, &clean_hub_url, &input.node_id, &input.token).await?;
-    // Auto-bind WSL distro mapping for seamless "Open in Editor (WSL)" immediately.
+    let result =
+        provision_wsl_node(&app, &distro, &clean_hub_url, &input.node_id, &input.token).await?;
     {
         let mut cfg = state.config.lock().unwrap();
-        cfg.node_wsl_map.insert(input.node_id.trim().to_string(), distro);
+        cfg.node_wsl_map
+            .insert(input.node_id.trim().to_string(), distro);
         let _ = save_config(&state.config_dir, &cfg);
     }
     Ok(result)
@@ -1464,7 +2957,7 @@ pub async fn desktop_provision_ssh_node(
     state: State<'_, DesktopAppState>,
     input: ProvisionSshNodeInput,
 ) -> Result<ProvisionResult, String> {
-    require_trusted_desktop_origin(&window, &state)?;
+    let _ = resolve_caller_origin(&window, &state)?;
     let clean_hub_url = normalize_hub_url(&input.hub_url)?;
     if is_loopback_hub_url(&clean_hub_url) {
         return Err("远端 SSH 节点无法回连回环地址（127.0.0.1 / localhost），请填写主控 Hub 的局域网或 Tailscale 可达地址".to_string());
@@ -1477,7 +2970,14 @@ pub async fn desktop_provision_ssh_node(
         input.node_id.clone(),
     )
     .await?;
-    provision_ssh_node(&app, &ssh_target, &clean_hub_url, &input.node_id, &input.token).await
+    provision_ssh_node(
+        &app,
+        &ssh_target,
+        &clean_hub_url,
+        &input.node_id,
+        &input.token,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1487,7 +2987,7 @@ pub async fn desktop_provision_local_node(
     state: State<'_, DesktopAppState>,
     input: ProvisionLocalNodeInput,
 ) -> Result<ProvisionResult, String> {
-    require_trusted_desktop_origin(&window, &state)?;
+    let _ = resolve_caller_origin(&window, &state)?;
     let clean_hub_url = normalize_hub_url(&input.hub_url)?;
     if is_loopback_hub_url(&clean_hub_url) {
         return Err("本机作为执行节点接入远程主控 Hub 时不能使用 127.0.0.1 / localhost，请填写主控 Hub 的局域网或 Tailscale 可达地址".to_string());
@@ -1512,7 +3012,7 @@ pub async fn desktop_check_update(
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
 ) -> Result<DesktopUpdateCheckResult, String> {
-    require_trusted_desktop_origin(&window, &state)?;
+    let _ = resolve_caller_origin(&window, &state)?;
     Ok(check_desktop_update().await)
 }
 
@@ -1520,22 +3020,209 @@ pub async fn desktop_check_update(
 mod tests {
     use super::*;
 
+    fn test_profile(id: &str, name: &str, runtime_id: Option<&str>) -> HubProfile {
+        HubProfile {
+            id: id.into(),
+            name: name.into(),
+            url: "http://127.0.0.1:4318".into(),
+            kind: HubProfileKind::LocalWsl,
+            wsl_distro: Some("Ubuntu-22.04".into()),
+            ssh_target: None,
+            ssh_remote_port: None,
+            use_ssh_tunnel: false,
+            runtime_id: runtime_id.map(ToString::to_string),
+            include_in_workspace: false,
+            wsl_keepalive_enabled: false,
+            fallback_bridge_port: None,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
     #[test]
     fn distinguishes_bundled_tauri_urls_from_loopback_hub_bridge() {
-        assert!(is_bundled_tauri_url(&Url::parse("tauri://localhost/index.html").unwrap()));
-        assert!(is_bundled_tauri_url(&Url::parse("http://tauri.localhost/quickbar.html").unwrap()));
-        assert!(is_bundled_tauri_url(&Url::parse("https://tauri.localhost/tray.html").unwrap()));
-        assert!(!is_bundled_tauri_url(&Url::parse("http://127.0.0.1:43180/").unwrap()));
-        assert!(!is_bundled_tauri_url(&Url::parse("http://localhost:4318/").unwrap()));
+        assert!(is_bundled_tauri_url(
+            &Url::parse("tauri://localhost/index.html").unwrap()
+        ));
+        assert!(is_bundled_tauri_url(
+            &Url::parse("http://tauri.localhost/quickbar.html").unwrap()
+        ));
+        assert!(is_bundled_tauri_url(
+            &Url::parse("https://tauri.localhost/tray.html").unwrap()
+        ));
+        assert!(!is_bundled_tauri_url(
+            &Url::parse("http://p-abc123456789.localhost:43180/").unwrap()
+        ));
+        assert!(!is_bundled_tauri_url(
+            &Url::parse("http://127.0.0.1:43180/").unwrap()
+        ));
     }
 
     #[test]
     fn matches_hub_origins_strictly_for_credential_binding() {
-        assert!(same_url_origin("http://192.168.1.10:4318", "http://192.168.1.10:4318/"));
-        assert!(same_url_origin("https://hub.example.com", "https://hub.example.com:443"));
-        assert!(!same_url_origin("http://192.168.1.10:4318", "http://192.168.1.11:4318"));
-        assert!(!same_url_origin("http://192.168.1.10:4318", "http://192.168.1.10:4319"));
-        assert!(!same_url_origin("http://hub.example.com", "https://hub.example.com"));
+        assert!(same_url_origin(
+            "http://192.168.1.10:4318",
+            "http://192.168.1.10:4318/"
+        ));
+        assert!(same_url_origin(
+            "https://hub.example.com",
+            "https://hub.example.com:443"
+        ));
+        assert!(!same_url_origin(
+            "http://192.168.1.10:4318",
+            "http://192.168.1.11:4318"
+        ));
+        assert!(!same_url_origin(
+            "http://192.168.1.10:4318",
+            "http://192.168.1.10:4319"
+        ));
+        assert!(!same_url_origin(
+            "http://hub.example.com",
+            "https://hub.example.com"
+        ));
+    }
+
+    #[test]
+    fn locks_detail_page_ipc_commands_strictly_to_calling_window_profile() {
+        let route = BridgeRouteSnapshot {
+            host: "p-111111111111.localhost".into(),
+            port: 43180,
+            profile_id: "hub-wsl".into(),
+            profile_name: "WSL".into(),
+            runtime_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            generation: 1,
+            mode: BridgeRouteMode::Local,
+            base_url: "http://127.0.0.1:4318".into(),
+            bearer_token: None,
+        };
+        let detail_caller = CallerOrigin::Bridge(route);
+
+        // Omitting profileId/runtimeId locks to the calling window's own bound profile.
+        assert_eq!(
+            validate_detail_window_target(&detail_caller, None, None).unwrap(),
+            (
+                Some("hub-wsl".into()),
+                Some("11111111-1111-4111-8111-111111111111".into())
+            )
+        );
+        // Matching profileId/runtimeId succeeds.
+        assert!(validate_detail_window_target(
+            &detail_caller,
+            Some("hub-wsl"),
+            Some("11111111-1111-4111-8111-111111111111")
+        )
+        .is_ok());
+        // Attempting to specify ANOTHER profile or runtime from a detail page is strictly blocked!
+        assert!(validate_detail_window_target(&detail_caller, Some("hub-ubuntu"), None).is_err());
+        assert!(validate_detail_window_target(
+            &detail_caller,
+            None,
+            Some("22222222-2222-4222-8222-222222222222")
+        )
+        .is_err());
+
+        // Bundled UI may target any explicit profile.
+        assert_eq!(
+            validate_detail_window_target(&CallerOrigin::Bundled, Some("hub-ubuntu"), None)
+                .unwrap(),
+            (Some("hub-ubuntu".into()), None)
+        );
+    }
+
+    #[test]
+    fn enforces_identity_mismatch_duplicate_runtime_and_legacy_upgrade_required_rules() {
+        let rt_wsl = "11111111-1111-4111-8111-111111111111";
+        let rt_other = "22222222-2222-4222-8222-222222222222";
+
+        let mut cfg = DesktopConfig::default();
+        cfg.profiles.push(test_profile("p-existing", "Existing WSL", Some(rt_wsl)));
+        let candidate = test_profile("p-dup", "Duplicate WSL", None);
+
+        // 1. Legacy server lacking `scope-local` -> UpgradeRequired (never mixed into workspace).
+        let legacy_http = HttpHubProbe {
+            reachable: true,
+            authenticated: true,
+            runtime_id: Some(rt_other.into()),
+            capabilities: vec!["runtime-id".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_identity_and_capability(&cfg, &candidate, &legacy_http, None, false),
+            IdentityCheckOutcome::UpgradeRequired(_)
+        ));
+
+        // 2. Duplicate runtimeId -> blocked referencing existing profile!
+        let dup_http = HttpHubProbe {
+            reachable: true,
+            authenticated: true,
+            runtime_id: Some(rt_wsl.into()),
+            capabilities: vec!["scope-local".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_identity_and_capability(&cfg, &candidate, &dup_http, None, false),
+            IdentityCheckOutcome::DuplicateRuntime {
+                existing_profile_id: "p-existing".into(),
+                existing_profile_name: "Existing WSL".into(),
+                runtime_id: rt_wsl.into(),
+            }
+        );
+
+        // 3. Bound profile observing different runtimeId -> IdentityMismatch until explicit rebind!
+        let bound_prof = test_profile("p-existing", "Existing WSL", Some(rt_wsl));
+        let changed_http = HttpHubProbe {
+            reachable: true,
+            authenticated: true,
+            runtime_id: Some(rt_other.into()),
+            capabilities: vec!["scope-local".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_identity_and_capability(&cfg, &bound_prof, &changed_http, None, false),
+            IdentityCheckOutcome::IdentityMismatch { .. }
+        ));
+        // Explicit rebind (`allow_rebind = true`) allows rebinding to the non-duplicate runtimeId!
+        assert_eq!(
+            evaluate_identity_and_capability(&cfg, &bound_prof, &changed_http, None, true),
+            IdentityCheckOutcome::Verified(rt_other.into())
+        );
+
+        // 4. Aggregated mode ALSO blocks bound profiles when observed runtimeId mismatches or disappears!
+        assert!(check_aggregated_mode_bound_identity(&bound_prof, &changed_http, None).is_err());
+        let missing_rt_http = HttpHubProbe {
+            reachable: true,
+            authenticated: true,
+            runtime_id: None,
+            capabilities: vec![],
+            ..Default::default()
+        };
+        assert!(check_aggregated_mode_bound_identity(&bound_prof, &missing_rt_http, None).is_err());
+        // Matching bound runtimeId or genuinely unbound legacy profile passes Aggregated check.
+        assert!(check_aggregated_mode_bound_identity(&bound_prof, &dup_http, None).is_ok());
+        assert!(check_aggregated_mode_bound_identity(&candidate, &missing_rt_http, None).is_ok());
+    }
+
+    #[test]
+    fn prevents_detail_page_badge_count_from_overwriting_workspace_badge() {
+        assert!(should_ignore_detail_badge_override(false, true));
+        assert!(!should_ignore_detail_badge_override(true, true));
+        assert!(!should_ignore_detail_badge_override(false, false));
+    }
+
+    #[test]
+    fn classifies_elicitation_conflict_responses_gracefully() {
+        let conflict =
+            classify_elicitation_http_response(409, r#"{"error":{"code":"revision_conflict"}}"#)
+                .unwrap();
+        assert!(!conflict.ok && conflict.conflict && !conflict.unknown_outcome);
+
+        let gone = classify_elicitation_http_response(404, "not found").unwrap();
+        assert!(!gone.ok && gone.conflict);
+
+        let ok = classify_elicitation_http_response(200, "{}").unwrap();
+        assert!(ok.ok && !ok.conflict);
+
+        assert!(classify_elicitation_http_response(500, "boom").is_err());
     }
 
     #[test]
@@ -1549,6 +3236,10 @@ mod tests {
             ssh_target: None,
             ssh_remote_port: None,
             use_ssh_tunnel: false,
+            runtime_id: None,
+            include_in_workspace: false,
+            wsl_keepalive_enabled: false,
+            fallback_bridge_port: None,
             created_at: 1,
             updated_at: 1,
         };
@@ -1563,6 +3254,10 @@ mod tests {
             ssh_target: Some("dev@192.168.1.116".into()),
             ssh_remote_port: Some(4318),
             use_ssh_tunnel: true,
+            runtime_id: None,
+            include_in_workspace: false,
+            wsl_keepalive_enabled: false,
+            fallback_bridge_port: None,
             created_at: 1,
             updated_at: 1,
         };

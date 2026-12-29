@@ -45,6 +45,19 @@ pub struct HubProfile {
     pub ssh_remote_port: Option<u16>,
     #[serde(default)]
     pub use_ssh_tunnel: bool,
+    /// Bound Mangosteen Runtime UUID established on first verified connection (M2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    /// Whether this profile participates in the multi-device workspace aggregation (M2/M3).
+    /// Legacy profiles default to `false` on upgrade so they are never auto-dialed unprompted.
+    #[serde(default)]
+    pub include_in_workspace: bool,
+    /// Opt-in Windows logon keepalive task toggle for WSL profiles (M1, default false).
+    #[serde(default)]
+    pub wsl_keepalive_enabled: bool,
+    /// Persisted dedicated loopback port used only on platforms falling back from `*.localhost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_bridge_port: Option<u16>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -56,6 +69,9 @@ pub struct DesktopConfig {
     pub close_to_tray: bool,
     pub active_profile_id: Option<String>,
     pub profiles: Vec<HubProfile>,
+    /// Persisted fixed loopback port for the single-listener `*.localhost` bridge (M3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_port: Option<u16>,
     #[serde(default)]
     pub preferred_editor: Option<String>,
     #[serde(default = "default_quick_bar_shortcut")]
@@ -71,6 +87,70 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Computes a stable, process-independent 12-hex-char hash (FNV-1a 64-bit) of `profile_id`
+/// for deterministic `*.localhost` subdomain assignment across desktop restarts.
+pub fn profile_short_hash(profile_id: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in profile_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:012x}", hash & 0x0000_ffff_ffff_ffff)
+}
+
+/// Stable local-scoped detail view hostname (`p-<hash>.localhost`).
+pub fn profile_local_bridge_host(profile_id: &str) -> String {
+    format!("p-{}.localhost", profile_short_hash(profile_id))
+}
+
+/// Stable legacy/aggregated view hostname (`agg-<hash>.localhost`), completely isolated from local detail storage.
+pub fn profile_aggregated_bridge_host(profile_id: &str) -> String {
+    format!("agg-{}.localhost", profile_short_hash(profile_id))
+}
+
+/// Extracts the effective TCP port from a Hub URL (defaulting to 80 for http / 443 for https / 4318 fallback).
+pub fn profile_url_port(raw_url: &str) -> u16 {
+    Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+        .unwrap_or(4318)
+}
+
+/// Matches a `LocalWsl` profile strictly by both WSL distro name and effective port.
+pub fn matches_wsl_profile(profile: &HubProfile, distro: &str, port: u16) -> bool {
+    profile.kind == HubProfileKind::LocalWsl
+        && profile
+            .wsl_distro
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(distro.trim()))
+        && profile_url_port(&profile.url) == port
+}
+
+/// Matches a `RemoteSsh` profile strictly by both SSH target host and remote port.
+pub fn matches_ssh_profile(profile: &HubProfile, ssh_target: &str, remote_port: u16) -> bool {
+    profile.kind == HubProfileKind::RemoteSsh
+        && profile.ssh_target.as_deref() == Some(ssh_target.trim())
+        && profile.ssh_remote_port.unwrap_or(4318) == remote_port
+}
+
+/// Finds an existing profile already bound to `runtime_id`, optionally excluding `exclude_profile_id`.
+pub fn find_profile_by_runtime_id<'a>(
+    cfg: &'a DesktopConfig,
+    runtime_id: &str,
+    exclude_profile_id: Option<&str>,
+) -> Option<&'a HubProfile> {
+    let clean = runtime_id.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    cfg.profiles.iter().find(|p| {
+        exclude_profile_id != Some(p.id.as_str())
+            && p.runtime_id
+                .as_deref()
+                .is_some_and(|rid| rid.eq_ignore_ascii_case(clean))
+    })
 }
 
 pub fn desktop_config_dir() -> PathBuf {
@@ -103,7 +183,8 @@ pub fn normalize_hub_url(raw: &str) -> Result<String, String> {
     } else {
         format!("http://{}", trimmed)
     };
-    let parsed = Url::parse(&with_scheme).map_err(|_| "Hub 地址格式不正确，请输入 http:// 或 https:// 地址".to_string())?;
+    let parsed = Url::parse(&with_scheme)
+        .map_err(|_| "Hub 地址格式不正确，请输入 http:// 或 https:// 地址".to_string())?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
         return Err("Hub 地址仅支持 http:// 或 https:// 协议".to_string());
@@ -123,27 +204,12 @@ pub fn normalize_hub_url(raw: &str) -> Result<String, String> {
 
 impl Default for DesktopConfig {
     fn default() -> Self {
-        let ts = now_ms();
         Self {
-            schema_version: 1,
+            schema_version: 2,
             close_to_tray: true,
-            active_profile_id: Some(DEFAULT_LOCAL_HUB_ID.to_string()),
-            profiles: vec![HubProfile {
-                id: DEFAULT_LOCAL_HUB_ID.to_string(),
-                name: DEFAULT_LOCAL_HUB_NAME.to_string(),
-                url: DEFAULT_LOCAL_HUB_URL.to_string(),
-                kind: if cfg!(target_os = "macos") {
-                    HubProfileKind::LocalMac
-                } else {
-                    HubProfileKind::ManualUrl
-                },
-                wsl_distro: None,
-                ssh_target: None,
-                ssh_remote_port: None,
-                use_ssh_tunnel: false,
-                created_at: ts,
-                updated_at: ts,
-            }],
+            active_profile_id: None,
+            profiles: Vec::new(),
+            bridge_port: None,
             preferred_editor: None,
             quick_bar_shortcut: default_quick_bar_shortcut(),
             node_wsl_map: BTreeMap::new(),
@@ -160,10 +226,11 @@ pub fn load_config(dir: &Path) -> DesktopConfig {
     let Ok(mut cfg) = serde_json::from_str::<DesktopConfig>(&raw) else {
         return DesktopConfig::default();
     };
-    if cfg.profiles.is_empty() {
-        return DesktopConfig::default();
-    }
-    if cfg.active_profile_id.as_ref().is_none_or(|id| !cfg.profiles.iter().any(|p| &p.id == id)) {
+    if cfg
+        .active_profile_id
+        .as_ref()
+        .is_some_and(|id| !cfg.profiles.iter().any(|p| &p.id == id))
+    {
         cfg.active_profile_id = cfg.profiles.first().map(|p| p.id.clone());
     }
     cfg
@@ -198,6 +265,10 @@ pub struct ProfileMetadataPatch {
     pub ssh_target: Option<Option<String>>,
     pub ssh_remote_port: Option<Option<u16>>,
     pub use_ssh_tunnel: Option<bool>,
+    pub runtime_id: Option<Option<String>>,
+    pub include_in_workspace: Option<bool>,
+    pub wsl_keepalive_enabled: Option<bool>,
+    pub fallback_bridge_port: Option<Option<u16>>,
 }
 
 pub fn upsert_profile_with_meta(
@@ -234,6 +305,18 @@ pub fn upsert_profile_with_meta(
             if let Some(ut) = meta.use_ssh_tunnel {
                 item.use_ssh_tunnel = ut;
             }
+            if let Some(rid) = meta.runtime_id {
+                item.runtime_id = rid;
+            }
+            if let Some(inc) = meta.include_in_workspace {
+                item.include_in_workspace = inc;
+            }
+            if let Some(ka) = meta.wsl_keepalive_enabled {
+                item.wsl_keepalive_enabled = ka;
+            }
+            if let Some(fp) = meta.fallback_bridge_port {
+                item.fallback_bridge_port = fp;
+            }
             item.updated_at = ts;
             item.clone()
         } else {
@@ -246,6 +329,10 @@ pub fn upsert_profile_with_meta(
                 ssh_target: meta.ssh_target.flatten(),
                 ssh_remote_port: meta.ssh_remote_port.flatten(),
                 use_ssh_tunnel: meta.use_ssh_tunnel.unwrap_or(false),
+                runtime_id: meta.runtime_id.flatten(),
+                include_in_workspace: meta.include_in_workspace.unwrap_or(false),
+                wsl_keepalive_enabled: meta.wsl_keepalive_enabled.unwrap_or(false),
+                fallback_bridge_port: meta.fallback_bridge_port.flatten(),
                 created_at: ts,
                 updated_at: ts,
             };
@@ -262,6 +349,10 @@ pub fn upsert_profile_with_meta(
             ssh_target: meta.ssh_target.flatten(),
             ssh_remote_port: meta.ssh_remote_port.flatten(),
             use_ssh_tunnel: meta.use_ssh_tunnel.unwrap_or(false),
+            runtime_id: meta.runtime_id.flatten(),
+            include_in_workspace: meta.include_in_workspace.unwrap_or(false),
+            wsl_keepalive_enabled: meta.wsl_keepalive_enabled.unwrap_or(false),
+            fallback_bridge_port: meta.fallback_bridge_port.flatten(),
             created_at: ts,
             updated_at: ts,
         };
@@ -282,13 +373,17 @@ pub fn upsert_profile(
     raw_url: String,
     activate: bool,
 ) -> Result<HubProfile, String> {
-    upsert_profile_with_meta(cfg, id, name, raw_url, activate, ProfileMetadataPatch::default())
+    upsert_profile_with_meta(
+        cfg,
+        id,
+        name,
+        raw_url,
+        activate,
+        ProfileMetadataPatch::default(),
+    )
 }
 
 pub fn delete_profile(cfg: &mut DesktopConfig, id: &str) -> Result<(), String> {
-    if cfg.profiles.len() <= 1 {
-        return Err("至少保留一个 Hub 连接配置".to_string());
-    }
     let before = cfg.profiles.len();
     cfg.profiles.retain(|p| p.id != id);
     if cfg.profiles.len() == before {
@@ -306,35 +401,116 @@ mod tests {
 
     #[test]
     fn normalizes_valid_hub_urls_and_rejects_unsafe_ones() {
-        assert_eq!(normalize_hub_url("http://127.0.0.1:4318/").unwrap(), "http://127.0.0.1:4318");
-        assert_eq!(normalize_hub_url("192.168.1.116:4318").unwrap(), "http://192.168.1.116:4318");
-        assert_eq!(normalize_hub_url("https://mgs.example.com/").unwrap(), "https://mgs.example.com");
+        assert_eq!(
+            normalize_hub_url("http://127.0.0.1:4318/").unwrap(),
+            "http://127.0.0.1:4318"
+        );
+        assert_eq!(
+            normalize_hub_url("192.168.1.116:4318").unwrap(),
+            "http://192.168.1.116:4318"
+        );
+        assert_eq!(
+            normalize_hub_url("https://mgs.example.com/").unwrap(),
+            "https://mgs.example.com"
+        );
         assert!(normalize_hub_url("ftp://example.com").is_err());
         assert!(normalize_hub_url("http://user:pass@127.0.0.1:4318").is_err());
         assert!(normalize_hub_url("http://127.0.0.1:4318/?a=1").is_err());
     }
 
     #[test]
-    fn persists_and_updates_profiles_cleanly() {
+    fn persists_identity_workspace_flags_bridge_port_and_handles_legacy_upgrade() {
         let dir = std::env::temp_dir().join(format!("mgs-desktop-prof-{}", Uuid::new_v4()));
+        // Fresh config starts empty so Workspace Home renders onboarding CTAs without auto-dialing.
         let mut cfg = load_config(&dir);
-        assert_eq!(cfg.profiles.len(), 1);
-        assert_eq!(cfg.active_profile_id.as_deref(), Some(DEFAULT_LOCAL_HUB_ID));
+        assert!(cfg.profiles.is_empty());
+        assert_eq!(cfg.active_profile_id, None);
+        assert_eq!(cfg.bridge_port, None);
 
-        let lan = upsert_profile(&mut cfg, None, "Linux 主控".into(), "http://192.168.1.116:4318/".into(), true).unwrap();
+        cfg.bridge_port = Some(43991);
+        let wsl = upsert_profile_with_meta(
+            &mut cfg,
+            Some("hub-wsl".into()),
+            "WSL Ubuntu".into(),
+            "http://127.0.0.1:4318".into(),
+            true,
+            ProfileMetadataPatch {
+                kind: Some(HubProfileKind::LocalWsl),
+                wsl_distro: Some(Some("Ubuntu-22.04".into())),
+                runtime_id: Some(Some("11111111-1111-4111-8111-111111111111".into())),
+                include_in_workspace: Some(true),
+                wsl_keepalive_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ssh = upsert_profile_with_meta(
+            &mut cfg,
+            Some("hub-ubuntu".into()),
+            "Ubuntu SSH".into(),
+            "http://127.0.0.1:4318".into(),
+            false,
+            ProfileMetadataPatch {
+                kind: Some(HubProfileKind::RemoteSsh),
+                ssh_target: Some(Some("tsien@192.168.1.116".into())),
+                ssh_remote_port: Some(Some(4318)),
+                use_ssh_tunnel: Some(true),
+                runtime_id: Some(Some("22222222-2222-4222-8222-222222222222".into())),
+                include_in_workspace: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         save_config(&dir, &cfg).unwrap();
 
         let reloaded = load_config(&dir);
+        assert_eq!(reloaded.bridge_port, Some(43991));
         assert_eq!(reloaded.profiles.len(), 2);
-        assert_eq!(reloaded.active_profile_id.as_deref(), Some(lan.id.as_str()));
+        let r_wsl = reloaded.profiles.iter().find(|p| p.id == wsl.id).unwrap();
+        assert_eq!(
+            r_wsl.runtime_id.as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        assert!(r_wsl.include_in_workspace);
+        assert!(r_wsl.wsl_keepalive_enabled);
 
+        // Duplicate runtimeId detection works across profiles while ignoring self.
+        assert_eq!(
+            find_profile_by_runtime_id(
+                &reloaded,
+                "11111111-1111-4111-8111-111111111111",
+                Some(&ssh.id)
+            )
+            .map(|p| p.id.as_str()),
+            Some("hub-wsl")
+        );
+        assert!(find_profile_by_runtime_id(
+            &reloaded,
+            "11111111-1111-4111-8111-111111111111",
+            Some(&wsl.id)
+        )
+        .is_none());
+
+        // Matches WSL by (distro, port) and SSH by (target, remote_port): same host different ports are distinct!
+        assert!(matches_wsl_profile(r_wsl, "Ubuntu-22.04", 4318));
+        assert!(!matches_wsl_profile(r_wsl, "Debian", 4318));
+        assert!(!matches_wsl_profile(r_wsl, "Ubuntu-22.04", 4319));
+
+        let r_ssh = reloaded.profiles.iter().find(|p| p.id == ssh.id).unwrap();
+        assert!(matches_ssh_profile(r_ssh, "tsien@192.168.1.116", 4318));
+        assert!(!matches_ssh_profile(r_ssh, "tsien@192.168.1.116", 4319));
+        assert!(!matches_ssh_profile(r_ssh, "other@192.168.1.116", 4318));
+
+        // Deleting all profiles is permitted so empty state works cleanly.
         let mut cfg2 = reloaded;
-        delete_profile(&mut cfg2, &lan.id).unwrap();
-        assert_eq!(cfg2.profiles.len(), 1);
-        assert_eq!(cfg2.active_profile_id.as_deref(), Some(DEFAULT_LOCAL_HUB_ID));
-        assert!(delete_profile(&mut cfg2, DEFAULT_LOCAL_HUB_ID).is_err());
+        delete_profile(&mut cfg2, &ssh.id).unwrap();
+        delete_profile(&mut cfg2, &wsl.id).unwrap();
+        assert!(cfg2.profiles.is_empty());
+        assert_eq!(cfg2.active_profile_id, None);
+        save_config(&dir, &cfg2).unwrap();
+        assert!(load_config(&dir).profiles.is_empty());
 
-        // Legacy JSON without new kind/ssh/wsl fields loads cleanly
+        // Legacy JSON without runtimeId / includeInWorkspace loads cleanly with includeInWorkspace=false (no auto-dial).
         let legacy_json = r#"{
           "schemaVersion": 1,
           "closeToTray": true,
@@ -351,31 +527,24 @@ mod tests {
         let legacy_loaded = load_config(&dir);
         assert_eq!(legacy_loaded.profiles[0].kind, HubProfileKind::ManualUrl);
         assert!(!legacy_loaded.profiles[0].use_ssh_tunnel);
-
-        // Remote SSH tunnel metadata persists cleanly
-        let mut ssh_cfg = legacy_loaded;
-        let ssh_prof = upsert_profile_with_meta(
-            &mut ssh_cfg,
-            None,
-            "Ubuntu SSH".into(),
-            "http://127.0.0.1:4318".into(),
-            true,
-            ProfileMetadataPatch {
-                kind: Some(HubProfileKind::RemoteSsh),
-                wsl_distro: Some(None),
-                ssh_target: Some(Some("tsien@192.168.1.116".into())),
-                ssh_remote_port: Some(Some(4318)),
-                use_ssh_tunnel: Some(true),
-            },
-        )
-        .unwrap();
-        save_config(&dir, &ssh_cfg).unwrap();
-        let reloaded_ssh = load_config(&dir);
-        let found = reloaded_ssh.profiles.iter().find(|p| p.id == ssh_prof.id).unwrap();
-        assert_eq!(found.kind, HubProfileKind::RemoteSsh);
-        assert_eq!(found.ssh_target.as_deref(), Some("tsien@192.168.1.116"));
-        assert!(found.use_ssh_tunnel);
+        assert_eq!(legacy_loaded.profiles[0].runtime_id, None);
+        assert!(!legacy_loaded.profiles[0].include_in_workspace);
+        assert!(!legacy_loaded.profiles[0].wsl_keepalive_enabled);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generates_stable_deterministic_subdomain_hosts_across_calls() {
+        let h1 = profile_local_bridge_host("hub-wsl");
+        let h2 = profile_local_bridge_host("hub-wsl");
+        let h_other = profile_local_bridge_host("hub-ubuntu");
+        let agg = profile_aggregated_bridge_host("hub-wsl");
+
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h_other);
+        assert_ne!(h1, agg);
+        assert!(h1.starts_with("p-") && h1.ends_with(".localhost"));
+        assert!(agg.starts_with("agg-") && agg.ends_with(".localhost"));
     }
 }

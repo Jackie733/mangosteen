@@ -1,3 +1,4 @@
+use crate::profiles::{profile_aggregated_bridge_host, profile_local_bridge_host};
 use axum::{
     body::{Body, BodyDataStream},
     extract::{
@@ -10,9 +11,15 @@ use axum::{
     Router,
 };
 use futures_util::{SinkExt, StreamExt};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    net::{SocketAddr, ToSocketAddrs},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::{oneshot, watch};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, Message as TungWsMsg},
@@ -23,41 +30,423 @@ const MAX_PROXY_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REJECTED_BODY_DRAIN_BYTES: usize = 1024 * 1024;
 const REJECTED_BODY_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeRouteMode {
+    /// Local-only detail view (`p-<hash>.localhost`): forces `scope=local` on `/api/hub/state`, `/api/hub/attention`, `/ws`.
+    Local,
+    /// Explicit legacy/aggregated view (`agg-<hash>.localhost`): preserves original aggregated endpoints without `scope=local`.
+    Aggregated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeRoutingStrategy {
+    /// Single fixed loopback port routing each profile by `p-<hash>.localhost` / `agg-<hash>.localhost`.
+    SubdomainSinglePort,
+    /// Platform fallback for WebViews without `*.localhost` loopback resolution:
+    /// each profile binds a persisted loopback port (`127.0.0.1:<port>`).
+    PerProfilePortFallback,
+}
+
 #[derive(Debug, Clone)]
-pub struct BridgeTarget {
+pub struct BridgeRouteRegistration {
     pub profile_id: String,
     pub profile_name: String,
+    pub runtime_id: Option<String>,
+    pub generation: u64,
+    pub mode: BridgeRouteMode,
+    pub base_url: String,
+    pub bearer_token: Option<String>,
+    /// Optional persisted fallback port for `PerProfilePortFallback`.
+    pub fallback_port: Option<u16>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BridgeRouteSnapshot {
+    pub host: String,
+    pub port: u16,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub runtime_id: Option<String>,
+    pub generation: u64,
+    pub mode: BridgeRouteMode,
     pub base_url: String,
     pub bearer_token: Option<String>,
 }
 
+impl BridgeRouteSnapshot {
+    pub fn origin_url(&self) -> String {
+        format!("http://{}:{}", self.host, self.port)
+    }
+
+    pub fn host_with_port(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+#[derive(Clone)]
+struct BridgeRouteEntry {
+    snapshot: BridgeRouteSnapshot,
+    cancel_tx: watch::Sender<bool>,
+}
+
+struct FallbackListenerHandle {
+    port: u16,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct BridgeRouteTable {
+    /// Lowercase hostname (`p-<hash>.localhost` / `agg-<hash>.localhost`) -> active route entry.
+    by_host: HashMap<String, BridgeRouteEntry>,
+    /// Fallback per-profile listener port -> lowercase hostname in `by_host`.
+    by_fallback_port: HashMap<u16, String>,
+    /// `(profile_id, mode)` -> active fallback listener handle (only used in `PerProfilePortFallback`).
+    fallback_listeners: HashMap<(String, BridgeRouteMode), FallbackListenerHandle>,
+    /// Minimum accepted generation per profile to block stale late registrations.
+    min_generation: HashMap<String, u64>,
+}
+
 #[derive(Clone)]
 pub struct BridgeState {
-    pub target: Arc<RwLock<Option<BridgeTarget>>>,
+    routes: Arc<RwLock<BridgeRouteTable>>,
     pub client: reqwest::Client,
     pub direct_client: reqwest::Client,
     pub bridge_port: u16,
+    pub strategy: BridgeRoutingStrategy,
+}
+
+#[derive(Clone)]
+struct ListenerContext {
+    state: BridgeState,
+    listener_port: u16,
+    is_fallback_listener: bool,
+}
+
+pub struct StartedBridge {
+    pub port: u16,
+    pub strategy: BridgeRoutingStrategy,
+    pub state: BridgeState,
 }
 
 pub fn is_loopback_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url) else {
         return false;
     };
-    match parsed.host_str().map(str::to_ascii_lowercase).as_deref() {
-        Some("127.0.0.1" | "localhost" | "::1" | "[::1]") => true,
-        Some(host) if host.starts_with("127.") => true,
-        _ => false,
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => {
+            let lower = host.to_ascii_lowercase();
+            lower == "localhost"
+                || (lower.ends_with(".localhost")
+                    && !lower.starts_with('.')
+                    && !lower.contains(".."))
+        }
+        None => false,
     }
 }
 
-impl BridgeState {
-    pub async fn set_target(&self, next: Option<BridgeTarget>) {
-        let mut guard = self.target.write().await;
-        *guard = next;
+/// Detects the appropriate bridge routing strategy for the current host/WebView.
+/// Windows (Chromium WebView2) always supports `*.localhost` single-port routing natively.
+/// Linux/macOS can override via `MANGOSTEEN_BRIDGE_MODE=subdomain|port`; otherwise probes
+/// `*.localhost` loopback resolution and falls back cleanly to persisted per-profile ports if needed.
+pub fn detect_bridge_routing_strategy() -> BridgeRoutingStrategy {
+    if let Ok(raw) = std::env::var("MANGOSTEEN_BRIDGE_MODE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "subdomain" | "localhost" => return BridgeRoutingStrategy::SubdomainSinglePort,
+            "port" | "fallback" => return BridgeRoutingStrategy::PerProfilePortFallback,
+            _ => {}
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        BridgeRoutingStrategy::SubdomainSinglePort
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let resolves_loopback = ("p-probe.localhost", 80u16)
+            .to_socket_addrs()
+            .map(|mut addrs| addrs.any(|addr| addr.ip().is_loopback()))
+            .unwrap_or(false);
+        if resolves_loopback {
+            BridgeRoutingStrategy::SubdomainSinglePort
+        } else {
+            BridgeRoutingStrategy::PerProfilePortFallback
+        }
+    }
+}
+
+pub fn bridge_host_for(profile_id: &str, mode: BridgeRouteMode) -> String {
+    match mode {
+        BridgeRouteMode::Local => profile_local_bridge_host(profile_id),
+        BridgeRouteMode::Aggregated => profile_aggregated_bridge_host(profile_id),
+    }
+}
+
+/// Rewrites `/api/hub/state`, `/api/hub/attention`, and `/ws` to enforce `scope=local`
+/// on `BridgeRouteMode::Local` routes, overriding any client-supplied `scope` parameter.
+/// Leaves `BridgeRouteMode::Aggregated` and all other endpoints untouched.
+pub fn rewrite_path_for_route_mode(path_and_query: &str, mode: BridgeRouteMode) -> String {
+    if mode != BridgeRouteMode::Local {
+        return path_and_query.to_string();
+    }
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    let should_scope_local = matches!(path, "/api/hub/state" | "/api/hub/attention" | "/ws");
+    if !should_scope_local {
+        return path_and_query.to_string();
     }
 
-    pub async fn get_target(&self) -> Option<BridgeTarget> {
-        self.target.read().await.clone()
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(q) = query {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            if k == "scope" {
+                continue;
+            }
+            ser.append_pair(&k, &v);
+        }
+    }
+    ser.append_pair("scope", "local");
+    format!("{path}?{}", ser.finish())
+}
+
+fn parse_host_header(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    Some((host.to_ascii_lowercase(), port))
+}
+
+fn is_bundled_origin_str(origin: &str) -> bool {
+    matches!(
+        origin.trim().trim_end_matches('/'),
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    )
+}
+
+fn is_allowed_route_origin(
+    origin: &str,
+    expected_host: &str,
+    listener_port: u16,
+    is_fallback_listener: bool,
+) -> bool {
+    let trimmed = origin.trim().trim_end_matches('/');
+    if is_bundled_origin_str(trimmed) {
+        return true;
+    }
+    let expected = format!("http://{expected_host}:{listener_port}");
+    if trimmed.eq_ignore_ascii_case(&expected) {
+        return true;
+    }
+    if is_fallback_listener {
+        return trimmed.eq_ignore_ascii_case(&format!("http://127.0.0.1:{listener_port}"))
+            || trimmed.eq_ignore_ascii_case(&format!("http://localhost:{listener_port}"));
+    }
+    false
+}
+
+impl BridgeState {
+    /// Registers or atomically replaces a route for `(profile_id, mode)`.
+    /// Cancels any previous generation's active streams/WS on replacement and rejects stale registrations.
+    /// In `PerProfilePortFallback` mode, binds/reuses a persisted loopback port for this `(profile_id, mode)`
+    /// and returns the effective `BridgeRouteSnapshot` (including the allocated fallback port).
+    pub async fn register_route(
+        &self,
+        reg: BridgeRouteRegistration,
+    ) -> Result<BridgeRouteSnapshot, String> {
+        let host = bridge_host_for(&reg.profile_id, reg.mode);
+
+        // Check monotonic generation guard before doing any work.
+        {
+            let table = self.routes.read().unwrap();
+            if let Some(&min_gen) = table.min_generation.get(&reg.profile_id) {
+                if reg.generation < min_gen {
+                    return Err(format!(
+                        "拒绝注册过期代次路由（generation {} < {}）",
+                        reg.generation, min_gen
+                    ));
+                }
+            }
+        }
+
+        let (effective_host, effective_port) = if self.strategy == BridgeRoutingStrategy::PerProfilePortFallback {
+            let existing_port = {
+                let table = self.routes.read().unwrap();
+                table
+                    .fallback_listeners
+                    .get(&(reg.profile_id.clone(), reg.mode))
+                    .map(|h| h.port)
+            };
+            let port = if let Some(p) = existing_port {
+                p
+            } else {
+                let (listener, bound_port) = bind_persisted_or_ephemeral_port(reg.fallback_port).await?;
+                let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+                let ctx = ListenerContext {
+                    state: self.clone(),
+                    listener_port: bound_port,
+                    is_fallback_listener: true,
+                };
+                let app = build_bridge_router(ctx);
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            while !*shutdown_rx.borrow() {
+                                if shutdown_rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .await;
+                });
+                let mut table = self.routes.write().unwrap();
+                table.fallback_listeners.insert(
+                    (reg.profile_id.clone(), reg.mode),
+                    FallbackListenerHandle {
+                        port: bound_port,
+                        shutdown_tx,
+                    },
+                );
+                table.by_fallback_port.insert(bound_port, host.clone());
+                bound_port
+            };
+            ("127.0.0.1".to_string(), port)
+        } else {
+            (host.clone(), self.bridge_port)
+        };
+
+        let snapshot = BridgeRouteSnapshot {
+            host: effective_host,
+            port: effective_port,
+            profile_id: reg.profile_id.clone(),
+            profile_name: reg.profile_name,
+            runtime_id: reg.runtime_id,
+            generation: reg.generation,
+            mode: reg.mode,
+            base_url: reg.base_url,
+            bearer_token: reg.bearer_token,
+        };
+
+        let (cancel_tx, _) = watch::channel(false);
+        let mut table = self.routes.write().unwrap();
+        if let Some(&min_gen) = table.min_generation.get(&reg.profile_id) {
+            if reg.generation < min_gen {
+                return Err(format!(
+                    "拒绝注册过期代次路由（generation {} < {}）",
+                    reg.generation, min_gen
+                ));
+            }
+        }
+        table
+            .min_generation
+            .insert(reg.profile_id.clone(), reg.generation);
+        if let Some(prev) = table.by_host.insert(
+            host,
+            BridgeRouteEntry {
+                snapshot: snapshot.clone(),
+                cancel_tx,
+            },
+        ) {
+            if prev.snapshot.generation != reg.generation
+                || prev.snapshot.base_url != snapshot.base_url
+                || prev.snapshot.bearer_token != snapshot.bearer_token
+            {
+                let _ = prev.cancel_tx.send(true);
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// Revokes all routes (`Local` and `Aggregated`) for `profile_id`, cancels all active
+    /// streams/WebSockets immediately, and raises `min_generation` to block late stale routes.
+    pub fn revoke_profile(&self, profile_id: &str, min_next_generation: u64) {
+        let mut table = self.routes.write().unwrap();
+        let entry_min = table
+            .min_generation
+            .entry(profile_id.to_string())
+            .or_insert(0);
+        if min_next_generation > *entry_min {
+            *entry_min = min_next_generation;
+        }
+        for mode in [BridgeRouteMode::Local, BridgeRouteMode::Aggregated] {
+            let host = bridge_host_for(profile_id, mode);
+            if let Some(removed) = table.by_host.remove(&host) {
+                let _ = removed.cancel_tx.send(true);
+            }
+            if let Some(handle) = table.fallback_listeners.remove(&(profile_id.to_string(), mode)) {
+                table.by_fallback_port.remove(&handle.port);
+                let _ = handle.shutdown_tx.send(true);
+            }
+        }
+    }
+
+    /// Revokes only a single route mode (e.g. revoking `Local` while leaving `Aggregated` for legacy servers).
+    pub fn revoke_mode(&self, profile_id: &str, mode: BridgeRouteMode) {
+        let mut table = self.routes.write().unwrap();
+        let host = bridge_host_for(profile_id, mode);
+        if let Some(removed) = table.by_host.remove(&host) {
+            let _ = removed.cancel_tx.send(true);
+        }
+        if let Some(handle) = table.fallback_listeners.remove(&(profile_id.to_string(), mode)) {
+            table.by_fallback_port.remove(&handle.port);
+            let _ = handle.shutdown_tx.send(true);
+        }
+    }
+
+    /// Returns the registered route snapshot for `(profile_id, mode)` if active.
+    pub fn route_for(&self, profile_id: &str, mode: BridgeRouteMode) -> Option<BridgeRouteSnapshot> {
+        let host = bridge_host_for(profile_id, mode);
+        let table = self.routes.read().unwrap();
+        table.by_host.get(&host).map(|e| e.snapshot.clone())
+    }
+
+    /// Deterministic display host:port for a profile (even before it connects).
+    pub fn planned_host_with_port(
+        &self,
+        profile_id: &str,
+        mode: BridgeRouteMode,
+        fallback_port: Option<u16>,
+    ) -> String {
+        if let Some(active) = self.route_for(profile_id, mode) {
+            return active.host_with_port();
+        }
+        if self.strategy == BridgeRoutingStrategy::PerProfilePortFallback {
+            if let Some(fp) = fallback_port {
+                return format!("127.0.0.1:{fp}");
+            }
+        }
+        format!("{}:{}", bridge_host_for(profile_id, mode), self.bridge_port)
+    }
+
+    /// Resolves a Tauri `WebviewWindow::url()` to its exact bound route (for strict IPC origin validation).
+    pub fn resolve_window_route(&self, url: &Url) -> Option<BridgeRouteSnapshot> {
+        if !url.scheme().eq_ignore_ascii_case("http") {
+            return None;
+        }
+        let host = url.host_str()?.to_ascii_lowercase();
+        let port = url.port_or_known_default()?;
+        let table = self.routes.read().unwrap();
+        if port == self.bridge_port {
+            return table.by_host.get(&host).map(|e| e.snapshot.clone());
+        }
+        if host == "127.0.0.1" || host == "localhost" {
+            let mapped_host = table.by_fallback_port.get(&port)?;
+            return table.by_host.get(mapped_host).map(|e| e.snapshot.clone());
+        }
+        None
+    }
+
+    pub fn is_bridge_url(&self, url: &Url) -> bool {
+        self.resolve_window_route(url).is_some()
     }
 
     pub fn client_for(&self, url: &str) -> &reqwest::Client {
@@ -67,51 +456,88 @@ impl BridgeState {
             &self.client
         }
     }
-}
 
-pub struct StartedBridge {
-    pub port: u16,
-    pub url: String,
-    pub state: BridgeState,
-}
-
-fn is_allowed_bridge_origin(origin: &str, bridge_port: u16) -> bool {
-    let trimmed = origin.trim().trim_end_matches('/');
-    trimmed == format!("http://127.0.0.1:{bridge_port}")
-        || trimmed == format!("http://localhost:{bridge_port}")
-        || trimmed == "tauri://localhost"
-        || trimmed == "http://tauri.localhost"
-        || trimmed == "https://tauri.localhost"
-}
-
-fn is_allowed_bridge_host(host: &str, bridge_port: u16) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    lower == format!("127.0.0.1:{bridge_port}") || lower == format!("localhost:{bridge_port}")
-}
-
-fn check_bridge_request(headers: &HeaderMap, bridge_port: u16) -> Result<(), StatusCode> {
-    let host = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !is_allowed_bridge_host(host, bridge_port) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        if !is_allowed_bridge_origin(origin, bridge_port) {
+    fn lookup_request_route(
+        &self,
+        headers: &HeaderMap,
+        listener_port: u16,
+        is_fallback_listener: bool,
+    ) -> Result<(BridgeRouteSnapshot, watch::Receiver<bool>), StatusCode> {
+        let raw_host = headers
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let Some((req_host, req_port)) = parse_host_header(raw_host) else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        if req_port != listener_port {
             return Err(StatusCode::FORBIDDEN);
         }
-        return Ok(());
-    }
-    if let Some(fetch_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        if fetch_site.eq_ignore_ascii_case("cross-site") || fetch_site.eq_ignore_ascii_case("same-site") {
+
+        let entry = {
+            let table = self.routes.read().unwrap();
+            let lookup_key = if is_fallback_listener {
+                if req_host != "127.0.0.1" && req_host != "localhost" {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                table.by_fallback_port.get(&listener_port).cloned()
+            } else {
+                // Main single-port listener: strictly reject unknown/bare hosts!
+                if !req_host.ends_with(".localhost") {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                Some(req_host.clone())
+            };
+            let Some(key) = lookup_key else {
+                return Err(StatusCode::FORBIDDEN);
+            };
+            table.by_host.get(&key).cloned()
+        };
+
+        let Some(entry) = entry else {
             return Err(StatusCode::FORBIDDEN);
+        };
+
+        if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+            if !is_allowed_route_origin(
+                origin,
+                &req_host,
+                listener_port,
+                is_fallback_listener,
+            ) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        } else if let Some(fetch_site) = headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+        {
+            if fetch_site.eq_ignore_ascii_case("cross-site")
+                || fetch_site.eq_ignore_ascii_case("same-site")
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
         }
+
+        // Reject explicit stale generation requests (e.g. if caller tags expected generation).
+        if let Some(gen_hdr) = headers
+            .get("x-mangosteen-generation")
+            .and_then(|v| v.to_str().ok())
+        {
+            match gen_hdr.trim().parse::<u64>() {
+                Ok(expected) if expected == entry.snapshot.generation => {}
+                _ => return Err(StatusCode::CONFLICT),
+            }
+        }
+
+        let rx = entry.cancel_tx.subscribe();
+        if *rx.borrow() {
+            return Err(StatusCode::GONE);
+        }
+        Ok((entry.snapshot, rx))
     }
-    Ok(())
 }
 
-fn is_hop_by_hop_request_header(name: &str) -> bool {
+fn is_stripped_request_header(name: &str) -> bool {
     matches!(
         name,
         "host"
@@ -130,13 +556,23 @@ fn is_hop_by_hop_request_header(name: &str) -> bool {
             | "sec-fetch-site"
             | "sec-fetch-mode"
             | "sec-fetch-dest"
+            // M3 §3: Never forward browser Cookie or browser-supplied Authorization upstream.
+            | "cookie"
+            | "authorization"
+            | "x-mangosteen-generation"
     )
 }
 
-fn is_hop_by_hop_response_header(name: &str) -> bool {
+fn is_stripped_response_header(name: &str) -> bool {
     matches!(
         name,
-        "connection" | "keep-alive" | "transfer-encoding" | "content-length" | "content-encoding"
+        "connection"
+            | "keep-alive"
+            | "transfer-encoding"
+            | "content-length"
+            | "content-encoding"
+            // M3 §3: Never forward upstream Set-Cookie into WebView storage.
+            | "set-cookie"
     )
 }
 
@@ -181,16 +617,16 @@ fn offline_recovery_html(profile_name: &str, hub_url: &str, detail: &str) -> Htm
       min-height: 100vh; padding: 24px; box-sizing: border-box;
     }}
     .card {{
-      width: 100%; max-width: 440px; border: 1px solid #262a33; background: #161922;
+      width: 100%; max-width: 460px; border: 1px solid #262a33; background: #161922;
       border-radius: 14px; padding: 24px; box-shadow: 0 12px 32px rgba(0,0,0,.35);
     }}
     h1 {{ margin: 0 0 8px; font-size: 18px; font-weight: 600; }}
     p {{ margin: 6px 0; font-size: 13px; color: #9aa3b2; line-height: 1.5; }}
     code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #cbd5e1; }}
-    .actions {{ display: flex; gap: 10px; margin-top: 18px; }}
+    .actions {{ display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; }}
     .drag-strip {{ position: fixed; top: 0; left: 0; right: 0; height: 48px; }}
     button {{
-      flex: 1; height: 34px; border-radius: 8px; border: 1px solid #2e3440; background: #1f2430;
+      flex: 1; min-width: 110px; height: 34px; border-radius: 8px; border: 1px solid #2e3440; background: #1f2430;
       color: #f1f5f9; font-size: 13px; cursor: pointer;
     }}
     button.primary {{ background: #6d28d9; border-color: #7c3aed; }}
@@ -205,7 +641,8 @@ fn offline_recovery_html(profile_name: &str, hub_url: &str, detail: &str) -> Htm
     <p>{safe_detail}</p>
     <div class="actions">
       <button class="primary" onclick="location.reload()">重试连接</button>
-      <button onclick="window.__TAURI__?.core?.invoke('desktop_open_launcher')">管理主控服务器（Hub）</button>
+      <button onclick="window.__TAURI__?.core?.invoke('desktop_open_overview')">返回工作空间</button>
+      <button onclick="window.__TAURI__?.core?.invoke('desktop_open_launcher')">管理连接</button>
     </div>
   </div>
   <script>
@@ -231,25 +668,32 @@ fn html_escape(input: &str) -> String {
 
 async fn ws_proxy_handler(
     ws: WebSocketUpgrade,
-    State(state): State<BridgeState>,
+    State(ctx): State<ListenerContext>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(code) = check_bridge_request(&headers, state.bridge_port) {
-        return code.into_response();
-    }
-    let Some(target) = state.get_target().await else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "No active Hub configured").into_response();
+    let (target, cancel_rx) = match ctx.state.lookup_request_route(
+        &headers,
+        ctx.listener_port,
+        ctx.is_fallback_listener,
+    ) {
+        Ok(res) => res,
+        Err(code) => return code.into_response(),
     };
-    let path_and_query = uri
+    let raw_pq = uri
         .path_and_query()
         .map(|pq| pq.as_str())
-        .unwrap_or("/ws")
-        .to_string();
-    ws.on_upgrade(move |socket| proxy_websocket(socket, target, path_and_query))
+        .unwrap_or("/ws");
+    let rewritten = rewrite_path_for_route_mode(raw_pq, target.mode);
+    ws.on_upgrade(move |socket| proxy_websocket(socket, target, rewritten, cancel_rx))
 }
 
-async fn proxy_websocket(client_ws: WebSocket, target: BridgeTarget, path_and_query: String) {
+async fn proxy_websocket(
+    client_ws: WebSocket,
+    target: BridgeRouteSnapshot,
+    path_and_query: String,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
     let Ok(ws_url) = upstream_ws_url(&target.base_url, &path_and_query) else {
         return;
     };
@@ -267,8 +711,13 @@ async fn proxy_websocket(client_ws: WebSocket, target: BridgeTarget, path_and_qu
         }
     }
 
-    let Ok((upstream_ws, _)) = connect_async(req).await else {
-        return;
+    let connect_fut = connect_async(req);
+    let upstream_ws = tokio::select! {
+        res = connect_fut => match res {
+            Ok((ws, _)) => ws,
+            Err(_) => return,
+        },
+        _ = wait_cancelled(&mut cancel_rx) => return,
     };
 
     let (mut client_tx, mut client_rx) = client_ws.split();
@@ -314,12 +763,22 @@ async fn proxy_websocket(client_ws: WebSocket, target: BridgeTarget, path_and_qu
     tokio::select! {
         _ = c2u => {},
         _ = u2c => {},
+        _ = wait_cancelled(&mut cancel_rx) => {
+            let _ = client_tx.send(AxumWsMsg::Close(None)).await;
+            let _ = upstream_tx.send(TungWsMsg::Close(None)).await;
+        }
+    }
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
     }
 }
 
 async fn reject_oversized_body(mut body: BodyDataStream) -> Response {
-    // Finish reading small remainders before replying so the client's final
-    // writes (including chunked framing) don't race the connection closing.
     let drained = tokio::time::timeout(REJECTED_BODY_DRAIN_TIMEOUT, async {
         let mut remaining = MAX_REJECTED_BODY_DRAIN_BYTES;
         while let Some(chunk) = body.next().await {
@@ -345,25 +804,24 @@ async fn reject_oversized_body(mut body: BodyDataStream) -> Response {
 }
 
 async fn http_proxy_handler(
-    State(state): State<BridgeState>,
+    State(ctx): State<ListenerContext>,
     method: Method,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(code) = check_bridge_request(&headers, state.bridge_port) {
-        return code.into_response();
-    }
-    let Some(target) = state.get_target().await else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            offline_recovery_html("未配置 Hub", "", "请前往连接管理添加或选择一个 Mangosteen Hub。"),
-        )
-            .into_response();
+    let (target, mut cancel_rx) = match ctx.state.lookup_request_route(
+        &headers,
+        ctx.listener_port,
+        ctx.is_fallback_listener,
+    ) {
+        Ok(res) => res,
+        Err(code) => return code.into_response(),
     };
 
-    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-    let upstream_url = format!("{}{}", target.base_url.trim_end_matches('/'), path_and_query);
+    let raw_pq = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    let rewritten_pq = rewrite_path_for_route_mode(raw_pq, target.mode);
+    let upstream_url = format!("{}{}", target.base_url.trim_end_matches('/'), rewritten_pq);
     let Ok(req_method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -386,14 +844,13 @@ async fn http_proxy_handler(
         None => None,
     };
 
-    let mut req_builder = state.client_for(&upstream_url).request(req_method, &upstream_url);
+    let mut req_builder = ctx
+        .state
+        .client_for(&upstream_url)
+        .request(req_method, &upstream_url);
     for (name, value) in headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
-        if is_hop_by_hop_request_header(&lower) {
-            continue;
-        }
-        // Only overwrite Authorization if the desktop Keychain has a configured Hub token.
-        if lower == "authorization" && target.bearer_token.is_some() {
+        if is_stripped_request_header(&lower) {
             continue;
         }
         req_builder = req_builder.header(name.as_str(), value.as_bytes());
@@ -413,15 +870,13 @@ async fn http_proxy_handler(
     let rejected_body = if has_request_body {
         let (reject, rejected) = oneshot::channel();
         let max_bytes = validated_content_length.unwrap_or(MAX_PROXY_REQUEST_BODY_BYTES);
-        // On overflow, hand the inbound stream back to the handler before
-        // failing the outbound upload. The rejected bytes never reach the Hub.
         let limited_stream = futures_util::stream::try_unfold(
             (body.into_data_stream(), max_bytes, reject),
             |(mut body, remaining, reject)| async move {
                 let Some(chunk) = body.next().await else {
                     return Ok(None);
                 };
-                let bytes = chunk.map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
+                let bytes = chunk.map_err(|err| std::io::Error::other(err))?;
                 let Some(remaining) = remaining.checked_sub(bytes.len()) else {
                     let _ = reject.send(body);
                     return Err(std::io::Error::new(
@@ -438,7 +893,13 @@ async fn http_proxy_handler(
         None
     };
 
-    let upstream_res = req_builder.send().await;
+    let upstream_res = tokio::select! {
+        res = req_builder.send() => res,
+        _ = wait_cancelled(&mut cancel_rx) => {
+            return StatusCode::GONE.into_response();
+        }
+    };
+
     if let Some(body) = rejected_body.and_then(|mut rejected| rejected.try_recv().ok()) {
         return reject_oversized_body(body).await;
     }
@@ -471,11 +932,16 @@ async fn http_proxy_handler(
         }
     };
 
-    let status = StatusCode::from_u16(upstream_res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if *cancel_rx.borrow() {
+        return StatusCode::GONE.into_response();
+    }
+
+    let status =
+        StatusCode::from_u16(upstream_res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut out_headers = HeaderMap::new();
     for (name, value) in upstream_res.headers().iter() {
         let lower = name.as_str().to_ascii_lowercase();
-        if is_hop_by_hop_response_header(&lower) {
+        if is_stripped_response_header(&lower) {
             continue;
         }
         if let (Ok(hname), Ok(hval)) = (
@@ -488,12 +954,30 @@ async fn http_proxy_handler(
 
     let is_null_body = matches!(
         status,
-        StatusCode::SWITCHING_PROTOCOLS | StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+        StatusCode::SWITCHING_PROTOCOLS
+            | StatusCode::NO_CONTENT
+            | StatusCode::RESET_CONTENT
+            | StatusCode::NOT_MODIFIED
     );
     let resp_body = if is_null_body || method == Method::HEAD {
         Body::empty()
     } else {
-        Body::from_stream(upstream_res.bytes_stream())
+        let cancellable_stream = futures_util::stream::try_unfold(
+            (upstream_res.bytes_stream(), cancel_rx),
+            |(mut stream, mut rx)| async move {
+                tokio::select! {
+                    _ = wait_cancelled(&mut rx) => {
+                        Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "bridge route revoked"))
+                    }
+                    next = stream.next() => match next {
+                        Some(Ok(bytes)) => Ok(Some((bytes, (stream, rx)))),
+                        Some(Err(err)) => Err(std::io::Error::other(err)),
+                        None => Ok(None),
+                    }
+                }
+            },
+        );
+        Body::from_stream(cancellable_stream)
     };
 
     let mut response = Response::new(resp_body);
@@ -502,7 +986,22 @@ async fn http_proxy_handler(
     response
 }
 
-pub async fn start_local_bridge(initial_target: Option<BridgeTarget>) -> Result<StartedBridge, String> {
+fn build_bridge_router(ctx: ListenerContext) -> Router {
+    Router::new()
+        .route("/ws", get(ws_proxy_handler))
+        .route("/ws/terminal", get(ws_proxy_handler))
+        .fallback(http_proxy_handler)
+        .with_state(ctx)
+}
+
+async fn bind_persisted_or_ephemeral_port(
+    preferred_port: Option<u16>,
+) -> Result<(TcpListener, u16), String> {
+    if let Some(p) = preferred_port.filter(|&p| p > 0) {
+        if let Ok(listener) = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p))).await {
+            return Ok((listener, p));
+        }
+    }
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .map_err(|e| format!("绑定本地回环桥接端口失败: {e}"))?;
@@ -510,6 +1009,14 @@ pub async fn start_local_bridge(initial_target: Option<BridgeTarget>) -> Result<
         .local_addr()
         .map_err(|e| format!("获取本地桥接端口失败: {e}"))?
         .port();
+    Ok((listener, port))
+}
+
+pub async fn start_local_bridge(
+    preferred_port: Option<u16>,
+    strategy: BridgeRoutingStrategy,
+) -> Result<StartedBridge, String> {
+    let (listener, port) = bind_persisted_or_ephemeral_port(preferred_port).await?;
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -522,17 +1029,19 @@ pub async fn start_local_bridge(initial_target: Option<BridgeTarget>) -> Result<
         .map_err(|e| format!("初始化直连 HTTP 客户端失败: {e}"))?;
 
     let state = BridgeState {
-        target: Arc::new(RwLock::new(initial_target)),
+        routes: Arc::new(RwLock::new(BridgeRouteTable::default())),
         client,
         direct_client,
         bridge_port: port,
+        strategy,
     };
 
-    let app = Router::new()
-        .route("/ws", get(ws_proxy_handler))
-        .route("/ws/terminal", get(ws_proxy_handler))
-        .fallback(http_proxy_handler)
-        .with_state(state.clone());
+    let ctx = ListenerContext {
+        state: state.clone(),
+        listener_port: port,
+        is_fallback_listener: false,
+    };
+    let app = build_bridge_router(ctx);
 
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -540,7 +1049,7 @@ pub async fn start_local_bridge(initial_target: Option<BridgeTarget>) -> Result<
 
     Ok(StartedBridge {
         port,
-        url: format!("http://127.0.0.1:{port}"),
+        strategy,
         state,
     })
 }
@@ -548,98 +1057,490 @@ pub async fn start_local_bridge(initial_target: Option<BridgeTarget>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[test]
-    fn enforces_strict_origin_and_host_whitelist_for_bridge() {
-        assert!(is_allowed_bridge_host("127.0.0.1:54321", 54321));
-        assert!(is_allowed_bridge_host("localhost:54321", 54321));
-        assert!(is_allowed_bridge_host("LOCALHOST:54321", 54321));
-        assert!(!is_allowed_bridge_host("evil.example:54321", 54321));
-        assert!(!is_allowed_bridge_host("127.0.0.1:4318", 54321));
-        assert!(!is_allowed_bridge_host("", 54321));
-
-        assert!(is_allowed_bridge_origin("http://127.0.0.1:54321", 54321));
-        assert!(is_allowed_bridge_origin("http://localhost:54321/", 54321));
-        assert!(is_allowed_bridge_origin("tauri://localhost", 54321));
-        assert!(is_allowed_bridge_origin("http://tauri.localhost", 54321));
-        assert!(!is_allowed_bridge_origin("http://127.0.0.1:4318", 54321));
-        assert!(!is_allowed_bridge_origin("https://evil.example", 54321));
-    }
-
-    #[tokio::test]
-    async fn forwards_http_with_injected_bearer_and_handles_204() {
-        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_port = upstream_listener.local_addr().unwrap().port();
-
-        let upstream = Router::new()
+    async fn spawn_echo_upstream(label: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new()
             .route(
                 "/api/ping",
-                get(|headers: HeaderMap| async move {
+                get(move |headers: HeaderMap| async move {
                     let auth = headers
                         .get("authorization")
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("")
                         .to_string();
-                    let origin = headers
-                        .get("origin")
+                    let cookie = headers
+                        .get("cookie")
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("")
                         .to_string();
-                    format!("auth={auth}|origin={origin}")
+                    let mut resp = Response::new(Body::from(format!(
+                        "target={label}|auth={auth}|cookie={cookie}"
+                    )));
+                    resp.headers_mut().insert(
+                        http::header::SET_COOKIE,
+                        HeaderValue::from_static("mgs_session=leaked; HttpOnly"),
+                    );
+                    resp
+                }),
+            )
+            .route(
+                "/api/hub/state",
+                get(move |OriginalUri(uri): OriginalUri| async move {
+                    format!(
+                        "target={label}|pq={}",
+                        uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("")
+                    )
+                }),
+            )
+            .route(
+                "/api/hub/attention",
+                get(move |OriginalUri(uri): OriginalUri| async move {
+                    format!(
+                        "target={label}|pq={}",
+                        uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("")
+                    )
                 }),
             )
             .route("/api/empty", get(|| async { StatusCode::NO_CONTENT }));
 
         tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    }
+
+    fn decode_chunked_if_needed(head: &str, raw_body: &str) -> String {
+        let is_chunked = head.lines().any(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+        });
+        if !is_chunked {
+            return raw_body.to_string();
+        }
+        let mut out = String::new();
+        let mut rest = raw_body;
+        while let Some((size_line, after_size)) = rest.split_once("\r\n") {
+            let Ok(len) = usize::from_str_radix(size_line.trim(), 16) else {
+                break;
+            };
+            if len == 0 {
+                break;
+            }
+            if after_size.len() < len {
+                break;
+            }
+            out.push_str(&after_size[..len]);
+            rest = after_size[len..].strip_prefix("\r\n").unwrap_or("");
+        }
+        out
+    }
+
+    async fn raw_http_request(
+        port: u16,
+        method: &str,
+        path: &str,
+        host_header: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> (u16, String, String) {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let decoded = decode_chunked_if_needed(head, body);
+        (status, head.to_string(), decoded)
+    }
+
+    #[test]
+    fn forces_scope_local_only_on_local_routes_and_overrides_client_scope() {
+        assert_eq!(
+            rewrite_path_for_route_mode("/api/hub/state", BridgeRouteMode::Local),
+            "/api/hub/state?scope=local"
+        );
+        assert_eq!(
+            rewrite_path_for_route_mode("/api/hub/state?stats=1&scope=all", BridgeRouteMode::Local),
+            "/api/hub/state?stats=1&scope=local"
+        );
+        assert_eq!(
+            rewrite_path_for_route_mode("/api/hub/attention", BridgeRouteMode::Local),
+            "/api/hub/attention?scope=local"
+        );
+        assert_eq!(
+            rewrite_path_for_route_mode("/ws", BridgeRouteMode::Local),
+            "/ws?scope=local"
+        );
+        assert_eq!(
+            rewrite_path_for_route_mode("/api/tasks?project=demo", BridgeRouteMode::Local),
+            "/api/tasks?project=demo"
+        );
+        // Aggregated route never forces scope=local.
+        assert_eq!(
+            rewrite_path_for_route_mode("/api/hub/state", BridgeRouteMode::Aggregated),
+            "/api/hub/state"
+        );
+        assert_eq!(
+            rewrite_path_for_route_mode("/ws", BridgeRouteMode::Aggregated),
+            "/ws"
+        );
+    }
+
+    #[tokio::test]
+    async fn routes_dual_subdomains_isolates_credentials_strips_cookies_and_rejects_unknown_hosts() {
+        let port_wsl = spawn_echo_upstream("wsl").await;
+        let port_ubuntu = spawn_echo_upstream("ubuntu").await;
+
+        let started = start_local_bridge(None, BridgeRoutingStrategy::SubdomainSinglePort)
+            .await
+            .unwrap();
+        let p = started.port;
+
+        let r_wsl = started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "hub-wsl".into(),
+                profile_name: "WSL".into(),
+                runtime_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                generation: 1,
+                mode: BridgeRouteMode::Local,
+                base_url: format!("http://127.0.0.1:{port_wsl}"),
+                bearer_token: Some("wsl-secret".into()),
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
+
+        let r_ubuntu = started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "hub-ubuntu".into(),
+                profile_name: "Ubuntu".into(),
+                runtime_id: Some("22222222-2222-4222-8222-222222222222".into()),
+                generation: 1,
+                mode: BridgeRouteMode::Local,
+                base_url: format!("http://127.0.0.1:{port_ubuntu}"),
+                bearer_token: Some("ubuntu-secret".into()),
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
+
+        let r_ubuntu_agg = started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "hub-ubuntu".into(),
+                profile_name: "Ubuntu".into(),
+                runtime_id: Some("22222222-2222-4222-8222-222222222222".into()),
+                generation: 1,
+                mode: BridgeRouteMode::Aggregated,
+                base_url: format!("http://127.0.0.1:{port_ubuntu}"),
+                bearer_token: Some("ubuntu-secret".into()),
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
+
+        // Distinct subdomain origins isolate localStorage & cookies on Chromium WebView2.
+        assert_ne!(r_wsl.host, r_ubuntu.host);
+        assert_ne!(r_ubuntu.host, r_ubuntu_agg.host);
+        assert_eq!(r_wsl.port, p);
+        assert_eq!(r_ubuntu.port, p);
+
+        // Request to WSL subdomain injects ONLY WSL bearer, strips browser Cookie & upstream Set-Cookie.
+        let (st, head, body) = raw_http_request(
+            p,
+            "GET",
+            "/api/ping",
+            &r_wsl.host_with_port(),
+            &[
+                ("Origin", &r_wsl.origin_url()),
+                ("Cookie", "stolen=1"),
+                ("Authorization", "Bearer attacker-spoof"),
+            ],
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(body, "target=wsl|auth=Bearer wsl-secret|cookie=");
+        assert!(!head.to_ascii_lowercase().contains("set-cookie"));
+
+        // Request to Ubuntu subdomain gets ONLY Ubuntu bearer (zero credential cross-talk!).
+        let (st2, _, body2) = raw_http_request(
+            p,
+            "GET",
+            "/api/ping",
+            &r_ubuntu.host_with_port(),
+            &[("Origin", &r_ubuntu.origin_url())],
+        )
+        .await;
+        assert_eq!(st2, 200);
+        assert_eq!(body2, "target=ubuntu|auth=Bearer ubuntu-secret|cookie=");
+
+        // Local detail route forces scope=local even when caller attempts ?scope=all.
+        let (st_loc, _, body_loc) = raw_http_request(
+            p,
+            "GET",
+            "/api/hub/state?scope=all&stats=1",
+            &r_ubuntu.host_with_port(),
+            &[("Origin", &r_ubuntu.origin_url())],
+        )
+        .await;
+        assert_eq!(st_loc, 200);
+        assert_eq!(body_loc, "target=ubuntu|pq=/api/hub/state?stats=1&scope=local");
+
+        // Aggregated route (`agg-*.localhost`) does NOT force scope=local.
+        let (st_agg, _, body_agg) = raw_http_request(
+            p,
+            "GET",
+            "/api/hub/state",
+            &r_ubuntu_agg.host_with_port(),
+            &[("Origin", &r_ubuntu_agg.origin_url())],
+        )
+        .await;
+        assert_eq!(st_agg, 200);
+        assert_eq!(body_agg, "target=ubuntu|pq=/api/hub/state");
+
+        // Unknown Host (bare 127.0.0.1, unknown subdomain, DNS rebind host) is strictly rejected with 403.
+        let (st_bare, _, _) = raw_http_request(p, "GET", "/api/ping", &format!("127.0.0.1:{p}"), &[]).await;
+        assert_eq!(st_bare, 403);
+        let (st_unknown, _, _) =
+            raw_http_request(p, "GET", "/api/ping", &format!("p-deadbeef0000.localhost:{p}"), &[]).await;
+        assert_eq!(st_unknown, 403);
+        let (st_rebind, _, _) =
+            raw_http_request(p, "GET", "/api/ping", &format!("evil.example:{p}"), &[]).await;
+        assert_eq!(st_rebind, 403);
+
+        // Cross-profile Origin (WSL page trying to call Ubuntu route) is strictly rejected with 403!
+        let (st_xorigin, _, _) = raw_http_request(
+            p,
+            "GET",
+            "/api/ping",
+            &r_ubuntu.host_with_port(),
+            &[("Origin", &r_wsl.origin_url())],
+        )
+        .await;
+        assert_eq!(st_xorigin, 403);
+
+        // Stale generation header is rejected with 409 Conflict.
+        let (st_stale, _, _) = raw_http_request(
+            p,
+            "GET",
+            "/api/ping",
+            &r_ubuntu.host_with_port(),
+            &[
+                ("Origin", &r_ubuntu.origin_url()),
+                ("X-Mangosteen-Generation", "99"),
+            ],
+        )
+        .await;
+        assert_eq!(st_stale, 409);
+
+        // Revoking WSL profile immediately rejects late requests to WSL host while Ubuntu stays online!
+        started.state.revoke_profile("hub-wsl", 2);
+        let (st_revoked, _, _) = raw_http_request(
+            p,
+            "GET",
+            "/api/ping",
+            &r_wsl.host_with_port(),
+            &[("Origin", &r_wsl.origin_url())],
+        )
+        .await;
+        assert_eq!(st_revoked, 403);
+
+        // Stale generation registration is also rejected after revocation.
+        assert!(started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "hub-wsl".into(),
+                profile_name: "WSL".into(),
+                runtime_id: None,
+                generation: 1,
+                mode: BridgeRouteMode::Local,
+                base_url: format!("http://127.0.0.1:{port_wsl}"),
+                bearer_token: None,
+                fallback_port: None,
+            })
+            .await
+            .is_err());
+
+        // Ubuntu route still serves undisturbed.
+        let (st_still_ok, _, _) = raw_http_request(
+            p,
+            "GET",
+            "/api/ping",
+            &r_ubuntu.host_with_port(),
+            &[("Origin", &r_ubuntu.origin_url())],
+        )
+        .await;
+        assert_eq!(st_still_ok, 200);
+    }
+
+    #[tokio::test]
+    async fn cancels_inflight_response_immediately_when_route_is_revoked() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let (started_tx, started_rx) = oneshot::channel();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+
+        let upstream = Router::new().route(
+            "/api/slow",
+            get(move || {
+                let tx = started_tx.clone();
+                async move {
+                    if let Some(ch) = tx.lock().unwrap().take() {
+                        let _ = ch.send(());
+                    }
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    "too-late"
+                }
+            }),
+        );
+        tokio::spawn(async move {
             let _ = axum::serve(upstream_listener, upstream).await;
         });
 
-        let started = start_local_bridge(Some(BridgeTarget {
-            profile_id: "p1".into(),
-            profile_name: "Test Hub".into(),
-            base_url: format!("http://127.0.0.1:{upstream_port}"),
-            bearer_token: Some("secret-pass".into()),
-        }))
-        .await
-        .unwrap();
-
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let ok = client
-            .get(format!("{}/api/ping", started.url))
-            .header("Origin", &started.url)
-            .send()
+        let bridge = start_local_bridge(None, BridgeRoutingStrategy::SubdomainSinglePort)
             .await
             .unwrap();
-        assert_eq!(ok.status(), StatusCode::OK);
-        let body = ok.text().await.unwrap();
-        assert_eq!(
-            body,
-            format!("auth=Bearer secret-pass|origin=http://127.0.0.1:{upstream_port}")
-        );
-
-        let empty = client
-            .get(format!("{}/api/empty", started.url))
-            .header("Origin", &started.url)
-            .send()
+        let route = bridge
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "hub-slow".into(),
+                profile_name: "Slow".into(),
+                runtime_id: None,
+                generation: 1,
+                mode: BridgeRouteMode::Local,
+                base_url: format!("http://127.0.0.1:{upstream_port}"),
+                bearer_token: None,
+                fallback_port: None,
+            })
             .await
             .unwrap();
-        assert_eq!(empty.status(), StatusCode::NO_CONTENT);
 
-        let forbidden = client
-            .get(format!("{}/api/ping", started.url))
-            .header("Origin", "https://attacker.invalid")
-            .send()
+        let p = bridge.port;
+        let host = route.host_with_port();
+        let origin = route.origin_url();
+        let req_task = tokio::spawn(async move {
+            raw_http_request(p, "GET", "/api/slow", &host, &[("Origin", &origin)]).await
+        });
+
+        // Wait until upstream actually received the request, then revoke the route.
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        bridge.state.revoke_profile("hub-slow", 2);
+
+        let (status, _, _) = tokio::time::timeout(Duration::from_secs(2), req_task)
+            .await
+            .expect("revoked in-flight request did not cancel promptly")
+            .unwrap();
+        assert_eq!(status, 410);
+    }
+
+    #[tokio::test]
+    async fn reuses_persisted_bridge_port_and_reallocates_if_occupied() {
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let free_port = probe_listener.local_addr().unwrap().port();
+        drop(probe_listener);
+
+        let first = start_local_bridge(Some(free_port), BridgeRoutingStrategy::SubdomainSinglePort)
             .await
             .unwrap();
-        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(first.port, free_port);
 
-        let rebind_host = client
-            .get(format!("{}/api/ping", started.url))
-            .header("Host", format!("rebind.attacker.invalid:{}", started.port))
-            .send()
+        // Starting a second bridge requesting the now-occupied port must gracefully allocate another free port.
+        let second = start_local_bridge(Some(free_port), BridgeRoutingStrategy::SubdomainSinglePort)
             .await
             .unwrap();
-        assert_eq!(rebind_host.status(), StatusCode::FORBIDDEN);
+        assert_ne!(second.port, free_port);
+    }
+
+    #[tokio::test]
+    async fn supports_per_profile_port_fallback_strategy_with_strict_isolation() {
+        let port_a = spawn_echo_upstream("fallback-a").await;
+        let port_b = spawn_echo_upstream("fallback-b").await;
+
+        let started = start_local_bridge(None, BridgeRoutingStrategy::PerProfilePortFallback)
+            .await
+            .unwrap();
+        let ra = started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "prof-a".into(),
+                profile_name: "A".into(),
+                runtime_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                generation: 1,
+                mode: BridgeRouteMode::Local,
+                base_url: format!("http://127.0.0.1:{port_a}"),
+                bearer_token: Some("tok-a".into()),
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
+        let rb = started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "prof-b".into(),
+                profile_name: "B".into(),
+                runtime_id: Some("22222222-2222-4222-8222-222222222222".into()),
+                generation: 1,
+                mode: BridgeRouteMode::Local,
+                base_url: format!("http://127.0.0.1:{port_b}"),
+                bearer_token: Some("tok-b".into()),
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
+
+        assert_ne!(ra.port, rb.port);
+        assert_eq!(ra.host, "127.0.0.1");
+        assert_eq!(rb.host, "127.0.0.1");
+
+        let (st_a, _, body_a) = raw_http_request(
+            ra.port,
+            "GET",
+            "/api/ping",
+            &ra.host_with_port(),
+            &[("Origin", &ra.origin_url())],
+        )
+        .await;
+        assert_eq!(st_a, 200);
+        assert_eq!(body_a, "target=fallback-a|auth=Bearer tok-a|cookie=");
+
+        // Window URL resolves back to the exact bound profile.
+        let resolved = started
+            .state
+            .resolve_window_route(&Url::parse(&format!("{}/?project=demo", rb.origin_url())).unwrap())
+            .unwrap();
+        assert_eq!(resolved.profile_id, "prof-b");
+        assert_eq!(resolved.mode, BridgeRouteMode::Local);
+
+        // Cross-port Origin rejected.
+        let (st_cross, _, _) = raw_http_request(
+            rb.port,
+            "GET",
+            "/api/ping",
+            &rb.host_with_port(),
+            &[("Origin", &ra.origin_url())],
+        )
+        .await;
+        assert_eq!(st_cross, 403);
     }
 
     #[tokio::test]
@@ -675,19 +1576,35 @@ mod tests {
             let _ = axum::serve(upstream_listener, upstream).await;
         });
 
-        let started = start_local_bridge(Some(BridgeTarget {
-            profile_id: "p1".into(),
-            profile_name: "Test Hub".into(),
-            base_url: format!("http://127.0.0.1:{upstream_port}"),
-            bearer_token: None,
-        }))
-        .await
-        .unwrap();
+        let started = start_local_bridge(None, BridgeRoutingStrategy::SubdomainSinglePort)
+            .await
+            .unwrap();
+        let route = started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "p1".into(),
+                profile_name: "Test Hub".into(),
+                runtime_id: None,
+                generation: 1,
+                mode: BridgeRouteMode::Local,
+                base_url: format!("http://127.0.0.1:{upstream_port}"),
+                bearer_token: None,
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
 
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve(
+                &route.host,
+                SocketAddr::from(([127, 0, 0, 1], started.port)),
+            )
+            .build()
+            .unwrap();
         let ok = client
-            .post(format!("{}/api/upload", started.url))
-            .header("Origin", &started.url)
+            .post(format!("{}/api/upload", route.origin_url()))
+            .header("Origin", route.origin_url())
             .body("hello-upload")
             .send()
             .await
@@ -697,14 +1614,13 @@ mod tests {
         assert_eq!(uploads.recv().await, Some((12, true)));
 
         // Oversized Content-Length (> 64 MiB) is rejected early with 413 without streaming to upstream.
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", started.port))
             .await
             .unwrap();
         let req_head = format!(
-            "POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            started.port,
-            started.url,
+            "POST /api/upload HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            route.host_with_port(),
+            route.origin_url(),
             MAX_PROXY_REQUEST_BODY_BYTES + 1
         );
         raw.write_all(req_head.as_bytes()).await.unwrap();
@@ -715,19 +1631,17 @@ mod tests {
             resp_text.starts_with("HTTP/1.1 413 "),
             "expected 413 Payload Too Large, got: {resp_text}"
         );
-
         assert!(matches!(
             uploads.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
 
-        // A complete chunked upload can receive 413 even when it is still
-        // writing its final chunk when the bridge stops forwarding.
+        // Chunked upload > 64 MiB receives 413 cleanly.
         let one_mib = axum::body::Bytes::from(vec![b'a'; 1024 * 1024]);
         let chunks = (0..65).map(move |_| Ok::<_, std::io::Error>(one_mib.clone()));
         let chunked_res = client
-            .post(format!("{}/api/upload", started.url))
-            .header("Origin", &started.url)
+            .post(format!("{}/api/upload", route.origin_url()))
+            .header("Origin", route.origin_url())
             .body(reqwest::Body::wrap_stream(futures_util::stream::iter(chunks)))
             .send()
             .await
@@ -738,21 +1652,17 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(forwarded <= MAX_PROXY_REQUEST_BODY_BYTES);
-        assert!(
-            !completed,
-            "the Hub must not see a completed oversized upload"
-        );
+        assert!(!completed, "the Hub must not see a completed oversized upload");
 
-        // A stalled client never sends the terminating chunk. The bridge must
-        // stop waiting for it, send 413 and close even without Connection: close
-        // in the request.
+        // Stalled client sending oversized chunked transfer receives 413 and disconnects.
         let mut stalled = tokio::net::TcpStream::connect(("127.0.0.1", started.port))
             .await
             .unwrap();
         let oversized = MAX_PROXY_REQUEST_BODY_BYTES + 1;
         let req_head = format!(
-            "POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\nTransfer-Encoding: chunked\r\n\r\n{oversized:x}\r\n",
-            started.port, started.url,
+            "POST /api/upload HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\nTransfer-Encoding: chunked\r\n\r\n{oversized:x}\r\n",
+            route.host_with_port(),
+            route.origin_url(),
         );
         stalled.write_all(req_head.as_bytes()).await.unwrap();
         let mut bytes = tokio::io::repeat(b'a').take(oversized as u64);
@@ -765,5 +1675,82 @@ mod tests {
             .unwrap();
         let response = String::from_utf8_lossy(&response);
         assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+    }
+
+    #[tokio::test]
+    async fn proxies_ws_with_scope_local_bearer_injection_and_cancels_on_revoke() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let upstream = Router::new().route(
+            "/ws",
+            get(|ws: WebSocketUpgrade, OriginalUri(uri): OriginalUri, headers: HeaderMap| async move {
+                let pq = uri
+                    .path_and_query()
+                    .map(|q| q.as_str().to_string())
+                    .unwrap_or_default();
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                ws.on_upgrade(move |mut sock| async move {
+                    let _ = sock
+                        .send(AxumWsMsg::Text(format!("pq={pq}|auth={auth}").into()))
+                        .await;
+                    while let Some(Ok(_)) = sock.next().await {}
+                })
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream).await;
+        });
+
+        let started = start_local_bridge(None, BridgeRoutingStrategy::SubdomainSinglePort)
+            .await
+            .unwrap();
+        let route = started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "hub-ws".into(),
+                profile_name: "WS Hub".into(),
+                runtime_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                generation: 1,
+                mode: BridgeRouteMode::Local,
+                base_url: format!("http://127.0.0.1:{upstream_port}"),
+                bearer_token: Some("ws-tok".into()),
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
+
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", started.port))
+            .await
+            .unwrap();
+        let mut req = format!("ws://{}/ws?scope=all", route.host_with_port())
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("Origin", HeaderValue::from_str(&route.origin_url()).unwrap());
+        let (mut ws_stream, _) = tokio_tungstenite::client_async(req, tcp).await.unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first.to_text().unwrap(),
+            "pq=/ws?scope=local|auth=Bearer ws-tok"
+        );
+
+        // Revoking the route immediately terminates the active WebSocket!
+        started.state.revoke_profile("hub-ws", 2);
+        let closed = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("revoked WS was not closed promptly");
+        assert!(
+            matches!(closed, None | Some(Ok(TungWsMsg::Close(_))) | Some(Err(_))),
+            "expected WS close after revoke, got {closed:?}"
+        );
     }
 }

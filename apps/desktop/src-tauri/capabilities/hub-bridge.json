@@ -6,7 +6,8 @@
   "remote": {
     "urls": [
       "http://127.0.0.1:*/*",
-      "http://localhost:*/*"
+      "http://localhost:*/*",
+      "http://*.localhost:*/*"
     ]
   },
   "permissions": [
