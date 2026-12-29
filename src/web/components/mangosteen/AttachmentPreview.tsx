@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import type { AttachmentMeta } from "../../../core/types.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
+import { isTrustedApiUrl } from "../../lib/runtimeTransport.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import {
@@ -52,14 +53,8 @@ export function isSameOriginDownloadUrl(href: string | undefined): boolean {
   if (!href) return false;
   const trimmed = href.trim();
   if (!trimmed) return false;
-  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true;
   if (trimmed.startsWith("blob:") || trimmed.startsWith("data:")) return true;
-  if (typeof window === "undefined") return false;
-  try {
-    return new URL(trimmed, window.location.origin).origin === window.location.origin;
-  } catch {
-    return false;
-  }
+  return isTrustedApiUrl(trimmed);
 }
 
 function formatSize(bytes: number): string {

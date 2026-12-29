@@ -55,6 +55,12 @@ import { ApiError } from "./api_error.ts";
 import { isGatewayAuthResponse } from "./lib/gatewayAuth.ts";
 import type { InboxSnapshot } from "./lib/inbox.ts";
 import { LOCAL_NODE_ID, resolveNodeIdForProject } from "./lib/nodeScope.ts";
+import {
+  getRuntimeFetchCredentials,
+  getRuntimeRequestHeaders,
+  getRuntimeTransport,
+  resolveApiUrl,
+} from "./lib/runtimeTransport.ts";
 
 export interface NodeSummary extends BaseNodeSummary {
   runtimeId?: string;
@@ -397,13 +403,46 @@ function projectUrl(pathname: string, projectId?: string | null): string {
   return `${pathname}${sep}project=${encodeURIComponent(projectId)}`;
 }
 
+function mergeRequestHeaders(
+  defaults: Record<string, string>,
+  overrides?: HeadersInit,
+): Record<string, string> {
+  const merged: Record<string, string> = { ...defaults };
+  if (!overrides) return merged;
+  const setCaseInsensitive = (key: string, value: string) => {
+    const lower = key.toLowerCase();
+    for (const existingKey of Object.keys(merged)) {
+      if (existingKey.toLowerCase() === lower && existingKey !== key) {
+        delete merged[existingKey];
+      }
+    }
+    merged[key] = value;
+  };
+  if (overrides instanceof Headers) {
+    overrides.forEach((value, key) => setCaseInsensitive(key, value));
+  } else if (Array.isArray(overrides)) {
+    for (const [key, value] of overrides) {
+      setCaseInsensitive(key, value);
+    }
+  } else {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value !== undefined) setCaseInsensitive(key, value);
+    }
+  }
+  return merged;
+}
+
 export async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(resolveApiUrl(url), {
     ...init,
-    headers: {
-      ...(init?.body && !(init.body instanceof FormData) ? { "Content-Type": "application/json" } : {}),
-      ...(init?.headers ?? {}),
-    },
+    credentials: init?.credentials ?? getRuntimeFetchCredentials(),
+    headers: mergeRequestHeaders(
+      {
+        ...getRuntimeRequestHeaders(),
+        ...(init?.body && !(init.body instanceof FormData) ? { "Content-Type": "application/json" } : {}),
+      },
+      init?.headers,
+    ),
   });
   const text = await res.text();
   let parsed: unknown = null;
@@ -430,13 +469,15 @@ export async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export function taskAttachmentUrl(taskId: string, attachmentId: string, projectId?: string | null): string {
-  return projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(attachmentId)}`, projectId);
+  return resolveApiUrl(
+    projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(attachmentId)}`, projectId),
+  );
 }
 
 export function stagedAttachmentUrl(attachmentId: string, projectId?: string | null): string {
   const nodeId = resolveNodeIdForProject(projectId);
   const base = `/api/uploads/${encodeURIComponent(attachmentId)}`;
-  return nodeId !== LOCAL_NODE_ID ? `${base}?node=${encodeURIComponent(nodeId)}` : base;
+  return resolveApiUrl(nodeId !== LOCAL_NODE_ID ? `${base}?node=${encodeURIComponent(nodeId)}` : base);
 }
 
 export function scratchFileUrl(
@@ -449,7 +490,9 @@ export function scratchFileUrl(
   if (opts.download) params.set("download", "1");
   if (opts.raw) params.set("raw", "1");
   if (opts.v !== undefined) params.set("v", String(opts.v));
-  return projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/scratch-files/content?${params.toString()}`, projectId);
+  return resolveApiUrl(
+    projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/scratch-files/content?${params.toString()}`, projectId),
+  );
 }
 
 export function taskDiffImageUrl(
@@ -461,7 +504,9 @@ export function taskDiffImageUrl(
   const params = new URLSearchParams({ path: relPath });
   if (opts.download) params.set("download", "1");
   if (opts.v !== undefined && opts.v !== "") params.set("v", String(opts.v));
-  return projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/diff/file?${params.toString()}`, projectId);
+  return resolveApiUrl(
+    projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/diff/file?${params.toString()}`, projectId),
+  );
 }
 
 export interface HubVersionInfoResponse {
@@ -530,14 +575,19 @@ export const api = {
 
   // Hub
   hubState: (stats = false, scope?: HubStateScope) => {
+    const effectiveScope = scope ?? (getRuntimeTransport().scopeLocal ? "local" : undefined);
     const qs = new URLSearchParams();
     if (stats) qs.set("stats", "1");
-    if (scope) qs.set("scope", scope);
+    if (effectiveScope) qs.set("scope", effectiveScope);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return reqJson<HubStateResponse>(`/api/hub/state${suffix}`);
   },
-  hubAttention: (scope?: HubStateScope) =>
-    reqJson<HubAttentionResponse>(`/api/hub/attention${scope ? `?scope=${encodeURIComponent(scope)}` : ""}`),
+  hubAttention: (scope?: HubStateScope) => {
+    const effectiveScope = scope ?? (getRuntimeTransport().scopeLocal ? "local" : undefined);
+    return reqJson<HubAttentionResponse>(
+      `/api/hub/attention${effectiveScope ? `?scope=${encodeURIComponent(effectiveScope)}` : ""}`,
+    );
+  },
   hubVersion: () => reqJson<HubVersionInfoResponse>("/api/hub/version"),
   checkHubUpdate: () => reqJson<HubUpdateCheckResponse>("/api/hub/update-check"),
   restartHub: () =>

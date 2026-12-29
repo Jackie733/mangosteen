@@ -311,6 +311,7 @@ interface StreamStoreState {
   mergeRunTraces: (runId: string, events: RunTraceEvent[]) => void;
   handleElicitationPending: (item: PendingElicitationItem, at: number) => void;
   handleElicitationResolved: (elicitationId: string, at?: number) => void;
+  resetAll: () => void;
 }
 
 function traceStepKey(event: RunTraceEvent): string | null {
@@ -1146,4 +1147,35 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           : {}),
       };
     }),
+
+  resetAll: () => {
+    if (settledExpiryTimer) {
+      clearTimeout(settledExpiryTimer);
+      settledExpiryTimer = null;
+    }
+    set({
+      wsConnected: false,
+      lastEventAt: 0,
+      lastGlobalSnapshotAt: 0,
+      lastProjectSnapshotAt: {},
+      activeRuns: {},
+      activeRunStatusByTaskKey: {},
+      pendingElicitationCountByTaskKey: {},
+      runStartedAtById: {},
+      runEndedAtById: {},
+      elicitationSeenAtById: {},
+      runPhaseByRun: {},
+      deltasByRun: {},
+      tracesByRun: {},
+      stepCountByRun: {},
+      seenStepKeysByRun: {},
+      recentCompletedTraceRunIds: [],
+      pendingElicitations: [],
+      resolvedElicitationIds: {},
+      phasesByTask: {},
+      endedRunsByTask: {},
+      endedPhasesByTask: {},
+      settledRunsByTask: {},
+    });
+  },
 }));

@@ -3,6 +3,17 @@ import { api, type HubAttentionResponse, type HubStateResponse, type LiveRunInfo
 import { ApiError } from "./api_error.ts";
 import { gatewayAuthRequired, isGatewayAuthResponse, reloadForGatewayAuth } from "./lib/gatewayAuth.ts";
 import {
+  getRuntimeFetchCredentials,
+  getRuntimeRequestHeaders,
+  getRuntimeTransport,
+  resolveApiUrl,
+  resolveNextRuntimeTransport,
+  resolveWsUrl,
+  setRuntimeTransport,
+  subscribeRuntimeTransport,
+  type RuntimeTransportConfig,
+} from "./lib/runtimeTransport.ts";
+import {
   buildAttentionNotification,
   buildElicitationNotification,
   buildRunEndedNotification,
@@ -121,6 +132,58 @@ export function syncRuntimeStorageScope(runtimeId: string | null | undefined): v
   useLastBranchStore.getState().setRuntimeId(normalized);
   useModelFavoritesStore.getState().setRuntimeId(normalized);
   useUiStore.getState().setRuntimeId(normalized);
+}
+
+export interface SwitchRuntimeTransportOptions {
+  projectId?: string | null;
+  taskId?: string | null;
+}
+
+/**
+ * Switches the active runtime transport target (e.g. changing active device/profile
+ * or bridge generation in unified desktop mode). Clears cached queries and live stream
+ * buffers before activating the new transport so zero state from Device A can leak
+ * into Device B.
+ */
+export function switchActiveRuntimeTransport(
+  next: Partial<RuntimeTransportConfig> | null,
+  options?: SwitchRuntimeTransportOptions,
+): Readonly<RuntimeTransportConfig> {
+  const prev = getRuntimeTransport();
+  const target = resolveNextRuntimeTransport(prev, next);
+  const transportChanged =
+    prev.apiBaseUrl !== target.apiBaseUrl ||
+    prev.profileId !== target.profileId ||
+    prev.generation !== target.generation ||
+    prev.scopeLocal !== target.scopeLocal;
+
+  if (!transportChanged) {
+    if (prev.runtimeId !== target.runtimeId) {
+      const applied = setRuntimeTransport(next);
+      syncRuntimeStorageScope(applied.runtimeId);
+      return applied;
+    }
+    return prev;
+  }
+
+  void queryClient.cancelQueries();
+  queryClient.clear();
+  useStreamStore.getState().resetAll();
+
+  const endpointChanged = prev.apiBaseUrl !== target.apiBaseUrl || prev.profileId !== target.profileId;
+  const normalizedNext: Partial<RuntimeTransportConfig> | null =
+    next === null
+      ? null
+      : {
+          ...next,
+          ...(next.runtimeId === undefined && endpointChanged ? { runtimeId: null } : {}),
+        };
+  const applied = setRuntimeTransport(normalizedNext);
+  syncRuntimeStorageScope(applied.runtimeId);
+  useUiStore
+    .getState()
+    .selectTask(options?.taskId ?? null, options?.projectId ?? null, { history: "none" });
+  return applied;
 }
 
 export function useHubStateQuery(enabled = true) {
@@ -780,10 +843,12 @@ export async function sendGatewayKeepalivePing(
 ): Promise<"ok" | "auth_required" | "error"> {
   try {
     const doFetch = fetchFn ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
-    const res = await doFetch("/api/auth/status", {
+    const runtimeHeaders = getRuntimeRequestHeaders();
+    const res = await doFetch(resolveApiUrl("/api/auth/status"), {
       method: "GET",
       cache: "no-store",
-      credentials: "same-origin",
+      credentials: getRuntimeFetchCredentials(),
+      ...(Object.keys(runtimeHeaders).length > 0 ? { headers: runtimeHeaders } : {}),
     });
     if (isGatewayAuthResponse(res)) {
       onGatewayAuthRequired();
@@ -908,18 +973,46 @@ export function computeWsReconnectDelay(attempt: number, random: () => number = 
   return Math.round(base * jitter);
 }
 
-export function connectMangosteenWs(): () => void {
+export interface ConnectMangosteenWsOptions {
+  /**
+   * When true (Desktop unified single-app mode), defer opening the WebSocket until
+   * `runtimeTransport.apiBaseUrl` is non-empty so we never open `ws://tauri.localhost/ws`.
+   */
+  waitForBaseUrl?: boolean;
+}
+
+function wsTransportKey(cfg: Readonly<RuntimeTransportConfig>): string {
+  return `${cfg.apiBaseUrl}\0${cfg.profileId ?? ""}\0${cfg.generation ?? ""}\0${cfg.scopeLocal ? "1" : "0"}`;
+}
+
+export function connectMangosteenWs(options: ConnectMangosteenWsOptions = {}): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let pongTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempt = 0;
+  let activeTransportKey = wsTransportKey(getRuntimeTransport());
+  let stopGatewayKeepalive: (() => void) | null = null;
   const diffRefresh = createThrottledScheduler(LIVE_DIFF_REFRESH_WINDOW_MS);
   const taskInvalidation = createTaskInvalidationCoalescer(invalidateProjectTasks, WS_TASK_INVALIDATION_COALESCE_MS);
 
   const isDocumentVisible = () => typeof document === "undefined" || document.visibilityState === "visible";
   const isNavigatorOnline = () => typeof navigator === "undefined" || navigator.onLine !== false;
+  const shouldDeferConnect = () => Boolean(options.waitForBaseUrl && !getRuntimeTransport().apiBaseUrl);
+
+  const syncGatewayKeepalive = () => {
+    if (closed || shouldDeferConnect()) {
+      if (stopGatewayKeepalive) {
+        stopGatewayKeepalive();
+        stopGatewayKeepalive = null;
+      }
+      return;
+    }
+    if (!stopGatewayKeepalive) {
+      stopGatewayKeepalive = startGatewayKeepalive();
+    }
+  };
 
   const clearReconnectTimer = () => {
     if (reconnectTimer) {
@@ -942,6 +1035,27 @@ export function connectMangosteenWs(): () => void {
     }
   };
 
+  const detachAndCloseSocket = (socket: WebSocket | null = ws) => {
+    if (socket && ws === socket) {
+      ws = null;
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onclose = null;
+      socket.onerror = null;
+      try {
+        socket.close();
+      } catch {
+        // Ignore already-closed socket errors.
+      }
+    }
+    clearReconnectTimer();
+    clearHeartbeatTimer();
+    clearPongTimer();
+    const store = useStreamStore.getState();
+    store.setWsConnected(false);
+    store.clearPipelinePhases();
+  };
+
   const invalidateStaleResumeQueries = () => {
     const ui = useUiStore.getState();
     const activeProjectId = ui.activeProjectId;
@@ -962,7 +1076,7 @@ export function connectMangosteenWs(): () => void {
   };
 
   const scheduleReconnect = () => {
-    if (closed || reconnectTimer || !isNavigatorOnline()) return;
+    if (closed || reconnectTimer || !isNavigatorOnline() || shouldDeferConnect()) return;
     const delay = computeWsReconnectDelay(reconnectAttempt);
     reconnectAttempt += 1;
     reconnectTimer = setTimeout(() => {
@@ -973,25 +1087,8 @@ export function connectMangosteenWs(): () => void {
 
   const forceReconnect = (socket: WebSocket | null) => {
     if (closed) return;
-    if (socket && ws === socket) {
-      ws = null;
-      socket.onopen = null;
-      socket.onmessage = null;
-      socket.onclose = null;
-      socket.onerror = null;
-      try {
-        socket.close();
-      } catch {
-        // Ignore already-closed socket errors.
-      }
-    }
-    clearHeartbeatTimer();
-    clearPongTimer();
-    const store = useStreamStore.getState();
-    store.setWsConnected(false);
-    store.clearPipelinePhases();
-    if (!isNavigatorOnline()) return;
-    clearReconnectTimer();
+    detachAndCloseSocket(socket);
+    if (!isNavigatorOnline() || shouldDeferConnect()) return;
     reconnectAttempt = 0;
     connect();
   };
@@ -1026,13 +1123,12 @@ export function connectMangosteenWs(): () => void {
   };
 
   const connect = () => {
-    if (closed) return;
+    if (closed || shouldDeferConnect()) return;
     if (!isNavigatorOnline()) return;
     clearReconnectTimer();
     clearHeartbeatTimer();
     clearPongTimer();
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(`${proto}//${window.location.host}/ws`);
+    const socket = new WebSocket(resolveWsUrl("/ws"));
     ws = socket;
 
     socket.onopen = () => {
@@ -1356,7 +1452,7 @@ export function connectMangosteenWs(): () => void {
   };
 
   const handleResume = () => {
-    if (closed || !isDocumentVisible()) return;
+    if (closed || !isDocumentVisible() || shouldDeferConnect()) return;
     invalidateStaleResumeQueries();
     if (!isNavigatorOnline()) return;
     if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
@@ -1404,12 +1500,27 @@ export function connectMangosteenWs(): () => void {
     window.addEventListener("offline", handleOffline);
   }
 
-  const stopGatewayKeepalive = startGatewayKeepalive();
+  const unsubscribeTransport = subscribeRuntimeTransport((cfg) => {
+    if (closed) return;
+    const nextKey = wsTransportKey(cfg);
+    if (nextKey === activeTransportKey) return;
+    activeTransportKey = nextKey;
+    diffRefresh.dispose();
+    taskInvalidation.dispose();
+    detachAndCloseSocket();
+    reconnectAttempt = 0;
+    syncGatewayKeepalive();
+    if (!shouldDeferConnect()) {
+      connect();
+    }
+  });
 
+  syncGatewayKeepalive();
   connect();
   return () => {
     closed = true;
-    stopGatewayKeepalive();
+    unsubscribeTransport();
+    syncGatewayKeepalive();
     diffRefresh.dispose();
     taskInvalidation.dispose();
     clearReconnectTimer();

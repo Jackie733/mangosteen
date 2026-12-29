@@ -33,6 +33,11 @@ import {
 import { getBrowserNotificationPermission } from "../../lib/desktopNotifications.ts";
 import { useDesktopRuntimeInfo } from "./DesktopTitlebar.tsx";
 import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
+import {
+  getRuntimeRequestHeaders,
+  getRuntimeTransport,
+  resolveApiUrl,
+} from "../../lib/runtimeTransport.ts";
 import { queryClient, qk, useHubStateQuery } from "../../queries.ts";
 import { useUiStore, type GlobalSettingsSection, type ThemeMode } from "../../stores/uiStore.ts";
 import { Badge } from "../ui/badge.tsx";
@@ -179,7 +184,11 @@ export function GlobalSettingsModal() {
 
   const readCurrentHealthPid = async (): Promise<number | null> => {
     try {
-      const res = await fetch("/api/health", { cache: "no-store" });
+      const res = await fetch(resolveApiUrl("/api/health"), {
+        cache: "no-store",
+        headers: getRuntimeRequestHeaders(),
+        credentials: getRuntimeTransport().apiBaseUrl ? "omit" : "same-origin",
+      });
       if (!res.ok) return null;
       const body = (await res.json()) as { ok?: boolean; serverPid?: number };
       return body.ok && typeof body.serverPid === "number" ? body.serverPid : null;
@@ -194,7 +203,11 @@ export function GlobalSettingsModal() {
     await new Promise((r) => setTimeout(r, 800));
     while (Date.now() < deadline) {
       try {
-        const res = await fetch("/api/health", { cache: "no-store" });
+        const res = await fetch(resolveApiUrl("/api/health"), {
+          cache: "no-store",
+          headers: getRuntimeRequestHeaders(),
+          credentials: getRuntimeTransport().apiBaseUrl ? "omit" : "same-origin",
+        });
         if (res.ok) {
           const body = (await res.json()) as { ok?: boolean; serverPid?: number };
           const nextPid = typeof body.serverPid === "number" ? body.serverPid : null;

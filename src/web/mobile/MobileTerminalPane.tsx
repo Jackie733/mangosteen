@@ -17,6 +17,7 @@ import { Badge } from "../components/ui/badge.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Spinner } from "../components/ui/spinner.tsx";
 import { LOCAL_NODE_ID, resolveNodeIdForProject } from "../lib/nodeScope.ts";
+import { resolveWsUrl } from "../lib/runtimeTransport.ts";
 import { useUiStore } from "../stores/uiStore.ts";
 
 // Strip common ANSI CSI/OSC escape sequences so mobile read-only stream stays clean & legible.
@@ -100,10 +101,9 @@ export function MobileTerminalPane({
         setStatus(info.status);
         setExitCode(info.exitCode);
 
-        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
         const nodeId = resolveNodeIdForProject(projectId);
         const nodeSuffix = nodeId !== LOCAL_NODE_ID ? `&node=${encodeURIComponent(nodeId)}` : "";
-        const wsUrl = `${proto}//${window.location.host}/ws/terminal?termId=${encodeURIComponent(info.id)}${nodeSuffix}`;
+        const wsUrl = resolveWsUrl(`/ws/terminal?termId=${encodeURIComponent(info.id)}${nodeSuffix}`);
         const ws = new WebSocket(wsUrl);
         wsRef.current = ws;
 
