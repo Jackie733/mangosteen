@@ -1,0 +1,1123 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { Browser, Page } from "puppeteer-core";
+import { buildDesktopUi } from "../../scripts/build-desktop-ui.ts";
+import { resolveTestBrowser } from "../web/browser_env.ts";
+
+const ROOT = path.resolve(import.meta.dir, "../..");
+const DIST_DIR = path.join(ROOT, "apps", "desktop", "dist");
+const CAPTURE_DIR = process.env.MANGOSTEEN_CAPTURE_DESKTOP_UI?.trim() || "";
+
+const CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".json": "application/json; charset=utf-8",
+};
+
+function buildMockFixtures() {
+  const now = Date.now();
+  const sources = [
+    {
+      profileId: "wsl-ubuntu",
+      runtimeId: "11111111-1111-1111-1111-111111111111",
+      observedRuntimeId: null,
+      name: "本机 WSL (Ubuntu)",
+      kind: "local_wsl",
+      url: "http://127.0.0.1:4318",
+      wslDistro: "Ubuntu",
+      sshTarget: null,
+      useSshTunnel: false,
+      generation: 3,
+      status: "online",
+      stale: false,
+      lastSeenAt: now - 30_000,
+      error: null,
+      hubVersion: "1.2.0",
+      capabilities: ["scope-local"],
+      bridgeUrl: "http://wsl111.localhost:4319",
+      legacyAggregatedUrl: null,
+      localServiceStatus: { state: "running", version: "1.2.0", pid: 4821, detail: "systemd user" },
+      directStatus: { state: "online", via: "wsl_loopback", detail: null },
+      mobileExportStatus: {
+        state: "connected",
+        enabled: true,
+        connected: true,
+        configured: true,
+        nodeId: "wsl",
+        hubUrl: "http://127.0.0.1:14318",
+        error: null,
+      },
+      keepaliveStatus: {
+        supported: true,
+        enabled: true,
+        active: true,
+        taskName: "Mangosteen-WSL-Ubuntu",
+        distro: "Ubuntu",
+        detail: "登录后自动保持 WSL 运行",
+      },
+      projects: [
+        {
+          profileId: "wsl-ubuntu",
+          runtimeId: "11111111-1111-1111-1111-111111111111",
+          profileName: "本机 WSL (Ubuntu)",
+          id: "__general__",
+          name: "通用会话",
+          root: "",
+          isGeneral: true,
+          initialized: true,
+          isGitRepo: false,
+          openCount: 1,
+          attentionCount: 0,
+          runningCount: 0,
+          online: true,
+          stale: false,
+        },
+        {
+          profileId: "wsl-ubuntu",
+          runtimeId: "11111111-1111-1111-1111-111111111111",
+          profileName: "本机 WSL (Ubuntu)",
+          id: "mangosteen",
+          name: "mangosteen",
+          root: "/home/dev/code/mangosteen",
+          isGeneral: false,
+          initialized: true,
+          isGitRepo: true,
+          openCount: 3,
+          attentionCount: 1,
+          runningCount: 1,
+          online: true,
+          stale: false,
+        },
+        {
+          profileId: "wsl-ubuntu",
+          runtimeId: "11111111-1111-1111-1111-111111111111",
+          profileName: "本机 WSL (Ubuntu)",
+          id: "demo",
+          name: "demo",
+          root: "/home/dev/code/demo",
+          isGeneral: false,
+          initialized: true,
+          isGitRepo: true,
+          openCount: 1,
+          attentionCount: 0,
+          runningCount: 0,
+          online: true,
+          stale: false,
+        },
+      ],
+      inbox: {
+        attention: [
+          {
+            profileId: "wsl-ubuntu",
+            runtimeId: "11111111-1111-1111-1111-111111111111",
+            profileName: "本机 WSL (Ubuntu)",
+            generation: 3,
+            projectId: "mangosteen",
+            projectName: "mangosteen",
+            isGeneral: false,
+            taskId: "task-desktop01",
+            title: "重构桌面端内置 UI 为 React 19 + coss UI",
+            derivedStatus: "needs_attention",
+            isRunning: false,
+            updatedAt: now - 120_000,
+            attentionReason: "等待确认执行数据库迁移命令",
+            waitingElicitationCount: 1,
+            task: {
+              id: "task-desktop01",
+              title: "重构桌面端内置 UI 为 React 19 + coss UI",
+              branch: "feat/desktop-react-ui",
+              diffStats: { filesChanged: 14, additions: 842, deletions: 310 },
+            },
+          },
+        ],
+        running: [
+          {
+            profileId: "wsl-ubuntu",
+            runtimeId: "11111111-1111-1111-1111-111111111111",
+            profileName: "本机 WSL (Ubuntu)",
+            generation: 3,
+            projectId: "mangosteen",
+            projectName: "mangosteen",
+            isGeneral: false,
+            taskId: "task-build02",
+            title: "运行全量 Chromium E2E 回归套件",
+            derivedStatus: "running",
+            isRunning: true,
+            updatedAt: now - 45_000,
+            attentionReason: null,
+            waitingElicitationCount: 0,
+            task: {
+              id: "task-build02",
+              title: "运行全量 Chromium E2E 回归套件",
+              branch: "feat/desktop-react-ui",
+              diffStats: { filesChanged: 4, additions: 120, deletions: 18 },
+            },
+          },
+        ],
+        allActive: [],
+        attentionCount: 1,
+        runningCount: 1,
+      },
+      elicitations: [
+        {
+          profileId: "wsl-ubuntu",
+          runtimeId: "11111111-1111-1111-1111-111111111111",
+          profileName: "本机 WSL (Ubuntu)",
+          generation: 3,
+          projectId: "mangosteen",
+          projectName: "mangosteen",
+          taskId: "task-desktop01",
+          taskTitle: "重构桌面端内置 UI 为 React 19 + coss UI",
+          runId: "run-01",
+          elicitationId: "elicit-01",
+          message: "是否允许执行 `bun run build:ui && cargo test` 验证 Tauri 桌面打包？",
+          mode: "form",
+          fields: [],
+          createdAt: now - 90_000,
+        },
+      ],
+    },
+    {
+      profileId: "ssh-ubuntu",
+      runtimeId: "22222222-2222-2222-2222-222222222222",
+      observedRuntimeId: null,
+      name: "Ubuntu 构建机",
+      kind: "remote_ssh",
+      url: "http://127.0.0.1:4318",
+      wslDistro: null,
+      sshTarget: "ubuntu-dev",
+      useSshTunnel: true,
+      generation: 2,
+      status: "online",
+      stale: false,
+      lastSeenAt: now - 60_000,
+      error: null,
+      hubVersion: "1.2.0",
+      capabilities: ["scope-local"],
+      bridgeUrl: "http://ssh222.localhost:4319",
+      legacyAggregatedUrl: null,
+      localServiceStatus: { state: "running", version: "1.2.0", pid: 9102, detail: "systemd" },
+      directStatus: { state: "online", via: "ssh_tunnel", detail: "ssh://ubuntu-dev" },
+      mobileExportStatus: {
+        state: "disabled",
+        enabled: false,
+        connected: false,
+        configured: false,
+        nodeId: null,
+        hubUrl: null,
+        error: null,
+      },
+      keepaliveStatus: {
+        supported: false,
+        enabled: false,
+        active: false,
+        taskName: null,
+        distro: null,
+        detail: "仅 Windows WSL 需要保活",
+      },
+      projects: [
+        {
+          profileId: "ssh-ubuntu",
+          runtimeId: "22222222-2222-2222-2222-222222222222",
+          profileName: "Ubuntu 构建机",
+          id: "demo",
+          name: "demo",
+          root: "/srv/code/demo",
+          isGeneral: false,
+          initialized: true,
+          isGitRepo: true,
+          openCount: 2,
+          attentionCount: 1,
+          runningCount: 0,
+          online: true,
+          stale: false,
+        },
+      ],
+      inbox: {
+        attention: [
+          {
+            profileId: "ssh-ubuntu",
+            runtimeId: "22222222-2222-2222-2222-222222222222",
+            profileName: "Ubuntu 构建机",
+            generation: 2,
+            projectId: "demo",
+            projectName: "demo",
+            isGeneral: false,
+            taskId: "task-ci09",
+            title: "修复 ARM64 交叉编译缓存命中率",
+            derivedStatus: "ready_to_deliver",
+            isRunning: false,
+            updatedAt: now - 300_000,
+            attentionReason: "全部检查通过，可合并交付",
+            waitingElicitationCount: 0,
+            task: {
+              id: "task-ci09",
+              title: "修复 ARM64 交叉编译缓存命中率",
+              branch: "fix/arm64-cache",
+              diffStats: { filesChanged: 2, additions: 45, deletions: 12 },
+            },
+          },
+        ],
+        running: [],
+        allActive: [],
+        attentionCount: 1,
+        runningCount: 0,
+      },
+      elicitations: [],
+    },
+    {
+      profileId: "ssh-legacy",
+      runtimeId: "33333333-3333-3333-3333-333333333333",
+      observedRuntimeId: null,
+      name: "实验室 GPU 主机",
+      kind: "remote_ssh",
+      url: "http://127.0.0.1:4318",
+      wslDistro: null,
+      sshTarget: "192.168.1.116",
+      useSshTunnel: true,
+      generation: 1,
+      status: "upgrade_required",
+      stale: true,
+      lastSeenAt: now - 3_600_000,
+      error: "该服务未声明 scope-local 能力，请先升级 Runtime",
+      hubVersion: "0.9.8",
+      capabilities: [],
+      bridgeUrl: null,
+      legacyAggregatedUrl: "http://leg333.localhost:4319",
+      localServiceStatus: { state: "running", version: "0.9.8", pid: 1200, detail: "旧版本服务" },
+      directStatus: { state: "upgrade_required", via: "ssh_tunnel", detail: "缺少 scope-local" },
+      mobileExportStatus: {
+        state: "unsupported",
+        enabled: false,
+        connected: false,
+        nodeId: null,
+        hubUrl: null,
+        error: null,
+      },
+      keepaliveStatus: {
+        supported: false,
+        enabled: false,
+        active: false,
+        taskName: null,
+        distro: null,
+        detail: null,
+      },
+      projects: [
+        {
+          profileId: "ssh-legacy",
+          runtimeId: "33333333-3333-3333-3333-333333333333",
+          profileName: "实验室 GPU 主机",
+          id: "ml-train",
+          name: "ml-train",
+          root: "/data/ml-train",
+          isGeneral: false,
+          initialized: true,
+          isGitRepo: true,
+          openCount: 0,
+          attentionCount: 0,
+          runningCount: 0,
+          online: false,
+          stale: true,
+        },
+      ],
+      inbox: { attention: [], running: [], allActive: [], attentionCount: 0, runningCount: 0 },
+      elicitations: [],
+    },
+  ];
+
+  const profiles = [
+    {
+      id: "wsl-ubuntu",
+      name: "本机 WSL (Ubuntu)",
+      url: "http://127.0.0.1:4318",
+      kind: "local_wsl",
+      wslDistro: "Ubuntu",
+      sshTarget: null,
+      sshRemotePort: null,
+      useSshTunnel: false,
+      hasPassword: false,
+      isActive: true,
+      runtimeId: "11111111-1111-1111-1111-111111111111",
+      observedRuntimeId: null,
+      includeInWorkspace: true,
+      wslKeepaliveEnabled: true,
+      bridgeHost: "wsl111.localhost:4319",
+      connectionStatus: "online",
+      lastSeenAt: now - 30_000,
+      lastError: null,
+      createdAt: now - 86_400_000,
+      updatedAt: now - 30_000,
+    },
+    {
+      id: "ssh-ubuntu",
+      name: "Ubuntu 构建机",
+      url: "http://127.0.0.1:4318",
+      kind: "remote_ssh",
+      wslDistro: null,
+      sshTarget: "ubuntu-dev",
+      sshRemotePort: 4318,
+      useSshTunnel: true,
+      hasPassword: false,
+      isActive: false,
+      runtimeId: "22222222-2222-2222-2222-222222222222",
+      observedRuntimeId: null,
+      includeInWorkspace: true,
+      wslKeepaliveEnabled: false,
+      bridgeHost: "ssh222.localhost:4319",
+      connectionStatus: "online",
+      lastSeenAt: now - 60_000,
+      lastError: null,
+      createdAt: now - 86_400_000,
+      updatedAt: now - 60_000,
+    },
+    {
+      id: "ssh-legacy",
+      name: "实验室 GPU 主机",
+      url: "http://127.0.0.1:4318",
+      kind: "remote_ssh",
+      wslDistro: null,
+      sshTarget: "192.168.1.116",
+      sshRemotePort: 4318,
+      useSshTunnel: true,
+      hasPassword: false,
+      isActive: false,
+      runtimeId: "33333333-3333-3333-3333-333333333333",
+      observedRuntimeId: null,
+      includeInWorkspace: true,
+      wslKeepaliveEnabled: false,
+      bridgeHost: "leg333.localhost:4319",
+      connectionStatus: "upgrade_required",
+      lastSeenAt: now - 3_600_000,
+      lastError: "缺少 scope-local",
+      createdAt: now - 86_400_000,
+      updatedAt: now - 3_600_000,
+    },
+    {
+      id: "manual-mismatch",
+      name: "测试机 (身份变更)",
+      url: "http://192.168.1.99:4318",
+      kind: "manual_url",
+      wslDistro: null,
+      sshTarget: null,
+      sshRemotePort: null,
+      useSshTunnel: false,
+      hasPassword: true,
+      isActive: false,
+      runtimeId: "44444444-4444-4444-4444-444444444444",
+      observedRuntimeId: "99999999-9999-9999-9999-999999999999",
+      includeInWorkspace: false,
+      wslKeepaliveEnabled: false,
+      bridgeHost: "mis444.localhost:4319",
+      connectionStatus: "identity_mismatch",
+      lastSeenAt: null,
+      lastError: "runtimeId 不匹配",
+      createdAt: now - 86_400_000,
+      updatedAt: now - 10_000,
+    },
+    {
+      id: "manual-unjoined",
+      name: "本机旧 Hub",
+      url: "http://127.0.0.1:4320",
+      kind: "manual_url",
+      wslDistro: null,
+      sshTarget: null,
+      sshRemotePort: null,
+      useSshTunnel: false,
+      hasPassword: false,
+      isActive: false,
+      runtimeId: null,
+      observedRuntimeId: null,
+      includeInWorkspace: false,
+      wslKeepaliveEnabled: false,
+      bridgeHost: "old555.localhost:4319",
+      connectionStatus: "idle",
+      lastSeenAt: null,
+      lastError: null,
+      createdAt: now - 86_400_000,
+      updatedAt: now - 20_000,
+    },
+  ];
+
+  const snapshot = {
+    sources,
+    mergedAttention: [sources[0]!.inbox.attention[0]!, sources[1]!.inbox.attention[0]!],
+    mergedRunning: [sources[0]!.inbox.running[0]!],
+    mergedElicitations: [sources[0]!.elicitations[0]!],
+    unjoinedProfiles: [profiles[3]!, profiles[4]!],
+    activeProfileId: "wsl-ubuntu",
+    badgeCount: 2,
+    generatedAt: now,
+  };
+
+  const quickProjects = {
+    connected: true,
+    onlineSourceCount: 2,
+    totalSourceCount: 3,
+    hubName: "工作空间",
+    activeProfileId: "wsl-ubuntu",
+    activeProjectId: null,
+    projects: [
+      {
+        profileId: "wsl-ubuntu",
+        runtimeId: "11111111-1111-1111-1111-111111111111",
+        profileName: "本机 WSL (Ubuntu)",
+        generation: 3,
+        id: "__general__",
+        name: "通用会话",
+        root: "",
+        nodeId: "local",
+        nodeName: "本机 WSL (Ubuntu)",
+        online: true,
+        stale: false,
+        isGeneral: true,
+      },
+      {
+        profileId: "wsl-ubuntu",
+        runtimeId: "11111111-1111-1111-1111-111111111111",
+        profileName: "本机 WSL (Ubuntu)",
+        generation: 3,
+        id: "mangosteen",
+        name: "mangosteen",
+        root: "/home/dev/code/mangosteen",
+        nodeId: "local",
+        nodeName: "本机 WSL (Ubuntu)",
+        online: true,
+        stale: false,
+        isGeneral: false,
+      },
+      {
+        profileId: "ssh-ubuntu",
+        runtimeId: "22222222-2222-2222-2222-222222222222",
+        profileName: "Ubuntu 构建机",
+        generation: 2,
+        id: "demo",
+        name: "demo",
+        root: "/srv/code/demo",
+        nodeId: "local",
+        nodeName: "Ubuntu 构建机",
+        online: true,
+        stale: false,
+        isGeneral: false,
+      },
+      {
+        profileId: "ssh-legacy",
+        runtimeId: "33333333-3333-3333-3333-333333333333",
+        profileName: "实验室 GPU 主机",
+        generation: 1,
+        id: "ml-train",
+        name: "ml-train",
+        root: "/data/ml-train",
+        nodeId: "local",
+        nodeName: "实验室 GPU 主机",
+        online: false,
+        stale: true,
+        isGeneral: false,
+      },
+    ],
+    error: null,
+  };
+
+  const traySnapshot = {
+    connected: true,
+    onlineSourceCount: 2,
+    totalSourceCount: 3,
+    hubName: "工作空间",
+    hubUrl: null,
+    badgeCount: 2,
+    sources,
+    tasks: [
+      sources[0]!.inbox.attention[0]!,
+      sources[1]!.inbox.attention[0]!,
+      sources[0]!.inbox.running[0]!,
+    ],
+    elicitations: [sources[0]!.elicitations[0]!],
+    error: null,
+  };
+
+  const desktopInfo = {
+    version: "1.1.0",
+    platform: "windows",
+    arch: "x86_64",
+    bridgeUrl: "http://127.0.0.1:4319",
+    bridgePort: 4319,
+    activeProfileId: "wsl-ubuntu",
+    activeProfileName: "本机 WSL (Ubuntu)",
+    activeHubUrl: "http://127.0.0.1:4318",
+    activeProfileKind: "local_wsl",
+    activeProfileUsesSshTunnel: false,
+    activeProfileIsLocal: true,
+    windowProfileId: null,
+    windowRuntimeId: null,
+    windowMode: "bundled",
+    workspaceMode: true,
+    badgeManagedByDesktop: true,
+    nativeWatcherNotifications: true,
+    closeToTray: true,
+    preferredEditor: "cursor",
+    quickBarShortcut: "CommandOrControl+Shift+M",
+  };
+
+  const envInfo = {
+    platform: "windows",
+    arch: "x86_64",
+    localHubReachable: true,
+    localHubVersion: "1.2.0",
+    localMgsPath: null,
+    wslDistros: ["Ubuntu", "Debian"],
+    sshAvailable: true,
+    sshHosts: ["ubuntu-dev", "gpu-lab", "prod-bastion"],
+  };
+
+  return { desktopInfo, envInfo, profiles, snapshot, quickProjects, traySnapshot };
+}
+
+async function injectMockTauri(
+  page: Page,
+  fixtures: ReturnType<typeof buildMockFixtures>,
+  options?: {
+    theme?: "light" | "dark";
+    answerMode?: "ok" | "conflict" | "timeout";
+    dispatchMode?: "ok" | "timeout";
+    trayMode?: "normal" | "unreachable" | "clear";
+  },
+) {
+  await page.evaluateOnNewDocument(
+    (payload) => {
+      try {
+        window.localStorage.setItem("mgs.theme", payload.theme || "light");
+      } catch {}
+
+      const calls: Array<{ cmd: string; args: unknown }> = [];
+      (window as unknown as { __TAURI_CALLS__: typeof calls }).__TAURI_CALLS__ = calls;
+
+      const fixturesData = payload.fixtures;
+      const listeners = new Map<string, Array<(ev: { payload: unknown }) => void>>();
+
+      (window as unknown as { __TAURI__: unknown }).__TAURI__ = {
+        core: {
+          invoke: async (cmd: string, args?: Record<string, unknown>) => {
+            calls.push({ cmd, args: args ?? null });
+            switch (cmd) {
+              case "desktop_get_info":
+                return fixturesData.desktopInfo;
+              case "desktop_detect_environment":
+                return fixturesData.envInfo;
+              case "desktop_list_profiles":
+                return fixturesData.profiles;
+              case "desktop_workspace_snapshot":
+              case "desktop_refresh_workspace":
+                return fixturesData.snapshot;
+              case "desktop_take_overview_notice":
+                return null;
+              case "desktop_quick_list_projects":
+                return fixturesData.quickProjects;
+              case "desktop_quick_dispatch_task":
+                if (payload.dispatchMode === "timeout") {
+                  throw new Error("request timed out");
+                }
+                return {
+                  profileId: (args?.input as { profileId?: string })?.profileId ?? "wsl-ubuntu",
+                  runtimeId: "11111111-1111-1111-1111-111111111111",
+                  taskId: "task-new99",
+                  projectId: (args?.input as { projectId?: string })?.projectId ?? "mangosteen",
+                  title: "New Task",
+                };
+              case "desktop_tray_snapshot":
+                if (payload.trayMode === "unreachable") {
+                  return {
+                    ...fixturesData.traySnapshot,
+                    connected: false,
+                    onlineSourceCount: 0,
+                    totalSourceCount: 2,
+                    sources: fixturesData.snapshot.sources
+                      .slice(0, 2)
+                      .map((s: Record<string, unknown>) => ({ ...s, status: "offline", stale: true })),
+                    tasks: [],
+                    elicitations: [],
+                    error: "本机 WSL (Ubuntu)（离线）；Ubuntu 构建机（离线）",
+                  };
+                }
+                if (payload.trayMode === "clear") {
+                  return {
+                    ...fixturesData.traySnapshot,
+                    tasks: [],
+                    elicitations: [],
+                  };
+                }
+                return fixturesData.traySnapshot;
+              case "desktop_tray_answer_elicitation":
+                if (payload.answerMode === "conflict") {
+                  return { ok: false, conflict: true, unknownOutcome: false, message: "该确认项已在其他端处理，已刷新状态" };
+                }
+                if (payload.answerMode === "timeout") {
+                  return { ok: false, conflict: false, unknownOutcome: true, message: "结果未知，请刷新确认" };
+                }
+                return { ok: true, conflict: false, unknownOutcome: false, message: "已提交确认并刷新" };
+              case "desktop_check_update":
+                return {
+                  currentVersion: "1.1.0",
+                  latestVersion: "1.1.0",
+                  updateAvailable: false,
+                  releaseUrl: null,
+                  downloadUrl: null,
+                  error: null,
+                };
+              case "desktop_set_close_to_tray":
+                return Boolean(args?.enabled);
+              case "desktop_set_quickbar_shortcut":
+                return String(args?.shortcut || "CommandOrControl+Shift+M");
+              case "desktop_rebind_runtime":
+                return {
+                  profile: fixturesData.profiles[3],
+                  profiles: fixturesData.profiles,
+                  snapshot: fixturesData.snapshot,
+                };
+              case "desktop_set_wsl_keepalive":
+                return {
+                  profile: fixturesData.profiles[0],
+                  keepaliveStatus: {
+                    supported: true,
+                    enabled: Boolean(args?.enabled),
+                    active: Boolean(args?.enabled),
+                    taskName: "Mangosteen-WSL-Ubuntu",
+                    distro: "Ubuntu",
+                  },
+                };
+              default:
+                return null;
+            }
+          },
+        },
+        event: {
+          listen: async (name: string, fn: (ev: { payload: unknown }) => void) => {
+            const list = listeners.get(name) ?? [];
+            list.push(fn);
+            listeners.set(name, list);
+            return () => {
+              const cur = listeners.get(name) ?? [];
+              listeners.set(
+                name,
+                cur.filter((f) => f !== fn),
+              );
+            };
+          },
+        },
+        window: {
+          getCurrentWindow: () => ({
+            minimize: async () => {},
+            toggleMaximize: async () => {},
+            close: async () => {},
+            isFullscreen: async () => false,
+          }),
+        },
+      };
+    },
+    {
+      fixtures,
+      theme: options?.theme ?? "light",
+      answerMode: options?.answerMode ?? "ok",
+      dispatchMode: options?.dispatchMode ?? "ok",
+      trayMode: options?.trayMode ?? "normal",
+    },
+  );
+}
+
+describe("Desktop Built-in React UI Chromium E2E", () => {
+  const browserEnv = resolveTestBrowser();
+  let server: ReturnType<typeof Bun.serve> | null = null;
+  let browser: Browser | null = null;
+  let baseUrl = "";
+
+  beforeAll(async () => {
+    await buildDesktopUi({ dev: false });
+    server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        const rel = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+        const filePath = path.resolve(DIST_DIR, rel);
+        if (!filePath.startsWith(DIST_DIR) || !fs.existsSync(filePath)) {
+          return new Response("Not Found", { status: 404 });
+        }
+        const ext = path.extname(filePath).toLowerCase();
+        return new Response(Bun.file(filePath), {
+          headers: { "Content-Type": CONTENT_TYPES[ext] ?? "application/octet-stream" },
+        });
+      },
+    });
+    baseUrl = `http://127.0.0.1:${server.port}`;
+
+    if (CAPTURE_DIR) {
+      fs.mkdirSync(CAPTURE_DIR, { recursive: true });
+    }
+
+    if (browserEnv) {
+      const puppeteer = await import(browserEnv.puppeteerPath);
+      browser = await puppeteer.default.launch({
+        executablePath: browserEnv.chromePath,
+        headless: browserEnv.headless,
+        args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-gpu"],
+      });
+    }
+  });
+
+  afterAll(async () => {
+    await browser?.close();
+    server?.stop(true);
+  });
+
+  async function openPage(
+    route: string,
+    viewport: { width: number; height: number },
+    options?: Parameters<typeof injectMockTauri>[2],
+  ) {
+    expect(browser, "Chromium must be available to run browser E2E").not.toBeNull();
+    const page = await browser!.newPage();
+    await page.setViewport(viewport);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+    await injectMockTauri(page, buildMockFixtures(), options);
+    await page.goto(`${baseUrl}${route}`, { waitUntil: "networkidle0" });
+    return { page, consoleErrors, pageErrors };
+  }
+
+  async function waitForTransitions(page: Page) {
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          requestAnimationFrame(() => {
+            setTimeout(() => requestAnimationFrame(() => resolve()), 260);
+          });
+        }),
+    );
+  }
+
+  async function assertCleanLayout(
+    page: Page,
+    consoleErrors: string[],
+    pageErrors: string[],
+  ) {
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    const overflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    }));
+    expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth);
+  }
+
+  test("Main window: calm 40px topbar, persistent sidebar, Inbox, Devices 4-status, Settings & Dialogs (Light + Dark)", async () => {
+    const { page, consoleErrors, pageErrors } = await openPage(
+      "/",
+      { width: 1440, height: 900 },
+      { theme: "light", answerMode: "conflict" },
+    );
+    try {
+      await page.waitForSelector('[data-testid="inbox-view"]');
+      await page.waitForSelector('[data-testid="inbox-row-wsl-ubuntu-task-desktop01"]');
+
+      // 1. Verify ultra-calm 40px topbar with ZERO legacy clutter
+      const topbarCheck = await page.evaluate(() => {
+        const el = document.querySelector('[data-testid="app-topbar"]')!;
+        const rect = el.getBoundingClientRect();
+        const text = (el.textContent || "").trim();
+        return { height: Math.round(rect.height), text };
+      });
+      expect(topbarCheck.height).toBe(40);
+      expect(topbarCheck.text).toBe("Mangosteen");
+      expect(topbarCheck.text).not.toContain("Desktop v");
+      expect(topbarCheck.text).not.toContain("连接管理");
+      expect(topbarCheck.text).not.toContain("检查更新");
+
+      // 2. Verify sidebar device -> project tree & stale disabled project
+      const staleDisabled = await page.$eval(
+        '[data-testid="sidebar-project-row-ssh-legacy-ml-train"]',
+        (el) => (el as HTMLButtonElement).disabled && el.getAttribute("data-stale") === "true",
+      );
+      expect(staleDisabled).toBe(true);
+
+      await assertCleanLayout(page, consoleErrors, pageErrors);
+      if (CAPTURE_DIR) {
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "01-inbox-light.png") });
+      }
+
+      // 3. Test inline elicitation conflict feedback ("已处理，已刷新")
+      await page.click('[data-testid="elicit-accept-elicit-01"]');
+      await page.waitForSelector('[data-testid="inbox-feedback-bar"]');
+      const feedbackText = await page.$eval(
+        '[data-testid="inbox-feedback-bar"]',
+        (el) => el.textContent || "",
+      );
+      expect(feedbackText).toContain("已处理，已刷新");
+
+      // 4. Switch to Dark Theme via Sidebar theme menu and capture Inbox Dark
+      await page.click('[data-testid="sidebar-theme-btn"]');
+      await page.waitForSelector('[data-testid="sidebar-theme-dark"]');
+      await page.click('[data-testid="sidebar-theme-dark"]');
+      const darkAttr = await page.evaluate(() => ({
+        theme: document.documentElement.getAttribute("data-theme"),
+        hasDarkClass: document.documentElement.classList.contains("dark"),
+      }));
+      expect(darkAttr).toEqual({ theme: "dark", hasDarkClass: true });
+      if (CAPTURE_DIR) {
+        await waitForTransitions(page);
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "02-inbox-dark.png") });
+      }
+
+      // Switch back to Light theme
+      await page.click('[data-testid="sidebar-theme-btn"]');
+      await page.waitForSelector('[data-testid="sidebar-theme-light"]');
+      await page.click('[data-testid="sidebar-theme-light"]');
+      await waitForTransitions(page);
+
+      // 5. Switch to Devices view and inspect 4 independent statuses + MobileExportDialog security gate
+      await page.click('[data-testid="sidebar-nav-devices"]');
+      await page.waitForSelector('[data-testid="devices-view"]');
+      const gridText = await page.$eval(
+        '[data-testid="device-status-grid-wsl-ubuntu"]',
+        (el) => el.textContent || "",
+      );
+      expect(gridText).toContain("1. 本机服务");
+      expect(gridText).toContain("2. 桌面直连");
+      expect(gridText).toContain("3. 共享到手机入口");
+      expect(gridText).toContain("4. 保活");
+      if (CAPTURE_DIR) {
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "03-devices-light.png") });
+      }
+
+      // Open MobileExportDialog and verify 127.evil.com triggers insecure LAN gate & disables submit
+      await page.click('[data-testid="device-export-config-btn-ssh-ubuntu"]');
+      await page.waitForSelector('[data-testid="mobile-export-dialog"]');
+      await page.type('[data-testid="me-hub-url-input"]', "http://127.evil.com:4318");
+      await page.waitForSelector('[data-testid="me-insecure-lan-gate"]');
+      const submitDisabled = await page.$eval(
+        '[data-testid="me-submit-btn"]',
+        (el) => (el as HTMLButtonElement).disabled,
+      );
+      expect(submitDisabled).toBe(true);
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('[data-testid="mobile-export-dialog"]'));
+
+      // 6. Open In-Canvas Settings via bottom-left gear button (sidebar stays visible!)
+      await page.click('[data-testid="sidebar-settings-btn"]');
+      await page.waitForSelector('[data-testid="settings-canvas"]');
+      const sidebarStillVisible = await page.$eval(
+        '[data-testid="desktop-sidebar"]',
+        (el) => el.getAttribute("data-open") === "true" && el.getBoundingClientRect().width >= 240,
+      );
+      expect(sidebarStillVisible).toBe(true);
+
+      // Verify live log panel is HIDDEN when idle
+      const logVisible = await page.$('[data-testid="settings-live-log-panel"]');
+      expect(logVisible).toBeNull();
+
+      // Verify upgrade_required profile shows "一键升级" (data-action="upgrade"), NEVER "加入工作空间"
+      const legacyAction = await page.$eval('[data-testid="profile-action-ssh-legacy"]', (el) => ({
+        action: el.getAttribute("data-action"),
+        text: (el.textContent || "").trim(),
+      }));
+      expect(legacyAction).toEqual({ action: "upgrade", text: "一键升级" });
+
+      // Verify WSL discovery quiet suggestion row shows unsaved Debian distro only
+      const wslDiscoveryText = await page.$eval(
+        '[data-testid="settings-wsl-discovery-row"]',
+        (el) => el.textContent || "",
+      );
+      expect(wslDiscoveryText).toContain("Debian");
+      expect(wslDiscoveryText).not.toContain("Ubuntu");
+
+      if (CAPTURE_DIR) {
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "04-settings-connections-light.png") });
+      }
+
+      // Capture Settings -> 设备与连接 in Dark theme too!
+      await page.click('[data-testid="sidebar-theme-btn"]');
+      await page.waitForSelector('[data-testid="sidebar-theme-dark"]');
+      await page.click('[data-testid="sidebar-theme-dark"]');
+      if (CAPTURE_DIR) {
+        await waitForTransitions(page);
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "05-settings-connections-dark.png") });
+      }
+      await page.click('[data-testid="sidebar-theme-btn"]');
+      await page.waitForSelector('[data-testid="sidebar-theme-light"]');
+      await page.click('[data-testid="sidebar-theme-light"]');
+      await waitForTransitions(page);
+
+      // 7. Verify Rebind AlertDialog opens on identity_mismatch profile
+      await page.click('[data-testid="profile-action-manual-mismatch"]');
+      await page.waitForSelector('[data-testid="rebind-confirm-dialog"]');
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('[data-testid="rebind-confirm-dialog"]'));
+
+      // 8. Open Add / Migrate Device Dialog
+      await page.click('[data-testid="settings-add-device-btn"]');
+      await page.waitForSelector('[data-testid="add-device-dialog"]');
+      if (CAPTURE_DIR) {
+        await waitForTransitions(page);
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "06-add-device-dialog-light.png") });
+      }
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('[data-testid="add-device-dialog"]'));
+
+      // 9. Settings -> 通用与外观 & 关于与更新
+      await page.click('[data-testid="settings-nav-general"]');
+      await page.waitForSelector('[data-testid="settings-section-general"]');
+      if (CAPTURE_DIR) {
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "07-settings-general-light.png") });
+      }
+
+      await page.click('[data-testid="settings-nav-about"]');
+      await page.waitForSelector('[data-testid="settings-section-about"]');
+      const aboutVer = await page.$eval('[data-testid="about-version"]', (el) => el.textContent);
+      expect(aboutVer).toBe("v1.1.0");
+      if (CAPTURE_DIR) {
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "08-settings-about-light.png") });
+      }
+
+      // 10. Escape closes Settings and returns to workspace
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector('[data-testid="settings-canvas"]'));
+
+      // Verify desktop_set_badge_count was NEVER invoked
+      const calledCmds = await page.evaluate(() =>
+        ((window as unknown as { __TAURI_CALLS__: Array<{ cmd: string }> }).__TAURI_CALLS__ || []).map(
+          (c) => c.cmd,
+        ),
+      );
+      expect(calledCmds).not.toContain("desktop_set_badge_count");
+
+      await assertCleanLayout(page, consoleErrors, pageErrors);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("Quickbar: explicit device/project selection, offline disabled, timeout draft preservation", async () => {
+    const { page, consoleErrors, pageErrors } = await openPage(
+      "/quickbar.html",
+      { width: 640, height: 380 },
+      { theme: "light", dispatchMode: "timeout" },
+    );
+    try {
+      await page.waitForSelector('[data-testid="qb-project-select"]');
+
+      // Must start unselected (explicit selection enforced)
+      const initialVal = await page.$eval(
+        '[data-testid="qb-project-select"]',
+        (el) => (el as HTMLSelectElement).value,
+      );
+      expect(initialVal).toBe("");
+
+      // Offline project option must be disabled & marked 已过期
+      const offlineOpt = await page.evaluate(() => {
+        const opts = Array.from(
+          document.querySelectorAll<HTMLOptionElement>('[data-testid="qb-project-select"] option'),
+        );
+        const target = opts.find((o) => o.textContent?.includes("ml-train"));
+        return target ? { disabled: target.disabled, text: target.textContent } : null;
+      });
+      expect(offlineOpt?.disabled).toBe(true);
+      expect(offlineOpt?.text).toContain("已过期");
+
+      if (CAPTURE_DIR) {
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "09-quickbar-light.png") });
+      }
+
+      // Select online project, type prompt, submit -> timeout must preserve draft & show exact banner
+      const firstOnlineVal = await page.evaluate(() => {
+        const opts = Array.from(
+          document.querySelectorAll<HTMLOptionElement>('[data-testid="qb-project-select"] option'),
+        );
+        return opts.find((o) => o.value && !o.disabled)?.value ?? "";
+      });
+      expect(firstOnlineVal).not.toBe("");
+      await page.select('[data-testid="qb-project-select"]', firstOnlineVal);
+      await page.type('[data-testid="qb-prompt-input"]', "检查构建日志并修复回归");
+      await page.click('[data-testid="qb-send-btn"]');
+      await page.waitForSelector('[data-testid="qb-status-banner"]');
+
+      const statusText = await page.$eval(
+        '[data-testid="qb-status-banner"]',
+        (el) => el.textContent || "",
+      );
+      expect(statusText).toContain("结果未知，请刷新确认");
+
+      const draftAfterTimeout = await page.$eval(
+        '[data-testid="qb-prompt-input"]',
+        (el) => (el as HTMLTextAreaElement).value,
+      );
+      expect(draftAfterTimeout).toBe("检查构建日志并修复回归");
+
+      await assertCleanLayout(page, consoleErrors, pageErrors);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("Tray: device badges, inline elicitation conflict, unreachable vs empty separation, zero badge override", async () => {
+    const { page, consoleErrors, pageErrors } = await openPage(
+      "/tray.html",
+      { width: 368, height: 480 },
+      { theme: "light", answerMode: "conflict", trayMode: "normal" },
+    );
+    try {
+      await page.waitForSelector('[data-testid="tray-elicit-elicit-01"]');
+      const elicitText = await page.$eval(
+        '[data-testid="tray-elicit-elicit-01"]',
+        (el) => el.textContent || "",
+      );
+      expect(elicitText).toContain("本机 WSL (Ubuntu)");
+
+      if (CAPTURE_DIR) {
+        await page.screenshot({ path: path.join(CAPTURE_DIR, "10-tray-light.png") });
+      }
+
+      await page.click('[data-testid="tray-elicit-accept-elicit-01"]');
+      await page.waitForSelector('[data-testid="tray-status-banner"]');
+      const bannerText = await page.$eval(
+        '[data-testid="tray-status-banner"]',
+        (el) => el.textContent || "",
+      );
+      expect(bannerText).toContain("已处理，已刷新");
+
+      const calledCmds = await page.evaluate(() =>
+        ((window as unknown as { __TAURI_CALLS__: Array<{ cmd: string }> }).__TAURI_CALLS__ || []).map(
+          (c) => c.cmd,
+        ),
+      );
+      expect(calledCmds).not.toContain("desktop_set_badge_count");
+
+      await assertCleanLayout(page, consoleErrors, pageErrors);
+    } finally {
+      await page.close();
+    }
+
+    // Also verify unreachable state is strictly separated from "无待处理项"
+    const unreachable = await openPage(
+      "/tray.html",
+      { width: 368, height: 480 },
+      { theme: "light", trayMode: "unreachable" },
+    );
+    try {
+      await unreachable.page.waitForSelector('[data-testid="tray-empty-unreachable"]');
+      const txt = await unreachable.page.$eval(
+        '[data-testid="tray-empty-unreachable"]',
+        (el) => el.textContent || "",
+      );
+      expect(txt).toContain("设备不可达");
+      expect(txt).not.toContain("无待处理项");
+      await assertCleanLayout(unreachable.page, unreachable.consoleErrors, unreachable.pageErrors);
+    } finally {
+      await unreachable.page.close();
+    }
+  });
+});

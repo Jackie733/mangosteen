@@ -1,0 +1,458 @@
+export type HubProfileKind = "manual_url" | "local_mac" | "local_wsl" | "remote_ssh";
+
+export type ConnectionStatus =
+  | "idle"
+  | "connecting"
+  | "online"
+  | "offline"
+  | "auth_required"
+  | "identity_mismatch"
+  | "upgrade_required";
+
+export interface HubProfileView {
+  id: string;
+  name: string;
+  url: string;
+  kind: HubProfileKind;
+  wslDistro?: string | null;
+  sshTarget?: string | null;
+  sshRemotePort?: number | null;
+  useSshTunnel: boolean;
+  hasPassword: boolean;
+  isActive: boolean;
+  runtimeId?: string | null;
+  observedRuntimeId?: string | null;
+  includeInWorkspace: boolean;
+  wslKeepaliveEnabled: boolean;
+  bridgeHost: string;
+  connectionStatus: ConnectionStatus;
+  lastSeenAt?: number | null;
+  lastError?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DesktopInfo {
+  version: string;
+  platform: string;
+  arch: string;
+  bridgeUrl: string;
+  bridgePort: number;
+  activeProfileId?: string | null;
+  activeProfileName?: string | null;
+  activeHubUrl?: string | null;
+  activeProfileKind?: HubProfileKind | null;
+  activeProfileUsesSshTunnel: boolean;
+  activeProfileIsLocal: boolean;
+  windowProfileId?: string | null;
+  windowRuntimeId?: string | null;
+  windowMode?: string | null;
+  workspaceMode: boolean;
+  badgeManagedByDesktop: boolean;
+  nativeWatcherNotifications: boolean;
+  closeToTray: boolean;
+  preferredEditor?: string | null;
+  quickBarShortcut: string;
+}
+
+export interface LocalServiceStatus {
+  state: "running" | "stopped" | "unreachable" | "unknown" | string;
+  detail?: string | null;
+  version?: string | null;
+  pid?: number | null;
+}
+
+export interface DirectConnectionStatus {
+  state: ConnectionStatus;
+  detail?: string | null;
+  via: "loopback" | "wsl_loopback" | "ssh_tunnel" | "direct_http" | string;
+}
+
+export interface MobileExportStatus {
+  state: "connected" | "disconnected" | "disabled" | "unsupported" | "unknown" | string;
+  enabled: boolean;
+  connected: boolean;
+  configured?: boolean;
+  nodeId?: string | null;
+  hubUrl?: string | null;
+  error?: string | null;
+}
+
+export interface WslKeepaliveStatus {
+  supported: boolean;
+  enabled: boolean;
+  active: boolean;
+  taskName?: string | null;
+  distro?: string | null;
+  detail?: string | null;
+}
+
+export interface WorkspaceProjectSummary {
+  profileId: string;
+  runtimeId?: string | null;
+  profileName: string;
+  id: string;
+  name: string;
+  root: string;
+  isGeneral: boolean;
+  initialized: boolean;
+  isGitRepo: boolean;
+  openCount: number;
+  attentionCount: number;
+  runningCount: number;
+  online: boolean;
+  stale: boolean;
+}
+
+export interface TaskDiffStats {
+  filesChanged?: number;
+  additions?: number;
+  deletions?: number;
+}
+
+export interface WorkspaceInboxTaskItem {
+  profileId: string;
+  runtimeId?: string | null;
+  profileName: string;
+  generation?: number | null;
+  projectId: string;
+  projectName: string;
+  isGeneral: boolean;
+  taskId: string;
+  id?: string;
+  title: string;
+  derivedStatus: string;
+  isRunning: boolean;
+  updatedAt: number;
+  attentionReason?: string | null;
+  waitingElicitationCount?: number;
+  task?: {
+    id?: string;
+    title?: string;
+    branch?: string;
+    derivedStatus?: string;
+    updatedAt?: number;
+    diffStats?: TaskDiffStats;
+  };
+  _sourceOrder?: number;
+}
+
+export interface WorkspaceInboxSnapshot {
+  attention: WorkspaceInboxTaskItem[];
+  running: WorkspaceInboxTaskItem[];
+  allActive: WorkspaceInboxTaskItem[];
+  attentionCount: number;
+  runningCount: number;
+}
+
+export interface ElicitationFieldOption {
+  value: string;
+  label?: string;
+}
+
+export interface ElicitationField {
+  key: string;
+  kind?: string;
+  type?: string;
+  secret?: boolean;
+  options?: Array<string | ElicitationFieldOption>;
+}
+
+export interface WorkspaceElicitationItem {
+  profileId: string;
+  runtimeId?: string | null;
+  profileName: string;
+  generation?: number | null;
+  projectId?: string | null;
+  projectName?: string | null;
+  taskId?: string | null;
+  taskTitle?: string | null;
+  runId: string;
+  elicitationId: string;
+  message: string;
+  mode?: string | null;
+  fields: ElicitationField[];
+  createdAt?: number | null;
+  raw?: unknown;
+}
+
+export interface WorkspaceSourceSnapshot {
+  profileId: string;
+  runtimeId?: string | null;
+  observedRuntimeId?: string | null;
+  name: string;
+  kind: HubProfileKind;
+  url: string;
+  wslDistro?: string | null;
+  sshTarget?: string | null;
+  useSshTunnel: boolean;
+  generation: number;
+  status: ConnectionStatus;
+  stale: boolean;
+  lastSeenAt?: number | null;
+  error?: string | null;
+  hubVersion?: string | null;
+  capabilities: string[];
+  bridgeUrl?: string | null;
+  legacyAggregatedUrl?: string | null;
+  localServiceStatus: LocalServiceStatus;
+  directStatus: DirectConnectionStatus;
+  mobileExportStatus: MobileExportStatus;
+  keepaliveStatus: WslKeepaliveStatus;
+  projects: WorkspaceProjectSummary[];
+  inbox: WorkspaceInboxSnapshot;
+  elicitations: WorkspaceElicitationItem[];
+}
+
+export interface WorkspaceSnapshot {
+  sources: WorkspaceSourceSnapshot[];
+  mergedAttention: WorkspaceInboxTaskItem[];
+  mergedRunning: WorkspaceInboxTaskItem[];
+  mergedElicitations: WorkspaceElicitationItem[];
+  unjoinedProfiles: HubProfileView[];
+  activeProfileId?: string | null;
+  badgeCount: number;
+  generatedAt: number;
+}
+
+export interface JoinWorkspaceResponse {
+  profile: HubProfileView;
+  profiles: HubProfileView[];
+  snapshot: WorkspaceSnapshot;
+}
+
+export interface LeaveWorkspaceResponse {
+  profiles: HubProfileView[];
+  snapshot: WorkspaceSnapshot;
+}
+
+export interface SetWslKeepaliveResponse {
+  profile: HubProfileView;
+  keepaliveStatus: WslKeepaliveStatus;
+}
+
+export interface HubProbeResult {
+  reachable: boolean;
+  authenticated: boolean;
+  authRequired: boolean;
+  hubVersion?: string | null;
+  runtimeId?: string | null;
+  capabilities: string[];
+  supportsScopeLocal: boolean;
+  cliRuntimeId?: string | null;
+  identityMismatch: boolean;
+  duplicateProfileId?: string | null;
+  duplicateProfileName?: string | null;
+  error?: string | null;
+}
+
+export interface SaveProfileInput {
+  id?: string | null;
+  name: string;
+  url: string;
+  password?: string | null;
+  clearPassword?: boolean;
+  activate?: boolean;
+  kind?: HubProfileKind | null;
+  wslDistro?: string | null;
+  sshTarget?: string | null;
+  sshRemotePort?: number | null;
+  useSshTunnel?: boolean | null;
+  includeInWorkspace?: boolean | null;
+}
+
+export interface ConnectWslProfileInput {
+  distro: string;
+  port?: number | null;
+  name?: string | null;
+  joinWorkspace?: boolean | null;
+}
+
+export interface SshForwardInput {
+  sshTarget: string;
+  remoteHost?: string | null;
+  remotePort?: number | null;
+  localPort?: number | null;
+}
+
+export interface MigrateDeviceRuntimeInput {
+  kind: "local_wsl" | "remote_ssh";
+  wslDistro?: string | null;
+  sshTarget?: string | null;
+  port?: number | null;
+  useTunnel?: boolean | null;
+  name?: string | null;
+  joinWorkspace?: boolean | null;
+  migrateLegacyNode?: boolean | null;
+  enableMobileExport?: boolean | null;
+  allowInsecureLan?: boolean | null;
+  sshForward?: SshForwardInput | null;
+  enableWslKeepalive?: boolean | null;
+  forceUpgrade?: boolean | null;
+}
+
+export interface ProvisionResult {
+  ok: boolean;
+  url: string;
+  version?: string | null;
+  serviceMode?: string | null;
+  logs: string[];
+  mode?: string | null;
+  migratedLegacyNode: boolean;
+  mobileExportEnabled: boolean;
+  upgradedBinary: boolean;
+  backupDir?: string | null;
+}
+
+export interface ProvisionHubResponse {
+  provision: ProvisionResult;
+  profile: HubProfileView;
+  profiles: HubProfileView[];
+}
+
+export interface DeviceRuntimeProvisionResponse {
+  profile: HubProfileView;
+  profiles: HubProfileView[];
+  snapshot: WorkspaceSnapshot;
+  provision: ProvisionResult;
+  keepaliveStatus?: WslKeepaliveStatus | null;
+  keepaliveError?: string | null;
+}
+
+export interface SetMobileExportInput {
+  profileId: string;
+  enabled: boolean;
+  hubUrl?: string | null;
+  nodeId?: string | null;
+  token?: string | null;
+  allowInsecureLan?: boolean | null;
+  sshForward?: SshForwardInput | null;
+}
+
+export interface SetMobileExportResponse {
+  profile: HubProfileView;
+  mobileExportStatus: MobileExportStatus;
+  snapshot: WorkspaceSnapshot;
+  logs: string[];
+}
+
+export interface DesktopEnvironmentInfo {
+  platform: string;
+  arch: string;
+  localHubReachable: boolean;
+  localHubVersion?: string | null;
+  localMgsPath?: string | null;
+  wslDistros: string[];
+  sshAvailable: boolean;
+  sshHosts: string[];
+}
+
+export interface DesktopUpdateCheckResult {
+  currentVersion: string;
+  latestVersion?: string | null;
+  updateAvailable: boolean;
+  releaseUrl?: string | null;
+  downloadUrl?: string | null;
+  error?: string | null;
+}
+
+export interface DeepLinkCandidate {
+  profileId: string;
+  runtimeId: string;
+  profileName: string;
+  projectId: string;
+  taskId?: string | null;
+}
+
+export interface DeeplinkNotice {
+  kind: "unknown_runtime" | "offline" | "ambiguous" | "identity_mismatch" | string;
+  message: string;
+  runtimeId?: string | null;
+  project?: string | null;
+  task?: string | null;
+  candidates: DeepLinkCandidate[];
+}
+
+export interface QuickProjectOption {
+  profileId: string;
+  runtimeId?: string | null;
+  profileName: string;
+  generation: number;
+  id: string;
+  name: string;
+  root: string;
+  nodeId: string;
+  nodeName?: string | null;
+  online: boolean;
+  stale: boolean;
+  isGeneral: boolean;
+}
+
+export interface QuickProjectsResponse {
+  connected: boolean;
+  onlineSourceCount: number;
+  totalSourceCount: number;
+  hubName?: string | null;
+  activeProfileId?: string | null;
+  activeProjectId?: string | null;
+  projects: QuickProjectOption[];
+  error?: string | null;
+}
+
+export interface InlineAttachmentInput {
+  fileName: string;
+  mimeType: string;
+  base64: string;
+}
+
+export interface QuickDispatchInput {
+  profileId: string;
+  runtimeId?: string | null;
+  generation?: number | null;
+  projectId: string;
+  nodeId?: string | null;
+  prompt: string;
+  mode?: string | null;
+  attachment?: InlineAttachmentInput | null;
+  openMainWindow?: boolean | null;
+}
+
+export interface QuickDispatchResult {
+  profileId: string;
+  runtimeId: string;
+  taskId: string;
+  projectId: string;
+  title: string;
+}
+
+export interface TraySnapshot {
+  connected: boolean;
+  onlineSourceCount: number;
+  totalSourceCount: number;
+  hubName?: string | null;
+  hubUrl?: string | null;
+  badgeCount: number;
+  sources: WorkspaceSourceSnapshot[];
+  tasks: WorkspaceInboxTaskItem[];
+  elicitations: WorkspaceElicitationItem[];
+  error?: string | null;
+}
+
+export interface AnswerElicitationInput {
+  profileId: string;
+  runtimeId?: string | null;
+  generation?: number | null;
+  projectId?: string | null;
+  taskId?: string | null;
+  runId: string;
+  elicitationId: string;
+  action: string;
+  content?: Record<string, unknown> | null;
+}
+
+export interface AnswerElicitationResult {
+  ok: boolean;
+  conflict: boolean;
+  unknownOutcome: boolean;
+  message?: string | null;
+}

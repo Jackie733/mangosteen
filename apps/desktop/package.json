@@ -4,11 +4,12 @@
   "private": true,
   "description": "Mangosteen Frameless Native Desktop ADE (Tauri 2 · Windows & macOS)",
   "scripts": {
+    "build:ui": "bun run ../../scripts/build-desktop-ui.ts",
     "tauri": "tauri",
     "dev": "tauri dev",
     "build": "tauri build",
-    "check": "cargo check --manifest-path src-tauri/Cargo.toml",
-    "test": "cargo test --manifest-path src-tauri/Cargo.toml"
+    "check": "bun run build:ui && cargo check --manifest-path src-tauri/Cargo.toml",
+    "test": "bun run build:ui && cargo test --manifest-path src-tauri/Cargo.toml"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.5.0"

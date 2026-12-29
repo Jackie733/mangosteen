@@ -4,7 +4,9 @@
   "version": "1.1.0",
   "identifier": "com.mangosteen.desktop",
   "build": {
-    "frontendDist": "../ui"
+    "beforeDevCommand": "bun run build:ui -- --dev",
+    "beforeBuildCommand": "bun run build:ui",
+    "frontendDist": "../dist"
   },
   "app": {
     "withGlobalTauri": true,

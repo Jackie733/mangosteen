@@ -1,0 +1,947 @@
+import { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowUpRight,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  Globe,
+  Info,
+  Laptop,
+  LogOut,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Server,
+  Settings,
+  SlidersHorizontal,
+  Smartphone,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
+import { BrandMark } from "../../web/components/BrandMark.tsx";
+import type { ThemeMode } from "../../web/lib/theme.ts";
+import { cn } from "../../web/lib/utils.ts";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "../../web/components/ui/alert.tsx";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../../web/components/ui/alert-dialog.tsx";
+import { Button } from "../../web/components/ui/button.tsx";
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "../../web/components/ui/empty.tsx";
+import { Input } from "../../web/components/ui/input.tsx";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../../web/components/ui/menu.tsx";
+import { ScrollArea } from "../../web/components/ui/scroll-area.tsx";
+import { SegmentedControl, SegmentedControlItem } from "../../web/components/ui/segmented-control.tsx";
+import { Switch } from "../../web/components/ui/switch.tsx";
+import {
+  getProfilePrimaryAction,
+  getProfileSubtitle,
+  getUndiscoveredWslDistros,
+  profileStatusBadgeMeta,
+  shortId,
+  type ProvisionSummaryView,
+  type SettingsSection,
+  type StatusTone,
+} from "../logic.ts";
+import type {
+  DesktopEnvironmentInfo,
+  DesktopInfo,
+  DesktopUpdateCheckResult,
+  HubProfileView,
+  WorkspaceSourceSnapshot,
+} from "../types.ts";
+import { StatusBadge } from "./StatusPill.tsx";
+
+export interface SettingsFeedback {
+  text: string;
+  tone: StatusTone;
+}
+
+export interface ManageLogState {
+  running: boolean;
+  title: string;
+  lines: string[];
+  summary: ProvisionSummaryView | null;
+}
+
+export interface SettingsCanvasProps {
+  section: SettingsSection;
+  onSelectSection: (section: SettingsSection) => void;
+  onClose: () => void;
+  desktopInfo: DesktopInfo | null;
+  envInfo: DesktopEnvironmentInfo | null;
+  profiles: HubProfileView[];
+  sources: WorkspaceSourceSnapshot[];
+  themeMode: ThemeMode;
+  onSetThemeMode: (mode: ThemeMode) => void;
+  closeToTray: boolean;
+  onToggleCloseToTray: (enabled: boolean) => void;
+  quickBarShortcut: string;
+  onSaveShortcut: (shortcut: string) => Promise<void>;
+  feedback: SettingsFeedback | null;
+  onDismissFeedback: () => void;
+  manageLog: ManageLogState | null;
+  onDismissManageLog: () => void;
+  inFlightUpgrades: ReadonlySet<string>;
+  busyProfileId: string | null;
+  onOpenAddDevice: (preset?: { tab?: "wsl" | "ssh" | "manual"; distro?: string }) => void;
+  onEditProfile: (profile: HubProfileView) => void;
+  onJoinProfile: (profileId: string) => void;
+  onLeaveProfile: (profileId: string) => void;
+  onUpgradeProfile: (profileId: string) => void;
+  onRebindProfile: (profileId: string) => Promise<void>;
+  onDeleteProfile: (profileId: string) => Promise<void>;
+  onOpenWorkbench: (profile: HubProfileView, mode: "local" | "aggregated") => void;
+  onReconnectProfile: (profileId: string) => void;
+  onConfigureMobileExport: (source: WorkspaceSourceSnapshot) => void;
+  checkingUpdate: boolean;
+  updateResult: DesktopUpdateCheckResult | null;
+  onCheckUpdate: () => void;
+  onOpenExternalUrl: (url: string) => void;
+}
+
+function ProfileKindIcon({ kind }: { kind: string }) {
+  if (kind === "local_wsl") return <Terminal aria-hidden="true" className="size-4 text-muted-foreground" />;
+  if (kind === "remote_ssh") return <Server aria-hidden="true" className="size-4 text-muted-foreground" />;
+  if (kind === "local_mac") return <Laptop aria-hidden="true" className="size-4 text-muted-foreground" />;
+  return <Globe aria-hidden="true" className="size-4 text-muted-foreground" />;
+}
+
+const NAV_ITEMS: Array<{ id: SettingsSection; label: string; icon: typeof Server }> = [
+  { id: "connections", label: "设备与连接", icon: Server },
+  { id: "general", label: "通用与外观", icon: SlidersHorizontal },
+  { id: "about", label: "关于与更新", icon: Info },
+];
+
+export function SettingsCanvas({
+  section,
+  onSelectSection,
+  onClose,
+  desktopInfo,
+  envInfo,
+  profiles,
+  sources,
+  themeMode,
+  onSetThemeMode,
+  closeToTray,
+  onToggleCloseToTray,
+  quickBarShortcut,
+  onSaveShortcut,
+  feedback,
+  onDismissFeedback,
+  manageLog,
+  onDismissManageLog,
+  inFlightUpgrades,
+  busyProfileId,
+  onOpenAddDevice,
+  onEditProfile,
+  onJoinProfile,
+  onLeaveProfile,
+  onUpgradeProfile,
+  onRebindProfile,
+  onDeleteProfile,
+  onOpenWorkbench,
+  onReconnectProfile,
+  onConfigureMobileExport,
+  checkingUpdate,
+  updateResult,
+  onCheckUpdate,
+  onOpenExternalUrl,
+}: SettingsCanvasProps) {
+  const [shortcutDraft, setShortcutDraft] = useState(quickBarShortcut);
+  const [savingShortcut, setSavingShortcut] = useState(false);
+  const [rebindTarget, setRebindTarget] = useState<HubProfileView | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<HubProfileView | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [logExpanded, setLogExpanded] = useState(true);
+
+  useEffect(() => {
+    setShortcutDraft(quickBarShortcut);
+  }, [quickBarShortcut]);
+
+  useEffect(() => {
+    if (manageLog?.running) {
+      setLogExpanded(true);
+    }
+  }, [manageLog?.running]);
+
+  // Dismiss in-canvas Settings on Escape unless a nested modal/menu is open
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (rebindTarget || deleteTarget) return;
+      if (
+        document.querySelector(
+          '[data-slot="dialog-popup"], [data-slot="alert-dialog-popup"], [data-slot="menu-popup"]',
+        )
+      ) {
+        return;
+      }
+      event.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, rebindTarget, deleteTarget]);
+
+  const undiscoveredWsl = getUndiscoveredWslDistros(envInfo, profiles);
+  const sourceByProfileId = new Map(sources.map((s) => [s.profileId, s]));
+
+  const handleSaveShortcut = async () => {
+    const clean = shortcutDraft.trim();
+    if (!clean || savingShortcut) return;
+    setSavingShortcut(true);
+    try {
+      await onSaveShortcut(clean);
+    } finally {
+      setSavingShortcut(false);
+    }
+  };
+
+  const handleConfirmRebind = async () => {
+    if (!rebindTarget || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      await onRebindProfile(rebindTarget.id);
+      setRebindTarget(null);
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      await onDeleteProfile(deleteTarget.id);
+      setDeleteTarget(null);
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
+  return (
+    <div
+      role="region"
+      aria-label="设置"
+      data-testid="settings-canvas"
+      className="relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--surface-paper)] text-foreground"
+    >
+      {/* 48px Header matching SettingsDialogLayout.tsx */}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-[var(--surface-paper)] px-4">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <Button
+            size="xs"
+            variant="ghost"
+            data-testid="settings-back-btn"
+            onClick={onClose}
+            className="-ms-1 gap-1.5 text-muted-foreground hover:text-foreground"
+          >
+            <ArrowLeft aria-hidden="true" className="size-3.5" />
+            <span>返回工作空间</span>
+          </Button>
+          <span aria-hidden="true" className="h-4 w-px shrink-0 bg-border" />
+          <h1 className="flex min-w-0 items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
+            <Settings aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+            <span className="truncate">设置</span>
+          </h1>
+        </div>
+
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          aria-label="关闭设置"
+          title="关闭设置 (Esc)"
+          data-testid="settings-close-btn"
+          className="text-muted-foreground hover:text-foreground"
+          onClick={onClose}
+        >
+          <X aria-hidden="true" className="size-4" />
+        </Button>
+      </header>
+
+      {/* Split Layout: 200px left nav + right content */}
+      <div className="flex min-h-0 flex-1 flex-row overflow-hidden">
+        <nav
+          aria-label="设置分类"
+          data-testid="settings-nav"
+          className="w-[200px] shrink-0 overflow-y-auto border-r border-border bg-[var(--surface-navigator)]/70 px-2.5 py-4"
+        >
+          <div className="flex flex-col gap-0.5">
+            {NAV_ITEMS.map((item) => {
+              const active = item.id === section;
+              const ItemIcon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={`settings-nav-${item.id}`}
+                  aria-current={active ? "page" : undefined}
+                  onClick={() => onSelectSection(item.id)}
+                  className={cn(
+                    "relative flex w-full shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+                    active
+                      ? "bg-brand-soft font-semibold text-brand before:absolute before:inset-y-1.5 before:start-0 before:w-[2.5px] before:rounded-full before:bg-brand"
+                      : "font-medium text-muted-foreground hover:bg-accent hover:text-foreground",
+                  )}
+                >
+                  <ItemIcon
+                    aria-hidden="true"
+                    className={cn("size-4 shrink-0", active && "text-brand")}
+                  />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--surface-paper)]">
+          <ScrollArea className="min-h-0 flex-1">
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-6 py-6 lg:px-8">
+              {/* ================================================================
+               * SECTION 1: 设备与连接
+               * ================================================================ */}
+              {section === "connections" && (
+                <div data-testid="settings-section-connections" className="space-y-5">
+                  <div className="flex items-start justify-between gap-4 border-b border-border/70 pb-3.5">
+                    <div>
+                      <h2 className="text-base font-semibold tracking-tight text-foreground">
+                        设备与连接
+                      </h2>
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        管理本机 WSL2、远程 SSH 主机与已有服务的直连配置与身份绑定。
+                      </p>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="default"
+                      data-testid="settings-add-device-btn"
+                      onClick={() => onOpenAddDevice()}
+                    >
+                      <Plus aria-hidden="true" className="size-3.5" />
+                      <span>添加设备</span>
+                    </Button>
+                  </div>
+
+                  {/* Optional quiet feedback banner */}
+                  {feedback && (
+                    <Alert
+                      variant={
+                        feedback.tone === "err"
+                          ? "error"
+                          : feedback.tone === "warn"
+                            ? "warning"
+                            : feedback.tone === "ok"
+                              ? "success"
+                              : "info"
+                      }
+                      data-testid="settings-feedback-alert"
+                    >
+                      <AlertTitle className="text-xs">{feedback.text}</AlertTitle>
+                      <AlertAction>
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label="关闭提示"
+                          onClick={onDismissFeedback}
+                        >
+                          <X aria-hidden="true" className="size-3.5" />
+                        </Button>
+                      </AlertAction>
+                    </Alert>
+                  )}
+
+                  {/* ONE quiet WSL discovery suggestion ONLY when Windows detects unsaved distro(s) */}
+                  {undiscoveredWsl.length > 0 && (
+                    <div
+                      data-testid="settings-wsl-discovery-row"
+                      className="flex items-center justify-between gap-3 rounded-lg border border-border bg-[var(--surface-sunken)]/60 px-3.5 py-2.5"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5 text-xs">
+                        <Terminal aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                        <span className="truncate text-foreground">
+                          发现本机 WSL2（{undiscoveredWsl.join("、")}）
+                        </span>
+                      </div>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        data-testid="settings-wsl-quick-setup-btn"
+                        onClick={() =>
+                          onOpenAddDevice({ tab: "wsl", distro: undiscoveredWsl[0] })
+                        }
+                      >
+                        一键接入 / 迁移
+                      </Button>
+                    </div>
+                  )}
+
+                  {/* Live migration/upgrade log panel ONLY when running or recent run has output */}
+                  {manageLog && (
+                    <div data-testid="settings-live-log-panel" className="space-y-2">
+                      {manageLog.summary && (
+                        <Alert variant={manageLog.summary.warning ? "warning" : "success"}>
+                          <AlertTitle className="text-xs">{manageLog.summary.title}</AlertTitle>
+                          <AlertDescription className="text-xs">
+                            <div className="flex flex-wrap gap-x-4 gap-y-1">
+                              {manageLog.summary.items.map((it) => (
+                                <span key={it.label}>
+                                  <span className="text-muted-foreground">{it.label}：</span>
+                                  <span className={cn("text-foreground", it.mono && "font-mono text-[11px]")}>
+                                    {it.value}
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                            {manageLog.summary.warning && <span>{manageLog.summary.warning}</span>}
+                          </AlertDescription>
+                          <AlertAction>
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              aria-label="关闭日志面板"
+                              onClick={onDismissManageLog}
+                            >
+                              <X aria-hidden="true" className="size-3.5" />
+                            </Button>
+                          </AlertAction>
+                        </Alert>
+                      )}
+
+                      {(manageLog.running || manageLog.lines.length > 0) && (
+                        <div className="overflow-hidden rounded-lg border border-border bg-[var(--surface-sunken)]">
+                          <div className="flex items-center justify-between px-3 py-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setLogExpanded((v) => !v)}
+                              className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                            >
+                              {logExpanded ? (
+                                <ChevronDown aria-hidden="true" className="size-3.5" />
+                              ) : (
+                                <ChevronRight aria-hidden="true" className="size-3.5" />
+                              )}
+                              <span>{manageLog.title}</span>
+                              <span className="tabular-nums opacity-70">
+                                ({manageLog.lines.length} 行)
+                              </span>
+                            </button>
+                            {!manageLog.running && (
+                              <Button
+                                size="icon-xs"
+                                variant="ghost"
+                                aria-label="清除日志"
+                                onClick={onDismissManageLog}
+                              >
+                                <X aria-hidden="true" className="size-3.5" />
+                              </Button>
+                            )}
+                          </div>
+                          {logExpanded && (
+                            <pre className="max-h-48 overflow-auto border-t border-border/70 px-3 py-2 font-mono text-[11px] leading-relaxed text-foreground/85 whitespace-pre-wrap break-words">
+                              {manageLog.lines.length > 0
+                                ? manageLog.lines.join("\n")
+                                : "等待输出实时日志…"}
+                            </pre>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Saved devices: clean hairline-divided rows inside ONE calm surface */}
+                  {profiles.length === 0 ? (
+                    <Empty className="rounded-xl border border-dashed border-border py-12">
+                      <EmptyHeader>
+                        <EmptyMedia variant="icon">
+                          <Server aria-hidden="true" />
+                        </EmptyMedia>
+                        <EmptyTitle>尚未保存任何设备</EmptyTitle>
+                        <EmptyDescription>
+                          点击右上角「添加设备」连接本机 WSL2、远程 SSH 主机或已有服务。
+                        </EmptyDescription>
+                      </EmptyHeader>
+                      <EmptyContent>
+                        <Button size="sm" variant="default" onClick={() => onOpenAddDevice()}>
+                          <Plus aria-hidden="true" className="size-3.5" />
+                          <span>添加设备</span>
+                        </Button>
+                      </EmptyContent>
+                    </Empty>
+                  ) : (
+                    <div
+                      data-testid="settings-profile-list"
+                      className="overflow-hidden rounded-xl border border-border bg-[var(--surface-paper)] divide-y divide-border/70"
+                    >
+                      {profiles.map((profile) => {
+                        const badge = profileStatusBadgeMeta(profile);
+                        const primaryAction = getProfilePrimaryAction(profile);
+                        const subtitle = getProfileSubtitle(profile);
+                        const isUpgrading = inFlightUpgrades.has(profile.id);
+                        const isBusy = busyProfileId === profile.id || isUpgrading;
+                        const matchedSource = sourceByProfileId.get(profile.id) ?? null;
+                        const canConfigureMobileExport = Boolean(
+                          matchedSource &&
+                            profile.includeInWorkspace &&
+                            profile.connectionStatus !== "identity_mismatch" &&
+                            profile.connectionStatus !== "upgrade_required",
+                        );
+
+                        return (
+                          <div
+                            key={profile.id}
+                            data-testid={`profile-row-${profile.id}`}
+                            className="flex items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-accent/35"
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-3">
+                              <div className="grid size-8 shrink-0 place-items-center rounded-lg border border-border bg-[var(--surface-sunken)]">
+                                <ProfileKindIcon kind={profile.kind} />
+                              </div>
+
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2">
+                                  <span className="truncate text-sm font-medium text-foreground">
+                                    {profile.name}
+                                  </span>
+                                  <StatusBadge
+                                    tone={badge.tone}
+                                    data-testid={`profile-status-badge-${profile.id}`}
+                                  >
+                                    {badge.label}
+                                  </StatusBadge>
+                                </div>
+                                <p
+                                  className="mt-0.5 truncate text-xs text-muted-foreground"
+                                  title={subtitle}
+                                >
+                                  {subtitle}
+                                </p>
+                              </div>
+                            </div>
+
+                            {/* AT MOST ONE smart contextual action button + coss overflow Menu */}
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {primaryAction === "upgrade" && (
+                                <Button
+                                  size="sm"
+                                  variant="default"
+                                  loading={isUpgrading}
+                                  disabled={isBusy}
+                                  data-testid={`profile-action-${profile.id}`}
+                                  data-action="upgrade"
+                                  onClick={() => onUpgradeProfile(profile.id)}
+                                >
+                                  一键升级
+                                </Button>
+                              )}
+
+                              {primaryAction === "rebind" && (
+                                <Button
+                                  size="sm"
+                                  variant="destructive-outline"
+                                  disabled={isBusy}
+                                  data-testid={`profile-action-${profile.id}`}
+                                  data-action="rebind"
+                                  onClick={() => setRebindTarget(profile)}
+                                >
+                                  重新绑定
+                                </Button>
+                              )}
+
+                              {primaryAction === "join" && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  loading={busyProfileId === profile.id}
+                                  disabled={isBusy}
+                                  data-testid={`profile-action-${profile.id}`}
+                                  data-action="join"
+                                  onClick={() => onJoinProfile(profile.id)}
+                                >
+                                  加入工作空间
+                                </Button>
+                              )}
+
+                              {primaryAction === "open" && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={isBusy}
+                                  data-testid={`profile-action-${profile.id}`}
+                                  data-action="open"
+                                  onClick={() => onOpenWorkbench(profile, "local")}
+                                >
+                                  <span>打开</span>
+                                  <ArrowUpRight aria-hidden="true" className="size-3.5" />
+                                </Button>
+                              )}
+
+                              {primaryAction === "reconnect" && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={isBusy}
+                                  data-testid={`profile-action-${profile.id}`}
+                                  data-action="reconnect"
+                                  onClick={() => onReconnectProfile(profile.id)}
+                                >
+                                  重新连接
+                                </Button>
+                              )}
+
+                              <Menu>
+                                <MenuTrigger
+                                  render={
+                                    <Button
+                                      size="icon-sm"
+                                      variant="ghost"
+                                      aria-label={`${profile.name} 更多操作`}
+                                      data-testid={`profile-more-${profile.id}`}
+                                    />
+                                  }
+                                >
+                                  <MoreHorizontal aria-hidden="true" className="size-4" />
+                                </MenuTrigger>
+                                <MenuPopup align="end">
+                                  <MenuItem
+                                    disabled={profile.connectionStatus === "identity_mismatch"}
+                                    onClick={() => onOpenWorkbench(profile, "aggregated")}
+                                  >
+                                    <ExternalLink aria-hidden="true" className="size-3.5" />
+                                    <span>打开原聚合视图</span>
+                                  </MenuItem>
+                                  {canConfigureMobileExport && matchedSource && (
+                                    <MenuItem
+                                      onClick={() => onConfigureMobileExport(matchedSource)}
+                                    >
+                                      <Smartphone aria-hidden="true" className="size-3.5" />
+                                      <span>配置手机共享</span>
+                                    </MenuItem>
+                                  )}
+                                  <MenuItem onClick={() => onEditProfile(profile)}>
+                                    <Pencil aria-hidden="true" className="size-3.5" />
+                                    <span>编辑</span>
+                                  </MenuItem>
+                                  {profile.includeInWorkspace && (
+                                    <MenuItem onClick={() => onLeaveProfile(profile.id)}>
+                                      <LogOut aria-hidden="true" className="size-3.5" />
+                                      <span>移出工作空间</span>
+                                    </MenuItem>
+                                  )}
+                                  <MenuSeparator />
+                                  <MenuItem
+                                    variant="destructive"
+                                    onClick={() => setDeleteTarget(profile)}
+                                  >
+                                    <Trash2 aria-hidden="true" className="size-3.5" />
+                                    <span>删除</span>
+                                  </MenuItem>
+                                </MenuPopup>
+                              </Menu>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* ================================================================
+               * SECTION 2: 通用与外观
+               * ================================================================ */}
+              {section === "general" && (
+                <div data-testid="settings-section-general" className="space-y-5">
+                  <div className="border-b border-border/70 pb-3.5">
+                    <h2 className="text-base font-semibold tracking-tight text-foreground">
+                      通用与外观
+                    </h2>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      调整桌面端主题、窗口关闭行为与全局快速派发快捷键。
+                    </p>
+                  </div>
+
+                  {feedback && (
+                    <Alert
+                      variant={feedback.tone === "err" ? "error" : feedback.tone === "ok" ? "success" : "info"}
+                    >
+                      <AlertTitle className="text-xs">{feedback.text}</AlertTitle>
+                      <AlertAction>
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label="关闭"
+                          onClick={onDismissFeedback}
+                        >
+                          <X aria-hidden="true" className="size-3.5" />
+                        </Button>
+                      </AlertAction>
+                    </Alert>
+                  )}
+
+                  <div className="overflow-hidden rounded-xl border border-border bg-[var(--surface-paper)] divide-y divide-border/70">
+                    {/* Appearance Theme */}
+                    <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <div className="text-sm font-medium text-foreground">外观主题</div>
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          所有窗口共享 Plum 浅色 / 深色主题设置。
+                        </p>
+                      </div>
+                      <SegmentedControl size="sm" aria-label="外观主题">
+                        <SegmentedControlItem
+                          data-testid="settings-theme-system"
+                          data-checked={themeMode === "system" ? "" : undefined}
+                          onClick={() => onSetThemeMode("system")}
+                        >
+                          跟随系统
+                        </SegmentedControlItem>
+                        <SegmentedControlItem
+                          data-testid="settings-theme-light"
+                          data-checked={themeMode === "light" ? "" : undefined}
+                          onClick={() => onSetThemeMode("light")}
+                        >
+                          浅色
+                        </SegmentedControlItem>
+                        <SegmentedControlItem
+                          data-testid="settings-theme-dark"
+                          data-checked={themeMode === "dark" ? "" : undefined}
+                          onClick={() => onSetThemeMode("dark")}
+                        >
+                          深色
+                        </SegmentedControlItem>
+                      </SegmentedControl>
+                    </div>
+
+                    {/* Close to Tray */}
+                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                      <div>
+                        <div className="text-sm font-medium text-foreground">
+                          关闭主窗口最小化到托盘
+                        </div>
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          关闭主窗口时保持后台设备监听与系统通知，可从托盘随时恢复。
+                        </p>
+                      </div>
+                      <Switch
+                        checked={closeToTray}
+                        aria-label="关闭主窗口最小化到托盘"
+                        data-testid="settings-close-to-tray-switch"
+                        onCheckedChange={onToggleCloseToTray}
+                      />
+                    </div>
+
+                    {/* Global QuickBar Shortcut */}
+                    <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <div className="text-sm font-medium text-foreground">
+                          全局快速派发快捷键
+                        </div>
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          在任意应用中按下快捷键唤出快速派发条。
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Input
+                          size="sm"
+                          value={shortcutDraft}
+                          onChange={(e) => setShortcutDraft(e.target.value)}
+                          placeholder="CommandOrControl+Shift+M"
+                          aria-label="全局快速派发快捷键"
+                          data-testid="settings-shortcut-input"
+                          className="w-52 font-mono"
+                        />
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          loading={savingShortcut}
+                          disabled={!shortcutDraft.trim()}
+                          data-testid="settings-shortcut-save-btn"
+                          onClick={() => void handleSaveShortcut()}
+                        >
+                          保存
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ================================================================
+               * SECTION 3: 关于与更新
+               * ================================================================ */}
+              {section === "about" && (
+                <div data-testid="settings-section-about" className="space-y-5">
+                  <div className="border-b border-border/70 pb-3.5">
+                    <h2 className="text-base font-semibold tracking-tight text-foreground">
+                      关于与更新
+                    </h2>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      查看当前客户端版本并检查 Mangosteen Desktop 更新。
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-border bg-[var(--surface-paper)] p-5">
+                    <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="flex items-center gap-3.5">
+                        <BrandMark className="size-10 shrink-0" />
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-base font-semibold tracking-tight text-foreground">
+                              Mangosteen Desktop
+                            </span>
+                            <span
+                              data-testid="about-version"
+                              className="rounded-md bg-[var(--surface-sunken)] px-2 py-0.5 font-mono text-xs text-muted-foreground"
+                            >
+                              v{desktopInfo?.version || "1.1.0"}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            {desktopInfo
+                              ? `${desktopInfo.platform} · ${desktopInfo.arch} · 本地桥接端口 ${desktopInfo.bridgePort}`
+                              : "跨设备异步编码智能体工作空间"}
+                          </p>
+                        </div>
+                      </div>
+
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        loading={checkingUpdate}
+                        data-testid="about-check-update-btn"
+                        onClick={onCheckUpdate}
+                      >
+                        <RefreshCw aria-hidden="true" className="size-3.5" />
+                        <span>检查更新</span>
+                      </Button>
+                    </div>
+
+                    {updateResult && (
+                      <div className="mt-4 border-t border-border/70 pt-4">
+                        {updateResult.error ? (
+                          <Alert variant="warning">
+                            <AlertTriangle aria-hidden="true" />
+                            <AlertTitle className="text-xs">{updateResult.error}</AlertTitle>
+                          </Alert>
+                        ) : updateResult.updateAvailable ? (
+                          <Alert variant="success">
+                            <AlertTitle className="text-xs">
+                              发现新版本 v{updateResult.latestVersion}（当前 v
+                              {updateResult.currentVersion}）
+                            </AlertTitle>
+                            {(updateResult.downloadUrl || updateResult.releaseUrl) && (
+                              <AlertAction>
+                                <Button
+                                  size="xs"
+                                  variant="default"
+                                  onClick={() =>
+                                    onOpenExternalUrl(
+                                      updateResult.downloadUrl || updateResult.releaseUrl!,
+                                    )
+                                  }
+                                >
+                                  <ExternalLink aria-hidden="true" className="size-3" />
+                                  <span>前往下载</span>
+                                </Button>
+                              </AlertAction>
+                            )}
+                          </Alert>
+                        ) : (
+                          <Alert variant="info">
+                            <AlertTitle className="text-xs">
+                              当前桌面端 v{updateResult.currentVersion} 已是最新版本。
+                            </AlertTitle>
+                          </Alert>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </ScrollArea>
+        </div>
+      </div>
+
+      {/* coss AlertDialog: Confirm Rebind Identity */}
+      <AlertDialog
+        open={Boolean(rebindTarget)}
+        onOpenChange={(next) => {
+          if (!next && !confirmBusy) setRebindTarget(null);
+        }}
+      >
+        <AlertDialogPopup data-testid="rebind-confirm-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>重新绑定「{rebindTarget?.name}」设备身份？</AlertDialogTitle>
+            <AlertDialogDescription>
+              已绑定 runtimeId（{shortId(rebindTarget?.runtimeId) || "无"}）与当前探测值（
+              {shortId(rebindTarget?.observedRuntimeId) || "未知"}
+              ）不一致。仅在确认目标主机已重装或更换服务后继续重新绑定。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button variant="ghost" disabled={confirmBusy} />}>
+              取消
+            </AlertDialogClose>
+            <Button
+              variant="destructive"
+              loading={confirmBusy}
+              data-testid="rebind-confirm-submit-btn"
+              onClick={() => void handleConfirmRebind()}
+            >
+              确认重新绑定
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
+
+      {/* coss AlertDialog: Confirm Delete Profile */}
+      <AlertDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(next) => {
+          if (!next && !confirmBusy) setDeleteTarget(null);
+        }}
+      >
+        <AlertDialogPopup data-testid="delete-profile-confirm-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除设备连接「{deleteTarget?.name}」？</AlertDialogTitle>
+            <AlertDialogDescription>
+              此操作仅移除桌面端本地保存的连接配置与钥匙串密钥，不会删除远端或 WSL 中的项目与任务数据。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button variant="ghost" disabled={confirmBusy} />}>
+              取消
+            </AlertDialogClose>
+            <Button
+              variant="destructive"
+              loading={confirmBusy}
+              data-testid="delete-profile-confirm-btn"
+              onClick={() => void handleConfirmDelete()}
+            >
+              删除连接
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
+    </div>
+  );
+}

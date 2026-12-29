@@ -55,9 +55,16 @@ jobs:
         with:
           workspaces: "apps/desktop/src-tauri -> target"
 
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
       - name: Install desktop CLI dependencies
         working-directory: apps/desktop
         run: bun install
+
+      - name: Build desktop UI assets
+        working-directory: apps/desktop
+        run: bun run build:ui
 
       - name: Run Rust unit & bridge tests
         working-directory: apps/desktop/src-tauri
@@ -100,9 +107,16 @@ jobs:
         with:
           workspaces: "apps/desktop/src-tauri -> target"
 
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
       - name: Install desktop CLI dependencies
         working-directory: apps/desktop
         run: bun install
+
+      - name: Build desktop UI assets
+        working-directory: apps/desktop
+        run: bun run build:ui
 
       - name: Run Rust unit & bridge tests
         working-directory: apps/desktop/src-tauri

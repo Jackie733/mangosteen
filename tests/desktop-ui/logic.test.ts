@@ -1,0 +1,396 @@
+import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import {
+  buildSshForwardInput,
+  buildWorkspaceProjectRows,
+  classifyMigrationError,
+  directStatusMeta,
+  extractQuickElicitationChoices,
+  formatAnswerOutcome,
+  formatProvisionSummary,
+  getProfilePrimaryAction,
+  getUndiscoveredWslDistros,
+  isInsecurePlaintextLanUrl,
+  isLoopbackHostname,
+  keepaliveMeta,
+  localServiceMeta,
+  mergeOnlineWorkspaceInbox,
+  mobileExportMeta,
+  parseHashRoute,
+} from "../../src/desktop-ui/logic.ts";
+import type {
+  DesktopEnvironmentInfo,
+  HubProfileView,
+  WorkspaceSnapshot,
+  WorkspaceSourceSnapshot,
+} from "../../src/desktop-ui/types.ts";
+
+function makeProfile(overrides: Partial<HubProfileView> = {}): HubProfileView {
+  return {
+    id: "prof-1",
+    name: "本机 WSL (Ubuntu)",
+    url: "http://127.0.0.1:4318",
+    kind: "local_wsl",
+    wslDistro: "Ubuntu",
+    sshTarget: null,
+    sshRemotePort: null,
+    useSshTunnel: false,
+    hasPassword: false,
+    isActive: false,
+    runtimeId: "11111111-1111-1111-1111-111111111111",
+    observedRuntimeId: null,
+    includeInWorkspace: true,
+    wslKeepaliveEnabled: false,
+    bridgeHost: "abc.localhost:4319",
+    connectionStatus: "online",
+    lastSeenAt: Date.now(),
+    lastError: null,
+    createdAt: Date.now() - 10_000,
+    updatedAt: Date.now(),
+    ...overrides,
+  };
+}
+
+function makeSource(overrides: Partial<WorkspaceSourceSnapshot> = {}): WorkspaceSourceSnapshot {
+  return {
+    profileId: "prof-1",
+    runtimeId: "11111111-1111-1111-1111-111111111111",
+    observedRuntimeId: null,
+    name: "WSL Ubuntu",
+    kind: "local_wsl",
+    url: "http://127.0.0.1:4318",
+    wslDistro: "Ubuntu",
+    sshTarget: null,
+    useSshTunnel: false,
+    generation: 1,
+    status: "online",
+    stale: false,
+    lastSeenAt: Date.now(),
+    error: null,
+    hubVersion: "1.2.0",
+    capabilities: ["scope-local"],
+    bridgeUrl: "http://abc.localhost:4319",
+    legacyAggregatedUrl: null,
+    localServiceStatus: { state: "running", version: "1.2.0", pid: 4242, detail: null },
+    directStatus: { state: "online", via: "wsl_loopback", detail: null },
+    mobileExportStatus: {
+      state: "disabled",
+      enabled: false,
+      connected: false,
+      nodeId: null,
+      hubUrl: null,
+      error: null,
+    },
+    keepaliveStatus: {
+      supported: true,
+      enabled: false,
+      active: false,
+      taskName: null,
+      distro: "Ubuntu",
+      detail: null,
+    },
+    projects: [],
+    inbox: { attention: [], running: [], allActive: [], attentionCount: 0, runningCount: 0 },
+    elicitations: [],
+    ...overrides,
+  };
+}
+
+describe("desktop-ui logic", () => {
+  test("getProfilePrimaryAction prioritizes upgrade_required over join", () => {
+    // Even if NOT joined to workspace, upgrade_required MUST offer upgrade (never broken join)
+    expect(
+      getProfilePrimaryAction(
+        makeProfile({ includeInWorkspace: false, connectionStatus: "upgrade_required" }),
+      ),
+    ).toBe("upgrade");
+    expect(
+      getProfilePrimaryAction(
+        makeProfile({ includeInWorkspace: true, connectionStatus: "upgrade_required" }),
+      ),
+    ).toBe("upgrade");
+    expect(
+      getProfilePrimaryAction(
+        makeProfile({ includeInWorkspace: true, connectionStatus: "identity_mismatch" }),
+      ),
+    ).toBe("rebind");
+    expect(
+      getProfilePrimaryAction(
+        makeProfile({ includeInWorkspace: false, connectionStatus: "idle" }),
+      ),
+    ).toBe("join");
+    expect(
+      getProfilePrimaryAction(
+        makeProfile({ includeInWorkspace: true, connectionStatus: "online" }),
+      ),
+    ).toBe("open");
+    expect(
+      getProfilePrimaryAction(
+        makeProfile({ includeInWorkspace: true, connectionStatus: "offline" }),
+      ),
+    ).toBe("reconnect");
+  });
+
+  test("getUndiscoveredWslDistros detects only unsaved Windows WSL distros", () => {
+    const env: DesktopEnvironmentInfo = {
+      platform: "windows",
+      arch: "x86_64",
+      localHubReachable: true,
+      localHubVersion: "1.2.0",
+      localMgsPath: null,
+      wslDistros: ["Ubuntu", "Debian", "Arch"],
+      sshAvailable: true,
+      sshHosts: [],
+    };
+    const profiles = [makeProfile({ kind: "local_wsl", wslDistro: "ubuntu" })];
+    expect(getUndiscoveredWslDistros(env, profiles)).toEqual(["Debian", "Arch"]);
+    expect(getUndiscoveredWslDistros({ ...env, platform: "macos" }, profiles)).toEqual([]);
+  });
+
+  test("parseHashRoute maps #manage and #settings/* cleanly", () => {
+    expect(parseHashRoute("#manage")).toEqual({ settingsOpen: true, settingsSection: "connections" });
+    expect(parseHashRoute("#settings")).toEqual({ settingsOpen: true, settingsSection: "connections" });
+    expect(parseHashRoute("#settings/connections")).toEqual({
+      settingsOpen: true,
+      settingsSection: "connections",
+    });
+    expect(parseHashRoute("#settings/general")).toEqual({
+      settingsOpen: true,
+      settingsSection: "general",
+    });
+    expect(parseHashRoute("#settings/about")).toEqual({
+      settingsOpen: true,
+      settingsSection: "about",
+    });
+    expect(parseHashRoute("")).toEqual({ settingsOpen: false, settingsSection: "connections" });
+  });
+
+  test("loopback and insecure LAN URL checks reject 127.evil.com", () => {
+    expect(isLoopbackHostname("127.0.0.1")).toBe(true);
+    expect(isLoopbackHostname("localhost")).toBe(true);
+    expect(isLoopbackHostname("abc.localhost")).toBe(true);
+    expect(isLoopbackHostname("[::1]")).toBe(true);
+    expect(isLoopbackHostname("127.evil.com")).toBe(false);
+    expect(isLoopbackHostname("127.0.0.1.evil.com")).toBe(false);
+
+    expect(isInsecurePlaintextLanUrl("http://127.0.0.1:4318")).toBe(false);
+    expect(isInsecurePlaintextLanUrl("https://192.168.1.10:4318")).toBe(false);
+    expect(isInsecurePlaintextLanUrl("http://127.evil.com:4318")).toBe(true);
+    expect(isInsecurePlaintextLanUrl("http://192.168.1.10:4318")).toBe(true);
+    expect(isInsecurePlaintextLanUrl("ws://10.0.0.8:4318")).toBe(true);
+  });
+
+  test("formatAnswerOutcome distinguishes conflict and timeout cleanly", () => {
+    expect(formatAnswerOutcome({ ok: false, conflict: true, unknownOutcome: false }, null)).toMatchObject({
+      kind: "conflict",
+    });
+    expect(
+      formatAnswerOutcome({ ok: false, conflict: true, unknownOutcome: false }, null).bannerText,
+    ).toContain("已处理，已刷新");
+    expect(
+      formatAnswerOutcome({ ok: false, conflict: false, unknownOutcome: true }, null).bannerText,
+    ).toContain("结果未知，请刷新确认");
+    expect(formatAnswerOutcome(null, new Error("request timed out")).bannerText).toContain(
+      "结果未知，请刷新确认",
+    );
+    expect(formatAnswerOutcome(null, new Error("HTTP 409 revision_conflict")).bannerText).toContain(
+      "已处理，已刷新",
+    );
+  });
+
+  test("mergeOnlineWorkspaceInbox isolates offline sources and preserves same-named tasks across runtimes", () => {
+    const now = Date.now();
+    const onlineA = makeSource({
+      profileId: "wsl-a",
+      runtimeId: "rt-wsl",
+      name: "WSL Ubuntu",
+      status: "online",
+      inbox: {
+        attention: [
+          {
+            profileId: "wsl-a",
+            runtimeId: "rt-wsl",
+            profileName: "WSL Ubuntu",
+            projectId: "demo",
+            projectName: "demo",
+            isGeneral: false,
+            taskId: "task-abc123",
+            title: "Fix auth",
+            derivedStatus: "needs_attention",
+            isRunning: false,
+            updatedAt: now,
+          },
+        ],
+        running: [],
+        allActive: [],
+        attentionCount: 1,
+        runningCount: 0,
+      },
+    });
+    const onlineB = makeSource({
+      profileId: "ssh-b",
+      runtimeId: "rt-ubuntu",
+      name: "Ubuntu Server",
+      status: "online",
+      inbox: {
+        attention: [
+          {
+            profileId: "ssh-b",
+            runtimeId: "rt-ubuntu",
+            profileName: "Ubuntu Server",
+            projectId: "demo",
+            projectName: "demo",
+            isGeneral: false,
+            taskId: "task-abc123",
+            title: "Fix auth",
+            derivedStatus: "needs_attention",
+            isRunning: false,
+            updatedAt: now - 1000,
+          },
+        ],
+        running: [],
+        allActive: [],
+        attentionCount: 1,
+        runningCount: 0,
+      },
+    });
+    const offlineC = makeSource({
+      profileId: "ssh-c",
+      runtimeId: "rt-offline",
+      name: "Offline Box",
+      status: "offline",
+      stale: true,
+      inbox: {
+        attention: [
+          {
+            profileId: "ssh-c",
+            runtimeId: "rt-offline",
+            profileName: "Offline Box",
+            projectId: "demo",
+            projectName: "demo",
+            isGeneral: false,
+            taskId: "task-old",
+            title: "Stale item",
+            derivedStatus: "needs_attention",
+            isRunning: false,
+            updatedAt: now + 5000,
+          },
+        ],
+        running: [],
+        allActive: [],
+        attentionCount: 1,
+        runningCount: 0,
+      },
+    });
+
+    const snap: Partial<WorkspaceSnapshot> = { sources: [onlineA, onlineB, offlineC] };
+    const merged = mergeOnlineWorkspaceInbox(snap);
+    expect(merged.attentionCount).toBe(2);
+    expect(merged.attention.map((t) => t.profileId)).toEqual(["wsl-a", "ssh-b"]);
+
+    const rows = buildWorkspaceProjectRows({
+      sources: [
+        makeSource({
+          profileId: "ssh-c",
+          name: "Offline Box",
+          status: "offline",
+          stale: true,
+          projects: [
+            {
+              profileId: "ssh-c",
+              runtimeId: "rt-offline",
+              profileName: "Offline Box",
+              id: "demo",
+              name: "demo",
+              root: "/home/dev/demo",
+              isGeneral: false,
+              initialized: true,
+              isGitRepo: true,
+              openCount: 5,
+              attentionCount: 2,
+              runningCount: 1,
+              online: false,
+              stale: true,
+            },
+          ],
+        }),
+      ],
+    });
+    expect(rows[0]?.stale).toBe(true);
+    expect(rows[0]?.attentionCount).toBe(0);
+    expect(rows[0]?.runningCount).toBe(0);
+  });
+
+  test("4-status formatters and migration classifiers work accurately", () => {
+    const src = makeSource();
+    expect(localServiceMeta(src.localServiceStatus, src).label).toContain("运行中");
+    expect(directStatusMeta(src.directStatus, src).label).toContain("WSL 回环直连");
+    expect(mobileExportMeta(src.mobileExportStatus).label).toBe("未开启共享");
+    expect(keepaliveMeta(src.keepaliveStatus, src).label).toBe("已关闭");
+
+    expect(buildSshForwardInput({ enabled: true, sshTarget: "ubuntu-dev", localPort: "14318" })).toEqual({
+      sshTarget: "ubuntu-dev",
+      remoteHost: "127.0.0.1",
+      remotePort: 4318,
+      localPort: 14318,
+    });
+    expect(classifyMigrationError("blocked: active_tasks detected").isActiveTaskBlock).toBe(true);
+    expect(classifyMigrationError("use --allow-insecure-lan").isInsecureLanBlock).toBe(true);
+    expect(
+      formatProvisionSummary({
+        provision: {
+          ok: true,
+          url: "http://127.0.0.1:4318",
+          version: "1.2.0",
+          logs: [],
+          migratedLegacyNode: true,
+          mobileExportEnabled: true,
+          upgradedBinary: true,
+        },
+      }).items.length,
+    ).toBeGreaterThanOrEqual(3);
+
+    expect(
+      extractQuickElicitationChoices({
+        profileId: "p",
+        profileName: "P",
+        runId: "r",
+        elicitationId: "e",
+        message: "Proceed?",
+        fields: [],
+      }),
+    ).toEqual({ simple: true, kind: "confirm" });
+    expect(
+      extractQuickElicitationChoices({
+        profileId: "p",
+        profileName: "P",
+        runId: "r",
+        elicitationId: "e",
+        message: "Secret?",
+        fields: [{ key: "tok", kind: "boolean", secret: true }],
+      }),
+    ).toEqual({ simple: false });
+  });
+
+  test("static guard: src/desktop-ui never calls desktop_set_badge_count and has zero magic z-index >= 100", () => {
+    const desktopUiDir = path.resolve(import.meta.dir, "../../src/desktop-ui");
+    const files: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (/\.(ts|tsx|css)$/.test(entry.name)) files.push(full);
+      }
+    };
+    walk(desktopUiDir);
+    expect(files.length).toBeGreaterThan(0);
+
+    for (const file of files) {
+      const content = fs.readFileSync(file, "utf8");
+      expect(content).not.toContain("desktop_set_badge_count");
+      const magicZ = content.match(/\bz-\[(?:[^\]]*\b[1-9]\d{2,}\b[^\]]*)\]/g) ?? [];
+      expect(magicZ).toEqual([]);
+    }
+  });
+});
