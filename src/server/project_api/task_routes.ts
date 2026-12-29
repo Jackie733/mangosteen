@@ -333,8 +333,9 @@ export async function handleTaskRoutes(
     const taskActiveRuns = ctx.executor.listActiveRuns(base).filter((r) => r.taskId === taskId);
     const activeRun = taskActiveRuns.find((r) => r.action !== "ask") ?? null;
     const activeOracleRun = taskActiveRuns.find((r) => r.action === "ask") ?? null;
+    const pipelinePhase = ctx.executor.getPipelinePhase?.(base, taskId) ?? null;
     const preview = ctx.previewManager.getPreview(base, taskId);
-    return jsonResponse({ detail, activeRun, activeOracleRun, preview });
+    return jsonResponse({ detail, activeRun, activeOracleRun, pipelinePhase, preview });
   }
 
   if (method === "PATCH" && sub === "") {

@@ -1268,7 +1268,7 @@ export function MessageFeed({
   activeOracleRun = null,
   settledRuns = EMPTY_SETTLED_RUNS,
   pipelinePhase = null,
-  backgroundBusy = false,
+  taskBusy = false,
   taskClosed = false,
   onAskFixFindings,
   onAskFixChecks,
@@ -1288,7 +1288,7 @@ export function MessageFeed({
   activeOracleRun?: LiveRunInfo | null;
   settledRuns?: SettledRunSnapshot[];
   pipelinePhase?: PipelinePhaseInfo | null;
-  backgroundBusy?: boolean;
+  taskBusy?: boolean;
   taskClosed?: boolean;
   onAskFixFindings: (findings: ReviewFinding[]) => Promise<void> | void;
   onAskFixChecks?: (failedResults: TaskCheckResult[]) => Promise<void> | void;
@@ -1444,11 +1444,11 @@ export function MessageFeed({
   const hasOptimistic = unconfirmedOptimistic.length > 0;
 
   const isLiveRunning = Boolean(activeRun && activeRun.status === "running");
-  const isBusy = isLiveRunning || Boolean(pipelinePhase) || backgroundBusy;
+  const isBusy = isLiveRunning || Boolean(pipelinePhase) || taskBusy;
   const hasFeed =
     hasOptimistic ||
     (Boolean(taskId) &&
-      (messages.length > 0 || hasVisibleLiveOrSettled || Boolean(activeRun) || Boolean(pipelinePhase) || backgroundBusy));
+      (messages.length > 0 || hasVisibleLiveOrSettled || Boolean(activeRun) || Boolean(pipelinePhase)));
 
   const scrollKey = makeChatScrollKey(projectId, taskId);
   const scrollKeyRef = useRef<string | null>(scrollKey);
@@ -1839,7 +1839,7 @@ export function MessageFeed({
 
   if (
     !hasOptimistic &&
-    (!taskId || (messages.length === 0 && !hasVisibleLiveOrSettled && !activeRun && !pipelinePhase && !backgroundBusy))
+    (!taskId || (messages.length === 0 && !hasVisibleLiveOrSettled && !activeRun && !pipelinePhase))
   ) {
     return <div className="min-h-0 flex-1" aria-hidden="true" />;
   }
@@ -2187,12 +2187,8 @@ export function MessageFeed({
           />
         )}
 
-        {!visibleActiveRun && (
-          pipelinePhase ? (
-            <BackgroundStatus label={pipelinePhaseLabel(pipelinePhase)} startedAt={pipelinePhase.startedAt} />
-          ) : backgroundBusy ? (
-            <BackgroundStatus label="后台处理中…" />
-          ) : null
+        {!visibleActiveRun && pipelinePhase && (
+          <BackgroundStatus label={pipelinePhaseLabel(pipelinePhase)} startedAt={pipelinePhase.startedAt} />
         )}
         </div>
         <div

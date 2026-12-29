@@ -71,6 +71,7 @@ import { formatDiffCommentsPrompt } from "../lib/diffComments.ts";
 import { resolveDiffScopeStats } from "../lib/diffLabels.ts";
 import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../lib/nodeScope.ts";
 import { remoteTaskUrl } from "../lib/taskRoute.ts";
+import { resolveTaskRuntimeState } from "../lib/taskRuntimeState.ts";
 import { cn } from "../lib/utils.ts";
 import {
   applyAuthoritativeTaskDetail,
@@ -238,7 +239,10 @@ export function MobileTaskView({
   const pendingElicitations = useStreamStore((s) => s.pendingElicitations);
   const phasesByTask = useStreamStore((s) => s.phasesByTask);
   const endedRunsByTask = useStreamStore((s) => s.endedRunsByTask);
+  const endedPhasesByTask = useStreamStore((s) => s.endedPhasesByTask);
   const settledRunsByTask = useStreamStore((s) => s.settledRunsByTask);
+  const clearEndedRuns = useStreamStore((s) => s.clearEndedRuns);
+  const clearEndedPhases = useStreamStore((s) => s.clearEndedPhases);
   const clearSettledRuns = useStreamStore((s) => s.clearSettledRuns);
 
   const optKey = selectedTaskId ? optimisticTaskKey(activeProjectId, selectedTaskId) : null;
@@ -247,25 +251,44 @@ export function MobileTaskView({
   );
 
   const phaseKey = selectedTaskId ? pipelinePhaseKey(activeProjectId, selectedTaskId) : null;
-  const pipelinePhase = phaseKey ? (phasesByTask[phaseKey] ?? null) : null;
+  const streamPipelinePhase = phaseKey ? (phasesByTask[phaseKey] ?? null) : null;
   const endedRuns = phaseKey ? (endedRunsByTask[phaseKey] ?? []) : [];
+  const endedPhases = phaseKey ? (endedPhasesByTask[phaseKey] ?? []) : [];
   const settledRuns = phaseKey ? (settledRunsByTask[phaseKey] ?? EMPTY_SETTLED_RUNS) : EMPTY_SETTLED_RUNS;
 
-  const taskRuns = Object.values(activeRuns).filter(
-    (r) =>
-      r.taskId === selectedTaskId &&
-      r.status === "running" &&
-      (!r.projectId || !activeProjectId || r.projectId === activeProjectId),
-  );
-  const streamLeadRun = taskRuns.find((r) => r.action !== "ask") ?? null;
-  const streamOracleRun = taskRuns.find((r) => r.action === "ask") ?? null;
-  const detailActiveRun = taskQuery.data?.activeRun;
-  const detailRun =
-    detailActiveRun?.status === "running" && !endedRuns.some((e) => e.runId === detailActiveRun.id)
-      ? detailActiveRun
-      : null;
-  const activeRun = streamLeadRun ?? (detailRun?.action !== "ask" ? detailRun : null);
-  const activeOracleRun = streamOracleRun ?? (detailRun?.action === "ask" ? detailRun : null);
+  const runtime = resolveTaskRuntimeState({
+    projectId: activeProjectId,
+    taskId: selectedTaskId,
+    taskData: taskQuery.data,
+    dataUpdatedAt: taskQuery.dataUpdatedAt,
+    activeRuns,
+    streamPipelinePhase,
+    endedRuns,
+    endedPhases,
+  });
+  const activeRun = runtime.liveRun;
+  const activeOracleRun = runtime.liveOracleRun;
+  const { pipelinePhase, visiblePipelinePhase, detailRunning, isTaskBusy } = runtime;
+  const nonRunTaskBusy = Boolean(pipelinePhase || detailRunning);
+
+  useEffect(() => {
+    if (!phaseKey || !taskQuery.data || endedRuns.length === 0) return;
+    const confirmed = endedRuns
+      .filter((e) => taskQuery.dataUpdatedAt >= e.at && taskQuery.data.activeRun?.id !== e.runId)
+      .map((e) => e.runId);
+    if (confirmed.length > 0) clearEndedRuns(phaseKey, confirmed);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phaseKey, taskQuery.dataUpdatedAt, taskQuery.data?.activeRun?.id]);
+
+  useEffect(() => {
+    if (!phaseKey || !taskQuery.data || endedPhases.length === 0) return;
+    const confirmed = endedPhases
+      .filter((e) => taskQuery.dataUpdatedAt >= e.at && taskQuery.data.pipelinePhase?.sourceRunId !== e.sourceRunId)
+      .map((e) => e.sourceRunId);
+    if (confirmed.length > 0) clearEndedPhases(phaseKey, confirmed);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phaseKey, taskQuery.dataUpdatedAt, taskQuery.data?.pipelinePhase?.sourceRunId]);
+
   const taskElicitations = selectedTaskId
     ? pendingElicitations.filter((e) => e.taskId === selectedTaskId)
     : [];
@@ -311,7 +334,7 @@ export function MobileTaskView({
   if (!selectedTaskId) return null;
 
   const isClosed = detail?.state.status === "closed";
-  const isRunning = Boolean(activeRun || pipelinePhase || detail?.isRunning);
+  const isRunning = isTaskBusy;
   const hasPlan = detail?.planMarkdown !== null && detail?.planMarkdown !== undefined;
   const canShowPlan = hasPlan || editingPlan;
   const scratchCount = scratchFilesData?.files.length ?? 0;
@@ -1178,8 +1201,8 @@ export function MobileTaskView({
             activeRun={activeRun}
             activeOracleRun={activeOracleRun}
             settledRuns={settledRuns}
-            pipelinePhase={pipelinePhase}
-            backgroundBusy={Boolean(detail.isRunning && !activeRun)}
+            pipelinePhase={visiblePipelinePhase}
+            taskBusy={nonRunTaskBusy}
             taskClosed={isClosed}
             onAskFixFindings={handleAskFixFindings}
             onAskFixChecks={handleAskFixChecks}
@@ -1213,7 +1236,7 @@ export function MobileTaskView({
             taskClosed={isClosed}
             activeRun={activeRun}
             activeOracleRun={activeOracleRun}
-            taskBusy={Boolean(isRunning)}
+            taskBusy={nonRunTaskBusy}
             queuedTurns={detail.state.queuedTurns}
             pendingElicitations={taskElicitations}
           />

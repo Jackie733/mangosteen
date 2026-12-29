@@ -887,4 +887,64 @@ for await (const line of createInterface({ input: process.stdin })) {
     expect(executor.isTaskBusy(repoRoot, task.id)).toBe(false);
   });
 
+  test("releases busy state and clears wip phase BEFORE emitting run.ended (State-Before-Event)", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot);
+    const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
+    const mockDriver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => capabilities,
+      attach: (_child, options) => ({
+        driverId: "mock",
+        capabilities,
+        done: (async () => {
+          fs.writeFileSync(path.join(options.cwd, "app.ts"), "export const x = 42;\n", "utf8");
+          options.onReplyText("已完成修改。");
+          return { exitCode: 0 };
+        })(),
+        cancel: () => {},
+        steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
+        flush: () => {},
+        readReplyTail: () => "",
+      }),
+    };
+    const eventOrder: string[] = [];
+    const observedAtRunEnded: {
+      busy: boolean | null;
+      runtime: unknown;
+      phase: unknown;
+    } = { busy: null, runtime: "unset", phase: "unset" };
+    let executor!: HubExecutor;
+    executor = new HubExecutor({
+      initialHarnesses: [mockCodexHarness()],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+      onBroadcast: (ev) => {
+        if (ev.type === "pipeline.phase") {
+          eventOrder.push(`pipeline.phase:${String(ev.phase ?? "null")}`);
+        } else if (ev.type === "run.ended") {
+          eventOrder.push("run.ended");
+          observedAtRunEnded.busy = executor.isTaskBusy(repoRoot, String(ev.taskId));
+          observedAtRunEnded.runtime = executor.getRuntimeSignalsForRoot(repoRoot).get(String(ev.taskId));
+          observedAtRunEnded.phase = executor.getPipelinePhase(repoRoot, String(ev.taskId));
+        }
+      },
+    });
+    const task = await createTask(repoRoot, { title: "State before run.ended" });
+    await createTaskWorktree(repoRoot, task.id);
+
+    await executor.dispatchTaskTurn(repoRoot, task.id, { text: "修改" });
+    await waitForIdle(executor, repoRoot);
+
+    expect(observedAtRunEnded.busy).toBe(false);
+    expect(observedAtRunEnded.runtime).toBeUndefined();
+    expect(observedAtRunEnded.phase).toBeNull();
+    const clearIdx = eventOrder.indexOf("pipeline.phase:null");
+    const endedIdx = eventOrder.indexOf("run.ended");
+    expect(endedIdx).toBeGreaterThan(-1);
+    expect(clearIdx).toBeGreaterThan(-1);
+    expect(clearIdx).toBeLessThan(endedIdx);
+  });
+
 });

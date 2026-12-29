@@ -284,6 +284,12 @@ export class PostRunPipeline {
 
         const taskKey = makeTaskKey(base, opts.taskId);
         const isAsk = opts.action === "ask";
+        let settledUpdateEmitted = false;
+        const releaseRunBusyState = () => {
+          this.deps.supervisor.evictRun(runId, taskKey);
+          this.deps.supervisor.removePipelineBusy(taskKey, runId);
+          this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
+        };
         if (!isAsk) {
           this.deps.supervisor.addPipelineBusy(taskKey, runId);
         }
@@ -308,6 +314,7 @@ export class PostRunPipeline {
                 reason: "任务已删除",
               });
             }
+            releaseRunBusyState();
             this.deps.emit({
               type: "run.ended",
               root: base,
@@ -322,6 +329,7 @@ export class PostRunPipeline {
                 errorSummary: handle.cancelled ? "已手动停止" : "任务已删除",
               },
             });
+            settledUpdateEmitted = true;
             return;
           }
 
@@ -419,6 +427,7 @@ export class PostRunPipeline {
                 reason: "任务已删除",
               });
             }
+            releaseRunBusyState();
             this.deps.emit({
               type: "run.ended",
               root: base,
@@ -433,6 +442,7 @@ export class PostRunPipeline {
                 errorSummary: handle.cancelled ? "已手动停止" : "任务已删除",
               },
             });
+            settledUpdateEmitted = true;
             return;
           }
           const shouldNotifyReady = codeChanged && !pureGitSync;
@@ -593,10 +603,6 @@ export class PostRunPipeline {
             });
           }
 
-          if (succeeded && isCodingRun) {
-            this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
-          }
-
           const finalRecord: AgentRunRecord = {
             ...initialRunRecord,
             handoffMode: effectiveHandoffMode,
@@ -666,8 +672,10 @@ export class PostRunPipeline {
               errorSummary: "已手动停止",
             };
             await upsertTaskRun(base, opts.taskId, cancelledRecord);
+            releaseRunBusyState();
             this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: cancelledRecord });
             this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+            settledUpdateEmitted = true;
             return;
           }
 
@@ -682,9 +690,10 @@ export class PostRunPipeline {
           ) {
             await this.deps.sessions.invalidateSession(base, opts.taskId, bucketKey, matchedBucketKey);
             await this.deps.fallbackDeterministicCompact(base, opts.taskId);
+            releaseRunBusyState();
             this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord });
             this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
-            this.deps.supervisor.removePipelineBusy(taskKey, runId);
+            settledUpdateEmitted = true;
             await this.deps.drainNextQueuedTurn(base, opts.taskId);
             return;
           }
@@ -1011,14 +1020,12 @@ export class PostRunPipeline {
             }
           }
 
-          this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord });
-          this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
-
           // Zero-overhead passive check claiming: if the agent executed any configured check
           // commands that passed on the exact final `codeTreeHash`, silently claim them into
-          // `task.latestChecks` without launching any post-turn subprocesses or auto-heal loops.
+          // `task.latestChecks` BEFORE releasing busy state and emitting `run.ended` so clients
+          // immediately observe the settled idle state and claimed checks in one fetch.
+          let claimedSnap: TaskChecksSnapshot | null = null;
           if (succeeded && isCodingRun) {
-            let claimedSnap: TaskChecksSnapshot | null = null;
             try {
               const verifiedResults = await launched.resolveReusableChecks(afterCodeTreeHash).catch(() => undefined);
               if (verifiedResults && verifiedResults.size > 0) {
@@ -1048,31 +1055,37 @@ export class PostRunPipeline {
               } catch {
                 // Living handoff archive write is best-effort.
               }
-              this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
             }
-            if (shouldNotifyReady) {
-              const readyTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
-              const readyBody =
-                claimedSnap && !claimedSnap.partial
-                  ? "本轮代码改动已完成，轮内已覆盖全部项目 Checks，可以查看 Diff、发起审查或直接合并交付。"
-                  : "本轮代码改动已完成，可以查看 Diff、按需运行 Checks / 审查或直接合并交付。";
-              this.deps.emit({
-                type: "task.attention",
-                kind: "ready_to_deliver",
-                root: base,
-                taskId: opts.taskId,
-                taskTitle: readyTaskTitle,
-                title: "Mangosteen · 产码已完成，待审查或交付",
-                body: readyBody,
-                at: Date.now(),
-              });
-            }
+          }
+
+          // State-Before-Event: release in-memory run/pipeline busy flags BEFORE broadcasting
+          // `run.ended` and `task.updated` so any client refetching task detail on `run.ended`
+          // immediately observes `isRunning: false` unless a queued turn starts next.
+          releaseRunBusyState();
+          this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord });
+          this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+          settledUpdateEmitted = true;
+
+          if (succeeded && isCodingRun && shouldNotifyReady) {
+            const readyTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
+            const readyBody =
+              claimedSnap && !claimedSnap.partial
+                ? "本轮代码改动已完成，轮内已覆盖全部项目 Checks，可以查看 Diff、发起审查或直接合并交付。"
+                : "本轮代码改动已完成，可以查看 Diff、按需运行 Checks / 审查或直接合并交付。";
+            this.deps.emit({
+              type: "task.attention",
+              kind: "ready_to_deliver",
+              root: base,
+              taskId: opts.taskId,
+              taskTitle: readyTaskTitle,
+              title: "Mangosteen · 产码已完成，待审查或交付",
+              body: readyBody,
+              at: Date.now(),
+            });
           }
 
           // A review retry or independent /ask oracle must not resume the lead queue or consume pending user messages.
           if (!opts.retry && opts.action !== "ask" && !handle.cancelled && !hibernation.hibernated) {
-            this.deps.supervisor.evictRun(runId, taskKey);
-            this.deps.supervisor.removePipelineBusy(taskKey, runId);
             await this.deps.drainNextQueuedTurn(base, opts.taskId);
             return;
           }
@@ -1080,10 +1093,10 @@ export class PostRunPipeline {
           releaseLockOnce();
           releaseWorkerOnce(false, "pipeline_finally");
           launched.reviewCopy?.dispose();
-          this.deps.supervisor.evictRun(runId, taskKey);
-          this.deps.supervisor.removePipelineBusy(taskKey, runId);
-          this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
-          this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+          releaseRunBusyState();
+          if (!settledUpdateEmitted) {
+            this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+          }
         }
       })
       .catch(async (err) => {

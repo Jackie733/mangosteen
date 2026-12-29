@@ -920,4 +920,54 @@ describe("Mangosteen v7 Server Task API", () => {
     endRun();
     await executor.waitForTaskSettled(repoRoot, tLiveOracle.id, 3_000);
   }, 30000);
+
+  test("GET /api/tasks/:id exposes authoritative pipelinePhase during manual checks and clears it afterwards", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, {
+      name: "PipelinePhaseApi",
+      checks: { commands: [{ id: "slow", name: "SlowApiCheck", command: "sleep 0.6 && echo ok" }] },
+    });
+    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([]) });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    handles.push(server);
+
+    const task = await createTask(repoRoot, { title: "Pipeline phase HTTP hydration" });
+    await createTaskWorktree(repoRoot, task.id);
+
+    const checkPromise = executor.runManualTaskChecks(repoRoot, task.id, { postSystemMessage: false });
+    const deadline = Date.now() + 5_000;
+    type TaskPhaseResponse = {
+      detail: { isRunning: boolean };
+      pipelinePhase?: { sourceRunId: string; phase: string; checkName?: string; startedAt: number } | null;
+    };
+    let midJson: TaskPhaseResponse | null = null;
+    while (Date.now() < deadline) {
+      const res = await fetch(`${server.url}/api/tasks/${task.id}`);
+      const json = (await res.json()) as TaskPhaseResponse;
+      if (json.pipelinePhase?.phase === "checks" && json.pipelinePhase.checkName === "SlowApiCheck") {
+        midJson = json;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(midJson?.detail.isRunning).toBe(true);
+    expect(midJson?.pipelinePhase?.phase).toBe("checks");
+    expect(midJson?.pipelinePhase?.checkName).toBe("SlowApiCheck");
+    expect(typeof midJson?.pipelinePhase?.startedAt).toBe("number");
+
+    await checkPromise;
+    const afterRes = await fetch(`${server.url}/api/tasks/${task.id}`);
+    const afterJson = (await afterRes.json()) as {
+      detail: { isRunning: boolean };
+      pipelinePhase?: unknown;
+    };
+    expect(afterJson.detail.isRunning).toBe(false);
+    expect(afterJson.pipelinePhase).toBeNull();
+  });
 });

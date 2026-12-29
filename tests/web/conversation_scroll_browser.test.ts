@@ -795,19 +795,27 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
           __codeBlockEl?: Element | null;
           __codeViewportEl?: HTMLElement | null;
           __sawAnchorMissing?: boolean;
+          __sawBackgroundStatus?: boolean;
           __gapObserver?: MutationObserver;
         };
         w.__anchorEl = anchor;
         w.__codeBlockEl = codeBlock;
         w.__codeViewportEl = codeScrollViewport;
         w.__sawAnchorMissing = false;
+        w.__sawBackgroundStatus = false;
         w.__gapObserver?.disconnect();
         const obs = new MutationObserver(() => {
           if (!vp.textContent?.includes("ANCHOR-PARAGRAPH-MARKER")) {
             w.__sawAnchorMissing = true;
           }
+          if (
+            vp.querySelector('[data-testid="pipeline-phase-stream"]') ||
+            vp.textContent?.includes("后台处理中")
+          ) {
+            w.__sawBackgroundStatus = true;
+          }
         });
-        obs.observe(vp, { childList: true, subtree: true });
+        obs.observe(vp, { childList: true, subtree: true, characterData: true });
         w.__gapObserver = obs;
         return {
           hasAnchor: Boolean(anchor),
@@ -846,6 +854,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
           __codeBlockEl?: Element | null;
           __codeViewportEl?: HTMLElement | null;
           __sawAnchorMissing?: boolean;
+          __sawBackgroundStatus?: boolean;
           __gapObserver?: MutationObserver;
         };
         w.__gapObserver?.disconnect();
@@ -855,6 +864,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
           anchorConnected: Boolean(w.__anchorEl && document.contains(w.__anchorEl)),
           codeBlockConnected: Boolean(w.__codeBlockEl && document.contains(w.__codeBlockEl)),
           sawAnchorMissing: Boolean(w.__sawAnchorMissing),
+          sawBackgroundStatus: Boolean(w.__sawBackgroundStatus),
           top: currentAnchor ? currentAnchor.getBoundingClientRect().top : -1,
           scrollTop: vp.scrollTop,
           distance: vp.scrollHeight - vp.scrollTop - vp.clientHeight,
@@ -867,6 +877,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
 
       expect(pageErrors).toEqual([]);
       expect(after.sawAnchorMissing).toBe(false);
+      expect(after.sawBackgroundStatus).toBe(false);
       expect(after.anchorConnected).toBe(true);
       expect(after.codeBlockConnected).toBe(true);
       expect(after.selectedText).toBe(before.selectedText);

@@ -39,7 +39,9 @@ import {
   resolveDiffScopeStats,
   type DiffComparisonInput,
 } from "../../lib/diffLabels.ts";
+import { resolveTaskRuntimeState } from "../../lib/taskRuntimeState.ts";
 import { EMPTY_DRAFT, useDraftStore } from "../../stores/draftStore.ts";
+import { pipelinePhaseKey, useStreamStore } from "../../stores/streamStore.ts";
 import { useLastModelStore } from "../../stores/lastModelStore.ts";
 import { RIGHT_PANEL_MIN_WIDTH, useUiStore, type RightPanelTab } from "../../stores/uiStore.ts";
 import {
@@ -323,7 +325,22 @@ export function RightPanel({
   const rememberReviewerModel = useLastModelStore((s) => s.rememberReviewerModel);
   const { data: projectData } = useProjectQuery(activeProjectId, enabled);
   const isGeneral = activeProjectId === GENERAL_WORKSPACE_ID || projectData?.workspaceKind === "general";
-  const { data: taskData } = useTaskDetailQuery(activeProjectId, selectedTaskId, enabled);
+  const { data: taskData, dataUpdatedAt: taskDataUpdatedAt } = useTaskDetailQuery(activeProjectId, selectedTaskId, enabled);
+  const activeRuns = useStreamStore((s) => s.activeRuns);
+  const phasesByTask = useStreamStore((s) => s.phasesByTask);
+  const endedRunsByTask = useStreamStore((s) => s.endedRunsByTask);
+  const endedPhasesByTask = useStreamStore((s) => s.endedPhasesByTask);
+  const phaseKey = selectedTaskId ? pipelinePhaseKey(activeProjectId, selectedTaskId) : null;
+  const runtime = resolveTaskRuntimeState({
+    projectId: activeProjectId,
+    taskId: selectedTaskId,
+    taskData,
+    dataUpdatedAt: taskDataUpdatedAt,
+    activeRuns,
+    streamPipelinePhase: phaseKey ? (phasesByTask[phaseKey] ?? null) : null,
+    endedRuns: phaseKey ? (endedRunsByTask[phaseKey] ?? []) : [],
+    endedPhases: phaseKey ? (endedPhasesByTask[phaseKey] ?? []) : [],
+  });
   const { data: hubData } = useHubStateQuery(enabled);
   const { data: overlapData } = useWorktreeOverlapsQuery(activeProjectId, enabled && !isGeneral);
   const { data: scratchFilesData } = useScratchFilesQuery(activeProjectId, selectedTaskId, enabled && isGeneral);
@@ -453,7 +470,7 @@ export function RightPanel({
 
   if (!selectedTaskId || !taskData) return <RightPanelFrame open={false} />;
 
-  const { detail, preview, activeRun } = taskData;
+  const { detail, preview } = taskData;
   const state = detail.state;
   const harnesses = resolveNodeHarnesses(hubData, activeProjectId);
   const modelVisibility = resolveNodeModelVisibility(hubData, activeProjectId);
@@ -556,7 +573,7 @@ export function RightPanel({
     const targetTaskId = selectedTaskId;
     const targetProjectId = activeProjectId;
     const targetReviewer = reviewerTarget;
-    const dispatch = activeRun?.status === "running" ? "queue" : "send";
+    const dispatch = runtime.isTaskBusy ? "queue" : "send";
     return runAction("review", async () => {
       if (!targetReviewer) return;
       const res = await api.dispatchTurn(
@@ -1379,7 +1396,7 @@ export function RightPanel({
                     projectId={activeProjectId}
                     taskId={selectedTaskId}
                     state={state}
-                    isRunning={Boolean(activeRun?.status === "running" || detail.isRunning)}
+                    isRunning={runtime.isTaskBusy}
                     harnesses={harnesses}
                     modelVisibility={modelVisibility}
                     draftTarget={currentDraft.runnerOverride}
@@ -1414,7 +1431,7 @@ export function RightPanel({
                   modelVisibility={modelVisibility}
                   reviewerTarget={reviewerTarget}
                   isClosed={isClosed}
-                  isRunning={Boolean(activeRun?.status === "running" || detail.isRunning)}
+                  isRunning={runtime.isTaskBusy}
                   busyAction={busyAction}
                   onRunChecks={handleRunChecks}
                   onAskFixChecks={handleAskFixChecks}

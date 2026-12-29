@@ -9,7 +9,7 @@ import {
   deliverDesktopNotification,
 } from "./lib/desktopNotifications.ts";
 import { shouldMarkRunEndedUnread } from "./lib/taskStatusIndicator.ts";
-import { useStreamStore } from "./stores/streamStore.ts";
+import { pipelinePhaseKey, useStreamStore } from "./stores/streamStore.ts";
 import { useUiStore } from "./stores/uiStore.ts";
 import {
   GENERAL_WORKSPACE_ID,
@@ -372,6 +372,8 @@ export function applyAuthoritativeTaskDetail(
   const nextResponse: TaskDetailResponse = {
     detail: mergedDetail,
     activeRun: opts.activeRun !== undefined ? opts.activeRun : (existing?.activeRun ?? null),
+    ...(existing?.activeOracleRun !== undefined ? { activeOracleRun: existing.activeOracleRun } : {}),
+    ...(existing?.pipelinePhase !== undefined ? { pipelinePhase: existing.pipelinePhase } : {}),
     preview: existing?.preview ?? { taskId, state: "idle" },
   };
   queryClient.setQueryData<TaskDetailResponse>(detailKey, nextResponse);
@@ -1107,6 +1109,7 @@ export function connectMangosteenWs(): () => void {
             store.handleRunEnded(String(runObj.id), at, {
               projectId: endedProjectId,
               taskId: endedTaskId,
+              action: runObj.action,
               status:
                 runObj.status === "succeeded" || runObj.status === "failed" || runObj.status === "cancelled"
                   ? runObj.status
@@ -1148,12 +1151,14 @@ export function connectMangosteenWs(): () => void {
         }
         case "pipeline.phase": {
           if (typeof msg.taskId !== "string" || typeof msg.sourceRunId !== "string") break;
+          const phaseProjectId = (msg.projectId as string | undefined) ?? null;
           const phase =
             msg.phase === "wip" || msg.phase === "checks"
               ? msg.phase
               : null;
+          const prevPhase = store.phasesByTask[pipelinePhaseKey(phaseProjectId, msg.taskId)];
           store.handlePipelinePhase({
-            projectId: (msg.projectId as string | undefined) ?? null,
+            projectId: phaseProjectId,
             taskId: msg.taskId,
             sourceRunId: msg.sourceRunId,
             phase,
@@ -1161,10 +1166,12 @@ export function connectMangosteenWs(): () => void {
             checkName: typeof msg.checkName === "string" ? msg.checkName : undefined,
             at,
           });
-          // Per-check updates only touch the store; refreshing the detail on phase end
-          // picks up the released busy signal immediately without waiting on coalescing.
-          if (phase === null) {
-            taskInvalidation.flush((msg.projectId as string | undefined) ?? null, msg.taskId);
+          // Per-check updates only touch the store; refreshing the detail immediately when
+          // a checks phase ends picks up the Checks card and released busy signal without
+          // waiting on coalescing. Skip immediate flush for `wip` (which clears right before
+          // `run.ended` + `task.updated`) so we don't fire a redundant cancelled GET.
+          if (phase === null && prevPhase?.phase !== "wip") {
+            taskInvalidation.flush(phaseProjectId, msg.taskId);
           }
           break;
         }

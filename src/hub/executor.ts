@@ -339,53 +339,58 @@ export class HubExecutor {
     const base = canonicalRoot(root);
     const taskKey = makeTaskKey(base, taskId);
     const phaseRunId = `chk-${Date.now().toString(36)}`;
-    return this.supervisor.withExclusiveTaskLock(
-      base,
-      taskId,
-      "当前任务正在运行，请等待当前运行结束后再执行检查",
-      async () => {
-        const controller = this.supervisor.beginPipelineCancellationScope(taskKey);
-        this.supervisor.setPipelinePhase(base, taskId, phaseRunId, "checks");
-        try {
-          const snapshot = await runTaskChecks(base, taskId, {
-            checkIds: opts.checkIds,
-            postSystemMessage: opts.postSystemMessage === true,
-            forceFresh: opts.forceFresh === true,
-            signal: controller.signal,
-            onCheckStart: (info) => this.supervisor.setPipelinePhase(base, taskId, phaseRunId, "checks", info.name),
-          });
+    try {
+      return await this.supervisor.withExclusiveTaskLock(
+        base,
+        taskId,
+        "当前任务正在运行，请等待当前运行结束后再执行检查",
+        async () => {
+          const controller = this.supervisor.beginPipelineCancellationScope(taskKey);
+          this.supervisor.setPipelinePhase(base, taskId, phaseRunId, "checks");
           try {
-            const latestState = readTaskState(base, taskId);
-            const insp = await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
-            atomicWriteFile(
-              taskHandoffPath(base, taskId),
-              buildLivingHandoffMarkdown({
-                projectRoot: base,
-                task: latestState,
-                workspace: insp
-                  ? {
-                      branch: insp.branch,
-                      baseBranch: latestState.worktree.baseBranch,
-                      diffStats: insp.diffStats,
-                      changedFiles: insp.changedFiles,
-                      codeTreeHash: insp.codeTreeHash,
-                      behindCommits: insp.behindCommits,
-                      currentBaseBranchHead: insp.currentBaseBranchHead,
-                    }
-                  : undefined,
-              }),
-              { durable: false },
-            );
-          } catch {
-            // Best-effort handoff refresh after manual checks.
+            const snapshot = await runTaskChecks(base, taskId, {
+              checkIds: opts.checkIds,
+              postSystemMessage: opts.postSystemMessage === true,
+              forceFresh: opts.forceFresh === true,
+              signal: controller.signal,
+              onCheckStart: (info) => this.supervisor.setPipelinePhase(base, taskId, phaseRunId, "checks", info.name),
+            });
+            try {
+              const latestState = readTaskState(base, taskId);
+              const insp = await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
+              atomicWriteFile(
+                taskHandoffPath(base, taskId),
+                buildLivingHandoffMarkdown({
+                  projectRoot: base,
+                  task: latestState,
+                  workspace: insp
+                    ? {
+                        branch: insp.branch,
+                        baseBranch: latestState.worktree.baseBranch,
+                        diffStats: insp.diffStats,
+                        changedFiles: insp.changedFiles,
+                        codeTreeHash: insp.codeTreeHash,
+                        behindCommits: insp.behindCommits,
+                        currentBaseBranchHead: insp.currentBaseBranchHead,
+                      }
+                    : undefined,
+                }),
+                { durable: false },
+              );
+            } catch {
+              // Best-effort handoff refresh after manual checks.
+            }
+            return snapshot;
+          } finally {
+            this.supervisor.endPipelineCancellationScope(taskKey, controller);
           }
-          return snapshot;
-        } finally {
-          this.supervisor.endPipelineCancellationScope(taskKey, controller);
-          this.supervisor.clearPipelinePhase(base, taskId, phaseRunId);
-        }
-      },
-    );
+        },
+      );
+    } finally {
+      // Clear phase after releasing exclusiveOps so subscribers reacting to `phase: null`
+      // immediately observe `isRunning: false` on GET /api/tasks/:id.
+      this.supervisor.clearPipelinePhase(base, taskId, phaseRunId);
+    }
   }
 
   getLiveRunCount(): number {

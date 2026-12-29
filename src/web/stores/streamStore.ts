@@ -49,6 +49,12 @@ export interface PipelinePhaseInfo {
 export interface EndedRunInfo {
   runId: string;
   at: number;
+  action?: string;
+}
+
+export interface EndedPhaseInfo {
+  sourceRunId: string;
+  at: number;
 }
 
 export interface SettledRunSnapshot {
@@ -262,6 +268,7 @@ interface StreamStoreState {
   resolvedElicitationIds: Record<string, number>;
   phasesByTask: Record<string, PipelinePhaseInfo>;
   endedRunsByTask: Record<string, EndedRunInfo[]>;
+  endedPhasesByTask: Record<string, EndedPhaseInfo[]>;
   settledRunsByTask: Record<string, SettledRunSnapshot[]>;
 
   setWsConnected: (connected: boolean) => void;
@@ -280,6 +287,7 @@ interface StreamStoreState {
     meta?: {
       projectId?: string | null;
       taskId?: string;
+      action?: string;
       status?: "succeeded" | "failed" | "cancelled";
       ephemeral?: boolean;
     },
@@ -295,6 +303,7 @@ interface StreamStoreState {
   }) => void;
   clearPipelinePhases: () => void;
   clearEndedRuns: (key: string, runIds: string[]) => void;
+  clearEndedPhases: (key: string, sourceRunIds: string[]) => void;
   clearSettledRuns: (key: string, runIds?: string[]) => void;
   pruneExpiredSettledRuns: (now?: number) => void;
   handleRunDelta: (runId: string, kind: "thinking" | "text", text: string, at: number) => void;
@@ -395,6 +404,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
   resolvedElicitationIds: {},
   phasesByTask: {},
   endedRunsByTask: {},
+  endedPhasesByTask: {},
   settledRunsByTask: {},
 
   setWsConnected: (wsConnected) => set({ wsConnected }),
@@ -702,8 +712,12 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       if (taskId) {
         const key = pipelinePhaseKey(projectId, taskId);
         const prev = state.endedRunsByTask[key] ?? [];
+        const resolvedAction = meta?.action ?? prevRun?.action;
         if (!prev.some((e) => e.runId === runId)) {
-          nextEnded = { ...state.endedRunsByTask, [key]: [...prev.slice(-7), { runId, at }] };
+          nextEnded = {
+            ...state.endedRunsByTask,
+            [key]: [...prev.slice(-7), { runId, at, ...(resolvedAction ? { action: resolvedAction } : {}) }],
+          };
         }
         // Skip settled snapshots for one-shot summarize runs and ephemeral handshake/session retries
         // that never persist a conversation message. If syncSnapshot bridged this run early while
@@ -777,10 +791,22 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       const key = pipelinePhaseKey(projectId, taskId);
       if (phase === null) {
         const prev = state.phasesByTask[key];
-        if (!prev || prev.sourceRunId !== sourceRunId) return state;
-        const next = { ...state.phasesByTask };
-        delete next[key];
-        return { lastEventAt: Math.max(state.lastEventAt, at), phasesByTask: next };
+        if (prev && prev.sourceRunId !== sourceRunId) return state;
+        let nextPhases = state.phasesByTask;
+        if (prev) {
+          nextPhases = { ...state.phasesByTask };
+          delete nextPhases[key];
+        }
+        const prevEnded = state.endedPhasesByTask[key] ?? [];
+        const nextEndedPhases = {
+          ...state.endedPhasesByTask,
+          [key]: [...prevEnded.filter((e) => e.sourceRunId !== sourceRunId).slice(-7), { sourceRunId, at }],
+        };
+        return {
+          lastEventAt: Math.max(state.lastEventAt, at),
+          phasesByTask: nextPhases,
+          endedPhasesByTask: nextEndedPhases,
+        };
       }
       const prev = state.phasesByTask[key];
       const resolvedStartedAt =
@@ -789,6 +815,13 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           : typeof startedAt === "number"
             ? startedAt
             : at;
+      let nextEndedPhases = state.endedPhasesByTask;
+      if (state.endedPhasesByTask[key]?.some((e) => e.sourceRunId === sourceRunId)) {
+        const remaining = state.endedPhasesByTask[key].filter((e) => e.sourceRunId !== sourceRunId);
+        nextEndedPhases = { ...state.endedPhasesByTask };
+        if (remaining.length > 0) nextEndedPhases[key] = remaining;
+        else delete nextEndedPhases[key];
+      }
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         phasesByTask: {
@@ -800,10 +833,11 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
             ...(checkName ? { checkName } : {}),
           },
         },
+        endedPhasesByTask: nextEndedPhases,
       };
     }),
 
-  clearPipelinePhases: () => set({ phasesByTask: {} }),
+  clearPipelinePhases: () => set({ phasesByTask: {}, endedPhasesByTask: {} }),
 
   clearEndedRuns: (key, runIds) =>
     set((state) => {
@@ -814,6 +848,17 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       if (remaining.length > 0) next[key] = remaining;
       else delete next[key];
       return { endedRunsByTask: next };
+    }),
+
+  clearEndedPhases: (key, sourceRunIds) =>
+    set((state) => {
+      const prev = state.endedPhasesByTask[key];
+      if (!prev) return state;
+      const remaining = prev.filter((e) => !sourceRunIds.includes(e.sourceRunId));
+      const next = { ...state.endedPhasesByTask };
+      if (remaining.length > 0) next[key] = remaining;
+      else delete next[key];
+      return { endedPhasesByTask: next };
     }),
 
   clearSettledRuns: (key, runIds) =>

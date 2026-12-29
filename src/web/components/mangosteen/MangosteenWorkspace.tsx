@@ -27,6 +27,7 @@ import {
 } from "../../queries.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
 import { useLastModelStore } from "../../stores/lastModelStore.ts";
+import { resolveTaskRuntimeState } from "../../lib/taskRuntimeState.ts";
 import { pipelinePhaseKey, useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { AttentionQueueDialog } from "./AttentionQueueDialog.tsx";
@@ -231,6 +232,7 @@ export function MangosteenWorkspace({
   const pendingElicitations = useStreamStore((s) => s.pendingElicitations);
   const phasesByTask = useStreamStore((s) => s.phasesByTask);
   const endedRunsByTask = useStreamStore((s) => s.endedRunsByTask);
+  const endedPhasesByTask = useStreamStore((s) => s.endedPhasesByTask);
 
   const taskQuery = useTaskDetailQuery(activeProjectId, selectedTaskId, Boolean(selectedTaskId));
   const detail = taskQuery.data?.detail ?? null;
@@ -251,26 +253,26 @@ export function MangosteenWorkspace({
   }, [activeProjectId, selectedTaskId, detailMessageCount, detailUpdatedAt, markTaskRead]);
 
   const phaseKey = selectedTaskId ? pipelinePhaseKey(activeProjectId, selectedTaskId) : null;
-  const pipelinePhase = phaseKey ? (phasesByTask[phaseKey] ?? null) : null;
+  const streamPipelinePhase = phaseKey ? (phasesByTask[phaseKey] ?? null) : null;
   const endedRuns = phaseKey ? (endedRunsByTask[phaseKey] ?? []) : [];
+  const endedPhases = phaseKey ? (endedPhasesByTask[phaseKey] ?? []) : [];
 
-  const streamRun = Object.values(activeRuns).find(
-    (r) =>
-      r.taskId === selectedTaskId &&
-      r.status === "running" &&
-      (!r.projectId || !activeProjectId || r.projectId === activeProjectId),
-  );
-  const detailActiveRun = taskQuery.data?.activeRun;
-  const detailRun =
-    detailActiveRun?.status === "running" && !endedRuns.some((e) => e.runId === detailActiveRun.id)
-      ? detailActiveRun
-      : null;
-  const liveRun = streamRun ?? detailRun;
+  const runtime = resolveTaskRuntimeState({
+    projectId: activeProjectId,
+    taskId: selectedTaskId,
+    taskData: taskQuery.data,
+    dataUpdatedAt: taskQuery.dataUpdatedAt,
+    activeRuns,
+    streamPipelinePhase,
+    endedRuns,
+    endedPhases,
+  });
+  const { liveRun, pipelinePhase } = runtime;
   const taskElicitations = selectedTaskId
     ? pendingElicitations.filter((e) => e.taskId === selectedTaskId)
     : [];
 
-  const isRunning = Boolean(liveRun || pipelinePhase || detail?.isRunning || detail?.derivedStatus === "running");
+  const isRunning = runtime.isTaskBusy || (!runtime.detailRunningStale && detail?.derivedStatus === "running");
   const waitingForUser = Boolean(
     taskElicitations.length > 0 ||
       (detail?.waitingElicitationCount ?? 0) > 0 ||

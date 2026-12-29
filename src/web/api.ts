@@ -199,10 +199,18 @@ export interface SandboxPreviewInfo {
   error?: string;
 }
 
+export interface TaskPipelinePhaseInfo {
+  sourceRunId: string;
+  phase: "wip" | "checks";
+  startedAt: number;
+  checkName?: string;
+}
+
 export interface TaskDetailResponse {
   detail: TaskDetail;
   activeRun: LiveRunInfo | null;
   activeOracleRun?: LiveRunInfo | null;
+  pipelinePhase?: TaskPipelinePhaseInfo | null;
   preview: SandboxPreviewInfo;
 }
 

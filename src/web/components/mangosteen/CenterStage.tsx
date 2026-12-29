@@ -44,6 +44,7 @@ import {
   optimisticTaskKey,
   useOptimisticStore,
 } from "../../stores/optimisticStore.ts";
+import { resolveTaskRuntimeState } from "../../lib/taskRuntimeState.ts";
 import { pipelinePhaseKey, useStreamStore, type SettledRunSnapshot } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Composer } from "./Composer.tsx";
@@ -162,46 +163,30 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const pendingElicitations = useStreamStore((s) => s.pendingElicitations);
   const phasesByTask = useStreamStore((s) => s.phasesByTask);
   const endedRunsByTask = useStreamStore((s) => s.endedRunsByTask);
+  const endedPhasesByTask = useStreamStore((s) => s.endedPhasesByTask);
   const settledRunsByTask = useStreamStore((s) => s.settledRunsByTask);
   const clearEndedRuns = useStreamStore((s) => s.clearEndedRuns);
+  const clearEndedPhases = useStreamStore((s) => s.clearEndedPhases);
   const clearSettledRuns = useStreamStore((s) => s.clearSettledRuns);
 
   const phaseKey = selectedTaskId ? pipelinePhaseKey(activeProjectId, selectedTaskId) : null;
-  const pipelinePhase = phaseKey ? (phasesByTask[phaseKey] ?? null) : null;
+  const streamPipelinePhase = phaseKey ? (phasesByTask[phaseKey] ?? null) : null;
   const endedRuns = phaseKey ? (endedRunsByTask[phaseKey] ?? []) : [];
+  const endedPhases = phaseKey ? (endedPhasesByTask[phaseKey] ?? []) : [];
   const settledRuns = phaseKey ? (settledRunsByTask[phaseKey] ?? EMPTY_SETTLED_RUNS) : EMPTY_SETTLED_RUNS;
 
-  const streamRun = Object.values(activeRuns).find(
-    (r) =>
-      r.taskId === selectedTaskId &&
-      r.status === "running" &&
-      r.action !== "ask" &&
-      (!r.projectId || !activeProjectId || r.projectId === activeProjectId),
-  );
-  const streamOracleRun = Object.values(activeRuns).find(
-    (r) =>
-      r.taskId === selectedTaskId &&
-      r.status === "running" &&
-      r.action === "ask" &&
-      (!r.projectId || !activeProjectId || r.projectId === activeProjectId),
-  );
-  const detailActiveRun = taskData?.activeRun;
-  const detailRun =
-    detailActiveRun?.status === "running" &&
-    detailActiveRun.action !== "ask" &&
-    !endedRuns.some((e) => e.runId === detailActiveRun.id)
-      ? detailActiveRun
-      : null;
-  const detailOracleActiveRun = taskData?.activeOracleRun;
-  const detailOracleRun =
-    detailOracleActiveRun?.status === "running" &&
-    detailOracleActiveRun.action === "ask" &&
-    !endedRuns.some((e) => e.runId === detailOracleActiveRun.id)
-      ? detailOracleActiveRun
-      : null;
-  const liveRun = streamRun ?? detailRun;
-  const liveOracleRun = streamOracleRun ?? detailOracleRun;
-  const backgroundBusy = !liveRun && Boolean(pipelinePhase || detail?.isRunning);
+  const runtime = resolveTaskRuntimeState({
+    projectId: activeProjectId,
+    taskId: selectedTaskId,
+    taskData,
+    dataUpdatedAt,
+    activeRuns,
+    streamPipelinePhase,
+    endedRuns,
+    endedPhases,
+  });
+  const { liveRun, liveOracleRun, pipelinePhase, visiblePipelinePhase, detailRunning, isTaskBusy } = runtime;
+  const nonRunTaskBusy = Boolean(pipelinePhase || detailRunning);
 
   useEffect(() => {
     if (!phaseKey || !taskData || endedRuns.length === 0) return;
@@ -211,6 +196,15 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     if (confirmed.length > 0) clearEndedRuns(phaseKey, confirmed);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phaseKey, dataUpdatedAt, taskData?.activeRun?.id]);
+
+  useEffect(() => {
+    if (!phaseKey || !taskData || endedPhases.length === 0) return;
+    const confirmed = endedPhases
+      .filter((e) => dataUpdatedAt >= e.at && taskData.pipelinePhase?.sourceRunId !== e.sourceRunId)
+      .map((e) => e.sourceRunId);
+    if (confirmed.length > 0) clearEndedPhases(phaseKey, confirmed);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phaseKey, dataUpdatedAt, taskData?.pipelinePhase?.sourceRunId]);
 
   // Drop settled stream snapshots once the persisted message arrives (or a fresh fetch confirms
   // the run completed without emitting a message, e.g. handshake/session retries).
@@ -522,7 +516,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     prevUserMsg: TaskMessage,
     run?: AgentRunRecord,
   ) => {
-    if (!selectedTaskId || liveRun || pipelinePhase || backgroundBusy || retryingRef.current) return;
+    if (!selectedTaskId || isTaskBusy || retryingRef.current) return;
     const messages = detail?.state.messages ?? [];
     const runs = detail?.state.runs ?? [];
     const prevUserIdx = messages.findIndex((m) => m.id === prevUserMsg.id);
@@ -654,7 +648,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           !liveOracleRun &&
           settledRuns.length === 0 &&
           !pipelinePhase &&
-          !backgroundBusy,
+          !detailRunning,
       );
   const { data: localProjectData } = useProjectQuery(
     activeProjectId,
@@ -672,9 +666,8 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       localProjectData?.root?.split(/[\\/]/).filter(Boolean).pop() ||
       "Mangosteen");
 
-  const isTaskBusy = Boolean(liveRun || pipelinePhase || backgroundBusy);
   const canInterruptActiveRun = Boolean(
-    !desktopInboxOpen && selectedTaskId && (liveRun || detail?.isRunning),
+    !desktopInboxOpen && selectedTaskId && isTaskBusy,
   );
 
   useEffect(() => {
@@ -832,8 +825,8 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                 activeRun={liveRun}
                 activeOracleRun={liveOracleRun}
                 settledRuns={settledRuns}
-                pipelinePhase={liveRun ? null : pipelinePhase}
-                backgroundBusy={backgroundBusy}
+                pipelinePhase={visiblePipelinePhase}
+                taskBusy={nonRunTaskBusy}
                 taskClosed={detail?.state.status === "closed"}
                 onAskFixFindings={handleAskFixFindings}
                 onAskFixChecks={handleAskFixChecks}
@@ -856,7 +849,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                 taskClosed={detail?.state.status === "closed"}
                 activeRun={liveRun}
                 activeOracleRun={liveOracleRun}
-                taskBusy={Boolean(pipelinePhase || detail?.isRunning)}
+                taskBusy={nonRunTaskBusy}
                 queuedTurns={detail?.state.queuedTurns ?? []}
                 pendingElicitations={taskElicitations}
               />
@@ -880,7 +873,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           onOpenChange={setPromoteOpen}
           projectId={activeProjectId}
           detail={detail}
-          sourceBusy={Boolean(liveRun || pipelinePhase || backgroundBusy)}
+          sourceBusy={isTaskBusy}
         />
       )}
 
@@ -901,7 +894,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
         projectId={activeProjectId}
         taskId={selectedTaskId}
         message={rewindMessage}
-        isBusy={Boolean(liveRun || pipelinePhase || backgroundBusy)}
+        isBusy={isTaskBusy}
         hasUnsentDraft={hasUnsentDraft}
         onRewound={handleRewound}
       />
