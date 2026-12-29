@@ -726,11 +726,20 @@ export function DesktopMainApp() {
       return;
     }
 
-    const unsubs = [
-      listenTauri("desktop:workspace-changed", () => {
+    let workspaceChangedTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleWorkspaceRefresh = () => {
+      if (workspaceChangedTimer !== null) {
+        clearTimeout(workspaceChangedTimer);
+      }
+      workspaceChangedTimer = setTimeout(() => {
+        workspaceChangedTimer = null;
         void loadSnapshotRef.current();
         void refreshProfilesRef.current();
-      }),
+      }, 80);
+    };
+
+    const unsubs = [
+      listenTauri("desktop:workspace-changed", scheduleWorkspaceRefresh),
       listenTauri<NavigatePayload>("desktop:navigate", (payload) => {
         applyNavigatePayloadRef.current(payload);
       }),
@@ -839,6 +848,10 @@ export function DesktopMainApp() {
       .catch(() => {});
 
     return () => {
+      if (workspaceChangedTimer !== null) {
+        clearTimeout(workspaceChangedTimer);
+        workspaceChangedTimer = null;
+      }
       for (const unsub of unsubs) unsub();
     };
   }, []);

@@ -1444,11 +1444,19 @@ pub async fn start_local_bridge(
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(8)
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
     let direct_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(8)
         .build()
         .map_err(|e| format!("初始化直连 HTTP 客户端失败: {e}"))?;
 
@@ -2764,5 +2772,58 @@ mod tests {
             closed_agg,
             None | Some(Ok(TungWsMsg::Close(_))) | Some(Err(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn tuned_bridge_clients_handle_concurrent_loopback_requests_without_stalling() {
+        let upstream_port = spawn_echo_upstream("tuned").await;
+        let started = start_local_bridge(None, BridgeRoutingStrategy::SubdomainSinglePort)
+            .await
+            .unwrap();
+
+        started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "hub-tuned".into(),
+                profile_name: "Tuned Hub".into(),
+                runtime_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                generation: 1,
+                mode: BridgeRouteMode::Local,
+                base_url: format!("http://127.0.0.1:{upstream_port}"),
+                bearer_token: Some("tok-tuned".into()),
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
+
+        let api_base = started
+            .state
+            .api_base_url_for("hub-tuned", BridgeRouteMode::Local);
+
+        // Fire 12 concurrent requests through the bridge (exceeding pool_max_idle_per_host = 8)
+        // and verify all complete promptly without pool/TCP_NODELAY stalls.
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let client = started.state.direct_client.clone();
+            let url = format!("{api_base}/api/ping");
+            handles.push(tokio::spawn(async move {
+                let res = client
+                    .get(&url)
+                    .header("Origin", "http://tauri.localhost")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                res.text().await.unwrap()
+            }));
+        }
+
+        for h in handles {
+            let body = tokio::time::timeout(Duration::from_secs(3), h)
+                .await
+                .expect("concurrent bridged request timed out")
+                .unwrap();
+            assert_eq!(body, "target=tuned|auth=Bearer tok-tuned|cookie=");
+        }
     }
 }

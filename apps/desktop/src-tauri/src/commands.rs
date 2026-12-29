@@ -902,12 +902,14 @@ pub fn classify_elicitation_http_response(
     Err(format!("提交确认失败 (HTTP {status})：{body_text}"))
 }
 
-fn build_profile_view(
-    state: &DesktopAppState,
+fn build_profile_view_from(
+    config_dir: &std::path::Path,
+    registry: &crate::registry::ConnectionRegistry,
+    bridge: &crate::bridge::BridgeState,
     cfg: &DesktopConfig,
     p: &HubProfile,
 ) -> HubProfileView {
-    let meta = state.registry.get_meta(&p.id);
+    let meta = registry.get_meta(&p.id);
     let connection_status = meta
         .as_ref()
         .map(|m| m.status)
@@ -925,7 +927,7 @@ fn build_profile_view(
         ssh_target: p.ssh_target.clone(),
         ssh_remote_port: p.ssh_remote_port,
         use_ssh_tunnel: p.use_ssh_tunnel,
-        has_password: has_hub_password(&state.config_dir, &p.id),
+        has_password: has_hub_password(config_dir, &p.id),
         is_active: cfg.active_profile_id.as_deref() == Some(p.id.as_str()),
         runtime_id: meta
             .as_ref()
@@ -934,23 +936,27 @@ fn build_profile_view(
         observed_runtime_id: meta.as_ref().and_then(|m| m.observed_runtime_id.clone()),
         include_in_workspace: p.include_in_workspace,
         wsl_keepalive_enabled: p.wsl_keepalive_enabled,
-        bridge_host: state.bridge.planned_host_with_port(
+        bridge_host: bridge.planned_host_with_port(
             &p.id,
             BridgeRouteMode::Local,
             p.fallback_bridge_port,
         ),
-        api_base_url: state
-            .bridge
-            .api_base_url_for(&p.id, BridgeRouteMode::Local),
-        aggregated_api_base_url: state
-            .bridge
-            .api_base_url_for(&p.id, BridgeRouteMode::Aggregated),
+        api_base_url: bridge.api_base_url_for(&p.id, BridgeRouteMode::Local),
+        aggregated_api_base_url: bridge.api_base_url_for(&p.id, BridgeRouteMode::Aggregated),
         connection_status,
         last_seen_at: meta.as_ref().and_then(|m| m.last_seen_at),
         last_error: meta.as_ref().and_then(|m| m.error.clone()),
         created_at: p.created_at,
         updated_at: p.updated_at,
     }
+}
+
+fn build_profile_view(
+    state: &DesktopAppState,
+    cfg: &DesktopConfig,
+    p: &HubProfile,
+) -> HubProfileView {
+    build_profile_view_from(&state.config_dir, &state.registry, &state.bridge, cfg, p)
 }
 
 fn build_profile_views(state: &DesktopAppState) -> Vec<HubProfileView> {
@@ -961,18 +967,20 @@ fn build_profile_views(state: &DesktopAppState) -> Vec<HubProfileView> {
         .collect()
 }
 
-fn build_workspace_snapshot(state: &DesktopAppState) -> WorkspaceSnapshot {
-    let cfg = state.config.lock().unwrap().clone();
-    let sources = state
-        .registry
-        .build_joined_source_snapshots(&cfg, &state.bridge);
+fn build_workspace_snapshot_from(
+    config_dir: &std::path::Path,
+    registry: &crate::registry::ConnectionRegistry,
+    bridge: &crate::bridge::BridgeState,
+    cfg: DesktopConfig,
+) -> WorkspaceSnapshot {
+    let sources = registry.build_joined_source_snapshots(&cfg, bridge);
     let (merged_attention, merged_running, merged_elicitations) = merge_workspace_items(&sources);
     let badge_count = compute_deduplicated_badge_count(&sources);
     let unjoined_profiles = cfg
         .profiles
         .iter()
         .filter(|p| !p.include_in_workspace)
-        .map(|p| build_profile_view(state, &cfg, p))
+        .map(|p| build_profile_view_from(config_dir, registry, bridge, &cfg, p))
         .collect();
     WorkspaceSnapshot {
         sources,
@@ -984,6 +992,11 @@ fn build_workspace_snapshot(state: &DesktopAppState) -> WorkspaceSnapshot {
         badge_count,
         generated_at: now_ms(),
     }
+}
+
+fn build_workspace_snapshot(state: &DesktopAppState) -> WorkspaceSnapshot {
+    let cfg = state.config.lock().unwrap().clone();
+    build_workspace_snapshot_from(&state.config_dir, &state.registry, &state.bridge, cfg)
 }
 
 /// Resolves an effective loopback/direct URL for `profile` WITHOUT disturbing any other profile's SSH tunnel!
@@ -1330,7 +1343,10 @@ pub async fn open_profile_in_main(
 // ---------- Basic Info & Profile Management Commands ----------
 
 #[tauri::command]
-pub fn desktop_get_info(window: WebviewWindow, state: State<'_, DesktopAppState>) -> DesktopInfo {
+pub async fn desktop_get_info(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<DesktopInfo, String> {
     let cfg = state.config.lock().unwrap().clone();
     let has_joined = cfg.profiles.iter().any(|p| p.include_in_workspace);
     let caller = resolve_caller_origin(&window, &state).ok();
@@ -1365,7 +1381,7 @@ pub fn desktop_get_info(window: WebviewWindow, state: State<'_, DesktopAppState>
         has_joined
     };
 
-    DesktopInfo {
+    Ok(DesktopInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -1390,29 +1406,35 @@ pub fn desktop_get_info(window: WebviewWindow, state: State<'_, DesktopAppState>
         close_to_tray: cfg.close_to_tray,
         preferred_editor: cfg.preferred_editor.clone(),
         quick_bar_shortcut: cfg.quick_bar_shortcut.clone(),
-    }
+    })
 }
 
 #[tauri::command]
-pub fn desktop_list_profiles(
+pub async fn desktop_list_profiles(
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
-) -> Vec<HubProfileView> {
+) -> Result<Vec<HubProfileView>, String> {
+    let caller = resolve_caller_origin(&window, &state);
     let cfg = state.config.lock().unwrap().clone();
-    match resolve_caller_origin(&window, &state) {
+    let config_dir = state.config_dir.clone();
+    let registry = state.registry.clone();
+    let bridge = state.bridge.clone();
+    tauri::async_runtime::spawn_blocking(move || match caller {
         Ok(CallerOrigin::Bundled) => cfg
             .profiles
             .iter()
-            .map(|p| build_profile_view(&state, &cfg, p))
+            .map(|p| build_profile_view_from(&config_dir, &registry, &bridge, &cfg, p))
             .collect(),
         Ok(CallerOrigin::Bridge(route)) => cfg
             .profiles
             .iter()
             .find(|p| p.id == route.profile_id)
-            .map(|p| vec![build_profile_view(&state, &cfg, p)])
+            .map(|p| vec![build_profile_view_from(&config_dir, &registry, &bridge, &cfg, p)])
             .unwrap_or_default(),
         Err(_) => Vec::new(),
-    }
+    })
+    .await
+    .map_err(|e| format!("读取设备配置列表任务异常: {e}"))
 }
 
 #[tauri::command]
@@ -1525,12 +1547,20 @@ pub async fn desktop_delete_profile(
 // ---------- M1–M4 Multi-Device Workspace Commands ----------
 
 #[tauri::command]
-pub fn desktop_workspace_snapshot(
+pub async fn desktop_workspace_snapshot(
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
 ) -> Result<WorkspaceSnapshot, String> {
     require_bundled_origin(&window)?;
-    Ok(build_workspace_snapshot(&state))
+    let cfg = state.config.lock().unwrap().clone();
+    let config_dir = state.config_dir.clone();
+    let registry = state.registry.clone();
+    let bridge = state.bridge.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        build_workspace_snapshot_from(&config_dir, &registry, &bridge, cfg)
+    })
+    .await
+    .map_err(|e| format!("读取工作空间快照任务异常: {e}"))
 }
 
 #[tauri::command]
@@ -2012,7 +2042,7 @@ pub async fn desktop_switch_profile(
         refresh_tray_menu(&app, &cfg);
     }
 
-    Ok(desktop_get_info(window, state))
+    desktop_get_info(window, state).await
 }
 
 #[tauri::command]
@@ -2493,14 +2523,21 @@ pub fn desktop_open_external_url(
 // ---------- Local Editors, Terminal & WSL Mapping ----------
 
 #[tauri::command]
-pub fn desktop_list_editors(state: State<'_, DesktopAppState>) -> EditorEnvironmentInfo {
-    let cfg = state.config.lock().unwrap();
-    EditorEnvironmentInfo {
+pub async fn desktop_list_editors(
+    state: State<'_, DesktopAppState>,
+) -> Result<EditorEnvironmentInfo, String> {
+    let (preferred_editor, node_wsl_map) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.preferred_editor.clone(), cfg.node_wsl_map.clone())
+    };
+    tauri::async_runtime::spawn_blocking(move || EditorEnvironmentInfo {
         editors: detect_installed_editors(),
-        preferred_editor: cfg.preferred_editor.clone(),
+        preferred_editor,
         wsl_distros: detect_wsl_distros(),
-        node_wsl_map: cfg.node_wsl_map.clone(),
-    }
+        node_wsl_map,
+    })
+    .await
+    .map_err(|e| format!("检测本机编辑器环境任务异常: {e}"))
 }
 
 #[tauri::command]
@@ -2567,7 +2604,7 @@ fn infer_window_wsl_distro(
 }
 
 #[tauri::command]
-pub fn desktop_open_in_editor(
+pub async fn desktop_open_in_editor(
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     mut req: OpenInEditorRequest,
@@ -2585,11 +2622,15 @@ pub fn desktop_open_in_editor(
         }
         (cfg.preferred_editor.clone(), cfg.node_wsl_map.clone())
     };
-    launch_in_editor(&req, preferred.as_deref(), &wsl_map)
+    tauri::async_runtime::spawn_blocking(move || {
+        launch_in_editor(&req, preferred.as_deref(), &wsl_map)
+    })
+    .await
+    .map_err(|e| format!("打开编辑器任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn desktop_open_in_terminal(
+pub async fn desktop_open_in_terminal(
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     path: String,
@@ -2602,11 +2643,15 @@ pub fn desktop_open_in_terminal(
         let d = infer_window_wsl_distro(&caller, &cfg, wsl_distro.as_deref(), node_id.as_deref());
         (cfg.node_wsl_map.clone(), d)
     };
-    launch_in_terminal(&path, node_id.as_deref(), eff_distro.as_deref(), &wsl_map)
+    tauri::async_runtime::spawn_blocking(move || {
+        launch_in_terminal(&path, node_id.as_deref(), eff_distro.as_deref(), &wsl_map)
+    })
+    .await
+    .map_err(|e| format!("打开终端任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn desktop_reveal_in_file_manager(
+pub async fn desktop_reveal_in_file_manager(
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     path: String,
@@ -2619,7 +2664,11 @@ pub fn desktop_reveal_in_file_manager(
         let d = infer_window_wsl_distro(&caller, &cfg, wsl_distro.as_deref(), node_id.as_deref());
         (cfg.node_wsl_map.clone(), d)
     };
-    launch_in_file_manager(&path, node_id.as_deref(), eff_distro.as_deref(), &wsl_map)
+    tauri::async_runtime::spawn_blocking(move || {
+        launch_in_file_manager(&path, node_id.as_deref(), eff_distro.as_deref(), &wsl_map)
+    })
+    .await
+    .map_err(|e| format!("在文件管理器中显示任务异常: {e}"))?
 }
 
 // ---------- Global Quick Command Bar & Tray Popover (M4 unified snapshot + structured IDs) ----------
@@ -4764,6 +4813,73 @@ mod tests {
         )
         .await
         .is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_profile_views_run_cleanly_in_spawn_blocking_with_cached_keychain() {
+        use crate::bridge::{start_local_bridge, BridgeRoutingStrategy};
+        use crate::registry::ConnectionRegistry;
+        use std::sync::Arc;
+
+        let started_bridge = start_local_bridge(None, BridgeRoutingStrategy::SubdomainSinglePort)
+            .await
+            .unwrap();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("mgs-cmd-snap-{}", uuid::Uuid::new_v4()));
+        let pid = format!("snap-prof-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+
+        let mut cfg = DesktopConfig::default();
+        cfg.profiles.push(test_profile(&pid, "Unjoined Profile", None));
+        let registry = Arc::new(ConnectionRegistry::default());
+        let bridge = started_bridge.state.clone();
+
+        // Pre-seed cache with None (no OS keyring prompt) so spawn_blocking snapshot runs lock-free.
+        crate::keychain::delete_hub_password_for_test(&tmp_dir, &pid).unwrap();
+        let snap1 = {
+            let config_dir = tmp_dir.clone();
+            let reg = registry.clone();
+            let br = bridge.clone();
+            let c = cfg.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                build_workspace_snapshot_from(&config_dir, &reg, &br, c)
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(snap1.unjoined_profiles.len(), 1);
+        assert!(!snap1.unjoined_profiles[0].has_password);
+
+        // Store password -> cached immediately -> spawn_blocking profile view reflects has_password == true.
+        crate::keychain::store_hub_password_for_test(&tmp_dir, &pid, "top-secret").unwrap();
+        let view = {
+            let config_dir = tmp_dir.clone();
+            let reg = registry.clone();
+            let br = bridge.clone();
+            let c = cfg.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                build_profile_view_from(&config_dir, &reg, &br, &c, &c.profiles[0])
+            })
+            .await
+            .unwrap()
+        };
+        assert!(view.has_password);
+
+        // Delete password -> cached None -> snapshot reflects has_password == false.
+        crate::keychain::delete_hub_password_for_test(&tmp_dir, &pid).unwrap();
+        let snap2 = {
+            let config_dir = tmp_dir.clone();
+            let reg = registry.clone();
+            let br = bridge.clone();
+            let c = cfg.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                build_workspace_snapshot_from(&config_dir, &reg, &br, c)
+            })
+            .await
+            .unwrap()
+        };
+        assert!(!snap2.unjoined_profiles[0].has_password);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
