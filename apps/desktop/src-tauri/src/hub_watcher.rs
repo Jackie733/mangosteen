@@ -128,6 +128,11 @@ pub fn build_native_notification_for_event(
 ) -> Option<(String, String)> {
     let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match ev_type {
+        "automation.updated" => {
+            let title = val.get("title")?.as_str()?;
+            let body = val.get("body")?.as_str()?;
+            Some((format!("[{profile_name}] {title}"), body.to_string()))
+        }
         "task.attention" => {
             let raw_title = val
                 .get("title")
@@ -153,7 +158,10 @@ pub fn build_native_notification_for_event(
             Some((format!("[{profile_name}] {raw_title}"), body))
         }
         "run.ended" => {
-            if val.get("ephemeral").and_then(|v| v.as_bool()) == Some(true) {
+            // Automated /ask has its own notification preference and result summary.
+            if val.get("ephemeral").and_then(|v| v.as_bool()) == Some(true)
+                || val.get("automation").and_then(|v| v.as_bool()) == Some(true)
+            {
                 return None;
             }
             let run_obj = val.get("run").filter(|v| v.is_object());
@@ -1017,6 +1025,18 @@ pub fn spawn_profile_watcher(app: AppHandle, profile_id: String) -> u64 {
                                 if let Ok(val) = serde_json::from_str::<Value>(text.as_str()) {
                                     maybe_dispatch_native_notification(&app, &profile.name, &val);
                                     let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                    if ev_type == "automation.updated" {
+                                        if let Some(main) = app.get_webview_window("main") {
+                                            if main.url().ok().is_some_and(|u| is_bundled_tauri_url(&u)) {
+                                                let _ = app.emit_to("main", "desktop:automation-updated", serde_json::json!({
+                                                    "profileId": profile.id,
+                                                    "attentionCount": val["attentionCount"].as_u64().unwrap_or(0),
+                                                    "title": val["title"],
+                                                    "body": val["body"],
+                                                }));
+                                            }
+                                        }
+                                    }
                                     if should_refresh_for_ws_event(ev_type) {
                                         if refresh_in_flight.is_some() {
                                             refresh_pending = true;
@@ -1113,6 +1133,21 @@ mod tests {
         assert!(should_refresh_for_ws_event("elicitation.pending"));
         assert!(should_refresh_for_ws_event("elicitation.resolved"));
         assert!(should_refresh_for_ws_event("preferences.updated"));
+    }
+
+    #[test]
+    fn only_notifiable_automation_results_raise_native_alerts() {
+        let ask = serde_json::json!({
+            "type": "run.ended", "automation": true, "run": { "action": "ask", "status": "succeeded" }
+        });
+        assert_eq!(build_native_notification_for_event("WSL", &ask), None);
+        let update = serde_json::json!({"type": "automation.updated", "attentionCount": 0});
+        assert_eq!(build_native_notification_for_event("WSL", &update), None);
+        let notice = serde_json::json!({"type": "automation.updated", "title": "晨报", "body": "2 个需求"});
+        assert_eq!(
+            build_native_notification_for_event("WSL", &notice),
+            Some(("[WSL] 晨报".into(), "2 个需求".into()))
+        );
     }
 
     #[test]

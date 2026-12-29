@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  Clock3,
   Folder,
   FolderGit2,
   Inbox,
@@ -95,6 +96,8 @@ export interface DesktopSidebarProps {
   onNewTask: () => void;
   onNewGeneralChat: () => void;
   onSelectAllTasks: () => void;
+  onSelectAutomations: () => void;
+  automationAttention: number;
   onOpenSettings: (section?: SettingsSection) => void;
   onOpenGlobalSearch: () => void;
   onOpenAddDevice: () => void;
@@ -565,6 +568,8 @@ export function DesktopSidebar({
   onNewTask,
   onNewGeneralChat,
   onSelectAllTasks,
+  onSelectAutomations,
+  automationAttention,
   onOpenSettings,
   onOpenGlobalSearch,
   onOpenAddDevice,
@@ -825,7 +830,10 @@ export function DesktopSidebar({
     activeProjectId === item.projectId &&
     selectedTaskId === item.taskId;
 
-  const isAllTasksActive = !settingsOpen && activeView === "inbox";
+  const destinations = [
+    { id: "inbox", title: "全部任务", icon: Inbox, count: unifiedTasks.attention.length, select: onSelectAllTasks },
+    { id: "automations", title: "自动化", icon: Clock3, count: automationAttention, select: onSelectAutomations },
+  ];
 
   return (
     <aside
@@ -840,7 +848,7 @@ export function DesktopSidebar({
       style={{ "--mangosteen-panel-size": "260px" } as CSSProperties}
     >
       <div className="mangosteen-panel-inner">
-        {/* Top 2 Flat Actions ONLY (16px One Content Edge) */}
+        {/* Global actions and views */}
         <div className="shrink-0 space-y-0.5 px-2 pt-2 pb-2">
           <button
             type="button"
@@ -852,35 +860,36 @@ export function DesktopSidebar({
             <span className="truncate">新建任务</span>
           </button>
 
-          <button
-            type="button"
-            data-testid="sidebar-nav-inbox"
-            aria-current={isAllTasksActive ? "page" : undefined}
-            onClick={onSelectAllTasks}
-            className={cn(
-              "relative flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-[13px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              isAllTasksActive
-                ? "bg-accent text-foreground before:absolute before:inset-y-1.5 before:start-0 before:w-[2px] before:rounded-full before:bg-brand"
-                : "text-foreground/80 hover:bg-accent hover:text-foreground",
-            )}
-          >
-            <Inbox
-              aria-hidden="true"
-              className={cn(
-                "size-3.5 shrink-0",
-                isAllTasksActive ? "text-brand" : "text-muted-foreground",
-              )}
-            />
-            <span className="min-w-0 flex-1 truncate text-left">全部任务</span>
-            {unifiedTasks.attention.length > 0 && (
-              <span
-                data-testid="sidebar-inbox-count"
-                className="inline-flex shrink-0 items-center rounded-full bg-destructive/12 px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-destructive"
+          {destinations.map(({ id, title, icon: Icon, count, select }) => {
+            const selected = !settingsOpen && activeView === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                data-testid={`sidebar-nav-${id}`}
+                aria-current={selected ? "page" : undefined}
+                onClick={select}
+                className={cn(
+                  "relative flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-[13px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  selected
+                    ? "bg-accent text-foreground before:absolute before:inset-y-1.5 before:start-0 before:w-[2px] before:rounded-full before:bg-brand"
+                    : "text-foreground/80 hover:bg-accent hover:text-foreground",
+                )}
               >
-                {unifiedTasks.attention.length}
-              </span>
-            )}
-          </button>
+                <Icon aria-hidden="true" className={cn("size-3.5 shrink-0", selected ? "text-brand" : "text-muted-foreground")} />
+                <span className="min-w-0 flex-1 truncate text-left">{title}</span>
+                {count > 0 && (
+                  <span
+                    data-testid={`sidebar-${id}-count`}
+                    aria-label={`${count} 条待处理`}
+                    className="inline-flex shrink-0 items-center rounded-full bg-destructive/12 px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-destructive"
+                  >
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
         {/* Compact 2-way Mode Toggle: 时间流 (default) | 按项目 */}

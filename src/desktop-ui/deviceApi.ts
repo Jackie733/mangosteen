@@ -1,3 +1,9 @@
+import type {
+  AutomationInput,
+  AutomationReport,
+  AutomationRule,
+  AutomationRun,
+} from "../hub/automation_types.ts";
 import type { HubModelVisibilityConfig, HubTerminalConfig } from "../hub/types.ts";
 import type { AcpAgentsResponse, api, HubStateResponse } from "../web/api.ts";
 import { desktopIpc } from "./ipc.ts";
@@ -45,9 +51,54 @@ export async function resolveDeviceApiBaseUrl(
   return ensured.apiBaseUrl.trim().replace(/\/+$/, "");
 }
 
+export interface AutomationList {
+  rules: AutomationRule[];
+  loadFailures: number;
+}
+
+export interface AutomationApi {
+  listAutomations(): Promise<AutomationList>;
+  createAutomation(input: AutomationInput): Promise<{ rule: AutomationRule }>;
+  previewAutomation(input: AutomationInput & { id?: string }): Promise<{ report: AutomationReport }>;
+  updateAutomation(id: string, input: AutomationInput | { enabled: boolean }): Promise<{ rule: AutomationRule }>;
+  deleteAutomation(id: string): Promise<void>;
+  runAutomation(id: string): Promise<{ rule: AutomationRule }>;
+  automationHistory(id: string): Promise<{ runs: AutomationRun[] }>;
+}
+
+const automationsPath = "/api/hub/automations";
+const automationPath = (id: string) => `${automationsPath}/${encodeURIComponent(id)}`;
+
 export function createDeviceApi(baseUrl: string) {
   return {
     hubState: () => deviceReqJson<HubStateResponse>(baseUrl, "/api/hub/state?scope=local"),
+    listAutomations: () => deviceReqJson<AutomationList>(baseUrl, automationsPath),
+    createAutomation: (input: AutomationInput) =>
+      deviceReqJson<{ rule: AutomationRule }>(baseUrl, automationsPath, {
+        method: "POST",
+        redirect: "error",
+        body: JSON.stringify(input),
+      }),
+    previewAutomation: (input: AutomationInput & { id?: string }) =>
+      deviceReqJson<{ report: AutomationReport }>(baseUrl, `${automationsPath}/preview`, {
+        method: "POST",
+        redirect: "error",
+        body: JSON.stringify(input),
+      }),
+    updateAutomation: (id: string, input: AutomationInput | { enabled: boolean }) =>
+      deviceReqJson<{ rule: AutomationRule }>(baseUrl, automationPath(id), {
+        method: "PUT",
+        redirect: "error",
+        body: JSON.stringify(input),
+      }),
+    deleteAutomation: (id: string) =>
+      deviceReqJson<void>(baseUrl, automationPath(id), { method: "DELETE" }),
+    runAutomation: (id: string) =>
+      deviceReqJson<{ rule: AutomationRule }>(baseUrl, `${automationPath(id)}/run`, {
+        method: "POST",
+      }),
+    automationHistory: (id: string) =>
+      deviceReqJson<{ runs: AutomationRun[] }>(baseUrl, `${automationPath(id)}/history`),
     updatePreferences: (payload: {
       modelVisibility?: HubModelVisibilityConfig | null;
       terminal?: HubTerminalConfig | null;

@@ -397,6 +397,11 @@ export class HubExecutor {
     return this.supervisor.getLiveRunCount();
   }
 
+  /** Includes the post-run phase while the reply is still being persisted. */
+  isRunActive(runId: string): boolean {
+    return this.supervisor.getRunHandle(runId) !== undefined;
+  }
+
   getActiveTaskIdsForRoot(root: string): Set<string> {
     return this.supervisor.getActiveTaskIdsForRoot(root);
   }
@@ -788,6 +793,7 @@ export class HubExecutor {
       dispatchReason: "slash_ask",
       userText: question,
       consultationQuestion: question,
+      automation: input.automation,
       runnerOverride: target,
       mentions: input.mentions,
       attachments: input.attachments,

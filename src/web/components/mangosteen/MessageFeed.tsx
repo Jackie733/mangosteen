@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import {
   AlertTriangle,
   ArrowDown,
+  CalendarClock,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -77,6 +78,7 @@ import { Spinner } from "../ui/spinner.tsx";
 import { AttachmentPreview } from "./AttachmentPreview.tsx";
 import { ChatTypingIndicator } from "./ChatTypingIndicator.tsx";
 import { ConversationTurnRail } from "./ConversationTurnRail.tsx";
+import { useDesktopComposerContext } from "./DesktopComposerContext.tsx";
 import {
   buildExecutionBlocks,
   buildProcessTimeline,
@@ -1312,6 +1314,7 @@ export function MessageFeed({
   const patchDraft = useDraftStore((s) => s.patchDraft);
   const showToast = useUiStore((s) => s.showToast);
   const isGeneral = projectId === GENERAL_WORKSPACE_ID;
+  const isDesktop = useDesktopComposerContext() !== null;
 
   const formatAnchoredProseQuote = useCallback((quoteText: string, followUp?: string) => {
     const quotedLines = quoteText
@@ -1975,6 +1978,22 @@ export function MessageFeed({
                           testId={`msg-copy-${msg.id}`}
                           label="复制消息"
                         />
+                      )}
+                      {isDesktop && /\S/.test(msg.text) && (
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          data-testid={`msg-automation-${msg.id}`}
+                          title="设为自动化"
+                          aria-label="设为自动化"
+                          onClick={() => {
+                            window.dispatchEvent(new CustomEvent<string>("mgs:automation-from-message", { detail: msg.text }));
+                          }}
+                          className="size-6 text-muted-foreground hover:text-foreground"
+                        >
+                          <CalendarClock aria-hidden="true" className="size-3.5" />
+                        </Button>
                       )}
                       {!taskClosed && onRequestRewind && (
                         <Button

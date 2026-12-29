@@ -1,5 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
+import { AutomationService } from "../../src/hub/automations.ts";
+import { queryGitee } from "../../src/hub/automation_gitee.ts";
 import * as path from "node:path";
 import type { Browser, Page } from "puppeteer-core";
 import { buildDesktopUi } from "../../scripts/build-desktop-ui.ts";
@@ -1377,6 +1380,97 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await assertCleanLayout(page, consoleErrors, pageErrors);
     } finally {
       await page.close();
+    }
+  }, 30_000);
+
+  test("Automations: a conversation draft stays on the source device; Gitee trial, history and paused runs", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-auto-desktop-"));
+    const gitee = (async (input: string) => {
+      const url = new URL(input);
+      const assignee = { login: "alice" };
+      if (url.pathname.endsWith("/user")) return Response.json(assignee);
+      return Response.json(url.searchParams.get("state") === "open"
+        ? [{ number: "I123", title: "Bug: 保存草稿失败", state: "open", assignee }] : []);
+    }) as unknown as typeof fetch;
+    const automations = new AutomationService(dir, async ({ action, token }, previous, now, signal) => {
+      if (action.kind === "ask") throw new Error("Unexpected model call");
+      return queryGitee(action, token!, previous, now, signal, gitee);
+    }, () => {});
+    automations.start();
+    const prompt = "查看 Gitee 上 team/app 的需求和 Bug";
+    const device = startMockDeviceHub({
+      profileId: "wsl-ubuntu", runtimeId: "11111111-1111-1111-1111-111111111111", deviceName: "WSL", generation: 3,
+      automations,
+      projects: [{ id: "mangosteen", name: "mangosteen", root: "/repo", tasks: [{
+        id: "task-desktop01", title: "巡检", branch: "review", baseBranch: "main", userPrompt: prompt, assistantReply: "1 项",
+      }] }],
+    });
+    const { page, consoleErrors, pageErrors } = await openPage("/", { width: 1360, height: 900 }, {
+      bridgeRoutes: { "wsl-ubuntu": { apiBaseUrl: device.url, runtimeId: "11111111-1111-1111-1111-111111111111", generation: 3 } },
+    });
+    page.setDefaultTimeout(5_000);
+    const click = async (selector: string) => {
+      await page.locator(selector).click();
+    };
+    try {
+      await click('[data-testid="sidebar-timeline-task-wsl-ubuntu-task-desktop01"]');
+      await click('[data-testid^="msg-automation-"]');
+      await page.waitForSelector("#automation-question");
+      expect(await page.$eval("#automation-question", (el) => (el as HTMLTextAreaElement).value)).toBe(prompt);
+      expect(automations.list()).toEqual([]);
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("#automation-question", { hidden: true });
+      await click('[data-testid="sidebar-nav-inbox"]');
+      await click('[data-testid="sidebar-nav-automations"]');
+      await click('[data-testid="automation-create"]:enabled');
+      await page.waitForSelector("#automation-time");
+      expect(await page.$eval("#automation-time", (el) => (el as HTMLInputElement).value)).toBe("09:00");
+      await page.type("#automation-repos", "team/app");
+      await page.type("#automation-token", "test-secret");
+      await click('[data-testid="automation-preview"]');
+      const issue = 'a[href="https://gitee.com/team/app/issues/I123"]';
+      await page.waitForSelector(issue);
+      expect(automations.list()).toEqual([]);
+      await page.keyboard.press("Escape");
+      await page.waitForSelector(issue, { hidden: true });
+      await click('[data-testid="automation-save"]');
+      await page.waitForSelector("#automation-token", { hidden: true });
+      const rule = automations.list()[0];
+      expect(rule.action).toEqual({ kind: "digest", repos: ["team/app"] });
+      await page.waitForFunction(() => !document.querySelector('[role="dialog"]'));
+      const action = (name: string) => click(`aria/${name}[role="button"]`);
+      await action("暂停");
+      await page.waitForFunction(() => document.body.innerText.includes("已暂停"));
+      await action("立即运行");
+      await page.waitForFunction(() => document.body.innerText.includes("Bug 1 项"));
+      expect(automations.list()[0].nextAt).toBeNull();
+      if (CAPTURE_DIR) await page.screenshot({ path: path.join(CAPTURE_DIR, "automations.png") });
+      await action("运行历史");
+      await page.waitForSelector(issue);
+      expect(await page.$eval(issue, (el) => el.textContent)).toContain("保存草稿失败");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector(issue, { hidden: true });
+      await action("编辑");
+      await page.waitForSelector("#automation-token");
+      expect(await page.$eval("#automation-token", (el) => (el as HTMLInputElement).value)).toBe("");
+      await click('[data-testid="automation-template"]');
+      await click('[role="option"][data-value="changes"]');
+      await page.waitForSelector("#automation-hours");
+      expect(await page.$eval("#automation-hours", (el) => (el as HTMLInputElement).value)).toBe("2");
+      await click('[data-testid="automation-save"]');
+      await page.waitForFunction(() => document.body.innerText.includes("每 2 小时"));
+      await action("启用");
+      await page.waitForFunction(() => document.body.innerText.includes("下次运行"));
+      await action("删除");
+      await action("确认删除");
+      await page.waitForFunction(() => document.body.innerText.includes("还没有自动化"));
+      expect(automations.list()).toEqual([]);
+      await assertCleanLayout(page, consoleErrors, pageErrors);
+    } finally {
+      await page.close();
+      device.stop();
+      automations.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
 

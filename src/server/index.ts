@@ -41,6 +41,9 @@ import {
   type NodeClientConfig,
   type NodeExportStatus,
 } from "../hub/nodes/types.ts";
+import { AutomationService } from "../hub/automations.ts";
+import { queryAutomationTask } from "../hub/automation_ask.ts";
+import { queryGitee } from "../hub/automation_gitee.ts";
 import { sendWebhookNotification, type AttentionNotificationKind } from "../hub/notifications.ts";
 import { PreviewManager } from "../hub/preview.ts";
 import { createProjectWatchers } from "../hub/project_watchers.ts";
@@ -85,7 +88,7 @@ import { createProjectApiHandler, httpStatusForError, jsonResponse, readBody } f
 import { createWebAssets } from "./web_assets.ts";
 
 type WsClientData =
-  | { kind: "ui"; scope: RuntimeEventScope; unsubscribe?: () => void }
+  | { kind: "ui"; scope: RuntimeEventScope; isLocal: boolean; unsubscribe?: () => void }
   | { kind: "node"; nodeId: string; nodeName: string; tokenHash: string }
   | { kind: "mobile"; sessionId?: string }
   | { kind: "terminal"; termId: string; cursor?: number; isLocal?: boolean; unsubscribe?: () => void }
@@ -666,7 +669,23 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
     return next;
   };
 
+  const automations = hubMode ? new AutomationService(
+    hubDir,
+    async ({ action, token }, previous, now, signal) => {
+      if (action.kind === "ask") return { report: await queryAutomationTask(executor, action, signal), notify: true };
+      return queryGitee(action, token!, previous, now, signal);
+    },
+    (update) => {
+      // Private rule metadata must never enter the shared node export or non-loopback event stream.
+      const message = JSON.stringify({ type: "automation.updated", ...update });
+      for (const ws of uiSockets) {
+        if (ws.data.kind === "ui" && ws.data.isLocal && ws.data.scope === "local") ws.send(message);
+      }
+    },
+  ) : undefined;
+
   const handleApi = createHubApiHandler({
+    automations,
     feishu,
     nodeTunnel,
     remotePreviewProxy,
@@ -843,7 +862,7 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
 
       if (url.pathname === "/ws") {
         const scope: RuntimeEventScope = url.searchParams.get("scope") === "local" ? "local" : "all";
-        const upgraded = bunServer.upgrade(req, { data: { kind: "ui", scope } });
+        const upgraded = bunServer.upgrade(req, { data: { kind: "ui", scope, isLocal: local } });
         if (upgraded) return undefined;
         return new Response("WebSocket upgrade failed", { status: 400 });
       }
@@ -1017,6 +1036,9 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
         }
         uiSockets.add(ws);
         const uiData = ws.data;
+        if (automations && uiData.isLocal && uiData.scope === "local") {
+          ws.send(JSON.stringify({ type: "automation.updated", attentionCount: automations.attentionCount }));
+        }
         uiData.unsubscribe = eventBus.subscribe(createUiScopeFilter(uiData.scope), (event) => {
           try {
             ws.send(JSON.stringify(event));
@@ -1180,6 +1202,7 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
     },
   });
   prWatcher.start();
+  automations?.start();
 
   executor.startHarnessDiscovery();
 
@@ -1206,6 +1229,7 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
       handleApi.stop();
       unsubExecutor();
       prWatcher.stop();
+      automations?.stop();
       shutdownPromise ??= executor.shutdownAll();
       previewManager.stopAll();
       terminalManager.closeAll();

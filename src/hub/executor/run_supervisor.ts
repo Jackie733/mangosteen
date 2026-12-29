@@ -842,7 +842,9 @@ export class RunSupervisor {
       }
     }
     if (opts?.exact) {
-      const active = this.getActiveHandle(base, taskId);
+      const active = this.activeOracleByTask.get(key) === runId
+        ? this.getActiveOracleHandle(base, taskId)
+        : this.getActiveHandle(base, taskId);
       if (!active || active.runId !== runId || active.root !== base || active.taskId !== taskId ||
           active.status !== "running" || active.cancelled) return false;
     }

@@ -707,6 +707,22 @@ describe("M0 & M2 Runtime Identity, Local Scope, Outbound Export & Security Boun
     wsAll.addEventListener("message", (evt) => allEvents.push(JSON.parse(String(evt.data)) as Record<string, unknown>));
     wsLocal.addEventListener("message", (evt) => localEvents.push(JSON.parse(String(evt.data)) as Record<string, unknown>));
 
+    // Rule names and notifications stay on the loopback-only desktop stream.
+    const autoResponse = await fetch(`${server.url}/api/hub/automations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Private local query", enabled: true, notify: true, schedule: { kind: "manual" },
+        action: { kind: "ask", projectId: "removed-project", taskId: "task-missing", question: "local question" },
+      }),
+    });
+    expect(autoResponse.status).toBe(201);
+    const { rule } = await autoResponse.json() as { rule: { id: string } };
+    const run = await fetch(`${server.url}/api/hub/automations/${rule.id}/run`, { method: "POST" });
+    expect(run.status).toBe(202);
+    await waitFor(() => localEvents.some((event) =>
+      event.type === "automation.updated" && event.title === "Private local query" && event.attentionCount === 1));
+
     // Send remote stream deltas + remote discrete event
     remoteClient.sendEvent({ type: "run.delta", runId: "run-shared-id", kind: "text", projectId: "wsl-demo-1234", text: "remote-A " });
     remoteClient.sendEvent({ type: "run.delta", runId: "run-shared-id", kind: "text", projectId: "wsl-demo-1234", text: "remote-B" });
@@ -738,6 +754,7 @@ describe("M0 & M2 Runtime Identity, Local Scope, Outbound Export & Security Boun
     await new Promise((r) => setTimeout(r, 80));
 
     // Default /ws sees BOTH remote and local events.
+    expect(allEvents.some((event) => event.type === "automation.updated")).toBe(false);
     expect(allEvents.some((e) => e.type === "run.delta" && e.nodeId === "wsl" && String(e.text).includes("remote-A"))).toBe(true);
     expect(allEvents.some((e) => e.type === "task.updated" && e.projectId === "wsl::wsl-demo-1234")).toBe(true);
     expect(allEvents.some((e) => e.type === "hub.updated" && e.nodeId === "mac-mini")).toBe(true);
