@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Mangosteen Desktop</title>
+  <script src="./shared.js"></script>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -12,131 +13,428 @@
       <span class="brand-dot" aria-hidden="true"></span>
       <span class="brand-name" data-tauri-drag-region>Mangosteen</span>
       <span class="badge" id="app-version">Desktop</span>
-      <button type="button" class="btn btn-sm btn-ghost" id="btn-check-desktop-update" title="检查桌面端更新">检查更新</button>
+      <div class="mode-switch" role="tablist" aria-label="主视图切换">
+        <button type="button" role="tab" aria-selected="true" class="mode-switch-btn active" id="mode-btn-workspace">工作空间</button>
+        <button type="button" role="tab" aria-selected="false" class="mode-switch-btn" id="mode-btn-manage">连接管理</button>
+      </div>
     </div>
-    <div class="window-controls" id="window-controls">
-      <button type="button" class="win-btn" id="btn-min" title="最小化" aria-label="最小化">
-        <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2"/></svg>
-      </button>
-      <button type="button" class="win-btn" id="btn-max" title="最大化/还原" aria-label="最大化/还原">
-        <svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
-      </button>
-      <button type="button" class="win-btn win-btn-close" id="btn-close" title="关闭" aria-label="关闭">
-        <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.2"/></svg>
-      </button>
+    <div class="titlebar-right">
+      <button type="button" class="btn btn-sm btn-ghost" id="btn-open-quickbar" title="打开快速派发栏">快速派发</button>
+      <button type="button" class="btn btn-sm btn-ghost" id="btn-refresh-workspace" title="刷新所有在线设备状态">刷新</button>
+      <button type="button" class="btn btn-sm btn-ghost" id="btn-theme-toggle" title="切换明暗主题">主题：跟随系统</button>
+      <button type="button" class="btn btn-sm btn-ghost" id="btn-check-desktop-update" title="检查桌面端更新">检查更新</button>
+      <div class="window-controls" id="window-controls">
+        <button type="button" class="win-btn" id="btn-min" title="最小化" aria-label="最小化">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button type="button" class="win-btn" id="btn-max" title="最大化/还原" aria-label="最大化/还原">
+          <svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button type="button" class="win-btn win-btn-close" id="btn-close" title="关闭" aria-label="关闭">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+      </div>
     </div>
   </header>
 
-  <main class="shell">
-    <section class="panel">
-      <div class="panel-header">
-        <div>
-          <h1>Mangosteen 主控服务器（Hub）</h1>
-          <p class="muted">单机使用可一键自动托管本机 / WSL2 Hub；多机用户支持通过 SSH 一键部署远程服务器并建立加密隧道。</p>
-        </div>
-        <button type="button" class="btn btn-primary" id="btn-connect-active">进入当前工作台</button>
-      </div>
+  <div class="app-root">
+    <!-- ================================================================
+         VIEW A: WORKSPACE HOME (DEFAULT)
+         ================================================================ -->
+    <div class="workspace-shell" id="workspace-view">
+      <aside class="ws-sidebar" aria-label="工作空间导航">
+        <nav class="ws-nav-group" role="tablist" aria-label="工作空间栏目">
+          <button
+            type="button"
+            role="tab"
+            aria-selected="true"
+            class="ws-nav-item active"
+            id="nav-inbox"
+            data-ws-tab="inbox"
+            data-focus-key="nav:inbox"
+          >
+            <span class="ws-nav-label">收件箱</span>
+            <span class="ws-nav-count" id="nav-count-inbox">0</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected="false"
+            class="ws-nav-item"
+            id="nav-projects"
+            data-ws-tab="projects"
+            data-focus-key="nav:projects"
+          >
+            <span class="ws-nav-label">全部项目</span>
+            <span class="ws-nav-count" id="nav-count-projects">0</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected="false"
+            class="ws-nav-item"
+            id="nav-devices"
+            data-ws-tab="devices"
+            data-focus-key="nav:devices"
+          >
+            <span class="ws-nav-label">设备</span>
+            <span class="ws-nav-count" id="nav-count-devices">0/0</span>
+          </button>
+        </nav>
 
-      <!-- Quick Start Card: Auto-detected Local Mac / Windows WSL2 -->
-      <div class="hero-card" id="quickstart-card">
-        <div class="hero-copy">
-          <div class="hero-title-row">
-            <span class="hero-title" id="quickstart-title">正在检测本机环境…</span>
-            <span class="badge" id="quickstart-badge" hidden></span>
+        <div class="ws-sidebar-devices">
+          <div class="ws-sidebar-heading">
+            <span>已加入设备</span>
+            <button type="button" class="btn btn-xs btn-ghost" id="btn-sidebar-clear-filter" hidden>全部</button>
           </div>
-          <p class="muted hero-desc" id="quickstart-desc">自动识别已运行的本机 Hub、WSL2 发行版与 SSH 配置。</p>
+          <div class="ws-device-list" id="sidebar-device-list"></div>
         </div>
-        <div class="hero-actions" id="quickstart-actions">
-          <select id="wsl-distro-select" class="select-input" hidden aria-label="选择 WSL2 发行版"></select>
-          <button type="button" class="btn btn-primary" id="btn-quickstart" disabled>一键启动本机模式</button>
+
+        <div class="ws-sidebar-footer">
+          <div class="ws-unjoined-hint" id="sidebar-unjoined-hint" hidden>
+            <span id="sidebar-unjoined-text"></span>
+            <button type="button" class="btn btn-xs" id="btn-sidebar-unjoined-manage">去加入</button>
+          </div>
+          <button type="button" class="ws-nav-item" id="btn-sidebar-manage" data-focus-key="nav:manage">
+            <span class="ws-nav-label">连接管理与添加设备</span>
+          </button>
         </div>
-      </div>
+      </aside>
 
-      <div class="status-banner" id="status-banner" hidden></div>
-
-      <!-- Live Provisioning Log Console -->
-      <div class="log-console" id="provision-log-panel" hidden>
-        <div class="log-console-header">
-          <span>部署日志</span>
-          <button type="button" class="btn btn-sm btn-ghost" id="btn-clear-log">收起</button>
-        </div>
-        <pre class="log-console-body" id="provision-log-body"></pre>
-      </div>
-
-      <div class="grid">
-        <div class="col">
-          <div class="section-title">已保存的主控服务器（Hub）</div>
-          <div class="profile-list" id="profile-list"></div>
-          <div class="pref-row">
-            <label class="checkbox-label">
-              <input type="checkbox" id="chk-close-to-tray" checked />
-              <span>关闭主窗口时隐藏到系统托盘（保持后台通知）</span>
-            </label>
-            <div style="display:flex;align-items:center;gap:6px;margin-top:8px;">
-              <input type="text" id="field-quickbar-shortcut" placeholder="CommandOrControl+Shift+M" style="flex:1;height:28px;padding:0 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--fg);font-family:ui-monospace,monospace;font-size:11.5px;" />
-              <button type="button" class="btn btn-sm" id="btn-save-shortcut">保存快捷键</button>
+      <main class="ws-paper" id="ws-paper">
+        <div class="ws-paper-scroll" id="ws-paper-scroll">
+          <div class="ws-content-wrap">
+            <!-- Transient operation feedback (conflict / timeout / error / info) -->
+            <div class="status-banner" id="ws-banner" role="status" aria-live="polite" hidden>
+              <div class="status-banner-copy" id="ws-banner-text"></div>
+              <div class="status-banner-actions" id="ws-banner-actions"></div>
             </div>
+
+            <!-- Deeplink notice (unknown runtime / offline / ambiguous / identity_mismatch) -->
+            <div class="status-banner warn" id="ws-deeplink-banner" role="alert" hidden>
+              <div class="status-banner-copy">
+                <div id="ws-deeplink-text"></div>
+                <div class="profile-actions" id="ws-deeplink-candidates" style="margin-top:6px;"></div>
+              </div>
+              <div class="status-banner-actions">
+                <button type="button" class="btn btn-xs" id="btn-dismiss-deeplink">关闭</button>
+              </div>
+            </div>
+
+            <!-- Non-blocking unreachable devices strip (never masks online devices) -->
+            <div class="unreachable-strip" id="ws-unreachable-strip" hidden>
+              <div class="unreachable-strip-left">
+                <strong id="ws-unreachable-summary"></strong>
+                <span id="ws-unreachable-detail"></span>
+              </div>
+              <div class="status-banner-actions">
+                <button type="button" class="btn btn-xs" id="btn-unreachable-retry">重试不可达设备</button>
+                <button type="button" class="btn btn-xs" id="btn-unreachable-view">查看设备</button>
+              </div>
+            </div>
+
+            <!-- Empty Workspace State (0 joined devices) -->
+            <section id="ws-empty-onboarding" hidden>
+              <div class="empty-state">
+                <span class="empty-state-icon" aria-hidden="true">◈</span>
+                <h1 class="empty-state-title">开始构建你的多设备工作空间</h1>
+                <p class="empty-state-desc">
+                  每台开发设备独立运行本地 Runtime，桌面端直连汇总统一收件箱与项目列表。选择下方任意方式接入第一台设备：
+                </p>
+                <div class="cta-grid">
+                  <button type="button" class="cta-card" id="cta-connect-wsl" data-focus-key="cta:wsl">
+                    <span class="cta-card-title" id="cta-connect-wsl-title">连接本机 WSL</span>
+                    <span class="cta-card-desc" id="cta-connect-wsl-desc">离线直连并按需唤醒本机 WSL 发行版中的 Mangosteen 服务。</span>
+                  </button>
+                  <button type="button" class="cta-card" id="cta-add-ssh" data-focus-key="cta:ssh">
+                    <span class="cta-card-title">添加 SSH 设备</span>
+                    <span class="cta-card-desc">通过独立 SSH 加密隧道直连 Ubuntu / Linux 服务器，不经过公网中转。</span>
+                  </button>
+                  <button type="button" class="cta-card" id="cta-add-existing" data-focus-key="cta:existing">
+                    <span class="cta-card-title">添加已有服务</span>
+                    <span class="cta-card-desc">填写已在局域网或本机运行的 Mangosteen 服务地址并验证身份。</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="section-group" id="ws-onboarding-legacy" style="margin-top:16px;" hidden>
+                <div class="section-heading">
+                  <span>已保存但尚未加入工作空间的旧配置</span>
+                  <span class="muted">升级后不会自动拨号，请按需显式加入或打开原聚合视图</span>
+                </div>
+                <div class="profile-list" id="ws-onboarding-legacy-list"></div>
+              </div>
+            </section>
+
+            <!-- PANEL 1: INBOX -->
+            <section id="ws-panel-inbox" hidden>
+              <div class="ws-page-header">
+                <div>
+                  <h1 class="ws-page-title">收件箱</h1>
+                  <p class="ws-page-sub" id="inbox-summary">正在获取在线设备状态…</p>
+                </div>
+                <div class="ws-page-actions">
+                  <span class="device-filter-chip" id="inbox-device-chip" hidden>
+                    <span id="inbox-device-chip-label"></span>
+                    <button type="button" id="btn-clear-inbox-device" aria-label="清除设备筛选">✕</button>
+                  </span>
+                  <button type="button" class="btn btn-primary" id="btn-inbox-quick-dispatch">快速派发任务</button>
+                </div>
+              </div>
+
+              <div class="ws-toolbar">
+                <div class="filter-pills" role="tablist" aria-label="收件箱状态筛选" id="inbox-filter-pills">
+                  <button type="button" role="tab" aria-selected="true" class="filter-pill active" data-inbox-filter="all">
+                    <span>全部</span>
+                    <span class="filter-pill-count" id="inbox-cnt-all">0</span>
+                  </button>
+                  <button type="button" role="tab" aria-selected="false" class="filter-pill" data-inbox-filter="needs_attention">
+                    <span>待处理</span>
+                    <span class="filter-pill-count" id="inbox-cnt-attention">0</span>
+                  </button>
+                  <button type="button" role="tab" aria-selected="false" class="filter-pill" data-inbox-filter="running">
+                    <span>运行中</span>
+                    <span class="filter-pill-count" id="inbox-cnt-running">0</span>
+                  </button>
+                  <button type="button" role="tab" aria-selected="false" class="filter-pill" data-inbox-filter="checks_failed">
+                    <span>检查失败</span>
+                    <span class="filter-pill-count" id="inbox-cnt-checks">0</span>
+                  </button>
+                  <button type="button" role="tab" aria-selected="false" class="filter-pill" data-inbox-filter="ready_to_deliver">
+                    <span>待交付</span>
+                    <span class="filter-pill-count" id="inbox-cnt-deliver">0</span>
+                  </button>
+                </div>
+                <input
+                  type="search"
+                  class="search-input"
+                  id="inbox-search"
+                  placeholder="搜索任务、项目或设备…"
+                  aria-label="搜索收件箱"
+                />
+              </div>
+
+              <div id="inbox-body"></div>
+            </section>
+
+            <!-- PANEL 2: ALL PROJECTS -->
+            <section id="ws-panel-projects" hidden>
+              <div class="ws-page-header">
+                <div>
+                  <h1 class="ws-page-title">全部项目</h1>
+                  <p class="ws-page-sub" id="projects-summary">汇总各在线设备的项目与通用对话；离线设备保留已过期名称且禁止写入</p>
+                </div>
+                <div class="ws-page-actions">
+                  <span class="device-filter-chip" id="projects-device-chip" hidden>
+                    <span id="projects-device-chip-label"></span>
+                    <button type="button" id="btn-clear-projects-device" aria-label="清除设备筛选">✕</button>
+                  </span>
+                  <input
+                    type="search"
+                    class="search-input"
+                    id="projects-search"
+                    placeholder="搜索项目名、路径或设备…"
+                    aria-label="搜索项目"
+                  />
+                  <button type="button" class="btn btn-primary" id="btn-projects-quick-dispatch">快速派发</button>
+                </div>
+              </div>
+
+              <div id="projects-body"></div>
+            </section>
+
+            <!-- PANEL 3: DEVICES -->
+            <section id="ws-panel-devices" hidden>
+              <div class="ws-page-header">
+                <div>
+                  <h1 class="ws-page-title">设备</h1>
+                  <p class="ws-page-sub" id="devices-summary">每台设备分别展示本机服务、桌面直连、共享到手机入口与保活 4 项独立状态</p>
+                </div>
+                <div class="ws-page-actions">
+                  <button type="button" class="btn" id="btn-devices-refresh-all">刷新全部</button>
+                  <button type="button" class="btn btn-primary" id="btn-devices-add">连接管理 / 添加设备</button>
+                </div>
+              </div>
+
+              <div class="device-cards" id="devices-body"></div>
+
+              <div class="section-group" id="devices-unjoined-section" hidden>
+                <div class="section-heading">
+                  <span>未加入工作空间的配置</span>
+                  <span class="muted">需显式验证身份后加入；旧服务可通过「打开原聚合视图」访问</span>
+                </div>
+                <div class="profile-list" id="devices-unjoined-list"></div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- ================================================================
+         VIEW B: CONNECTION MANAGEMENT (#manage)
+         ================================================================ -->
+    <main class="manage-shell" id="manage-view" hidden>
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h1>连接管理与设备接入</h1>
+            <p class="muted">管理各环境的直连配置、身份绑定、旧配置加入工作空间、离线 WSL 接入与 SSH 隧道。</p>
+          </div>
+          <div class="ws-page-actions">
+            <button type="button" class="btn btn-primary" id="btn-back-workspace">返回工作空间</button>
           </div>
         </div>
 
-        <div class="col form-card">
-          <div class="tab-bar" role="tablist" aria-label="连接方式">
-            <button type="button" role="tab" aria-selected="true" class="tab-btn active" id="tab-ssh">SSH 一键部署</button>
-            <button type="button" role="tab" aria-selected="false" class="tab-btn" id="tab-manual">手动 URL 连接</button>
+        <!-- Quick Start Card: Auto-detected Local Mac / Windows WSL2 -->
+        <div class="hero-card" id="quickstart-card">
+          <div class="hero-copy">
+            <div class="hero-title-row">
+              <span class="hero-title" id="quickstart-title">正在检测本机环境…</span>
+              <span class="badge" id="quickstart-badge" hidden></span>
+            </div>
+            <p class="muted hero-desc" id="quickstart-desc">自动识别已运行的本机服务、WSL2 发行版与 SSH 配置。</p>
           </div>
+          <div class="hero-actions" id="quickstart-actions">
+            <select id="wsl-distro-select" class="select-input" hidden aria-label="选择 WSL2 发行版"></select>
+            <button type="button" class="btn" id="btn-connect-wsl-offline" hidden>离线连接并加入</button>
+            <button type="button" class="btn btn-primary" id="btn-quickstart" disabled>一键启动本机服务</button>
+          </div>
+        </div>
 
-          <!-- Tab 1: SSH One-Click Deploy -->
-          <form class="col" id="ssh-form">
-            <div class="ssh-chips" id="ssh-host-chips" hidden></div>
-            <label class="field">
-              <span>SSH 主机（支持 ~/.ssh/config 别名或 user@host）</span>
-              <input type="text" id="ssh-field-target" placeholder="例如：tsien@192.168.1.116 或 tsien-server" required />
-            </label>
-            <div class="field-row">
-              <label class="field" style="flex:1;">
-                <span>显示名称（可选）</span>
-                <input type="text" id="ssh-field-name" placeholder="例如：Ubuntu 主控" />
+        <div class="status-banner" id="status-banner" role="status" aria-live="polite" hidden>
+          <div class="status-banner-copy" id="status-banner-text"></div>
+        </div>
+
+        <!-- Live Provisioning Log Console -->
+        <div class="log-console" id="provision-log-panel" hidden>
+          <div class="log-console-header">
+            <span>部署日志</span>
+            <button type="button" class="btn btn-xs btn-ghost" id="btn-clear-log">收起</button>
+          </div>
+          <pre class="log-console-body" id="provision-log-body"></pre>
+        </div>
+
+        <div class="grid">
+          <div class="col">
+            <div class="section-title">已保存的设备连接配置</div>
+            <div class="profile-list" id="profile-list"></div>
+
+            <div class="pref-row">
+              <div class="section-title">桌面端偏好设置</div>
+              <label class="checkbox-label">
+                <input type="checkbox" id="chk-close-to-tray" checked />
+                <span>关闭主窗口时隐藏到系统托盘（保持后台通知与实时监听）</span>
               </label>
-              <label class="field" style="width:96px;">
-                <span>远端端口</span>
-                <input type="number" id="ssh-field-port" value="4318" min="1" max="65535" />
-              </label>
+              <div class="shortcut-row">
+                <input
+                  type="text"
+                  id="field-quickbar-shortcut"
+                  class="shortcut-input"
+                  placeholder="CommandOrControl+Shift+M"
+                  aria-label="全局快速派发快捷键"
+                />
+                <button type="button" class="btn btn-sm" id="btn-save-shortcut">保存快捷键</button>
+              </div>
             </div>
-            <label class="checkbox-label">
-              <input type="checkbox" id="ssh-chk-tunnel" checked />
-              <span>使用 SSH 本地加密隧道（推荐：远端仅监听 127.0.0.1，免开防火墙端口）</span>
-            </label>
-            <div class="form-actions">
-              <button type="submit" class="btn btn-primary" id="btn-ssh-deploy">SSH 自动部署并连接</button>
-            </div>
-          </form>
+          </div>
 
-          <!-- Tab 2: Manual URL Form -->
-          <form class="col" id="profile-form" hidden>
-            <div class="section-title" id="form-title">新增 / 编辑主控服务器</div>
-            <input type="hidden" id="field-id" />
-            <label class="field">
-              <span>服务器名称</span>
-              <input type="text" id="field-name" placeholder="例如：家里 Linux 主控 / 本机 Hub" required />
-            </label>
-            <label class="field">
-              <span>主控 Hub 地址</span>
-              <input type="text" id="field-url" placeholder="http://192.168.1.116:4318" required />
-            </label>
-            <label class="field">
-              <span id="password-label">访问密码（局域网 Hub 需填写，保存在系统钥匙串）</span>
-              <input type="password" id="field-password" placeholder="本机回环可留空；编辑时留空不修改" autocomplete="new-password" />
-            </label>
-            <div class="form-actions">
-              <button type="button" class="btn" id="btn-test">测试连接</button>
-              <button type="button" class="btn" id="btn-reset">新建</button>
-              <button type="submit" class="btn btn-primary" id="btn-save">保存并连接</button>
+          <div class="col form-card">
+            <div class="tab-bar" role="tablist" aria-label="添加设备方式">
+              <button type="button" role="tab" aria-selected="true" class="tab-btn active" id="tab-wsl">连接本机 WSL</button>
+              <button type="button" role="tab" aria-selected="false" class="tab-btn" id="tab-ssh">添加 SSH 设备</button>
+              <button type="button" role="tab" aria-selected="false" class="tab-btn" id="tab-manual">添加已有服务</button>
             </div>
-          </form>
+
+            <!-- Tab 1: Local WSL / Local Service (Offline-safe connect OR explicit deploy) -->
+            <form class="col" id="wsl-form">
+              <div class="section-title" id="wsl-form-title">连接本机 WSL2 中的 Mangosteen 服务</div>
+              <label class="field">
+                <span>WSL2 发行版名称</span>
+                <input type="text" id="wsl-field-distro" list="wsl-distro-datalist" placeholder="例如：Ubuntu-24.04" />
+                <datalist id="wsl-distro-datalist"></datalist>
+              </label>
+              <div class="field-row">
+                <label class="field" style="flex:1;">
+                  <span>显示名称（可选）</span>
+                  <input type="text" id="wsl-field-name" placeholder="例如：本机 WSL" />
+                </label>
+                <label class="field" style="width:96px;">
+                  <span>回环端口</span>
+                  <input type="number" id="wsl-field-port" value="4318" min="1" max="65535" />
+                </label>
+              </div>
+              <label class="checkbox-label">
+                <input type="checkbox" id="wsl-chk-join" checked />
+                <span>身份验证通过后立即加入工作空间</span>
+              </label>
+              <p class="muted" style="font-size:11.5px;">
+                离线直连只唤醒并校验本机已安装服务，不会访问外网；仅在首次安装或需要更新服务时点击「部署并安装」。
+              </p>
+              <div class="form-actions">
+                <button type="button" class="btn" id="btn-wsl-deploy">部署并安装</button>
+                <button type="submit" class="btn btn-primary" id="btn-wsl-connect">连接本机 WSL</button>
+              </div>
+            </form>
+
+            <!-- Tab 2: SSH Device (Existing SSH Tunnel OR One-Click Deploy) -->
+            <form class="col" id="ssh-form" hidden>
+              <div class="ssh-chips" id="ssh-host-chips" hidden></div>
+              <label class="field">
+                <span>SSH 主机（支持 ~/.ssh/config 别名或 user@host）</span>
+                <input type="text" id="ssh-field-target" placeholder="例如：tsien@192.168.1.116 或 ubuntu-dev" required />
+              </label>
+              <div class="field-row">
+                <label class="field" style="flex:1;">
+                  <span>显示名称（可选）</span>
+                  <input type="text" id="ssh-field-name" placeholder="例如：Ubuntu 服务器" />
+                </label>
+                <label class="field" style="width:96px;">
+                  <span>远端端口</span>
+                  <input type="number" id="ssh-field-port" value="4318" min="1" max="65535" />
+                </label>
+              </div>
+              <label class="checkbox-label">
+                <input type="checkbox" id="ssh-chk-tunnel" checked />
+                <span>使用独立 SSH 本地加密隧道（推荐：失败不回退裸地址）</span>
+              </label>
+              <div class="form-actions">
+                <button type="button" class="btn" id="btn-ssh-connect-existing">连接已有 SSH 服务</button>
+                <button type="submit" class="btn btn-primary" id="btn-ssh-deploy">SSH 自动部署并加入</button>
+              </div>
+            </form>
+
+            <!-- Tab 3: Manual Existing Service URL Form -->
+            <form class="col" id="profile-form" hidden>
+              <div class="section-title" id="form-title">添加 / 编辑已有服务</div>
+              <input type="hidden" id="field-id" />
+              <label class="field">
+                <span>设备显示名称</span>
+                <input type="text" id="field-name" placeholder="例如：工作室 Linux / 本机服务" required />
+              </label>
+              <label class="field">
+                <span>服务地址</span>
+                <input type="text" id="field-url" placeholder="http://127.0.0.1:4318" required />
+              </label>
+              <label class="field">
+                <span id="password-label">访问密码（局域网服务需填写，保存在系统钥匙串）</span>
+                <input type="password" id="field-password" placeholder="本机回环可留空；编辑时留空不修改" autocomplete="new-password" />
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="field-chk-join" checked />
+                <span>保存后加入工作空间（仅支持 scope-local 的新服务）</span>
+              </label>
+              <div class="form-actions">
+                <button type="button" class="btn" id="btn-test">测试连接</button>
+                <button type="button" class="btn" id="btn-reset">新建</button>
+                <button type="submit" class="btn btn-primary" id="btn-save">保存配置</button>
+              </div>
+            </form>
+          </div>
         </div>
-      </div>
-    </section>
-  </main>
+      </section>
+    </main>
+  </div>
 
   <script src="./app.js"></script>
 </body>

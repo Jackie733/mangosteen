@@ -4,22 +4,32 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Mangosteen Tray</title>
+  <script src="./shared.js"></script>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body class="popover-body">
   <div class="tray-shell">
     <header class="tray-head">
       <div class="titlebar-left">
-        <span class="status-dot" id="tray-dot"></span>
-        <span class="brand-name" id="tray-hub-name">Mangosteen</span>
+        <span class="status-dot" id="tray-dot" aria-hidden="true"></span>
+        <span class="brand-name" id="tray-hub-name">工作空间</span>
+        <span class="badge" id="tray-source-badge" hidden></span>
       </div>
       <div class="tray-head-actions">
-        <button type="button" class="btn btn-sm" id="tray-refresh" title="刷新">刷新</button>
-        <button type="button" class="btn btn-sm btn-primary" id="tray-quickbar">快速派发</button>
+        <button type="button" class="btn btn-xs" id="tray-refresh" title="刷新快照">刷新</button>
+        <button type="button" class="btn btn-xs btn-primary" id="tray-quickbar">快速派发</button>
       </div>
     </header>
 
-    <div class="status-banner" id="tray-status" hidden></div>
+    <div class="status-banner" id="tray-status" role="status" aria-live="polite" style="margin:8px 12px 0;" hidden>
+      <div class="status-banner-copy" id="tray-status-text"></div>
+      <div class="status-banner-actions" id="tray-status-actions"></div>
+    </div>
+
+    <div class="unreachable-strip" id="tray-unreachable" style="margin:8px 12px 0;" hidden>
+      <span id="tray-unreachable-text"></span>
+      <button type="button" class="btn btn-xs" id="tray-unreachable-open">查看</button>
+    </div>
 
     <main class="tray-content" id="tray-content">
       <section class="tray-section" id="sec-elicitations" hidden>
@@ -27,16 +37,16 @@
         <div class="tray-list" id="tray-elicitations"></div>
       </section>
 
-      <section class="tray-section">
-        <div class="section-title">需要关注与运行中任务</div>
+      <section class="tray-section" id="sec-tasks">
+        <div class="section-title" id="tray-tasks-heading">待处理与运行中任务</div>
         <div class="tray-list" id="tray-tasks"></div>
-        <div class="tray-empty" id="tray-empty" hidden>所有跨设备任务均平静运行，暂无待处理事项。</div>
+        <div class="tray-empty" id="tray-empty" hidden></div>
       </section>
     </main>
 
     <footer class="tray-foot">
-      <button type="button" class="btn btn-sm" id="tray-launcher">主控服务器（Hub）</button>
-      <button type="button" class="btn btn-sm btn-primary" id="tray-open-main">打开主工作台</button>
+      <button type="button" class="btn btn-sm" id="tray-launcher">连接管理</button>
+      <button type="button" class="btn btn-sm btn-primary" id="tray-open-main">打开工作空间</button>
     </footer>
   </div>
   <script src="./tray.js"></script>
