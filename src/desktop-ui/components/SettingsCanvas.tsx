@@ -87,11 +87,6 @@ import { DesktopModelsSettingsSection } from "./settings/DesktopModelsSettingsSe
 import { DeviceOperationalControls } from "./settings/DeviceOperationalControls.tsx";
 import { StatusBadge, StatusDot, toneToTextClass } from "./StatusPill.tsx";
 
-export interface SettingsFeedback {
-  text: string;
-  tone: StatusTone;
-}
-
 export interface ManageLogState {
   running: boolean;
   title: string;
@@ -128,9 +123,7 @@ export interface SettingsCanvasProps {
   appPreferences: DesktopAppPreferencesView;
   onUpdateAppPreferences: (input: UpdateAppPreferencesInput) => Promise<void>;
   onTestWebhook: (args: { webhookUrl: string; publicBaseUrl?: string }) => Promise<void>;
-  feedback: SettingsFeedback | null;
   onShowFeedback: (text: string, tone: StatusTone) => void;
-  onDismissFeedback: () => void;
   manageLog: ManageLogState | null;
   onDismissManageLog: () => void;
   deviceOps: ReadonlyMap<string, DeviceOpProgress>;
@@ -271,9 +264,7 @@ export function SettingsCanvas({
   appPreferences,
   onUpdateAppPreferences,
   onTestWebhook,
-  feedback,
   onShowFeedback,
-  onDismissFeedback,
   manageLog,
   onDismissManageLog,
   deviceOps,
@@ -536,34 +527,6 @@ export function SettingsCanvas({
         <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--surface-paper)]">
           <ScrollArea className="min-h-0 flex-1">
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-6 py-6 lg:px-8">
-              {/* Quiet global feedback banner shared across all flat settings sections */}
-              {feedback && (
-                <Alert
-                  variant={
-                    feedback.tone === "err"
-                      ? "error"
-                      : feedback.tone === "warn"
-                        ? "warning"
-                        : feedback.tone === "ok"
-                          ? "success"
-                          : "info"
-                  }
-                  data-testid="settings-feedback-alert"
-                >
-                  <AlertTitle className="text-xs">{feedback.text}</AlertTitle>
-                  <AlertAction>
-                    <Button
-                      size="icon-xs"
-                      variant="ghost"
-                      aria-label="关闭提示"
-                      onClick={onDismissFeedback}
-                    >
-                      <X aria-hidden="true" className="size-3.5" />
-                    </Button>
-                  </AlertAction>
-                </Alert>
-              )}
-
               {/* ================================================================
                * SECTION: 设备 (Device Connections, Service Ops & Security Boundary)
                * ================================================================ */}

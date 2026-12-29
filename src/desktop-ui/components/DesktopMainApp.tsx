@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { GENERAL_WORKSPACE_ID } from "../../core/types.ts";
 import type { AutomationSeed } from "../../hub/automation_types.ts";
-import { toastManager } from "../../web/components/ui/toast.tsx";
 import { api } from "../../web/api.ts";
 import {
   DesktopComposerContext,
@@ -32,16 +31,14 @@ import {
   useHubStateQuery,
 } from "../../web/queries.ts";
 import { hasUnsentDraftContent, useDraftStore } from "../../web/stores/draftStore.ts";
-import { useUiStore } from "../../web/stores/uiStore.ts";
+import { useUiStore, type ToastOptions, type ToastTone } from "../../web/stores/uiStore.ts";
 import { useDesktopTheme } from "../hooks/useDesktopTheme.ts";
 import { desktopIpc, hasTauriIpc, isWindowFullscreen, listenTauri, windowControl } from "../ipc.ts";
 import {
   classifyMigrationError,
-  formatAnswerOutcome,
   formatProvisionSummary,
   isInsecurePlaintextLanUrl,
   isMobileExportConfigured,
-  makeElicitationKey,
   mergeOnlineWorkspaceInbox,
   normalizeRouteMode,
   parseHashRoute,
@@ -49,6 +46,7 @@ import {
   resolveNavigatePayload,
   type MainView,
   type SettingsSection,
+  type StatusTone,
 } from "../logic.ts";
 import type {
   ActiveDeviceSession,
@@ -64,7 +62,6 @@ import type {
   NavigatePayload,
   SetMobileExportInput,
   UpdateAppPreferencesInput,
-  WorkspaceElicitationItem,
   WorkspaceProjectSummary,
   WorkspaceSnapshot,
   WorkspaceSourceSnapshot,
@@ -74,14 +71,24 @@ import { AppTopBar } from "./AppTopBar.tsx";
 import { AutomationView } from "./AutomationView.tsx";
 import { DesktopSidebar } from "./DesktopSidebar.tsx";
 import { EditDeviceDialog } from "./EditDeviceDialog.tsx";
-import { InboxView, type InboxFilterMode, type WorkspaceBannerState } from "./InboxView.tsx";
 import { MobileExportDialog } from "./MobileExportDialog.tsx";
 import {
   SettingsCanvas,
   type DeviceOpProgress,
   type ManageLogState,
-  type SettingsFeedback,
 } from "./SettingsCanvas.tsx";
+
+function showDesktopToast(text: string, tone: StatusTone = "info", opts?: ToastOptions): void {
+  const toastTone: ToastTone =
+    tone === "ok"
+      ? "success"
+      : tone === "err"
+        ? "error"
+        : tone === "warn"
+          ? "warning"
+          : "info";
+  useUiStore.getState().showToast(text, toastTone, opts);
+}
 
 type ActiveLogTarget =
   | { kind: "manage" }
@@ -109,23 +116,18 @@ const OVERVIEW_STATE_KEY = "mgs.desktop.overview.state.v2";
 
 interface PersistedOverviewState {
   sidebarOpen: boolean;
-  inboxFilter: InboxFilterMode;
 }
 
 function readPersistedOverviewState(): PersistedOverviewState {
   try {
     const raw = window.sessionStorage.getItem(OVERVIEW_STATE_KEY);
-    if (!raw) return { sidebarOpen: true, inboxFilter: "all" };
+    if (!raw) return { sidebarOpen: true };
     const parsed = JSON.parse(raw) as Partial<PersistedOverviewState>;
     return {
       sidebarOpen: typeof parsed.sidebarOpen === "boolean" ? parsed.sidebarOpen : true,
-      inboxFilter:
-        parsed.inboxFilter === "attention" || parsed.inboxFilter === "running"
-          ? parsed.inboxFilter
-          : "all",
     };
   } catch {
-    return { sidebarOpen: true, inboxFilter: "all" };
+    return { sidebarOpen: true };
   }
 }
 
@@ -135,21 +137,20 @@ export function DesktopMainApp() {
   // Shell navigation state
   const initialOverview = useMemo(() => readPersistedOverviewState(), []);
   const [sidebarOpen, setSidebarOpen] = useState(initialOverview.sidebarOpen);
-  const [activeView, setActiveView] = useState<MainView>("inbox");
+  const [activeView, setActiveView] = useState<MainView>("workspace");
   const [automationSeed, setAutomationSeed] = useState<AutomationSeed | null>(null);
   const [automationCounts, setAutomationCounts] = useState<Record<string, number>>({});
-  const [inboxFilter, setInboxFilter] = useState<InboxFilterMode>(initialOverview.inboxFilter);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>("connections");
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeSession, setActiveSession] = useState<ActiveDeviceSession | null>(null);
+  const [bootstrapped, setBootstrapped] = useState(false);
 
   // Domain state from Tauri IPC
   const [desktopInfo, setDesktopInfo] = useState<DesktopInfo | null>(null);
   const [envInfo, setEnvInfo] = useState<DesktopEnvironmentInfo | null>(null);
   const [profiles, setProfiles] = useState<HubProfileView[]>([]);
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
-  const [deeplinkNotice, setDeeplinkNotice] = useState<DeeplinkNotice | null>(null);
   const [closeToTray, setCloseToTray] = useState(true);
   const [quickBarShortcut, setQuickBarShortcut] = useState("CommandOrControl+Shift+M");
   const [appPreferences, setAppPreferences] = useState<DesktopAppPreferencesView>({
@@ -164,11 +165,8 @@ export function DesktopMainApp() {
 
   // Transient UI feedback & async locks
   const [refreshing, setRefreshing] = useState(false);
-  const [workspaceBanner, setWorkspaceBanner] = useState<WorkspaceBannerState | null>(null);
-  const [settingsFeedback, setSettingsFeedback] = useState<SettingsFeedback | null>(null);
   const [manageLog, setManageLog] = useState<ManageLogState | null>(null);
   const [deviceOps, setDeviceOps] = useState<Map<string, DeviceOpProgress>>(() => new Map());
-  const [inFlightElicits, setInFlightElicits] = useState<Set<string>>(() => new Set());
   const [inFlightUpgrades, setInFlightUpgrades] = useState<Set<string>>(() => new Set());
   const [inFlightKeepalive, setInFlightKeepalive] = useState<Set<string>>(() => new Set());
   const [inFlightMobileExport, setInFlightMobileExport] = useState<Set<string>>(() => new Set());
@@ -203,6 +201,8 @@ export function DesktopMainApp() {
   const snapshotInFlightRef = useRef(false);
   const snapshotPendingRef = useRef(false);
   const openSeqRef = useRef(0);
+  const openingWorkspaceRef = useRef(false);
+  const autoOpenTriedRef = useRef<Set<string>>(new Set());
   const settingsOpenRef = useRef(settingsOpen);
   settingsOpenRef.current = settingsOpen;
   const activeSessionRef = useRef(activeSession);
@@ -275,12 +275,12 @@ export function DesktopMainApp() {
     try {
       window.sessionStorage.setItem(
         OVERVIEW_STATE_KEY,
-        JSON.stringify({ sidebarOpen, inboxFilter }),
+        JSON.stringify({ sidebarOpen }),
       );
     } catch {
       // Ignore restricted sessionStorage
     }
-  }, [sidebarOpen, inboxFilter]);
+  }, [sidebarOpen]);
 
   const sources = snapshot?.sources ?? [];
   sourcesRef.current = sources;
@@ -306,7 +306,7 @@ export function DesktopMainApp() {
   const syncHash = useCallback((open: boolean, section: SettingsSection) => {
     const desired = !open
       ? ""
-      : section === "connections"
+      : section === "general"
         ? "#settings"
         : `#settings/${section}`;
     if (window.location.hash !== desired) {
@@ -323,7 +323,7 @@ export function DesktopMainApp() {
   }, []);
 
   const openSettings = useCallback(
-    (section: SettingsSection = "connections") => {
+    (section: SettingsSection = "general") => {
       requestCloseSettingsBeforeAction(() => {
         if (!settingsOpenRef.current && document.activeElement instanceof HTMLElement) {
           prevSettingsTriggerRef.current = document.activeElement;
@@ -367,7 +367,7 @@ export function DesktopMainApp() {
       const next = await desktopIpc.workspaceSnapshot();
       setSnapshot(next);
     } catch (err) {
-      setWorkspaceBanner({ text: `读取工作空间快照失败：${String(err)}`, tone: "err" });
+      showDesktopToast(`读取工作空间快照失败：${String(err)}`, "err");
     } finally {
       snapshotInFlightRef.current = false;
       if (snapshotPendingRef.current) {
@@ -399,7 +399,7 @@ export function DesktopMainApp() {
           void queryClient.invalidateQueries({ queryKey: qk.hub });
         }
       } catch (err) {
-        setWorkspaceBanner({ text: `刷新设备状态失败：${String(err)}`, tone: "err" });
+        showDesktopToast(`刷新设备状态失败：${String(err)}`, "err");
       } finally {
         setRefreshing(false);
       }
@@ -430,12 +430,7 @@ export function DesktopMainApp() {
 
   const reportOpenError = useCallback((message: string) => {
     const clean = message.replace(/^Error:\s*/i, "").trim() || "无法打开设备工作台";
-    if (settingsOpenRef.current) {
-      setSettingsFeedback({ text: clean, tone: "err" });
-    } else {
-      setWorkspaceBanner({ text: clean, tone: "err" });
-    }
-    useUiStore.getState().showToast(clean, "error");
+    showDesktopToast(clean, "err");
   }, []);
 
   const executeOpenDeviceWorkspace = useCallback(
@@ -466,6 +461,7 @@ export function DesktopMainApp() {
       }
 
       const seq = ++openSeqRef.current;
+      openingWorkspaceRef.current = true;
 
       let bridgeMeta: {
         profileId: string;
@@ -475,32 +471,38 @@ export function DesktopMainApp() {
         apiBaseUrl: string;
       };
 
-      if (req.resolvedBridge?.apiBaseUrl) {
-        bridgeMeta = {
-          profileId: req.profileId,
-          runtimeId: req.resolvedBridge.runtimeId,
-          generation: req.resolvedBridge.generation,
-          mode,
-          apiBaseUrl: req.resolvedBridge.apiBaseUrl,
-        };
-      } else {
-        try {
-          const ensured = await desktopIpc.ensureProfileBridge({
-            profileId: req.profileId,
-            mode,
-          });
-          if (seq !== openSeqRef.current) return;
+      try {
+        if (req.resolvedBridge?.apiBaseUrl) {
           bridgeMeta = {
-            profileId: ensured.profileId || req.profileId,
-            runtimeId: ensured.runtimeId ?? source?.runtimeId ?? profile?.runtimeId ?? null,
-            generation: ensured.generation ?? source?.generation ?? 1,
-            mode: normalizeRouteMode(ensured.mode),
-            apiBaseUrl: ensured.apiBaseUrl,
+            profileId: req.profileId,
+            runtimeId: req.resolvedBridge.runtimeId,
+            generation: req.resolvedBridge.generation,
+            mode,
+            apiBaseUrl: req.resolvedBridge.apiBaseUrl,
           };
-        } catch (err) {
-          if (seq !== openSeqRef.current) return;
-          reportOpenError(String(err));
-          return;
+        } else {
+          try {
+            const ensured = await desktopIpc.ensureProfileBridge({
+              profileId: req.profileId,
+              mode,
+            });
+            if (seq !== openSeqRef.current) return;
+            bridgeMeta = {
+              profileId: ensured.profileId || req.profileId,
+              runtimeId: ensured.runtimeId ?? source?.runtimeId ?? profile?.runtimeId ?? null,
+              generation: ensured.generation ?? source?.generation ?? 1,
+              mode: normalizeRouteMode(ensured.mode),
+              apiBaseUrl: ensured.apiBaseUrl,
+            };
+          } catch (err) {
+            if (seq !== openSeqRef.current) return;
+            reportOpenError(String(err));
+            return;
+          }
+        }
+      } finally {
+        if (seq === openSeqRef.current) {
+          openingWorkspaceRef.current = false;
         }
       }
 
@@ -566,6 +568,7 @@ export function DesktopMainApp() {
         void api.activateHubProject(targetProjectId).catch(() => {});
       }
 
+      autoOpenTriedRef.current.clear();
       setActiveSession({
         profileId: bridgeMeta.profileId,
         runtimeId: bridgeMeta.runtimeId,
@@ -577,7 +580,6 @@ export function DesktopMainApp() {
       setActiveView("workspace");
       setSettingsOpen(false);
       syncHash(false, settingsSection);
-      setWorkspaceBanner(null);
 
       if (req.afterOpen === "add-project") {
         useUiStore.getState().setAddProjectOpen(true);
@@ -598,6 +600,24 @@ export function DesktopMainApp() {
     },
     [executeOpenDeviceWorkspace],
   );
+
+  // Automatically open the first online device workspace on startup or after leaving/deleting the active device.
+  useEffect(() => {
+    if (!bootstrapped || activeSession || settingsOpen || activeView !== "workspace" || openingWorkspaceRef.current) {
+      return;
+    }
+    const candidate = sources.find(
+      (s) => s.status === "online" && !s.stale && !autoOpenTriedRef.current.has(s.profileId),
+    );
+    if (!candidate) return;
+    autoOpenTriedRef.current.add(candidate.profileId);
+    void executeOpenDeviceWorkspace({
+      profileId: candidate.profileId,
+      mode: "local",
+      projectId: pickDefaultDeviceProjectId(candidate),
+      taskId: null,
+    });
+  }, [activeSession, activeView, bootstrapped, executeOpenDeviceWorkspace, settingsOpen, sources]);
 
   const handleConfirmSwitchDevice = useCallback(() => {
     const pending = pendingSwitchConfirm;
@@ -645,10 +665,7 @@ export function DesktopMainApp() {
       });
     } else {
       openSettings("connections");
-      setSettingsFeedback({
-        text: "暂无在线设备，请先重新连接或添加设备后再新建任务。",
-        tone: "warn",
-      });
+      showDesktopToast("暂无在线设备，请先重新连接或添加设备后再新建任务。", "warn");
     }
   }, [envInfo?.platform, openDeviceWorkspace, openSettings]);
 
@@ -663,10 +680,7 @@ export function DesktopMainApp() {
         : null) ?? allSources.find((s) => s.status === "online" && !s.stale);
     if (!targetSource) {
       openSettings("connections");
-      setSettingsFeedback({
-        text: "暂无在线设备，请先连接设备后再开始通用对话。",
-        tone: "warn",
-      });
+      showDesktopToast("暂无在线设备，请先连接设备后再开始通用对话。", "warn");
       return;
     }
     openDeviceWorkspace({
@@ -689,7 +703,7 @@ export function DesktopMainApp() {
         requestCloseSettingsBeforeAction(() => {
           setSettingsOpen(false);
           syncHash(false, settingsSection);
-          setActiveView("inbox");
+          setActiveView("workspace");
         });
         return;
       }
@@ -786,14 +800,6 @@ export function DesktopMainApp() {
         ui.setSearchDialogOpen(true);
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.code === "KeyI") {
-        const ui = useUiStore.getState();
-        if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen || ui.searchDialogOpen) {
-          return;
-        }
-        e.preventDefault();
-        applyNavigatePayloadRef.current({ view: "inbox" });
-      }
     };
     window.addEventListener("keydown", onKeyDown);
 
@@ -806,10 +812,7 @@ export function DesktopMainApp() {
   // Tauri IPC event listeners + one-time bootstrap (strictly mount-only)
   useEffect(() => {
     if (!hasTauriIpc()) {
-      setWorkspaceBanner({
-        text: "请在 Mangosteen Desktop 客户端内打开此页面。",
-        tone: "warn",
-      });
+      showDesktopToast("请在 Mangosteen Desktop 客户端内打开此页面。", "warn");
       return;
     }
 
@@ -833,7 +836,9 @@ export function DesktopMainApp() {
           setAutomationCounts((counts) => counts[profileId] === attentionCount ? counts : { ...counts, [profileId]: attentionCount });
           if (title && document.hasFocus()) {
             const device = sourcesRef.current.find((source) => source.profileId === profileId);
-            toastManager.add({ title: device ? `${device.name} · ${title}` : title, description: body });
+            showDesktopToast(device ? `${device.name} · ${title}` : title, "info", {
+              description: body,
+            });
           }
         },
       ),
@@ -841,12 +846,8 @@ export function DesktopMainApp() {
         applyNavigatePayloadRef.current(payload);
       }),
       listenTauri<DeeplinkNotice>("desktop:deeplink-notice", (notice) => {
-        if (!notice) return;
-        setDeeplinkNotice(notice);
-        requestCloseSettingsBeforeAction(() => {
-          setSettingsOpen(false);
-          setActiveView("inbox");
-        });
+        if (!notice?.message) return;
+        showDesktopToast(notice.message, notice.kind === "identity_mismatch" ? "err" : "warn");
       }),
       listenTauri<{ line?: string }>("desktop:provision-log", (payload) => {
         const line = payload?.line;
@@ -948,10 +949,13 @@ export function DesktopMainApp() {
         sourcesRef.current = initialSnap.sources ?? [];
         setSnapshot(initialSnap);
       }
-      if (notice) setDeeplinkNotice(notice);
+      if (notice?.message) {
+        showDesktopToast(notice.message, notice.kind === "identity_mismatch" ? "err" : "warn");
+      }
       if (pendingNav) {
         applyNavigatePayloadRef.current(pendingNav);
       }
+      setBootstrapped(true);
     });
 
     void desktopIpc
@@ -1018,14 +1022,6 @@ export function DesktopMainApp() {
     [openDeviceWorkspace],
   );
 
-  const handleSelectAllTasks = useCallback(() => {
-    requestCloseSettingsBeforeAction(() => {
-      setSettingsOpen(false);
-      syncHash(false, settingsSection);
-      setActiveView("inbox");
-    });
-  }, [settingsSection, syncHash]);
-
   const openAutomations = useCallback((seed: AutomationSeed | null) => {
     requestCloseSettingsBeforeAction(() => {
       setSettingsOpen(false);
@@ -1055,63 +1051,6 @@ export function DesktopMainApp() {
     });
   }, [settingsSection, syncHash]);
 
-  const handleAnswerElicitation = useCallback(
-    async (
-      item: WorkspaceElicitationItem,
-      action: "accept" | "decline",
-      content: Record<string, unknown> | null,
-    ) => {
-      const key = makeElicitationKey(item);
-      if (inFlightElicits.has(key)) return;
-      setInFlightElicits((prev) => new Set(prev).add(key));
-      try {
-        const res = await desktopIpc.answerElicitation({
-          profileId: item.profileId,
-          runtimeId: item.runtimeId ?? null,
-          generation: item.generation ?? null,
-          projectId: item.projectId ?? null,
-          taskId: item.taskId ?? null,
-          runId: item.runId,
-          elicitationId: item.elicitationId,
-          action,
-          content,
-        });
-        const outcome = formatAnswerOutcome(res, null);
-        if (outcome.kind === "timeout") {
-          setWorkspaceBanner({
-            text: outcome.bannerText,
-            tone: "warn",
-            actionLabel: "立即刷新",
-            onAction: () => void refreshWorkspace(item.profileId),
-          });
-        } else {
-          setWorkspaceBanner({ text: outcome.bannerText, tone: outcome.tone });
-          await loadSnapshot();
-        }
-      } catch (err) {
-        const outcome = formatAnswerOutcome(null, err);
-        if (outcome.kind === "timeout") {
-          setWorkspaceBanner({
-            text: outcome.bannerText,
-            tone: "warn",
-            actionLabel: "立即刷新",
-            onAction: () => void refreshWorkspace(item.profileId),
-          });
-        } else {
-          setWorkspaceBanner({ text: outcome.bannerText, tone: outcome.tone });
-          if (outcome.kind === "conflict") await loadSnapshot();
-        }
-      } finally {
-        setInFlightElicits((prev) => {
-          const next = new Set(prev);
-          next.delete(key);
-          return next;
-        });
-      }
-    },
-    [inFlightElicits, loadSnapshot, refreshWorkspace],
-  );
-
   const handleUpgradeDevice = useCallback(
     async (profileId: string, fromSettings: boolean) => {
       if (inFlightUpgrades.has(profileId)) return;
@@ -1122,7 +1061,6 @@ export function DesktopMainApp() {
       setInFlightUpgrades((prev) => new Set(prev).add(profileId));
       if (fromSettings) {
         activeLogTargetRef.current = { kind: "manage" };
-        setSettingsFeedback(null);
         setManageLog({
           running: true,
           title: `正在一键升级「${displayName}」Runtime…`,
@@ -1174,10 +1112,7 @@ export function DesktopMainApp() {
       } catch (err) {
         const classified = classifyMigrationError(err);
         if (fromSettings) {
-          setSettingsFeedback({
-            text: `${classified.headline}：${classified.hint}`,
-            tone: "err",
-          });
+          showDesktopToast(`${classified.headline}：${classified.hint}`, "err");
           setManageLog((prev) =>
             prev ? { ...prev, running: false, title: `升级「${displayName}」失败` } : null,
           );
@@ -1211,13 +1146,9 @@ export function DesktopMainApp() {
     async (profileId: string, enabled: boolean) => {
       if (inFlightKeepalive.has(profileId)) return;
       setInFlightKeepalive((prev) => new Set(prev).add(profileId));
-      const report = (text: string, tone: "ok" | "err") => {
-        if (settingsOpenRef.current) setSettingsFeedback({ text, tone });
-        else setWorkspaceBanner({ text, tone });
-      };
       try {
         const res = await desktopIpc.setWslKeepalive(profileId, enabled);
-        report(
+        showDesktopToast(
           enabled
             ? `已开启「登录后保持此 WSL 在线」${res?.keepaliveStatus?.taskName ? `（${res.keepaliveStatus.taskName}）` : ""}`
             : "已关闭「登录后保持此 WSL 在线」并移除登录任务。",
@@ -1226,7 +1157,7 @@ export function DesktopMainApp() {
         await loadSnapshot();
         await refreshProfiles();
       } catch (err) {
-        report(`切换 WSL 保活失败：${String(err)}`, "err");
+        showDesktopToast(`切换 WSL 保活失败：${String(err)}`, "err");
       } finally {
         setInFlightKeepalive((prev) => {
           const next = new Set(prev);
@@ -1262,10 +1193,6 @@ export function DesktopMainApp() {
 
       setInFlightMobileExport((prev) => new Set(prev).add(source.profileId));
       activeLogTargetRef.current = { kind: "device", profileId: source.profileId };
-      const report = (text: string, tone: "ok" | "err") => {
-        if (settingsOpenRef.current) setSettingsFeedback({ text, tone });
-        else setWorkspaceBanner({ text, tone });
-      };
       try {
         const res = await desktopIpc.setMobileExport({
           profileId: source.profileId,
@@ -1282,7 +1209,7 @@ export function DesktopMainApp() {
             prev.map((p) => (p.id === res.profile.id ? res.profile : p)),
           );
         }
-        report(
+        showDesktopToast(
           nextEnabled
             ? `已开启「${source.name}」共享到手机入口${res?.mobileExportStatus?.nodeId ? `（节点 ${res.mobileExportStatus.nodeId}）` : ""}。`
             : `已关闭「${source.name}」共享到手机入口（已保留凭据，下次可一键重新开启）。`,
@@ -1297,7 +1224,7 @@ export function DesktopMainApp() {
             notice: `${classified.headline}：${classified.hint}`,
           });
         } else {
-          report(`${nextEnabled ? "开启" : "关闭"}共享失败：${classified.headline}`, "err");
+          showDesktopToast(`${nextEnabled ? "开启" : "关闭"}共享失败：${classified.headline}`, "err");
         }
       } finally {
         setInFlightMobileExport((prev) => {
@@ -1324,8 +1251,7 @@ export function DesktopMainApp() {
         );
       }
       const msg = `已配置并开启「${res?.profile?.name || input.profileId}」共享到手机入口。`;
-      setWorkspaceBanner({ text: msg, tone: "ok" });
-      setSettingsFeedback({ text: msg, tone: "ok" });
+      showDesktopToast(msg, "ok");
     } finally {
       setInFlightMobileExport((prev) => {
         const next = new Set(prev);
@@ -1338,18 +1264,14 @@ export function DesktopMainApp() {
 
   const handleJoinProfile = useCallback(
     async (profileId: string) => {
-      const report = (text: string, tone: "ok" | "err") => {
-        if (settingsOpenRef.current) setSettingsFeedback({ text, tone });
-        else setWorkspaceBanner({ text, tone });
-      };
       setBusyProfileId(profileId);
       try {
         const res = await desktopIpc.joinWorkspace(profileId);
         if (Array.isArray(res?.profiles)) setProfiles(res.profiles);
         if (res?.snapshot) setSnapshot(res.snapshot);
-        report(`已将「${res?.profile?.name || profileId}」加入工作空间。`, "ok");
+        showDesktopToast(`已将「${res?.profile?.name || profileId}」加入工作空间。`, "ok");
       } catch (err) {
-        report(String(err), "err");
+        showDesktopToast(String(err), "err");
         await refreshProfiles();
         await loadSnapshot();
       } finally {
@@ -1369,11 +1291,11 @@ export function DesktopMainApp() {
         activeSessionRef.current = null;
         setActiveSession(null);
         switchActiveRuntimeTransport(null);
-        setActiveView("inbox");
+        setActiveView("workspace");
       }
-      setSettingsFeedback({ text: "已将该设备移出工作空间。", tone: "ok" });
+      showDesktopToast("已将该设备移出工作空间。", "ok");
     } catch (err) {
-      setSettingsFeedback({ text: String(err), tone: "err" });
+      showDesktopToast(String(err), "err");
     } finally {
       setBusyProfileId(null);
     }
@@ -1383,10 +1305,7 @@ export function DesktopMainApp() {
     const res = await desktopIpc.rebindRuntime(profileId);
     if (Array.isArray(res?.profiles)) setProfiles(res.profiles);
     if (res?.snapshot) setSnapshot(res.snapshot);
-    setSettingsFeedback({
-      text: `已重新绑定「${res?.profile?.name || profileId}」的设备身份。`,
-      tone: "ok",
-    });
+    showDesktopToast(`已重新绑定「${res?.profile?.name || profileId}」的设备身份。`, "ok");
   }, []);
 
   const handleDeleteProfile = useCallback(
@@ -1398,10 +1317,10 @@ export function DesktopMainApp() {
         activeSessionRef.current = null;
         setActiveSession(null);
         switchActiveRuntimeTransport(null);
-        setActiveView("inbox");
+        setActiveView("workspace");
       }
       await loadSnapshot();
-      setSettingsFeedback({ text: `已删除连接「${targetName}」。`, tone: "ok" });
+      showDesktopToast(`已删除连接「${targetName}」。`, "ok");
     },
     [loadSnapshot, profiles],
   );
@@ -1410,7 +1329,6 @@ export function DesktopMainApp() {
     async (input: MigrateDeviceRuntimeInput, targetLabel: string) => {
       openSettings("connections");
       setDialogBusy(true);
-      setSettingsFeedback(null);
       activeLogTargetRef.current = { kind: "manage" };
       setManageLog({
         running: true,
@@ -1432,10 +1350,7 @@ export function DesktopMainApp() {
         }));
       } catch (err) {
         const classified = classifyMigrationError(err);
-        setSettingsFeedback({
-          text: `${classified.headline}：${classified.hint}`,
-          tone: "err",
-        });
+        showDesktopToast(`${classified.headline}：${classified.hint}`, "err");
         setManageLog((prev) =>
           prev ? { ...prev, running: false, title: `${targetLabel} 安装 / 迁移失败` } : null,
         );
@@ -1452,10 +1367,10 @@ export function DesktopMainApp() {
       const res = await desktopIpc.connectWslProfile(input);
       if (Array.isArray(res?.profiles)) setProfiles(res.profiles);
       if (res?.snapshot) setSnapshot(res.snapshot);
-      setSettingsFeedback({
-        text: `已连接 WSL2（${input.distro}）${input.joinWorkspace ? "并加入工作空间" : ""}。`,
-        tone: "ok",
-      });
+      showDesktopToast(
+        `已连接 WSL2（${input.distro}）${input.joinWorkspace ? "并加入工作空间" : ""}。`,
+        "ok",
+      );
     } finally {
       setDialogBusy(false);
     }
@@ -1485,7 +1400,7 @@ export function DesktopMainApp() {
         }
         setProfiles(nextProfiles);
         setManageLog((prev) => (prev ? { ...prev, running: false, title: "本机服务已就绪" } : null));
-        setSettingsFeedback({ text: "本机服务部署完成并已保存配置。", tone: "ok" });
+        showDesktopToast("本机服务部署完成并已保存配置。", "ok");
       } finally {
         setDialogBusy(false);
       }
@@ -1524,7 +1439,7 @@ export function DesktopMainApp() {
         if (created && input.joinWorkspace) {
           await handleJoinProfile(created.id);
         } else {
-          setSettingsFeedback({ text: `已保存 SSH 连接「${input.name}」。`, tone: "ok" });
+          showDesktopToast(`已保存 SSH 连接「${input.name}」。`, "ok");
         }
       } finally {
         setDialogBusy(false);
@@ -1579,13 +1494,12 @@ export function DesktopMainApp() {
           await handleJoinProfile(created.id);
         } else {
           await loadSnapshot();
-          setSettingsFeedback({
-            text:
-              probe.supportsScopeLocal === false
-                ? "已保存为旧版本服务配置，请点击「一键升级」或打开原聚合视图。"
-                : `已保存配置「${input.name}」。`,
-            tone: probe.supportsScopeLocal === false ? "warn" : "ok",
-          });
+          showDesktopToast(
+            probe.supportsScopeLocal === false
+              ? "已保存为旧版本服务配置，请点击「一键升级」或打开原聚合视图。"
+              : `已保存配置「${input.name}」。`,
+            probe.supportsScopeLocal === false ? "warn" : "ok",
+          );
         }
       } finally {
         setDialogBusy(false);
@@ -1627,7 +1541,7 @@ export function DesktopMainApp() {
           await handleLeaveProfile(input.profile.id);
         } else {
           await loadSnapshot();
-          setSettingsFeedback({ text: `已保存配置「${input.name}」。`, tone: "ok" });
+          showDesktopToast(`已保存配置「${input.name}」。`, "ok");
         }
       } finally {
         setDialogBusy(false);
@@ -1642,7 +1556,7 @@ export function DesktopMainApp() {
       await desktopIpc.setCloseToTray(enabled);
     } catch (err) {
       setCloseToTray(!enabled);
-      setSettingsFeedback({ text: String(err), tone: "err" });
+      showDesktopToast(String(err), "err");
     }
   }, []);
 
@@ -1650,15 +1564,15 @@ export function DesktopMainApp() {
     try {
       const saved = await desktopIpc.setQuickbarShortcut(shortcut);
       setQuickBarShortcut(saved);
-      setSettingsFeedback({ text: `全局快速派发快捷键已更新为 ${saved}`, tone: "ok" });
+      showDesktopToast(`全局快速派发快捷键已更新为 ${saved}`, "ok");
     } catch (err) {
-      setSettingsFeedback({ text: String(err), tone: "err" });
+      showDesktopToast(String(err), "err");
     }
   }, []);
 
   const handleShowSettingsFeedback = useCallback(
-    (text: string, tone: "ok" | "info" | "warn" | "err" | "muted") => {
-      setSettingsFeedback({ text, tone });
+    (text: string, tone: StatusTone) => {
+      showDesktopToast(text, tone);
     },
     [],
   );
@@ -1690,30 +1604,27 @@ export function DesktopMainApp() {
           : {}),
       }));
       if (input.notificationsEnabled !== undefined && input.outputLanguage === undefined && input.webhookEnabled === undefined) {
-        setSettingsFeedback({
-          text: res.preferences.notificationsEnabled
+        showDesktopToast(
+          res.preferences.notificationsEnabled
             ? "已开启桌面原生系统提醒。"
             : "已关闭桌面原生系统提醒。",
-          tone: "ok",
-        });
+          "ok",
+        );
       } else if (res.sync.failedProfiles.length > 0) {
-        setSettingsFeedback({
-          text: `应用设置已保存（已同步 ${res.sync.syncedCount} 台设备，同步失败：${res.sync.failedProfiles.join("、")}）`,
-          tone: "warn",
-        });
+        showDesktopToast(
+          `应用设置已保存（已同步 ${res.sync.syncedCount} 台设备，同步失败：${res.sync.failedProfiles.join("、")}）`,
+          "warn",
+        );
       } else if (res.sync.syncedCount > 0) {
-        setSettingsFeedback({
-          text: `应用设置已保存，并自动同步至 ${res.sync.syncedCount} 台在线设备。`,
-          tone: "ok",
-        });
+        showDesktopToast(
+          `应用设置已保存，并自动同步至 ${res.sync.syncedCount} 台在线设备。`,
+          "ok",
+        );
       } else {
-        setSettingsFeedback({
-          text: "应用设置已保存，设备上线后将自动同步。",
-          tone: "ok",
-        });
+        showDesktopToast("应用设置已保存，设备上线后将自动同步。", "ok");
       }
     } catch (err) {
-      setSettingsFeedback({ text: String(err), tone: "err" });
+      showDesktopToast(String(err), "err");
     }
   }, []);
 
@@ -1721,9 +1632,9 @@ export function DesktopMainApp() {
     async (args: { webhookUrl: string; publicBaseUrl?: string }) => {
       try {
         await desktopIpc.testWebhook(args);
-        setSettingsFeedback({ text: "测试推送已发送成功。", tone: "ok" });
+        showDesktopToast("测试推送已发送成功。", "ok");
       } catch (err) {
-        setSettingsFeedback({ text: String(err), tone: "err" });
+        showDesktopToast(String(err), "err");
       }
     },
     [],
@@ -1820,7 +1731,7 @@ export function DesktopMainApp() {
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((open) => !open)}
         onNewTask={handleNewTask}
-        onBrandClick={handleSelectAllTasks}
+        onBrandClick={handleNewTask}
       />
 
       {/* Persistent Left KISS Sidebar + Right Joined Paper Card */}
@@ -1838,15 +1749,14 @@ export function DesktopMainApp() {
           onSetThemeMode={setThemeMode}
           onNewTask={handleNewTask}
           onNewGeneralChat={handleNewGeneralChat}
-          onSelectAllTasks={handleSelectAllTasks}
           onSelectAutomations={() => openAutomations(null)}
           automationAttention={sources.reduce((count, source) =>
             count + (source.status === "online" ? automationCounts[source.profileId] ?? 0 : 0), 0)}
           onOpenSettings={(sec) => {
-            if (settingsOpen) {
+            if (settingsOpen && (!sec || sec === settingsSection)) {
               closeSettings();
             } else {
-              openSettings(sec ?? "connections");
+              openSettings(sec ?? "general");
             }
           }}
           onOpenGlobalSearch={() => {
@@ -1915,9 +1825,7 @@ export function DesktopMainApp() {
                 appPreferences={appPreferences}
                 onUpdateAppPreferences={handleUpdateAppPreferences}
                 onTestWebhook={handleTestWebhook}
-                feedback={settingsFeedback}
                 onShowFeedback={handleShowSettingsFeedback}
-                onDismissFeedback={() => setSettingsFeedback(null)}
                 manageLog={manageLog}
                 onDismissManageLog={() => setManageLog(null)}
                 deviceOps={deviceOps}
@@ -1971,33 +1879,7 @@ export function DesktopMainApp() {
                 seed={automationSeed}
                 onChanged={() => setAutomationSeed(null)}
               />
-            ) : (
-              <InboxView
-                sources={sources}
-                unjoinedProfiles={unjoinedProfiles}
-                mergedInbox={mergedInbox}
-                filter={inboxFilter}
-                onFilterChange={setInboxFilter}
-                deeplinkNotice={deeplinkNotice}
-                banner={workspaceBanner}
-                inFlightElicits={inFlightElicits}
-                onDismissDeeplink={() => setDeeplinkNotice(null)}
-                onDismissBanner={() => setWorkspaceBanner(null)}
-                onOpenTask={handleOpenTask}
-                onAnswerElicitation={(el, action, content) =>
-                  void handleAnswerElicitation(el, action, content)
-                }
-                onRefreshAll={() => void refreshWorkspace(null)}
-                onOpenSettingsConnections={() => openSettings("connections")}
-                onOpenAddDevice={() =>
-                  setAddDialogState({
-                    open: true,
-                    tab: envInfo?.platform === "windows" ? "wsl" : "ssh",
-                  })
-                }
-                onNewTask={handleNewTask}
-              />
-            )}
+            ) : null}
           </main>
         )}
       </div>

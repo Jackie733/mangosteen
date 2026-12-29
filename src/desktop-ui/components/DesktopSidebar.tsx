@@ -5,7 +5,6 @@ import {
   Clock3,
   Folder,
   FolderGit2,
-  Inbox,
   Loader2,
   MessageSquare,
   Monitor,
@@ -95,7 +94,6 @@ export interface DesktopSidebarProps {
   onSetThemeMode: (mode: ThemeMode) => void;
   onNewTask: () => void;
   onNewGeneralChat: () => void;
-  onSelectAllTasks: () => void;
   onSelectAutomations: () => void;
   automationAttention: number;
   onOpenSettings: (section?: SettingsSection) => void;
@@ -567,7 +565,6 @@ export function DesktopSidebar({
   onSetThemeMode,
   onNewTask,
   onNewGeneralChat,
-  onSelectAllTasks,
   onSelectAutomations,
   automationAttention,
   onOpenSettings,
@@ -831,7 +828,6 @@ export function DesktopSidebar({
     selectedTaskId === item.taskId;
 
   const destinations = [
-    { id: "inbox", title: "全部任务", icon: Inbox, count: unifiedTasks.attention.length, select: onSelectAllTasks },
     { id: "automations", title: "自动化", icon: Clock3, count: automationAttention, select: onSelectAutomations },
   ];
 
@@ -1148,8 +1144,8 @@ export function DesktopSidebar({
               variant="ghost"
               title={
                 deviceWarningTone
-                  ? "设置 · 设备与连接（有设备需要关注）"
-                  : "设置 · 设备与连接"
+                  ? "设置（有设备需要关注）"
+                  : "设置"
               }
               aria-label="桌面设置"
               aria-pressed={settingsOpen}
@@ -1158,7 +1154,7 @@ export function DesktopSidebar({
                 "relative text-muted-foreground hover:text-foreground",
                 settingsOpen && "bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand",
               )}
-              onClick={() => onOpenSettings("connections")}
+              onClick={() => onOpenSettings()}
             >
               <Settings aria-hidden="true" className="size-4" />
               {deviceWarningTone && (

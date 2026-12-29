@@ -26,7 +26,7 @@ export type SettingsSection =
   | "mcp"
   | "connections"
   | "about";
-export type MainView = "inbox" | "workspace" | "automations";
+export type MainView = "workspace" | "automations";
 export type DesktopSidebarMode = "timeline" | "projects";
 
 export function getDevicesWarningTone(
@@ -170,11 +170,11 @@ export function parseHashRoute(hash: string): {
   settingsSection: SettingsSection;
 } {
   const clean = hash.replace(/^#/, "").trim().toLowerCase();
-  if (clean === "manage" || clean === "settings" || clean === "settings/connections" || clean === "settings/devices") {
-    return { settingsOpen: true, settingsSection: "connections" };
-  }
-  if (clean === "settings/general") {
+  if (clean === "settings" || clean === "settings/general") {
     return { settingsOpen: true, settingsSection: "general" };
+  }
+  if (clean === "manage" || clean === "settings/connections" || clean === "settings/devices") {
+    return { settingsOpen: true, settingsSection: "connections" };
   }
   if (clean === "settings/notifications") {
     return { settingsOpen: true, settingsSection: "notifications" };
@@ -191,7 +191,7 @@ export function parseHashRoute(hash: string): {
   if (clean === "settings/about") {
     return { settingsOpen: true, settingsSection: "about" };
   }
-  return { settingsOpen: false, settingsSection: "connections" };
+  return { settingsOpen: false, settingsSection: "general" };
 }
 
 export function viaLabel(via?: string | null): string {
@@ -1116,13 +1116,13 @@ export function buildWorkspaceProjectRows(
 
 export function normalizeSettingsSection(raw: string | null | undefined): SettingsSection {
   const clean = raw?.trim().toLowerCase();
-  if (clean === "general") return "general";
+  if (clean === "connections" || clean === "devices") return "connections";
   if (clean === "notifications") return "notifications";
   if (clean === "channels") return "channels";
   if (clean === "models" || clean === "cli") return "models";
   if (clean === "mcp") return "mcp";
   if (clean === "about") return "about";
-  return "connections";
+  return "general";
 }
 
 export function normalizeRouteMode(raw: string | null | undefined): BridgeRouteMode {

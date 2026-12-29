@@ -155,7 +155,7 @@ describe("desktop-ui logic", () => {
 
   test("parseHashRoute maps #manage and #settings/* cleanly", () => {
     expect(parseHashRoute("#manage")).toEqual({ settingsOpen: true, settingsSection: "connections" });
-    expect(parseHashRoute("#settings")).toEqual({ settingsOpen: true, settingsSection: "connections" });
+    expect(parseHashRoute("#settings")).toEqual({ settingsOpen: true, settingsSection: "general" });
     expect(parseHashRoute("#settings/connections")).toEqual({
       settingsOpen: true,
       settingsSection: "connections",
@@ -192,7 +192,7 @@ describe("desktop-ui logic", () => {
       settingsOpen: true,
       settingsSection: "about",
     });
-    expect(parseHashRoute("")).toEqual({ settingsOpen: false, settingsSection: "connections" });
+    expect(parseHashRoute("")).toEqual({ settingsOpen: false, settingsSection: "general" });
   });
 
   test("loopback and insecure LAN URL checks reject 127.evil.com", () => {
@@ -480,9 +480,13 @@ describe("desktop-ui logic", () => {
       kind: "settings",
       section: "general",
     });
-    expect(resolveNavigatePayload({ view: "settings", settingsSection: "unknown" })).toEqual({
+    expect(resolveNavigatePayload({ view: "settings", settingsSection: "connections" })).toEqual({
       kind: "settings",
       section: "connections",
+    });
+    expect(resolveNavigatePayload({ view: "settings", settingsSection: "unknown" })).toEqual({
+      kind: "settings",
+      section: "general",
     });
     expect(
       resolveNavigatePayload({
