@@ -1122,6 +1122,9 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
 
   const actualPort = server.port ?? 0;
   actualBoundPort = actualPort;
+  if (!isLoopbackBind(hostname)) {
+    mobileSubsystem?.startBonjour(actualPort);
+  }
   const serverUrl = hubBindUrl(hostname, actualPort);
   const startedAt = Date.now();
   if (hubMode) {

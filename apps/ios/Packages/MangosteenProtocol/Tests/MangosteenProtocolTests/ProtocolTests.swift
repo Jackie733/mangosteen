@@ -43,11 +43,81 @@ final class ProtocolTests: XCTestCase {
         )
 
         let merged = mergeCrossDeviceInbox(entries: [wslTaskSameIds, ubuntuTask, ubuntuTask])
-        // Same projectId+taskId across 2 different runtimes stay distinct, while duplicate within same runtime deduplicates
         XCTAssertEqual(merged.attention.count, 2)
         XCTAssertEqual(merged.attention[0].key.runtimeId, "rt-ubuntu")
         XCTAssertEqual(merged.attention[1].key.runtimeId, "rt-wsl")
-        // Offline runtime snapshot does not inflate online badge count
         XCTAssertEqual(merged.onlineBadgeCount, 1)
+    }
+
+    func testUnifiedDiffParserExtractsExactLineNumbers() {
+        let diff = """
+        diff --git a/src/session.ts b/src/session.ts
+        index 111..222 100644
+        --- a/src/session.ts
+        +++ b/src/session.ts
+        @@ -12,4 +12,5 @@ function retry(message) {
+         function retry(message) {
+        -  const id = nextId()
+        +  const id = message.id
+        +  if (confirmed.has(id)) return
+           send({ ...message, id })
+         }
+        """
+        let files = UnifiedDiffParser.parse(diff)
+        XCTAssertEqual(files.count, 1)
+        XCTAssertEqual(files[0].path, "src/session.ts")
+        XCTAssertEqual(files[0].additions, 2)
+        XCTAssertEqual(files[0].deletions, 1)
+
+        let added = files[0].lines.filter { $0.kind == .addition }
+        XCTAssertEqual(added.map(\.newLine), [13, 14])
+        let deleted = files[0].lines.filter { $0.kind == .deletion }
+        XCTAssertEqual(deleted.map(\.oldLine), [13])
+    }
+
+    func testElicitationRiskClassificationAndValidation() {
+        let confirmItem = PendingElicitationItem(
+            elicitationId: "ELI-1",
+            runId: "run-1",
+            root: nil,
+            projectId: "p1",
+            taskId: "task-1",
+            action: "turn",
+            harness: "codex",
+            toolCallId: nil,
+            mode: "form",
+            source: "acp_elicitation",
+            url: nil,
+            serverName: nil,
+            message: "允许联网运行回归测试？",
+            fields: [],
+            requestedAt: 1000
+        )
+        XCTAssertEqual(ElicitationHelper.classifyRisk(confirmItem), .highRisk)
+
+        let field = ElicitationField(
+            key: "layout",
+            kind: "single_select",
+            header: "侧栏布局",
+            title: "默认布局",
+            description: nil,
+            required: true,
+            options: [ElicitationOption(value: "rail", label: "自动收起为图标栏", description: nil, recommended: true)],
+            defaultValue: nil,
+            customFieldKey: "layout_custom",
+            customPlaceholder: "自定义",
+            customReplacesSelection: true,
+            secret: nil,
+            minLength: nil,
+            maxLength: nil,
+            minItems: nil,
+            maxItems: nil,
+            minimum: nil,
+            maximum: nil,
+            integer: nil
+        )
+        XCTAssertNotNil(ElicitationHelper.validate(fields: [field], stringValues: [:], multiValues: [:], boolValues: [:], customValues: [:]))
+        XCTAssertNil(ElicitationHelper.validate(fields: [field], stringValues: ["layout": "rail"], multiValues: [:], boolValues: [:], customValues: [:]))
+        XCTAssertNil(ElicitationHelper.validate(fields: [field], stringValues: [:], multiValues: [:], boolValues: [:], customValues: ["layout": "始终隐藏"]))
     }
 }

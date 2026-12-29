@@ -1,4 +1,5 @@
 import * as os from "node:os";
+import { stageUpload } from "../../core/attachments.ts";
 import { inspectTaskWorktree } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
 import {
@@ -10,9 +11,16 @@ import { collectInboxTasks } from "../../core/inbox_triage.ts";
 import {
   assertMobileClientAuthorized,
   isProjectAllowedForMobileClient,
+  readMobileConfig,
+  writeMobileConfig,
+  type MobileBarkCategories,
   type MobileClientRecord,
 } from "../../core/mobile_auth.ts";
-import { GENERAL_WORKSPACE_ID, type ElicitationResponsePayload } from "../../core/types.ts";
+import {
+  GENERAL_WORKSPACE_ID,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+  type ElicitationResponsePayload,
+} from "../../core/types.ts";
 import type { HubExecutor } from "../../hub/executor.ts";
 import { readHubConfig } from "../../hub/registry.ts";
 import type { RuntimeEventBus } from "../event_bus.ts";
@@ -309,6 +317,95 @@ export class MobileV1Router {
       };
     }
 
+    // 2.5 Notification Preferences (exposes ONLY category toggles, never Bark keys or secrets)
+    if (pathname === "/v1/notifications/preferences") {
+      assertMobileClientAuthorized(client, "read");
+      if (method === "GET") {
+        const cfg = readMobileConfig(this.deps.hubDir);
+        const categories: MobileBarkCategories = cfg.bark?.categories ?? {
+          approval: true,
+          failure: true,
+          finished: false,
+        };
+        return {
+          reqId: req.reqId,
+          status: 200,
+          body: {
+            barkConfigured: Boolean(cfg.bark?.enabled),
+            barkEncrypted: Boolean(cfg.bark?.encryptionKeyB64),
+            categories,
+          },
+        };
+      }
+      if (method === "PUT") {
+        const cfg = readMobileConfig(this.deps.hubDir);
+        if (!cfg.bark) {
+          throw new MangosteenError("invalid_transition", "电脑端尚未配置 Bark 推送服务，请先运行 mgs mobile bark set");
+        }
+        const bodyObj =
+          req.body && typeof req.body === "object" && !Array.isArray(req.body)
+            ? (req.body as Partial<MobileBarkCategories>)
+            : {};
+        const prev = cfg.bark.categories ?? { approval: true, failure: true, finished: false };
+        const nextCategories: MobileBarkCategories = {
+          approval: typeof bodyObj.approval === "boolean" ? bodyObj.approval : prev.approval,
+          failure: typeof bodyObj.failure === "boolean" ? bodyObj.failure : prev.failure,
+          finished: typeof bodyObj.finished === "boolean" ? bodyObj.finished : prev.finished,
+        };
+        await writeMobileConfig(
+          {
+            bark: {
+              ...cfg.bark,
+              categories: nextCategories,
+            },
+          },
+          this.deps.hubDir,
+        );
+        return {
+          reqId: req.reqId,
+          status: 200,
+          body: {
+            barkConfigured: cfg.bark.enabled,
+            barkEncrypted: Boolean(cfg.bark.encryptionKeyB64),
+            categories: nextCategories,
+          },
+        };
+      }
+    }
+
+    // 2.6 Staged Attachment Upload over Noise E2EE JSON (base64 encoded files)
+    if (method === "POST" && pathname === "/v1/uploads") {
+      assertMobileClientAuthorized(client, "chat");
+      const bodyObj =
+        req.body && typeof req.body === "object" && !Array.isArray(req.body)
+          ? (req.body as { files?: Array<{ name?: string; dataB64?: string }> })
+          : {};
+      const rawFiles = Array.isArray(bodyObj.files) ? bodyObj.files : [];
+      if (rawFiles.length === 0) {
+        throw new MangosteenError("invalid_input", "请选择至少一个附件文件");
+      }
+      let totalBytes = 0;
+      const inputs = rawFiles.map((item) => {
+        const name = typeof item?.name === "string" && item.name.trim() ? item.name.trim() : "attachment.bin";
+        const dataB64 = typeof item?.dataB64 === "string" ? item.dataB64 : "";
+        const bytes = Buffer.from(dataB64, "base64");
+        totalBytes += bytes.byteLength;
+        if (totalBytes > MAX_ATTACHMENT_TOTAL_BYTES) {
+          throw new MangosteenError(
+            "payload_too_large",
+            `附件总大小超过 ${Math.round(MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024))} MB 上限`,
+          );
+        }
+        return { name, bytes };
+      });
+      const attachments = stageUpload(inputs);
+      return {
+        reqId: req.reqId,
+        status: 201,
+        body: { attachments },
+      };
+    }
+
     // 3. Elicitation Status Lookup (supports screen #24 "Already resolved on desktop")
     const elicitStatusMatch = /^\/v1\/elicitations\/([A-Za-z0-9._-]+)$/.exec(pathname);
     if (method === "GET" && elicitStatusMatch) {
@@ -419,6 +516,9 @@ export class MobileV1Router {
             taskSub === "plan" ||
             taskSub === "files" ||
             taskSub === "repo-file" ||
+            taskSub === "scratch-files" ||
+            taskSub === "scratch-files/content" ||
+            taskSub === "preview" ||
             taskSub === "handoff/preview" ||
             /^checks\/[A-Za-z0-9._-]+\/log$/.test(taskSub) ||
             /^runs\/[A-Za-z0-9._-]+\/(log|trace|context)$/.test(taskSub) ||
@@ -499,13 +599,14 @@ export class MobileV1Router {
           );
         }
 
-        // Non-idempotent-key lightweight controls (stop, queue edit/remove, plan save, review finding waive, meta patch)
+        // Non-idempotent-key lightweight controls (stop, queue edit/remove/clear, plan save, review finding waive, meta patch)
         if (
           (method === "POST" && (taskSub === "stop" || taskSub === "attention/dismiss" || taskSub === "queue/drain")) ||
           (method === "PATCH" &&
             (taskSub === "" || taskSub === "review-findings" || /^queue\/[A-Za-z0-9._-]+$/.test(taskSub))) ||
           (method === "PUT" && taskSub === "plan") ||
-          (method === "DELETE" && (taskSub === "plan" || taskSub === "queue" || /^queue\/[A-Za-z0-9._-]+$/.test(taskSub)))
+          (method === "DELETE" &&
+            (taskSub === "plan" || taskSub === "queue" || /^queue\/[A-Za-z0-9._-]+$/.test(taskSub)))
         ) {
           assertMobileClientAuthorized(client, "chat", projectId);
           const res = await this.delegateLocalApi(method, withProject(apiBase), req.body);

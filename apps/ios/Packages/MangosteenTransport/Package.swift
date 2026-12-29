@@ -19,5 +19,9 @@ let package = Package(
             name: "MangosteenTransport",
             dependencies: ["MangosteenCrypto", "MangosteenProtocol"]
         ),
+        .testTarget(
+            name: "MangosteenTransportTests",
+            dependencies: ["MangosteenTransport", "MangosteenProtocol"]
+        ),
     ]
 )

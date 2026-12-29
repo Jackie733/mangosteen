@@ -47,6 +47,8 @@ jobs:
           swift --version
           swift test --package-path apps/ios/Packages/MangosteenCrypto
           swift test --package-path apps/ios/Packages/MangosteenProtocol
+          swift test --package-path apps/ios/Packages/MangosteenStore
+          swift test --package-path apps/ios/Packages/MangosteenTransport
 
       - name: Install XcodeGen
         run: brew install xcodegen

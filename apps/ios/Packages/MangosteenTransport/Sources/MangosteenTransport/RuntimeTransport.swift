@@ -12,6 +12,16 @@ public enum TransportConnectionState: Sendable, Equatable {
     case connecting
     case online(route: TransportRouteKind, rttMs: Int?)
     case revoked(reason: String)
+
+    public var isOnline: Bool {
+        if case .online = self { return true }
+        return false
+    }
+
+    public var isRevoked: Bool {
+        if case .revoked = self { return true }
+        return false
+    }
 }
 
 public enum TransportIncomingEvent: Sendable {
@@ -39,6 +49,11 @@ public enum TransportError: Error, LocalizedError, Sendable {
         case .cancelled: return "连接已取消"
         }
     }
+
+    public var serverCode: String? {
+        if case .serverRejected(let code, _) = self { return code }
+        return nil
+    }
 }
 
 /// Pluggable transport seam allowing Mangosteen iOS to run over `NoiseWebSocketTransport`
@@ -52,6 +67,77 @@ public protocol RuntimeTransport: Sendable {
     func ping() async throws -> Int
     var stateStream: AsyncStream<TransportConnectionState> { get }
     var eventStream: AsyncStream<TransportIncomingEvent> { get }
+}
+
+public enum TransportRouting {
+    /// Builds ordered candidate WebSocket endpoints honoring `routePreference` and optional
+    /// Bonjour-discovered LAN override plus last-working route preference.
+    public static func candidateRoutes(
+        record: PairedRuntimeRecord,
+        discoveredLanAddress: String? = nil,
+        preferredRoute: TransportRouteKind? = nil
+    ) -> [(TransportRouteKind, URL)] {
+        var lanUrl: URL?
+        let lanCandidate = (discoveredLanAddress?.isEmpty == false ? discoveredLanAddress : nil) ?? record.lanAddress
+        if let lan = lanCandidate, !lan.isEmpty {
+            let normalized = lan.hasPrefix("ws://") || lan.hasPrefix("wss://") ? lan : "ws://\(lan)/ws/mobile"
+            lanUrl = URL(string: normalized)
+        }
+
+        var relayUrl: URL?
+        if record.routePreference == .automatic, let relay = record.relayUrl, !relay.isEmpty {
+            let wsBase = relay
+                .replacingOccurrences(of: "https://", with: "wss://")
+                .replacingOccurrences(of: "http://", with: "ws://")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            var comps = URLComponents(string: "\(wsBase)/client")
+            var items = [URLQueryItem(name: "mailbox", value: record.mailboxId)]
+            if let token = record.relayToken, !token.isEmpty {
+                items.append(URLQueryItem(name: "token", value: token))
+            }
+            comps?.queryItems = items
+            relayUrl = comps?.url
+        }
+
+        var routes: [(TransportRouteKind, URL)] = []
+        if preferredRoute == .blindRelay, let r = relayUrl {
+            routes.append((.blindRelay, r))
+            if let l = lanUrl { routes.append((.lanDirect, l)) }
+        } else {
+            if let l = lanUrl { routes.append((.lanDirect, l)) }
+            if let r = relayUrl { routes.append((.blindRelay, r)) }
+        }
+        return routes
+    }
+}
+
+public enum TransportChunking {
+    /// Keep individual encrypted JSON frames safely below Noise's 65,519-byte plaintext limit.
+    public static let maxSinglePayloadBytes = 44 * 1024
+    public static let chunkBytes = 32 * 1024
+
+    public static func splitOutgoingRequest(reqId: String, jsonData: Data) throws -> [Data] {
+        if jsonData.count <= maxSinglePayloadBytes {
+            return [jsonData]
+        }
+        let total = Int(ceil(Double(jsonData.count) / Double(chunkBytes)))
+        var envelopes: [Data] = []
+        envelopes.reserveCapacity(total)
+        for index in 0..<total {
+            let start = index * chunkBytes
+            let end = min(start + chunkBytes, jsonData.count)
+            let slice = jsonData[start..<end]
+            let obj: [String: Any] = [
+                "type": "rpc_req_chunk",
+                "reqId": reqId,
+                "index": index,
+                "total": total,
+                "dataB64": slice.base64EncodedString(),
+            ]
+            envelopes.append(try JSONSerialization.data(withJSONObject: obj))
+        }
+        return envelopes
+    }
 }
 
 private func frameWire(_ tag: MobileWireTag, body: Data) -> Data {
@@ -93,10 +179,11 @@ public actor NoisePairingClient {
         self.relayToken = relayToken
     }
 
-    private func targetUrl() throws -> URL {
+    private func candidateUrls() -> [URL] {
+        var urls: [URL] = []
         if let lan = invite.lanAddress, !lan.isEmpty,
            let url = URL(string: lan.hasPrefix("ws") ? lan : "ws://\(lan)/ws/mobile") {
-            return url
+            urls.append(url)
         }
         if let relay = invite.relayUrl, !relay.isEmpty {
             let wsBase = relay
@@ -109,9 +196,9 @@ public actor NoisePairingClient {
                 items.append(URLQueryItem(name: "token", value: token))
             }
             comps?.queryItems = items
-            if let url = comps?.url { return url }
+            if let url = comps?.url { urls.append(url) }
         }
-        throw TransportError.noAvailableRoute
+        return urls
     }
 
     public enum PairingStep: Sendable {
@@ -139,8 +226,29 @@ public actor NoisePairingClient {
     }
 
     public func pair(onSasReady: @Sendable (String) async -> Void) async throws -> PairingOutcome {
-        let url = try targetUrl()
-        let session = URLSession(configuration: .ephemeral)
+        let urls = candidateUrls()
+        guard !urls.isEmpty else { throw TransportError.noAvailableRoute }
+        var lastError: Error = TransportError.noAvailableRoute
+
+        for url in urls {
+            do {
+                return try await pairVia(url: url, onSasReady: onSasReady)
+            } catch let err as TransportError {
+                // Server rejections (expired/used invite, pubkey mismatch) must fail fast without retrying another route.
+                if case .serverRejected = err { throw err }
+                if case .pubkeyMismatch = err { throw err }
+                lastError = err
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    private func pairVia(url: URL, onSasReady: @Sendable (String) async -> Void) async throws -> PairingOutcome {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 10
+        let session = URLSession(configuration: config)
         let task = session.webSocketTask(with: url)
         task.resume()
         defer { task.cancel(with: .normalClosure, reason: nil) }
@@ -176,7 +284,6 @@ public actor NoisePairingClient {
         let sas = try transport.sasCode()
         await onSasReady(sas)
 
-        // Wait for encrypted `pair_waiting` then `pair_approved` / `pair_rejected`
         while true {
             let frame = try await receiveBinary(from: task)
             guard let tag = frame.first else { throw TransportError.notConnected }
@@ -215,7 +322,9 @@ public actor NoisePairingClient {
 /// Concrete `RuntimeTransport` connecting to existing Mangosteen Bun `hub-v1.2.0`
 /// via `Noise_IK_25519_AESGCM_SHA256` over LAN direct (`/ws/mobile`) or ECS Blind Relay.
 public actor NoiseWebSocketTransport: RuntimeTransport {
-    private let record: PairedRuntimeRecord
+    private var record: PairedRuntimeRecord
+    private var discoveredLanAddress: String?
+    private var lastWorkingRoute: TransportRouteKind?
     private let clientKeys: X25519KeyPair
     private let appVersion: String
     private let urlSession: URLSession
@@ -224,7 +333,7 @@ public actor NoiseWebSocketTransport: RuntimeTransport {
     private var receiveLoopTask: Task<Void, Never>?
     private var reqCounter = 0
     private var pendingRpcs: [String: CheckedContinuation<(Int, Data), Error>] = [:]
-    private var chunkBuffers: [String: (total: Int, parts: [Int: String])] = [:]
+    private var chunkBuffers: [String: (total: Int, parts: [Int: Data])] = [:]
     private var pendingPing: CheckedContinuation<Int, Error>?
     private var pingStartedAt: Date?
 
@@ -234,44 +343,39 @@ public actor NoiseWebSocketTransport: RuntimeTransport {
     private let eventContinuation: AsyncStream<TransportIncomingEvent>.Continuation
     public nonisolated let eventStream: AsyncStream<TransportIncomingEvent>
 
-    public init(record: PairedRuntimeRecord, clientKeys: X25519KeyPair, appVersion: String = "0.1.0") {
+    public init(
+        record: PairedRuntimeRecord,
+        clientKeys: X25519KeyPair,
+        discoveredLanAddress: String? = nil,
+        appVersion: String = "0.1.0"
+    ) {
         self.record = record
+        self.discoveredLanAddress = discoveredLanAddress
         self.clientKeys = clientKeys
         self.appVersion = appVersion
-        self.urlSession = URLSession(configuration: .default)
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 12
+        self.urlSession = URLSession(configuration: config)
         (self.stateStream, self.stateContinuation) = AsyncStream.makeStream(of: TransportConnectionState.self)
         (self.eventStream, self.eventContinuation) = AsyncStream.makeStream(of: TransportIncomingEvent.self)
     }
 
-    private func candidateRoutes() -> [(TransportRouteKind, URL)] {
-        var routes: [(TransportRouteKind, URL)] = []
-        if let lan = record.lanAddress, !lan.isEmpty,
-           let url = URL(string: lan.hasPrefix("ws") ? lan : "ws://\(lan)/ws/mobile") {
-            routes.append((.lanDirect, url))
+    public func updateRecord(_ updated: PairedRuntimeRecord, discoveredLanAddress: String? = nil) {
+        self.record = updated
+        if let lan = discoveredLanAddress {
+            self.discoveredLanAddress = lan
         }
-        if record.routePreference == .automatic, let relay = record.relayUrl, !relay.isEmpty {
-            let wsBase = relay
-                .replacingOccurrences(of: "https://", with: "wss://")
-                .replacingOccurrences(of: "http://", with: "ws://")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            var comps = URLComponents(string: "\(wsBase)/client")
-            var items = [URLQueryItem(name: "mailbox", value: record.mailboxId)]
-            if let token = record.relayToken, !token.isEmpty {
-                items.append(URLQueryItem(name: "token", value: token))
-            }
-            comps?.queryItems = items
-            if let url = comps?.url {
-                routes.append((.blindRelay, url))
-            }
-        }
-        return routes
     }
 
     public func connect() async throws {
-        await disconnect()
+        await disconnect(emitOffline: false)
         stateContinuation.yield(.connecting)
 
-        let routes = candidateRoutes()
+        let routes = TransportRouting.candidateRoutes(
+            record: record,
+            discoveredLanAddress: discoveredLanAddress,
+            preferredRoute: lastWorkingRoute
+        )
         guard !routes.isEmpty else {
             stateContinuation.yield(.offline(reason: "未配置可用连接路径"))
             throw TransportError.noAvailableRoute
@@ -328,6 +432,7 @@ public actor NoiseWebSocketTransport: RuntimeTransport {
 
                 self.webSocket = ws
                 self.transport = tx
+                self.lastWorkingRoute = kind
                 let rttMs = Int(Date().timeIntervalSince(started) * 1000)
                 stateContinuation.yield(.online(route: kind, rttMs: rttMs))
                 startReceiveLoop(ws: ws)
@@ -347,6 +452,10 @@ public actor NoiseWebSocketTransport: RuntimeTransport {
     }
 
     public func disconnect() async {
+        await disconnect(emitOffline: true)
+    }
+
+    private func disconnect(emitOffline: Bool) async {
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         webSocket?.cancel(with: .normalClosure, reason: nil)
@@ -362,10 +471,21 @@ public actor NoiseWebSocketTransport: RuntimeTransport {
             pendingPing = nil
             pingCont.resume(throwing: TransportError.notConnected)
         }
-        stateContinuation.yield(.offline(reason: nil))
+        if emitOffline {
+            stateContinuation.yield(.offline(reason: nil))
+        }
     }
 
     public func request<Res: Decodable & Sendable>(_ rpc: MobileRPCRequest) async throws -> Res {
+        let (_, bodyData) = try await requestRaw(rpc)
+        return try JSONDecoder().decode(Res.self, from: bodyData)
+    }
+
+    public func requestVoid(_ rpc: MobileRPCRequest) async throws {
+        _ = try await requestRaw(rpc)
+    }
+
+    public func requestRaw(_ rpc: MobileRPCRequest) async throws -> (status: Int, data: Data) {
         guard let ws = webSocket, let tx = transport else {
             throw TransportError.notConnected
         }
@@ -385,13 +505,16 @@ public actor NoiseWebSocketTransport: RuntimeTransport {
         }
 
         let json = try JSONSerialization.data(withJSONObject: payload)
-        let ct = try tx.encrypt(json)
+        let outgoingFrames = try TransportChunking.splitOutgoingRequest(reqId: reqId, jsonData: json)
+        let encryptedFrames = try outgoingFrames.map { try tx.encrypt($0) }
 
         let (status, bodyData) = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Int, Data), Error>) in
             pendingRpcs[reqId] = cont
             Task {
                 do {
-                    try await ws.send(.data(frameWire(.transport, body: ct)))
+                    for ct in encryptedFrames {
+                        try await ws.send(.data(frameWire(.transport, body: ct)))
+                    }
                 } catch {
                     self.failRpc(reqId: reqId, error: error)
                 }
@@ -399,10 +522,22 @@ public actor NoiseWebSocketTransport: RuntimeTransport {
         }
 
         guard (200..<300).contains(status) else {
-            let msg = String(data: bodyData, encoding: .utf8) ?? "HTTP \(status)"
-            throw TransportError.remoteError(status: status, message: msg)
+            let readable = extractRemoteErrorMessage(bodyData) ?? "HTTP \(status)"
+            throw TransportError.remoteError(status: status, message: readable)
         }
-        return try JSONDecoder().decode(Res.self, from: bodyData)
+        return (status, bodyData)
+    }
+
+    private func extractRemoteErrorMessage(_ bodyData: Data) -> String? {
+        if let obj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
+            if let err = obj["error"] as? [String: Any], let msg = err["message"] as? String {
+                return msg
+            }
+            if let msg = obj["message"] as? String {
+                return msg
+            }
+        }
+        return String(data: bodyData, encoding: .utf8)
     }
 
     public func resumeEvents(instanceNonce: String?, sinceSeq: Int?) async throws {
@@ -457,7 +592,7 @@ public actor NoiseWebSocketTransport: RuntimeTransport {
                     try handleIncomingFrame(data)
                 } catch {
                     if !Task.isCancelled {
-                        await disconnect()
+                        await disconnect(emitOffline: true)
                     }
                     break
                 }
@@ -497,16 +632,18 @@ public actor NoiseWebSocketTransport: RuntimeTransport {
                   let index = obj["index"] as? Int,
                   let total = obj["total"] as? Int,
                   let dataB64 = obj["dataB64"] as? String,
-                  let partData = Data(base64Encoded: dataB64),
-                  let partStr = String(data: partData, encoding: .utf8) else { return }
+                  let partData = Data(base64Encoded: dataB64) else { return }
             var buf = chunkBuffers[reqId] ?? (total: total, parts: [:])
-            buf.parts[index] = partStr
+            buf.parts[index] = partData
             if buf.parts.count == total {
                 chunkBuffers.removeValue(forKey: reqId)
-                let joined = (0..<total).compactMap { buf.parts[$0] }.joined()
-                if let assembled = joined.data(using: .utf8) {
-                    try dispatchDecryptedJson(assembled)
+                var assembled = Data()
+                for i in 0..<total {
+                    if let chunk = buf.parts[i] {
+                        assembled.append(chunk)
+                    }
                 }
+                try dispatchDecryptedJson(assembled)
             } else {
                 chunkBuffers[reqId] = buf
             }

@@ -308,8 +308,12 @@ public struct MobileSnapshotResponse: Codable, Sendable {
     public let currentSeq: Int
     public let hostName: String
     public let client: ClientInfo
+    public let generalWorkspace: GeneralWorkspaceSummary?
     public let projects: [MobileProjectSummary]
     public let inbox: MobileInboxSnapshot
+    public let harnesses: [HarnessInfo]?
+    public let activeRuns: [LiveRunSnapshot]?
+    public let pendingElicitations: [PendingElicitationItem]?
 }
 
 /// Cross-device unified inbox entry preserving strict `(runtimeId, projectId, taskId)` isolation.

@@ -20,6 +20,7 @@ import { readHubConfig } from "../../hub/registry.ts";
 import type { RuntimeEventBus } from "../event_bus.ts";
 import { jsonResponse, readBody } from "../project_api/shared.ts";
 import { MobileBarkDispatcher, type MobilePushCategory } from "./mobile_bark.ts";
+import { startMobileBonjourPublisher, type MobileBonjourHandle } from "./mobile_bonjour.ts";
 import { MobileChannelManager } from "./mobile_channel.ts";
 import { MobileRelayClient } from "./mobile_relay_client.ts";
 import { MobileV1Router } from "./mobile_router.ts";
@@ -50,6 +51,7 @@ export interface MobileSubsystem {
     elicitationId?: string | null;
   }): void;
   reloadRelay(): void;
+  startBonjour(port: number): void;
   getStatus(): Record<string, unknown>;
   stop(): void;
 }
@@ -93,6 +95,8 @@ export function createMobileSubsystem(deps: MobileSubsystemDeps): MobileSubsyste
   });
 
   let relayClient: MobileRelayClient | null = null;
+  let bonjourHandle: MobileBonjourHandle | null = null;
+  let boundLanPort = 0;
   let stopped = false;
 
   const stopRelay = () => {
@@ -100,6 +104,25 @@ export function createMobileSubsystem(deps: MobileSubsystemDeps): MobileSubsyste
       relayClient.stop();
       relayClient = null;
     }
+  };
+
+  const stopBonjour = () => {
+    if (bonjourHandle) {
+      bonjourHandle.stop();
+      bonjourHandle = null;
+    }
+  };
+
+  const startBonjour = (port: number) => {
+    boundLanPort = port;
+    stopBonjour();
+    if (stopped || process.env.MANGOSTEEN_DISABLE_BONJOUR === "1" || process.env.NODE_ENV === "test") return;
+    const cfg = readMobileConfig(deps.hubDir);
+    bonjourHandle = startMobileBonjourPublisher({
+      runtimeId: deps.runtimeId,
+      port,
+      enabled: cfg.lanEnabled !== false,
+    });
   };
 
   const reloadRelay = () => {
@@ -192,6 +215,7 @@ export function createMobileSubsystem(deps: MobileSubsystemDeps): MobileSubsyste
       }>(req);
       await writeMobileConfig(body, deps.hubDir);
       reloadRelay();
+      if (boundLanPort > 0) startBonjour(boundLanPort);
       deps.broadcastUi({ type: "hub.updated", reason: "mobile.config_updated", at: Date.now() });
       return jsonResponse(getStatus());
     }
@@ -310,9 +334,11 @@ export function createMobileSubsystem(deps: MobileSubsystemDeps): MobileSubsyste
     handleAdminApi,
     notifyAttention,
     reloadRelay,
+    startBonjour,
     getStatus,
     stop() {
       stopped = true;
+      stopBonjour();
       stopRelay();
       channels.closeAll();
     },

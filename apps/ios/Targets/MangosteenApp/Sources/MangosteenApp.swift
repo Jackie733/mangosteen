@@ -34,6 +34,9 @@ struct MangosteenApp: App {
             .onChange(of: scenePhase) { _, next in
                 if next == .background && appModel.requireFaceIDOnOpen {
                     appModel.isLocked = true
+                } else if next == .active {
+                    appModel.syncQuickIntentDrafts()
+                    appModel.reconnectOfflineRuntimes()
                 }
             }
         }

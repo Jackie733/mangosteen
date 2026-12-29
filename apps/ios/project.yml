@@ -13,6 +13,8 @@ packages:
     path: Packages/MangosteenProtocol
   MangosteenTransport:
     path: Packages/MangosteenTransport
+  MangosteenStore:
+    path: Packages/MangosteenStore
   MangosteenDesignSystem:
     path: Packages/MangosteenDesignSystem
 
@@ -27,6 +29,7 @@ targets:
       - package: MangosteenCrypto
       - package: MangosteenProtocol
       - package: MangosteenTransport
+      - package: MangosteenStore
       - package: MangosteenDesignSystem
     settings:
       base:

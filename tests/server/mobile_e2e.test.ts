@@ -369,6 +369,51 @@ describe("Mobile E2EE end-to-end (LAN + Blind Relay + Idempotency + Seq Replay +
     expect(receiptRes.status).toBe(200);
     expect((receiptRes.body as { found: boolean; state: string }).found).toBe(true);
 
+    // Test chunked request upload (`POST /v1/uploads` > 48 KiB over Noise 64 KiB frame limit)
+    const bigPngBytes = Buffer.alloc(60 * 1024, 0xab);
+    const bigPayloadObj = {
+      type: "rpc_req",
+      reqId: "r-chunk-upload",
+      method: "POST",
+      path: "/v1/uploads",
+      body: {
+        files: [{ name: "screenshot.png", dataB64: bigPngBytes.toString("base64") }],
+      },
+    };
+    const bigRaw = Buffer.from(JSON.stringify(bigPayloadObj), "utf8");
+    const chunkSlice = 28 * 1024;
+    const totalChunks = Math.ceil(bigRaw.byteLength / chunkSlice);
+    expect(totalChunks).toBeGreaterThan(2);
+    for (let idx = 0; idx < totalChunks; idx++) {
+      session.sendEncrypted({
+        type: "rpc_req_chunk",
+        reqId: "r-chunk-upload",
+        index: idx,
+        total: totalChunks,
+        dataB64: bigRaw.subarray(idx * chunkSlice, (idx + 1) * chunkSlice).toString("base64"),
+      });
+    }
+    const uploadRes = await session.recvEncrypted();
+    expect(uploadRes.type).toBe("rpc_res");
+    expect(uploadRes.reqId).toBe("r-chunk-upload");
+    expect(uploadRes.status).toBe(201);
+    expect(((uploadRes.body as { attachments: Array<{ id: string }> }).attachments)).toHaveLength(1);
+
+    // Notification preferences read/update without exposing Bark keys
+    const notifGet = await session.rpc("GET", "/v1/notifications/preferences");
+    expect(notifGet.status).toBe(200);
+    expect((notifGet.body as { barkConfigured: boolean; barkEncrypted: boolean }).barkConfigured).toBe(true);
+    const notifPut = await session.rpc("PUT", "/v1/notifications/preferences", {
+      body: { finished: true },
+    });
+    expect(notifPut.status).toBe(200);
+    expect((notifPut.body as { categories: { finished: boolean } }).categories.finished).toBe(true);
+
+    // Read-only sandbox preview status
+    const previewRes = await session.rpc("GET", `/v1/projects/${regA.id}/tasks/${taskId}/preview`);
+    expect(previewRes.status).toBe(200);
+    expect((previewRes.body as { preview: { state: string } }).preview.state).toBe("idle");
+
     // Delivery blocked because client policy has canDeliver: false
     const deliverBlocked = await session.rpc("POST", `/v1/projects/${regA.id}/tasks/${taskId}/deliver/merge`, {
       idempotencyKey: "mobile-deliver-001",

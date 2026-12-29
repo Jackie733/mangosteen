@@ -51,8 +51,11 @@ interface ActiveMobileSession {
   client: MobileClientRecord | null;
   inviteId: string | null;
   eventUnsub: (() => void) | null;
+  reqChunks: Map<string, { total: number; parts: Map<number, Buffer>; totalBytes: number }>;
   closed: boolean;
 }
+
+const MAX_CHUNKED_REQ_BYTES = 16 * 1024 * 1024;
 
 function frameBinary(tag: number, payload: Uint8Array): Buffer {
   const out = Buffer.allocUnsafe(1 + payload.byteLength);
@@ -90,6 +93,7 @@ export class MobileChannelManager {
       client: null,
       inviteId: null,
       eventUnsub: null,
+      reqChunks: new Map(),
       closed: false,
     });
     return id;
@@ -101,6 +105,7 @@ export class MobileChannelManager {
     sess.closed = true;
     sess.eventUnsub?.();
     sess.eventUnsub = null;
+    sess.reqChunks.clear();
     this.sessions.delete(sessionId);
   }
 
@@ -429,6 +434,60 @@ export class MobileChannelManager {
       const requestedNonce = typeof msg.instanceNonce === "string" ? msg.instanceNonce : null;
       const sinceSeq = typeof msg.sinceSeq === "number" ? msg.sinceSeq : null;
       this.attachEventStream(sess, latestClient, requestedNonce, sinceSeq);
+      return;
+    }
+
+    if (msg.type === "rpc_req_chunk") {
+      const reqId = typeof msg.reqId === "string" ? msg.reqId : "";
+      const index = typeof msg.index === "number" ? msg.index : -1;
+      const total = typeof msg.total === "number" ? msg.total : 0;
+      const dataB64 = typeof msg.dataB64 === "string" ? msg.dataB64 : "";
+      if (!reqId || index < 0 || total <= 0 || total > 512 || index >= total) {
+        throw new MangosteenError("invalid_input", "无效的分块请求帧");
+      }
+      const chunkBytes = Buffer.from(dataB64, "base64");
+      let entry = sess.reqChunks.get(reqId);
+      if (!entry) {
+        entry = { total, parts: new Map(), totalBytes: 0 };
+        sess.reqChunks.set(reqId, entry);
+      }
+      if (!entry.parts.has(index)) {
+        entry.totalBytes += chunkBytes.byteLength;
+        if (entry.totalBytes > MAX_CHUNKED_REQ_BYTES) {
+          sess.reqChunks.delete(reqId);
+          throw new MangosteenError("payload_too_large", "分块请求总大小超过上限");
+        }
+        entry.parts.set(index, chunkBytes);
+      }
+      if (entry.parts.size === entry.total) {
+        sess.reqChunks.delete(reqId);
+        const ordered: Buffer[] = [];
+        for (let i = 0; i < entry.total; i++) {
+          const part = entry.parts.get(i);
+          if (!part) throw new MangosteenError("invalid_input", "分块请求缺少片段");
+          ordered.push(part);
+        }
+        const assembled = JSON.parse(Buffer.concat(ordered).toString("utf8")) as Record<string, unknown>;
+        if (assembled.type === "rpc_req") {
+          const rpcReq: MobileRpcRequest = {
+            reqId: typeof assembled.reqId === "string" ? assembled.reqId : reqId,
+            method: typeof assembled.method === "string" ? assembled.method : "GET",
+            path: typeof assembled.path === "string" ? assembled.path : "",
+            ...(typeof assembled.idempotencyKey === "string" ? { idempotencyKey: assembled.idempotencyKey } : {}),
+            ...(assembled.body !== undefined ? { body: assembled.body } : {}),
+          };
+          const res = await this.deps.router.dispatch(latestClient, rpcReq);
+          if (!sess.closed) {
+            this.sendEncryptedJson(sess, {
+              type: "rpc_res",
+              reqId: res.reqId,
+              status: res.status,
+              body: res.body,
+              ...(res.replayed ? { replayed: true } : {}),
+            });
+          }
+        }
+      }
       return;
     }
 
