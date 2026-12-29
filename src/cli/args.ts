@@ -22,6 +22,7 @@ const BOOLEAN_FLAGS: Record<string, true> = {
   "keep-home": true,
   "save-only": true,
   "no-linger": true,
+  "allow-insecure-lan": true,
 };
 
 export function parseCliArgs(argv: string[]): ParsedArgs {

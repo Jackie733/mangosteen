@@ -21,26 +21,56 @@ const MAX_HUB_LOG_BYTES = 5 * 1024 * 1024;
 
 const isPidAlive = isProcessAlive;
 
-export async function isDaemonHealthy(info: DaemonInfo, hubDir = resolveHubDir()): Promise<boolean> {
-  if (!isPidAlive(info.pid)) return false;
+export interface DaemonHealthProbe {
+  healthy: boolean;
+  runtimeId?: string;
+  capabilities?: string[];
+  instanceNonce?: string;
+}
+
+export async function probeDaemonHealth(info: DaemonInfo, hubDir = resolveHubDir()): Promise<DaemonHealthProbe> {
+  if (!isPidAlive(info.pid)) return { healthy: false };
   try {
     const host = info.hostname ?? new URL(info.url).hostname;
-    const body = await getLocalHubJson(host, info.port, "/api/health", hubDir, AbortSignal.timeout(800)) as { ok?: boolean; serverPid?: number };
-    return body.ok === true && (body.serverPid === undefined || body.serverPid === info.pid);
+    const body = (await getLocalHubJson(host, info.port, "/api/health", hubDir, AbortSignal.timeout(800))) as {
+      ok?: boolean;
+      serverPid?: number;
+      runtimeId?: unknown;
+      capabilities?: unknown;
+      instanceNonce?: unknown;
+    };
+    const healthy = body.ok === true && (body.serverPid === undefined || body.serverPid === info.pid);
+    if (!healthy) return { healthy: false };
+    return {
+      healthy: true,
+      ...(typeof body.runtimeId === "string" && body.runtimeId.trim() ? { runtimeId: body.runtimeId } : {}),
+      ...(Array.isArray(body.capabilities) && body.capabilities.every((cap): cap is string => typeof cap === "string")
+        ? { capabilities: body.capabilities }
+        : {}),
+      ...(typeof body.instanceNonce === "string" && body.instanceNonce.trim()
+        ? { instanceNonce: body.instanceNonce }
+        : {}),
+    };
   } catch {
-    return false;
+    return { healthy: false };
   }
 }
 
-export async function getDaemonStatus(): Promise<{
+export async function isDaemonHealthy(info: DaemonInfo, hubDir = resolveHubDir()): Promise<boolean> {
+  return (await probeDaemonHealth(info, hubDir)).healthy;
+}
+
+export async function getDaemonStatusWithHealth(hubDir = resolveHubDir()): Promise<{
   running: boolean;
   info: DaemonInfo | null;
   projectsCount: number;
   activeProjectId: string | null;
+  health: DaemonHealthProbe | null;
 }> {
   const cfg = readHubConfig();
   const info = readDaemonInfo();
-  const running = info ? await isDaemonHealthy(info) : false;
+  const health = info ? await probeDaemonHealth(info, hubDir) : null;
+  const running = Boolean(health?.healthy);
   if (info && !running && !isPidAlive(info.pid)) {
     removeDaemonInfo(info.pid);
   }
@@ -49,7 +79,18 @@ export async function getDaemonStatus(): Promise<{
     info: running ? info : null,
     projectsCount: cfg.projects.length,
     activeProjectId: cfg.activeProjectId,
+    health: running ? health : null,
   };
+}
+
+export async function getDaemonStatus(): Promise<{
+  running: boolean;
+  info: DaemonInfo | null;
+  projectsCount: number;
+  activeProjectId: string | null;
+}> {
+  const { running, info, projectsCount, activeProjectId } = await getDaemonStatusWithHealth();
+  return { running, info, projectsCount, activeProjectId };
 }
 
 export async function startDaemon(options: {

@@ -6,13 +6,19 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isCompiledBinary } from "../core/runtime_binary.ts";
+import {
+  RUNTIME_CONFLICT_EXIT_CODE,
+  readRuntimeId,
+  readRuntimeLockRecord,
+} from "../core/runtime_lease.ts";
 import { MangosteenError } from "../core/errors.ts";
-import { atomicWriteFile, atomicWriteJson } from "../core/fs.ts";
+import { atomicWriteFile, atomicWriteJson, isProcessAlive } from "../core/fs.ts";
 import { hubBindUrl } from "../core/net.ts";
 import { readDaemonInfo, resolveHubDir } from "../hub/registry.ts";
 import type { DaemonInfo } from "../hub/types.ts";
 import { ensureAuthCredentials, isLoopbackBind } from "../server/auth.ts";
 import { isDaemonHealthy, lanUrlFor } from "./daemon.ts";
+import { getLocalHubJson } from "./hub_http.ts";
 import { ensureUserLinger, probeUserLinger, type LingerResult, type LingerStatus } from "./linger.ts";
 import {
   PROXY_ENV_KEYS,
@@ -101,14 +107,26 @@ function serviceArgs(s: ServiceInstallation): string[] {
   const subArgs = ["serve", "--hub", "--host", s.host ?? "127.0.0.1", "--port", String(s.port), "--root", s.workingDirectory];
   return s.cliPath === s.bunPath ? [s.bunPath, ...subArgs] : [s.bunPath, "run", s.cliPath, ...subArgs];
 }
-function definition(s: ServiceInstallation): string {
+function systemdDefinition(s: ServiceInstallation, includeRestartPrevent: boolean): string {
   // Fixed keys come last so a tampered record can never override PATH/HOME.
   const environment = { ...(s.proxyEnv ?? {}), PATH: s.path, HOME: s.workingDirectory, MANGOSTEEN_HUB_DIR: s.hubDir };
+  const restartPreventLine = includeRestartPrevent ? `\nRestartPreventExitStatus=${RUNTIME_CONFLICT_EXIT_CODE}` : "";
+  return `# ${MARKER}\n[Unit]\nDescription=Mangosteen user Hub\n\n[Service]\nType=simple\nExecStart=${serviceArgs(s).map((arg) => unit(arg, true)).join(" ")}\nWorkingDirectory=${validateText(s.workingDirectory).replace(/%/g, "%%")}\n${Object.entries(environment).map(([key, value]) => `Environment=${unit(`${key}=${value}`)}`).join("\n")}\nRestart=on-failure\nRestartSec=5${restartPreventLine}\nTimeoutStopSec=15\nKillMode=control-group\n\n[Install]\nWantedBy=default.target\n`;
+}
+function definition(s: ServiceInstallation): string {
+  // Fixed keys come last so a tampered record can never override PATH/HOME.
   if (s.manager === "launchd") {
+    const environment = { ...(s.proxyEnv ?? {}), PATH: s.path, HOME: s.workingDirectory, MANGOSTEEN_HUB_DIR: s.hubDir };
     const log = path.join(s.hubDir, "service.log");
     return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<!-- ${MARKER} -->\n<plist version="1.0"><dict>\n<key>Label</key><string>${xml(s.id)}</string>\n<key>ProgramArguments</key><array>${serviceArgs(s).map((arg) => `<string>${xml(arg)}</string>`).join("")}</array>\n<key>WorkingDirectory</key><string>${xml(s.workingDirectory)}</string>\n<key>EnvironmentVariables</key><dict>${Object.entries(environment).map(([key, value]) => `<key>${key}</key><string>${xml(value)}</string>`).join("")}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>StandardOutPath</key><string>${xml(log)}</string>\n<key>StandardErrorPath</key><string>${xml(log)}</string>\n</dict></plist>\n`;
   }
-  return `# ${MARKER}\n[Unit]\nDescription=Mangosteen user Hub\n\n[Service]\nType=simple\nExecStart=${serviceArgs(s).map((arg) => unit(arg, true)).join(" ")}\nWorkingDirectory=${validateText(s.workingDirectory).replace(/%/g, "%%")}\n${Object.entries(environment).map(([key, value]) => `Environment=${unit(`${key}=${value}`)}`).join("\n")}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=15\nKillMode=control-group\n\n[Install]\nWantedBy=default.target\n`;
+  return systemdDefinition(s, true);
+}
+function isOwnedDefinition(s: ServiceInstallation, diskContent: string): boolean {
+  if (diskContent === definition(s)) return true;
+  // Recognize pre-M0 owned systemd units (without RestartPreventExitStatus=78) so existing
+  // installations can inspect status, uninstall, or upgrade cleanly via `mgs service install`.
+  return s.manager === "systemd" && diskContent === systemdDefinition(s, false);
 }
 function execute(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<ServiceCommandResult> {
   const { promise, resolve, reject } = Promise.withResolvers<ServiceCommandResult>();
@@ -176,7 +194,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     if (s.id !== expected.id || s.definitionPath !== expected.definitionPath || s.hubDir !== hubDir || s.workingDirectory !== home || !path.isAbsolute(s.bunPath) || !path.isAbsolute(s.cliPath) || s.path.split(path.delimiter).some((part) => !path.isAbsolute(part))) fail(`服务安装记录与当前用户/Hub 不匹配: ${configPath}`);
     if (!fs.existsSync(s.definitionPath)) fail(`服务定义缺失: ${s.definitionPath}；请恢复定义后卸载或重新安装`);
     assertRegular(s.definitionPath);
-    if (fs.readFileSync(s.definitionPath, "utf8") !== definition(s)) fail(`拒绝修改不属于当前 Mangosteen 安装的服务定义: ${s.definitionPath}`);
+    if (!isOwnedDefinition(s, fs.readFileSync(s.definitionPath, "utf8"))) fail(`拒绝修改不属于当前 Mangosteen 安装的服务定义: ${s.definitionPath}`);
     return s;
   }
   async function command(kind: Manager, args: string[]): Promise<ServiceCommandResult> {
@@ -331,7 +349,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       const info = daemonInfo();
       if (info && await isDaemonHealthy(info, hubDir)) fail("发现未托管的健康 Hub；请先运行 mgs stop，避免中断正在运行的任务，再安装用户服务。");
       await assertPortAvailable(port, bindHost);
-    } else if (JSON.stringify(existing) === JSON.stringify(next)) {
+    } else if (JSON.stringify(existing) === JSON.stringify(next) && fs.readFileSync(existing.definitionPath, "utf8") === contents) {
       const current = await status(existing, { includeLinger: false });
       if (current.healthy) return finalizeInstall(current);
       const info = daemonInfo();
@@ -420,3 +438,220 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
 export function readServiceInstallation(): ServiceInstallation | null { return createUserServiceManager().readServiceInstallation(); }
 export function installUserService(options: { port?: number; host?: string; noLinger?: boolean } = {}): Promise<ServiceStatus> { return createUserServiceManager().installUserService(options); }
 export function controlUserService(action: Action): Promise<ServiceStatus> { return createUserServiceManager().controlUserService(action); }
+
+export const DEFAULT_SERVICE_HOLD_INTERVAL_MS = 30_000;
+export const MIN_SERVICE_HOLD_INTERVAL_MS = 50;
+export const MAX_SERVICE_HOLD_INTERVAL_MS = 3_600_000;
+
+export interface ServiceHoldProbeResult {
+  state: "healthy" | "unavailable";
+  url: string | null;
+  runtimeId: string | null;
+  error?: string;
+}
+
+export interface ServiceHoldOptions {
+  intervalMs?: number;
+  asJson?: boolean;
+  hubDir?: string;
+  readServiceInstallation?: () => ServiceInstallation | null;
+  probe?: (signal: AbortSignal) => Promise<ServiceHoldProbeResult>;
+  write?: (line: string) => void;
+  signal?: AbortSignal;
+}
+
+function readDaemonInfoForHold(hubDir: string): DaemonInfo | null {
+  try {
+    if (path.resolve(hubDir) === path.resolve(resolveHubDir())) {
+      return readDaemonInfo();
+    }
+    const raw = fs.readFileSync(path.join(hubDir, "daemon.json"), "utf8");
+    return JSON.parse(raw) as DaemonInfo;
+  } catch {
+    return null;
+  }
+}
+
+function safeReadRuntimeId(hubDir: string): string | null {
+  try {
+    return readRuntimeId(hubDir);
+  } catch {
+    return null;
+  }
+}
+
+async function probeLocalHubForHold(
+  hubDir: string,
+  readInstallation: (() => ServiceInstallation | null) | undefined,
+  stopSignal: AbortSignal,
+): Promise<ServiceHoldProbeResult> {
+  const candidates: Array<{ host: string; port: number; expectedPid?: number; url: string }> = [];
+  const seen = new Set<string>();
+  const addCandidate = (host: string, port: number, expectedPid?: number) => {
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return;
+    const key = `${host}:${port}:${expectedPid ?? ""}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ host, port, expectedPid, url: hubBindUrl(host, port) });
+  };
+
+  const daemon = readDaemonInfoForHold(hubDir);
+  if (daemon && isProcessAlive(daemon.pid)) {
+    let host = daemon.hostname;
+    if (!host) {
+      try {
+        host = new URL(daemon.url).hostname;
+      } catch {
+        host = "127.0.0.1";
+      }
+    }
+    addCandidate(host, daemon.port, daemon.pid);
+  }
+
+  let installation: ServiceInstallation | null = null;
+  try {
+    installation = (readInstallation ?? readServiceInstallation)();
+  } catch {
+    installation = null;
+  }
+  if (installation) {
+    addCandidate(installation.host ?? "127.0.0.1", installation.port);
+  }
+
+  const lock = readRuntimeLockRecord(hubDir);
+  if (lock?.port && isProcessAlive(lock.pid)) {
+    addCandidate("127.0.0.1", lock.port, lock.pid);
+  }
+
+  if (candidates.length === 0) {
+    return {
+      state: "unavailable",
+      url: null,
+      runtimeId: null,
+      error: "本机服务未运行",
+    };
+  }
+
+  let lastError = "本机服务不可达";
+  for (const target of candidates) {
+    if (stopSignal.aborted) break;
+    const probeSignal = AbortSignal.any([stopSignal, AbortSignal.timeout(1_500)]);
+    try {
+      const body = (await getLocalHubJson(target.host, target.port, "/api/health", hubDir, probeSignal)) as {
+        ok?: boolean;
+        serverPid?: number;
+        runtimeId?: unknown;
+      };
+      const pidMatches =
+        target.expectedPid === undefined || body.serverPid === undefined || body.serverPid === target.expectedPid;
+      if (body.ok === true && pidMatches) {
+        const runtimeId =
+          typeof body.runtimeId === "string" && body.runtimeId.trim()
+            ? body.runtimeId
+            : safeReadRuntimeId(hubDir);
+        return {
+          state: "healthy",
+          url: target.url,
+          runtimeId,
+        };
+      }
+      lastError = "健康检查未通过";
+    } catch (error) {
+      if (stopSignal.aborted) break;
+      lastError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  return {
+    state: "unavailable",
+    url: candidates[0]?.url ?? null,
+    runtimeId: null,
+    error: lastError,
+  };
+}
+
+/**
+ * Blocking keepalive client used by Windows logon tasks (`wsl.exe -d <distro> --exec <abs-mgs> service hold`).
+ * Periodically probes local Hub health without acquiring `runtime.lock`, stays alive when the local service
+ * is temporarily unavailable or restarting, and exits cleanly with code 0 only on SIGINT/SIGTERM.
+ */
+export async function runServiceHold(options: ServiceHoldOptions = {}): Promise<number> {
+  const intervalMs = options.intervalMs ?? DEFAULT_SERVICE_HOLD_INTERVAL_MS;
+  const asJson = options.asJson === true;
+  const write = options.write ?? ((line: string) => { process.stdout.write(line); });
+  const hubDir = options.hubDir ?? resolveHubDir();
+  const probeFn =
+    options.probe ?? ((signal: AbortSignal) => probeLocalHubForHold(hubDir, options.readServiceInstallation, signal));
+
+  const controller = new AbortController();
+  let stopSignalName: string | null = null;
+  const triggerStop = (sigName: string) => {
+    if (controller.signal.aborted) return;
+    stopSignalName = sigName;
+    controller.abort();
+  };
+
+  const onSigInt = () => triggerStop("SIGINT");
+  const onSigTerm = () => triggerStop("SIGTERM");
+  const onExternalAbort = () => triggerStop("ABORT");
+
+  if (options.signal?.aborted) {
+    triggerStop("ABORT");
+  } else {
+    options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
+
+  let lastFingerprint: string | null = null;
+  try {
+    while (!controller.signal.aborted) {
+      let result: ServiceHoldProbeResult;
+      try {
+        result = await probeFn(controller.signal);
+      } catch (error) {
+        if (controller.signal.aborted) break;
+        result = {
+          state: "unavailable",
+          url: null,
+          runtimeId: null,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      if (controller.signal.aborted) break;
+
+      const fingerprint = `${result.state}|${result.url ?? ""}|${result.runtimeId ?? ""}|${result.error ?? ""}`;
+      if (fingerprint !== lastFingerprint) {
+        lastFingerprint = fingerprint;
+        const at = new Date().toISOString();
+        if (asJson) {
+          write(`${JSON.stringify({ event: "status", ...result, at })}\n`);
+        } else if (result.state === "healthy") {
+          const idPart = result.runtimeId ? ` (runtimeId=${result.runtimeId})` : "";
+          write(`[${at}] [mgs service hold] healthy — ${result.url ?? "local"}${idPart}\n`);
+        } else {
+          const reason = result.error ? ` — ${result.error}` : "";
+          write(`[${at}] [mgs service hold] unavailable${reason}\n`);
+        }
+      }
+
+      try {
+        await delay(intervalMs, undefined, { signal: controller.signal });
+      } catch {
+        break;
+      }
+    }
+
+    const at = new Date().toISOString();
+    if (asJson) {
+      write(`${JSON.stringify({ event: "stopped", signal: stopSignalName ?? "SIGTERM", at })}\n`);
+    } else {
+      write(`[${at}] [mgs service hold] stopped (${stopSignalName ?? "SIGTERM"})\n`);
+    }
+    return 0;
+  } finally {
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    options.signal?.removeEventListener("abort", onExternalAbort);
+  }
+}

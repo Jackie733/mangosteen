@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isCompiledBinary } from "../core/runtime_binary.ts";
+import { RUNTIME_CONFLICT_EXIT_CODE } from "../core/runtime_lease.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteFile, atomicWriteJson } from "../core/fs.ts";
 import { readNodeClientConfig } from "../hub/nodes/node_registry.ts";
@@ -164,6 +165,7 @@ export function renderNodeServiceDefinition(s: NodeServiceInstallation, home: st
     `ExecStart=${nodeArgs.map((arg) => escapeSystemdValue(arg, true)).join(" ")}`,
     "Restart=always",
     "RestartSec=2",
+    `RestartPreventExitStatus=${RUNTIME_CONFLICT_EXIT_CODE}`,
     "KillMode=control-group",
     "",
     "[Install]",

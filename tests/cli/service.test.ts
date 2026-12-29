@@ -343,7 +343,7 @@ describe("native user service ownership and lifecycle", () => {
     const encoded = specialCli.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%").replace(/\$/g, "$$$$");
     expect(text).toContain(`ExecStart="${fs.realpathSync(process.execPath)}" "run" "${encoded}" "serve" "--hub"`);
     expect(text).toContain(`WorkingDirectory=${f.home}`);
-    expect(text).toContain("Restart=on-failure\nRestartSec=5\nTimeoutStopSec=15\nKillMode=control-group");
+    expect(text).toContain("Restart=on-failure\nRestartSec=5\nRestartPreventExitStatus=78\nTimeoutStopSec=15\nKillMode=control-group");
     expect(f.calls.some((call) => call.command === "sh" || call.command === "bash")).toBe(false);
   });
 
@@ -880,5 +880,33 @@ describe("service-aware CLI routing in isolated child environments", () => {
     expect(stderr).toContain("未知服务参数: --no-linger");
     expect(stderr).toContain("--no-linger 不接受参数值");
     expect(parsed.calls.some((c) => c[0] === "loginctl" && c.includes("enable-linger"))).toBe(true);
+  });
+
+  test("systemd recognizes pre-M0 owned units without RestartPreventExitStatus=78 and upgrades them on install", async () => {
+    const f = fixture("linux");
+    f.setFailure(null);
+    const port = await unusedPort();
+    const first = await f.manager.installUserService({ port });
+    expect(first.healthy).toBe(true);
+    const installed = f.manager.readServiceInstallation()!;
+    const currentUnit = fs.readFileSync(installed.definitionPath, "utf8");
+    expect(currentUnit).toContain("RestartPreventExitStatus=78");
+
+    // Simulate a pre-M0 unit file on disk (identical except without RestartPreventExitStatus=78).
+    const legacyUnit = currentUnit.replace("RestartPreventExitStatus=78\n", "");
+    expect(legacyUnit).not.toContain("RestartPreventExitStatus=78");
+    fs.writeFileSync(installed.definitionPath, legacyUnit, "utf8");
+
+    // Status and reading installation must still recognize the legacy owned unit.
+    expect(f.manager.readServiceInstallation()!.id).toBe(installed.id);
+    const st = await f.manager.controlUserService("status");
+    expect(st.installed).toBe(true);
+
+    // Re-running install upgrades the unit in-place to include RestartPreventExitStatus=78.
+    const beforeCalls = f.calls.length;
+    const upgraded = await f.manager.installUserService({ port });
+    expect(upgraded.healthy).toBe(true);
+    expect(fs.readFileSync(installed.definitionPath, "utf8")).toContain("RestartPreventExitStatus=78");
+    expect(f.calls.slice(beforeCalls).some((c) => c.args.includes("daemon-reload"))).toBe(true);
   });
 });

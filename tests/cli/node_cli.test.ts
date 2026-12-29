@@ -49,6 +49,17 @@ describe("Node CLI args, enrollment warnings, and node user-service lifecycle", 
     expect(serviceNoLinger.positionals).toEqual(["install"]);
     expect(serviceNoLinger.flags.get("no-linger")).toBe(true);
     expect(serviceNoLinger.flags.get("port")).toBe("4318");
+
+    const exportInsecure = parseCliArgs(["node", "export", "--allow-insecure-lan", "enable"]);
+    expect(exportInsecure.command).toBe("node");
+    expect(exportInsecure.positionals).toEqual(["export", "enable"]);
+    expect(exportInsecure.flags.get("allow-insecure-lan")).toBe(true);
+
+    const holdInterval = parseCliArgs(["service", "hold", "--interval", "250", "--json"]);
+    expect(holdInterval.command).toBe("service");
+    expect(holdInterval.positionals).toEqual(["hold"]);
+    expect(holdInterval.flags.get("interval")).toBe("250");
+    expect(holdInterval.flags.get("json")).toBe(true);
   });
 
   test("mgs nodes add avoids advertising a loopback address and emits guidance warning", async () => {
@@ -101,6 +112,7 @@ describe("Node CLI args, enrollment warnings, and node user-service lifecycle", 
     expect(def).toContain('Environment="HOME=/home/user%%1"');
     expect(def).toContain('Environment="PATH=/usr/bin:/opt/100%%bin"');
     expect(def).toContain('ExecStart="/opt/100%%bun/$$HOME/bun" "run" "/srv/app%%20/$$USER/index.ts" "node" "run"');
+    expect(def).toContain("Restart=always\nRestartSec=2\nRestartPreventExitStatus=78\nKillMode=control-group");
   });
 
   test("failed native node service install rolls back unit file and writes no false record", async () => {

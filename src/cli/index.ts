@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
+import { RUNTIME_CONFLICT_EXIT_CODE } from "../core/runtime_lease.ts";
 import { parseCliArgs } from "./args.ts";
 import { executeCliCommand, type CliServices } from "./commands.ts";
 import { helpText, resolveDefaultRoot } from "./helpers.ts";
@@ -36,6 +37,9 @@ export async function runCli(argv: string[], services: CliServices = userService
       process.stderr.write(`${JSON.stringify({ error: errPayload }, null, 2)}\n`);
     } else {
       process.stderr.write(`错误 [${errPayload.code}]: ${errPayload.message}\n`);
+    }
+    if (error instanceof MangosteenError && error.code === "runtime_already_running") {
+      return RUNTIME_CONFLICT_EXIT_CODE;
     }
     return 1;
   }

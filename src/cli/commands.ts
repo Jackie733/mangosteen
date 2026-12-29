@@ -1,6 +1,15 @@
 import { MangosteenError } from "../core/errors.ts";
 import { ensureGeneralWorkspaceInitializedSync, initProject, listTasks } from "../core/engine.ts";
 import { normalizeOutputLanguage } from "../core/language.ts";
+import {
+  isInsecureNonLoopbackUrl,
+  readNodeExportConfig,
+  removeNodeExportConfig,
+  validateNodeExportAgainstClient,
+  writeNodeExportConfig,
+  type NodeExportConfig,
+} from "../core/node_export.ts";
+import { acquireRuntimeLease, ensureRuntimeId, readRuntimeId } from "../core/runtime_lease.ts";
 import { GENERAL_WORKSPACE_ID } from "../core/types.ts";
 import { collectDiagnostics, writeDiagnosticsBundle } from "../hub/diagnostics.ts";
 import {
@@ -17,11 +26,26 @@ import { ensureAuthCredentials, isLoopbackBind, resetAuthPassword } from "../ser
 import { startMangosteenServer } from "../server/index.ts";
 import { resolveForegroundServePort, type ParsedArgs } from "./args.ts";
 import { runDeploymentCheck } from "./check.ts";
-import { getDaemonStatus, isDaemonHealthy, lanUrlFor, openUrlInBrowser, startDaemon, stopDaemon } from "./daemon.ts";
+import {
+  getDaemonStatus,
+  getDaemonStatusWithHealth,
+  isDaemonHealthy,
+  lanUrlFor,
+  openUrlInBrowser,
+  startDaemon,
+  stopDaemon,
+} from "./daemon.ts";
 import { printJson } from "./helpers.ts";
 import { requestLocalHubJson } from "./hub_http.ts";
 import { formatLingerStatusLines } from "./linger.ts";
 import { createNodeServiceManager, type NodeServiceAction } from "./node_service.ts";
+import {
+  DEFAULT_SERVICE_HOLD_INTERVAL_MS,
+  MAX_SERVICE_HOLD_INTERVAL_MS,
+  MIN_SERVICE_HOLD_INTERVAL_MS,
+  runServiceHold,
+  type ServiceStatus,
+} from "./service.ts";
 import type * as userService from "./service.ts";
 
 export type CliServices = Pick<typeof userService, "readServiceInstallation" | "installUserService" | "controlUserService"> & {
@@ -32,7 +56,102 @@ function localBrowserUrl(url: string): string {
   return url.replace("://0.0.0.0:", "://127.0.0.1:").replace("://[::]:", "://[::1]:");
 }
 
-function formatServiceStatusLines(action: string, result: userService.ServiceStatus): string {
+interface RuntimeShutdownController {
+  readonly requested: boolean;
+  waitUntilSignal(): Promise<void>;
+  dispose(): void;
+}
+
+function createRuntimeShutdownController(): RuntimeShutdownController {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  let requested = false;
+  const onSignal = () => {
+    if (requested) return;
+    requested = true;
+    resolve();
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  return {
+    get requested() {
+      return requested;
+    },
+    waitUntilSignal: () => promise,
+    dispose() {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+    },
+  };
+}
+
+interface NodeExportApiStatus {
+  enabled: boolean;
+  connected: boolean;
+  nodeId: string | null;
+  hubUrl: string | null;
+  error: string | null;
+}
+
+function sanitizeNodeExportApiStatus(raw: unknown): NodeExportApiStatus {
+  const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  return {
+    enabled: Boolean(obj.enabled),
+    connected: Boolean(obj.connected),
+    nodeId: typeof obj.nodeId === "string" && obj.nodeId.trim() ? obj.nodeId : null,
+    hubUrl: typeof obj.hubUrl === "string" && obj.hubUrl.trim() ? obj.hubUrl : null,
+    error: typeof obj.error === "string" && obj.error.trim() ? obj.error : null,
+  };
+}
+
+type LocalHubExportCallResult =
+  | { reachable: true; ok: true; status: NodeExportApiStatus }
+  | { reachable: true; ok: false; error: string }
+  | { reachable: false };
+
+async function callLocalHubNodeExport(
+  method: "GET" | "POST",
+  pathname: "/api/hub/node-export" | "/api/hub/node-export/reload",
+  hubDir: string,
+): Promise<LocalHubExportCallResult> {
+  const daemon = readDaemonInfo();
+  if (!daemon) return { reachable: false };
+  if (!(await isDaemonHealthy(daemon, hubDir))) return { reachable: false };
+  let host = daemon.hostname;
+  if (!host) {
+    try {
+      host = new URL(daemon.url).hostname;
+    } catch {
+      host = "127.0.0.1";
+    }
+  }
+  try {
+    const res = await requestLocalHubJson<unknown>(
+      host,
+      daemon.port,
+      method,
+      pathname,
+      hubDir,
+      undefined,
+      AbortSignal.timeout(5_000),
+    );
+    return { reachable: true, ok: true, status: sanitizeNodeExportApiStatus(res) };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    const msg = error instanceof Error ? error.message : String(error);
+    if (
+      code === "ECONNREFUSED" ||
+      code === "ECONNRESET" ||
+      code === "EHOSTUNREACH" ||
+      code === "ETIMEDOUT" ||
+      (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"))
+    ) {
+      return { reachable: false };
+    }
+    return { reachable: true, ok: false, error: msg };
+  }
+}
+
+function formatServiceStatusLines(action: string, result: ServiceStatus): string {
   if (!result.installed) {
     return action === "uninstall"
       ? "Mangosteen 用户服务已卸载（项目与 Hub 数据均已保留）。"
@@ -114,13 +233,41 @@ export async function executeCliCommand(
 
     case "service": {
       const action = positionals[0];
-      if (!action || !["install", "uninstall", "start", "stop", "restart", "status", "password"].includes(action) || positionals.length !== 1) {
-        throw new MangosteenError("invalid_input", "用法: mgs service install [--port <1..65535>] [--host <addr>] [--no-linger] | start | stop | restart | status | password | uninstall");
+      if (!action || !["install", "uninstall", "start", "stop", "restart", "status", "password", "hold"].includes(action) || positionals.length !== 1) {
+        throw new MangosteenError("invalid_input", "用法: mgs service install [--port <1..65535>] [--host <addr>] [--no-linger] | start | stop | restart | status | password | hold [--interval <ms>] | uninstall");
       }
       for (const flag of flags.keys()) {
-        if (flag !== "json" && flag !== "root" && !(action === "install" && (flag === "port" || flag === "host" || flag === "no-linger"))) {
+        const allowed =
+          flag === "json" ||
+          flag === "root" ||
+          (action === "install" && (flag === "port" || flag === "host" || flag === "no-linger")) ||
+          (action === "hold" && flag === "interval");
+        if (!allowed) {
           throw new MangosteenError("invalid_input", `未知服务参数: --${flag}`);
         }
+      }
+      if (action === "hold") {
+        const intervalFlag = flags.get("interval");
+        let intervalMs = DEFAULT_SERVICE_HOLD_INTERVAL_MS;
+        if (intervalFlag !== undefined) {
+          if (
+            typeof intervalFlag !== "string" ||
+            !/^\d+$/.test(intervalFlag) ||
+            Number(intervalFlag) < MIN_SERVICE_HOLD_INTERVAL_MS ||
+            Number(intervalFlag) > MAX_SERVICE_HOLD_INTERVAL_MS
+          ) {
+            throw new MangosteenError(
+              "invalid_input",
+              `无效保活检查间隔 --interval: ${String(intervalFlag)}（需为 ${MIN_SERVICE_HOLD_INTERVAL_MS}..${MAX_SERVICE_HOLD_INTERVAL_MS} 毫秒的整数）`,
+            );
+          }
+          intervalMs = Number(intervalFlag);
+        }
+        return runServiceHold({
+          intervalMs,
+          asJson,
+          readServiceInstallation: () => services.readServiceInstallation(),
+        });
       }
       if (action === "password") {
         const { password } = resetAuthPassword();
@@ -268,9 +415,43 @@ export async function executeCliCommand(
     }
 
     case "status": {
+      const hubDir = resolveHubDir();
       const service = services.readServiceInstallation() ? await services.controlUserService("status") : null;
-      const status = await getDaemonStatus();
-      const payload = { ...status, service };
+      const { health, ...status } = await getDaemonStatusWithHealth(hubDir);
+      let diskRuntimeId: string | null = null;
+      let diskRuntimeIdError: string | undefined;
+      try {
+        diskRuntimeId = readRuntimeId(hubDir);
+      } catch (error) {
+        diskRuntimeIdError = error instanceof Error ? error.message : String(error);
+      }
+      const liveRuntimeId = health?.runtimeId ?? null;
+      let runtimeId: string | null = null;
+      let runtimeIdError: string | undefined;
+      if (diskRuntimeIdError) {
+        runtimeId = null;
+        runtimeIdError = diskRuntimeIdError;
+      } else if (liveRuntimeId && diskRuntimeId && liveRuntimeId !== diskRuntimeId) {
+        runtimeId = liveRuntimeId;
+        runtimeIdError = `运行中服务的 runtimeId (${liveRuntimeId}) 与磁盘 runtime.json (${diskRuntimeId}) 不一致`;
+      } else if (liveRuntimeId) {
+        runtimeId = liveRuntimeId;
+      } else if (diskRuntimeId) {
+        runtimeId = diskRuntimeId;
+      } else {
+        runtimeId = null;
+        runtimeIdError = "Runtime 身份尚未初始化（尚未启动过 Mangosteen Runtime）";
+      }
+      const capabilities = status.running && health?.capabilities ? [...health.capabilities] : [];
+      const url = status.info?.url ?? service?.url ?? null;
+      const payload = {
+        ...status,
+        url,
+        runtimeId,
+        ...(runtimeIdError ? { runtimeIdError } : {}),
+        capabilities,
+        service,
+      };
       if (asJson) {
         printJson(payload);
       } else {
@@ -279,6 +460,14 @@ export async function executeCliCommand(
           lines.push(`Mangosteen Hub：运行中 (PID ${status.info.pid}) · ${localBrowserUrl(status.info.url)}`);
         } else {
           lines.push("Mangosteen Hub：未运行");
+        }
+        if (runtimeId) {
+          lines.push(`Runtime ID：${runtimeId}`);
+        } else if (runtimeIdError) {
+          lines.push(`Runtime ID：未可用（${runtimeIdError}）`);
+        }
+        if (capabilities.length > 0) {
+          lines.push(`能力声明：${capabilities.join(", ")}`);
         }
         if (service?.lanUrl) {
           lines.push(`局域网地址：${service.lanUrl}`);
@@ -391,23 +580,32 @@ export async function executeCliCommand(
       const hubMode = flags.get("single") !== true;
       const host = typeof flags.get("host") === "string" ? (flags.get("host") as string) : "127.0.0.1";
       const port = resolveForegroundServePort(flags.get("port"));
-      const handle = await startMangosteenServer({ root, port, hostname: host, hubMode });
-      process.stdout.write(`Mangosteen ${hubMode ? "Hub" : "Server"} listening at ${handle.url}\n`);
-      let shuttingDown = false;
-      const shutdown = async () => {
-        if (shuttingDown) return;
-        shuttingDown = true;
-        handle.stop();
-        await handle.waitForShutdown?.();
-        process.exit(0);
-      };
-      process.once("SIGINT", () => {
-        void shutdown();
-      });
-      process.once("SIGTERM", () => {
-        void shutdown();
-      });
-      await new Promise(() => {});
+      const hubDir = resolveHubDir();
+      const lease = await acquireRuntimeLease(hubDir);
+      const shutdown = createRuntimeShutdownController();
+      const onExit = () => lease.release();
+      process.once("exit", onExit);
+      try {
+        ensureRuntimeId(hubDir);
+        if (shutdown.requested) return 0;
+        const handle = await startMangosteenServer({ root, port, hostname: host, hubMode });
+        try {
+          if (handle.port > 0) {
+            lease.updatePort(handle.port);
+          }
+          if (!shutdown.requested) {
+            process.stdout.write(`Mangosteen ${hubMode ? "Hub" : "Server"} listening at ${handle.url}\n`);
+            await shutdown.waitUntilSignal();
+          }
+        } finally {
+          handle.stop();
+          await handle.waitForShutdown?.();
+        }
+      } finally {
+        shutdown.dispose();
+        process.off("exit", onExit);
+        lease.release();
+      }
       return 0;
     }
 
@@ -647,11 +845,10 @@ export async function executeCliCommand(
 
     case "node": {
       const action = positionals[0];
+      const nodeUsage =
+        "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only] | run | export enable [--allow-insecure-lan] | disable | status | status | install [--no-linger] | start | stop | restart | uninstall";
       if (!action) {
-        throw new MangosteenError(
-          "invalid_input",
-          "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only] | run | status | install [--no-linger] | start | stop | restart | uninstall",
-        );
+        throw new MangosteenError("invalid_input", nodeUsage);
       }
 
       if (action === "connect") {
@@ -661,84 +858,371 @@ export async function executeCliCommand(
         if (!hubUrl || !nodeId || !token) {
           throw new MangosteenError("invalid_input", "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only]");
         }
-        const saved = writeNodeClientConfig({ hubUrl, nodeId, token });
         if (flags.get("save-only") === true) {
+          const saved = writeNodeClientConfig({ hubUrl, nodeId, token });
           if (asJson) {
             printJson({ saved: true, hubUrl: saved.hubUrl, nodeId: saved.nodeId });
           } else {
-            process.stdout.write(`已保存节点配置 (${saved.nodeId} → ${saved.hubUrl})；运行 mgs node run 或 mgs node install 启动。\n`);
+            process.stdout.write(`已保存节点配置 (${saved.nodeId} → ${saved.hubUrl})；运行 mgs node run、mgs node install 或 mgs node export enable 启动。\n`);
           }
           return 0;
         }
-        const handle = await startMangosteenNode({
-          hubUrl: saved.hubUrl,
-          nodeId: saved.nodeId,
-          token: saved.token,
-          root,
-          onStatusChange: (st, detail) => {
-            if (!asJson) {
-              process.stdout.write(`[mangosteen-node:${saved.nodeId}] ${st}${detail ? ` — ${detail}` : ""}\n`);
+        const hubDir = resolveHubDir();
+        const lease = await acquireRuntimeLease(hubDir);
+        const shutdown = createRuntimeShutdownController();
+        const onExit = () => lease.release();
+        process.once("exit", onExit);
+        try {
+          ensureRuntimeId(hubDir);
+          if (shutdown.requested) return 0;
+          const saved = writeNodeClientConfig({ hubUrl, nodeId, token }, hubDir);
+          if (shutdown.requested) return 0;
+          const handle = await startMangosteenNode({
+            hubUrl: saved.hubUrl,
+            nodeId: saved.nodeId,
+            token: saved.token,
+            root,
+            onStatusChange: (st, detail) => {
+              if (!asJson) {
+                process.stdout.write(`[mangosteen-node:${saved.nodeId}] ${st}${detail ? ` — ${detail}` : ""}\n`);
+              }
+            },
+          });
+          try {
+            if (!shutdown.requested) {
+              await shutdown.waitUntilSignal();
             }
-          },
-        });
-        let shuttingDown = false;
-        const shutdown = async () => {
-          if (shuttingDown) return;
-          shuttingDown = true;
-          handle.stop();
-          await handle.waitForShutdown?.();
-          process.exit(0);
-        };
-        process.once("SIGINT", () => {
-          void shutdown();
-        });
-        process.once("SIGTERM", () => {
-          void shutdown();
-        });
-        await new Promise(() => {});
+          } finally {
+            handle.stop();
+            await handle.waitForShutdown?.();
+          }
+        } finally {
+          shutdown.dispose();
+          process.off("exit", onExit);
+          lease.release();
+        }
         return 0;
       }
 
       if (action === "run") {
-        const saved = readNodeClientConfig();
-        if (!saved) {
-          throw new MangosteenError("not_initialized", "尚未配置节点连接信息；请先运行 mgs node connect <hubUrl> --id <id> --token <token>");
-        }
-        const handle = await startMangosteenNode({
-          hubUrl: saved.hubUrl,
-          nodeId: saved.nodeId,
-          token: saved.token,
-          root,
-          onStatusChange: (st, detail) => {
-            if (!asJson) {
-              process.stdout.write(`[mangosteen-node:${saved.nodeId}] ${st}${detail ? ` — ${detail}` : ""}\n`);
+        const hubDir = resolveHubDir();
+        const lease = await acquireRuntimeLease(hubDir);
+        const shutdown = createRuntimeShutdownController();
+        const onExit = () => lease.release();
+        process.once("exit", onExit);
+        try {
+          const saved = readNodeClientConfig(hubDir);
+          if (!saved) {
+            throw new MangosteenError("not_initialized", "尚未配置节点连接信息；请先运行 mgs node connect <hubUrl> --id <id> --token <token>");
+          }
+          ensureRuntimeId(hubDir);
+          if (shutdown.requested) return 0;
+          const handle = await startMangosteenNode({
+            hubUrl: saved.hubUrl,
+            nodeId: saved.nodeId,
+            token: saved.token,
+            root,
+            onStatusChange: (st, detail) => {
+              if (!asJson) {
+                process.stdout.write(`[mangosteen-node:${saved.nodeId}] ${st}${detail ? ` — ${detail}` : ""}\n`);
+              }
+            },
+          });
+          try {
+            if (!shutdown.requested) {
+              await shutdown.waitUntilSignal();
             }
-          },
-        });
-        let shuttingDown = false;
-        const shutdown = async () => {
-          if (shuttingDown) return;
-          shuttingDown = true;
-          handle.stop();
-          await handle.waitForShutdown?.();
-          process.exit(0);
+          } finally {
+            handle.stop();
+            await handle.waitForShutdown?.();
+          }
+        } finally {
+          shutdown.dispose();
+          process.off("exit", onExit);
+          lease.release();
+        }
+        return 0;
+      }
+
+      if (action === "export") {
+        const subAction = positionals[1];
+        const exportUsage = "用法: mgs node export enable [--allow-insecure-lan] | disable | status [--json]";
+        if (!subAction || !["enable", "disable", "status"].includes(subAction) || positionals.length !== 2) {
+          throw new MangosteenError("invalid_input", exportUsage);
+        }
+        for (const flag of flags.keys()) {
+          const allowed =
+            flag === "json" ||
+            flag === "root" ||
+            (subAction === "enable" && flag === "allow-insecure-lan");
+          if (!allowed) {
+            throw new MangosteenError("invalid_input", `未知节点共享参数: --${flag}`);
+          }
+        }
+        const allowInsecureFlag = flags.get("allow-insecure-lan");
+        if (allowInsecureFlag !== undefined && allowInsecureFlag !== true) {
+          throw new MangosteenError("invalid_input", "--allow-insecure-lan 不接受参数值");
+        }
+
+        const hubDir = resolveHubDir();
+
+        if (subAction === "enable") {
+          const client = readNodeClientConfig(hubDir);
+          if (!client) {
+            throw new MangosteenError(
+              "not_initialized",
+              "尚未配置节点连接信息 (node_client.json)；请先运行 mgs node connect <hubUrl> --id <id> --token <token> --save-only",
+            );
+          }
+          const validation = validateNodeExportAgainstClient(
+            { schemaVersion: 1, hubUrl: client.hubUrl, nodeId: client.nodeId },
+            client,
+          );
+          if (!validation.ok) {
+            throw new MangosteenError("invalid_input", validation.message);
+          }
+
+          let warning: string | undefined;
+          if (isInsecureNonLoopbackUrl(client.hubUrl)) {
+            warning =
+              `警告：共享目标 ${client.hubUrl} 使用明文 HTTP/WS 指向非回环地址，Bearer 令牌和任务数据可能暴露在局域网中。` +
+              "建议改用 SSH 本地端口转发（例如 ssh -N -L 127.0.0.1:14318:<目标>:4318 <host> 后配置 http://127.0.0.1:14318）或 WireGuard/HTTPS。";
+            if (allowInsecureFlag !== true) {
+              throw new MangosteenError(
+                "invalid_input",
+                `${warning} 如确认网络已受信任且仍需继续，请显式传入 --allow-insecure-lan。`,
+                { insecureUrl: true, hubUrl: client.hubUrl },
+              );
+            }
+          }
+
+          const saved = await writeNodeExportConfig({ hubUrl: client.hubUrl, nodeId: client.nodeId }, hubDir);
+          const reload = await callLocalHubNodeExport("POST", "/api/hub/node-export/reload", hubDir);
+
+          if (reload.reachable && reload.ok) {
+            const payload = {
+              enabled: reload.status.enabled,
+              connected: reload.status.connected,
+              nodeId: reload.status.nodeId ?? saved.nodeId,
+              hubUrl: reload.status.hubUrl ?? saved.hubUrl,
+              error: reload.status.error,
+              reloaded: true,
+              serviceReachable: true,
+              ...(warning ? { warning } : {}),
+            };
+            if (asJson) {
+              printJson(payload);
+            } else {
+              const lines: string[] = [];
+              if (warning) lines.push(warning);
+              lines.push(`已启用出站节点共享：${payload.nodeId} → ${payload.hubUrl}`);
+              if (payload.connected) {
+                lines.push("  状态：已通知本机服务重新加载并连接上游 Hub");
+              } else if (payload.error) {
+                lines.push(`  状态：已通知本机服务重新加载（当前未连接：${payload.error}）`);
+              } else {
+                lines.push("  状态：已通知本机服务重新加载（等待连接上游 Hub）");
+              }
+              process.stdout.write(`${lines.join("\n")}\n`);
+            }
+            return 0;
+          }
+
+          if (reload.reachable && !reload.ok) {
+            const note = "配置已写入，但通知运行中的本机服务重新加载失败，将在本机服务下次启动或重启后生效";
+            const payload = {
+              enabled: true,
+              connected: false,
+              nodeId: saved.nodeId,
+              hubUrl: saved.hubUrl,
+              error: reload.error,
+              reloaded: false,
+              serviceReachable: true,
+              note,
+              ...(warning ? { warning } : {}),
+            };
+            if (asJson) {
+              printJson(payload);
+            } else {
+              const lines: string[] = [];
+              if (warning) lines.push(warning);
+              lines.push(`已启用出站节点共享：${saved.nodeId} → ${saved.hubUrl}`);
+              lines.push(`  ${note}（${reload.error}）`);
+              process.stdout.write(`${lines.join("\n")}\n`);
+            }
+            return 0;
+          }
+
+          const note = "配置已写入，将在本机服务下次启动时生效";
+          const payload = {
+            enabled: true,
+            connected: false,
+            nodeId: saved.nodeId,
+            hubUrl: saved.hubUrl,
+            error: null,
+            reloaded: false,
+            serviceReachable: false,
+            note,
+            ...(warning ? { warning } : {}),
+          };
+          if (asJson) {
+            printJson(payload);
+          } else {
+            const lines: string[] = [];
+            if (warning) lines.push(warning);
+            lines.push(`已启用出站节点共享：${saved.nodeId} → ${saved.hubUrl}`);
+            lines.push(`  ${note}`);
+            process.stdout.write(`${lines.join("\n")}\n`);
+          }
+          return 0;
+        }
+
+        if (subAction === "disable") {
+          const { removed } = await removeNodeExportConfig(hubDir);
+          const reload = await callLocalHubNodeExport("POST", "/api/hub/node-export/reload", hubDir);
+
+          if (reload.reachable && reload.ok) {
+            const payload = {
+              enabled: reload.status.enabled,
+              connected: reload.status.connected,
+              nodeId: reload.status.nodeId,
+              hubUrl: reload.status.hubUrl,
+              error: reload.status.error,
+              removed,
+              reloaded: true,
+              serviceReachable: true,
+            };
+            if (asJson) {
+              printJson(payload);
+            } else {
+              process.stdout.write(
+                removed
+                  ? "已停用出站节点共享并通知本机服务断开上游连接。\n"
+                  : "出站节点共享本就未启用（已通知本机服务确认断开）。\n",
+              );
+            }
+            return 0;
+          }
+
+          if (reload.reachable && !reload.ok) {
+            const note = "授权配置已移除，但通知运行中的本机服务重新加载失败；请重启本机服务以生效";
+            const payload = {
+              enabled: false,
+              connected: false,
+              nodeId: null,
+              hubUrl: null,
+              error: reload.error,
+              removed,
+              reloaded: false,
+              serviceReachable: true,
+              note,
+            };
+            if (asJson) {
+              printJson(payload);
+            } else {
+              process.stdout.write(`已停用出站节点共享（${note}：${reload.error}）。\n`);
+            }
+            return 0;
+          }
+
+          const note = "本机服务不可达，已离线停用；将在本机服务下次启动时生效";
+          const payload = {
+            enabled: false,
+            connected: false,
+            nodeId: null,
+            hubUrl: null,
+            error: null,
+            removed,
+            reloaded: false,
+            serviceReachable: false,
+            note,
+          };
+          if (asJson) {
+            printJson(payload);
+          } else {
+            process.stdout.write(
+              `已停用出站节点共享（${removed ? "已移除授权配置" : "授权配置原本不存在"}）。\n  ${note}\n`,
+            );
+          }
+          return 0;
+        }
+
+        // subAction === "status"
+        const live = await callLocalHubNodeExport("GET", "/api/hub/node-export", hubDir);
+        if (live.reachable && live.ok) {
+          const payload = {
+            enabled: live.status.enabled,
+            connected: live.status.connected,
+            nodeId: live.status.nodeId,
+            hubUrl: live.status.hubUrl,
+            error: live.status.error,
+            serviceReachable: true,
+          };
+          if (asJson) {
+            printJson(payload);
+          } else {
+            const stateLabel = !payload.enabled
+              ? "未启用"
+              : payload.connected
+                ? "已连接"
+                : "已启用（未连接）";
+            const lines = [`出站节点共享状态：${stateLabel}`];
+            if (payload.nodeId || payload.hubUrl) {
+              lines.push(`  共享目标：${payload.nodeId ?? "-"} → ${payload.hubUrl ?? "-"}`);
+            }
+            if (payload.error) {
+              lines.push(`  错误：${payload.error}`);
+            }
+            process.stdout.write(`${lines.join("\n")}\n`);
+          }
+          return 0;
+        }
+
+        let cfg: NodeExportConfig | null = null;
+        let corruptErr: string | null = null;
+        try {
+          cfg = readNodeExportConfig(hubDir);
+        } catch (error) {
+          corruptErr = error instanceof Error ? error.message : String(error);
+        }
+        const serviceReachable = live.reachable;
+        const offlineError = serviceReachable
+          ? live.error
+          : corruptErr
+            ? `服务不可达；${corruptErr}`
+            : "服务不可达";
+        const payload = {
+          enabled: Boolean(cfg),
+          connected: false,
+          nodeId: cfg?.nodeId ?? null,
+          hubUrl: cfg?.hubUrl ?? null,
+          error: offlineError,
+          serviceReachable,
         };
-        process.once("SIGINT", () => {
-          void shutdown();
-        });
-        process.once("SIGTERM", () => {
-          void shutdown();
-        });
-        await new Promise(() => {});
+        if (asJson) {
+          printJson(payload);
+        } else {
+          const lines = [
+            serviceReachable
+              ? `出站节点共享状态：查询失败（未确认连接）`
+              : "出站节点共享状态：服务不可达（未连接）",
+          ];
+          if (payload.enabled && payload.nodeId && payload.hubUrl) {
+            lines.push(`  已配置目标：${payload.nodeId} → ${payload.hubUrl}（服务未运行，未建立连接）`);
+          } else {
+            lines.push("  授权配置：未启用");
+          }
+          if (payload.error) {
+            lines.push(`  错误：${payload.error}`);
+          }
+          process.stdout.write(`${lines.join("\n")}\n`);
+        }
         return 0;
       }
 
       if (["install", "start", "stop", "restart", "status", "uninstall"].includes(action)) {
         if (positionals.length !== 1) {
-          throw new MangosteenError(
-            "invalid_input",
-            "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only] | run | status | install [--no-linger] | start | stop | restart | uninstall",
-          );
+          throw new MangosteenError("invalid_input", nodeUsage);
         }
         for (const flag of flags.keys()) {
           if (flag !== "json" && flag !== "root" && !(action === "install" && flag === "no-linger")) {
@@ -774,10 +1258,7 @@ export async function executeCliCommand(
         return 0;
       }
 
-      throw new MangosteenError(
-        "invalid_input",
-        "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only] | run | status | install [--no-linger] | start | stop | restart | uninstall",
-      );
+      throw new MangosteenError("invalid_input", nodeUsage);
     }
 
     default:
