@@ -40,14 +40,21 @@ struct TaskChatView: View {
         }
     }
 
+    private struct PendingImageItem: Identifiable {
+        let id = UUID()
+        let name: String
+        let data: Data
+        let uiImage: UIImage
+    }
+
     let appModel: AppModel
     let key: RuntimeTaskKey
     let projectName: String
     let isGeneral: Bool
 
-    @State private var detailResponse: TaskDetailResponse?
+    @State private var detailResponse: TaskDetailResponse? = nil
     @State private var isLoading = false
-    @State private var errorText: String?
+    @State private var errorText: String? = nil
 
     @State private var draftText: String = ""
     @State private var composerMode: String = "auto"
@@ -56,9 +63,9 @@ struct TaskChatView: View {
     @State private var showStopConfirm = false
 
     @State private var pickedPhotos: [PhotosPickerItem] = []
-    @State private var pendingImages: [(id: UUID, name: String, data: Data, uiImage: UIImage)] = []
+    @State private var pendingImages: [PendingImageItem] = []
 
-    @State private var activeSheet: ActiveToolSheet?
+    @State private var activeSheet: ActiveToolSheet? = nil
     @State private var expandedStepBlocks: Set<String> = []
     @State private var showLiveThinking = false
     @State private var isPinnedToBottom = true
@@ -666,7 +673,7 @@ struct TaskChatView: View {
             if !pendingImages.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(pendingImages, id: \.id) { img in
+                        ForEach(pendingImages) { img in
                             ZStack(alignment: .topTrailing) {
                                 Image(uiImage: img.uiImage)
                                     .resizable()
@@ -1037,12 +1044,12 @@ struct TaskChatView: View {
     }
 
     private func loadPickedImages(_ items: [PhotosPickerItem]) async {
-        var loaded: [(UUID, String, Data, UIImage)] = []
+        var loaded: [PendingImageItem] = []
         for (idx, item) in items.enumerated() {
             if let raw = try? await item.loadTransferable(type: Data.self),
                let img = UIImage(data: raw),
                let jpeg = img.jpegData(compressionQuality: 0.78) {
-                loaded.append((UUID(), "attach-\(idx + 1).jpg", jpeg, img))
+                loaded.append(PendingImageItem(name: "attach-\(idx + 1).jpg", data: jpeg, uiImage: img))
             }
         }
         pendingImages = loaded

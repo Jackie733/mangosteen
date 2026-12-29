@@ -12,7 +12,7 @@ struct ApprovalConfirmationView: View {
     var onAlreadyResolved: ((RecentlyResolvedElicitation?) -> Void)?
 
     @State private var isSubmitting = false
-    @State private var errorText: String?
+    @State private var errorText: String? = nil
 
     private var runtimeName: String {
         appModel.runtime(for: runtimeId)?.displayName ?? runtimeId
@@ -185,7 +185,7 @@ struct QuestionFormView: View {
     @State private var boolValues: [String: Bool] = [:]
     @State private var customValues: [String: String] = [:]
     @State private var isSubmitting = false
-    @State private var errorText: String?
+    @State private var errorText: String? = nil
 
     init(
         appModel: AppModel,

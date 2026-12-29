@@ -10,11 +10,11 @@ struct DiffViewerView: View {
     let key: RuntimeTaskKey
     var onCiteLine: (String) -> Void
 
-    @State private var diffResponse: TaskDiffResponse?
+    @State private var diffResponse: TaskDiffResponse? = nil
     @State private var parsedFiles: [ParsedFileDiff] = []
-    @State private var selectedFilePath: String?
+    @State private var selectedFilePath: String? = nil
     @State private var isLoading = false
-    @State private var errorText: String?
+    @State private var errorText: String? = nil
 
     private var activeFile: ParsedFileDiff? {
         if let selectedFilePath, let match = parsedFiles.first(where: { $0.path == selectedFilePath }) {
@@ -222,13 +222,25 @@ struct ChecksPanelView: View {
     @Environment(\.dismiss) private var dismiss
     let appModel: AppModel
     let key: RuntimeTaskKey
-    @State var snapshot: TaskChecksSnapshot?
+    @State private var snapshot: TaskChecksSnapshot?
     var onSendFixToAgent: (String) -> Void
 
     @State private var isRunningChecks = false
-    @State private var viewingLogItem: TaskCheckResult?
+    @State private var viewingLogItem: TaskCheckResult? = nil
     @State private var logContent: String = ""
     @State private var isLoadingLog = false
+
+    init(
+        appModel: AppModel,
+        key: RuntimeTaskKey,
+        snapshot: TaskChecksSnapshot?,
+        onSendFixToAgent: @escaping (String) -> Void
+    ) {
+        self.appModel = appModel
+        self.key = key
+        self._snapshot = State(initialValue: snapshot)
+        self.onSendFixToAgent = onSendFixToAgent
+    }
 
     private var failedResults: [TaskCheckResult] {
         (snapshot?.results ?? []).filter { !$0.passed && $0.skipped != true }
@@ -393,12 +405,26 @@ struct ReviewReportView: View {
     @Environment(\.dismiss) private var dismiss
     let appModel: AppModel
     let key: RuntimeTaskKey
-    @State var report: ReviewReport?
+    @State private var report: ReviewReport?
     let currentCodeTreeHash: String?
     var onFixSelectedFindings: (String) -> Void
 
     @State private var selectedFindingIds: Set<String> = []
     @State private var isRetrying = false
+
+    init(
+        appModel: AppModel,
+        key: RuntimeTaskKey,
+        report: ReviewReport?,
+        currentCodeTreeHash: String?,
+        onFixSelectedFindings: @escaping (String) -> Void
+    ) {
+        self.appModel = appModel
+        self.key = key
+        self._report = State(initialValue: report)
+        self.currentCodeTreeHash = currentCodeTreeHash
+        self.onFixSelectedFindings = onFixSelectedFindings
+    }
 
     private var isStale: Bool {
         guard let reviewed = report?.reviewedCodeTreeHash, let current = currentCodeTreeHash else { return false }

@@ -67,7 +67,7 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 /// - `deleteRuntime(runtimeId:)` wipes all cached data, drafts, and pending ops for a revoked device
 ///   without touching any other paired runtime.
 public actor LocalDatabase {
-    private var db: OpaquePointer?
+    nonisolated(unsafe) private var db: OpaquePointer?
 
     public init(fileURL: URL) throws {
         let dir = fileURL.deletingLastPathComponent()
@@ -93,7 +93,7 @@ public actor LocalDatabase {
             ofItemAtPath: fileURL.path
         )
         #endif
-        try exec("""
+        try Self.exec(handle, """
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         CREATE TABLE IF NOT EXISTS cached_snapshots (
@@ -132,8 +132,7 @@ public actor LocalDatabase {
         }
     }
 
-    private func exec(_ sql: String) throws {
-        guard let db else { return }
+    private static func exec(_ db: OpaquePointer, _ sql: String) throws {
         var errMsg: UnsafeMutablePointer<CChar>?
         if sqlite3_exec(db, sql, nil, nil, &errMsg) != SQLITE_OK {
             let msg = errMsg.map { String(cString: $0) } ?? "SQLite error"
@@ -322,7 +321,8 @@ public actor LocalDatabase {
 
     /// Clears ONLY cached server snapshots & task details; strictly preserves local drafts and pending ops.
     public func clearCachePreservingDrafts() throws {
-        try exec("DELETE FROM cached_snapshots; DELETE FROM cached_task_details;")
+        guard let db else { return }
+        try Self.exec(db, "DELETE FROM cached_snapshots; DELETE FROM cached_task_details;")
     }
 
     /// Completely wipes all cached data and pending operations for a single revoked/removed runtime.

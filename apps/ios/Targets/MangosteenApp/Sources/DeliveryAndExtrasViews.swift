@@ -21,12 +21,12 @@ struct DeliveryConfirmView: View {
     @State private var commitMessage: String = ""
     @State private var prBody: String = ""
     @State private var pushAfterMerge = false
-    @State private var diffInfo: TaskDiffResponse?
+    @State private var diffInfo: TaskDiffResponse? = nil
     @State private var overlapsCount = 0
     @State private var isLoadingSuggest = false
     @State private var isSubmitting = false
     @State private var showFinalConfirm = false
-    @State private var errorText: String?
+    @State private var errorText: String? = nil
 
     private var canDeliver: Bool {
         appModel.runtime(for: key.runtimeId)?.policy.canDeliver == true
@@ -276,7 +276,7 @@ struct HandoffTaskView: View {
     let key: RuntimeTaskKey
     var onCreated: (String) -> Void
 
-    @State private var preview: TaskHandoffPreview?
+    @State private var preview: TaskHandoffPreview? = nil
     @State private var title = ""
     @State private var briefMarkdown = ""
     @State private var originMode = "clean_base"
@@ -285,7 +285,7 @@ struct HandoffTaskView: View {
     @State private var initialPrompt = ""
     @State private var isLoading = false
     @State private var isSubmitting = false
-    @State private var errorText: String?
+    @State private var errorText: String? = nil
 
     var body: some View {
         NavigationStack {
@@ -397,8 +397,8 @@ struct FilesAndPreviewView: View {
     @State private var query = ""
     @State private var repoFiles: [String] = []
     @State private var scratchFiles: [ScratchFileEntry] = []
-    @State private var previewInfo: SandboxPreviewInfo?
-    @State private var selectedFileName: String?
+    @State private var previewInfo: SandboxPreviewInfo? = nil
+    @State private var selectedFileName: String? = nil
     @State private var fileContent: String = ""
     @State private var isLoadingFile = false
 

@@ -173,9 +173,9 @@ struct RunsHistoryView: View {
     let key: RuntimeTaskKey
     let runs: [AgentRunRecord]
 
-    @State private var selectedRun: AgentRunRecord?
+    @State private var selectedRun: AgentRunRecord? = nil
     @State private var traceEvents: [RunTraceEventItem] = []
-    @State private var rawLog: String?
+    @State private var rawLog: String? = nil
     @State private var isLoadingDetail = false
     @State private var isRetrying = false
 

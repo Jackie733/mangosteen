@@ -63,6 +63,12 @@ public struct PipelinePhaseInfo: Codable, Sendable, Equatable {
     public let phase: String?
     public let checkName: String?
     public let startedAt: Double?
+
+    public init(phase: String?, checkName: String?, startedAt: Double?) {
+        self.phase = phase
+        self.checkName = checkName
+        self.startedAt = startedAt
+    }
 }
 
 public struct SandboxPreviewInfo: Codable, Sendable, Equatable {

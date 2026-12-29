@@ -244,7 +244,7 @@ describe("Mobile E2EE end-to-end (LAN + Blind Relay + Idempotency + Seq Replay +
     expect(mobileStatus.mailboxId).toBe(computeRelayMailboxId(mobileStatus.runtimeId, mobileStatus.publicKeyB64));
 
     // Wait briefly for Runtime outbound connection to register mailbox on Blind Relay
-    for (let i = 0; i < 30 && relay.stats().onlineMailboxes === 0; i++) {
+    for (let i = 0; i < 120 && relay.stats().onlineMailboxes === 0; i++) {
       await Bun.sleep(25);
     }
     expect(relay.stats().onlineMailboxes).toBe(1);

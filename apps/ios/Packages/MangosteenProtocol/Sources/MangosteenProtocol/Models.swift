@@ -293,6 +293,13 @@ public struct MobileInboxSnapshot: Codable, Sendable, Equatable {
     public let running: [MobileInboxItem]
     public let attentionCount: Int
     public let runningCount: Int
+
+    public init(attention: [MobileInboxItem], running: [MobileInboxItem], attentionCount: Int, runningCount: Int) {
+        self.attention = attention
+        self.running = running
+        self.attentionCount = attentionCount
+        self.runningCount = runningCount
+    }
 }
 
 public struct MobileSnapshotResponse: Codable, Sendable {
@@ -300,6 +307,12 @@ public struct MobileSnapshotResponse: Codable, Sendable {
         public let id: String
         public let name: String
         public let policy: MobileClientPolicy
+
+        public init(id: String, name: String, policy: MobileClientPolicy) {
+            self.id = id
+            self.name = name
+            self.policy = policy
+        }
     }
 
     public let protocolVersion: Int
@@ -314,6 +327,34 @@ public struct MobileSnapshotResponse: Codable, Sendable {
     public let harnesses: [HarnessInfo]?
     public let activeRuns: [LiveRunSnapshot]?
     public let pendingElicitations: [PendingElicitationItem]?
+
+    public init(
+        protocolVersion: Int,
+        runtimeId: String,
+        instanceNonce: String,
+        currentSeq: Int,
+        hostName: String,
+        client: ClientInfo,
+        generalWorkspace: GeneralWorkspaceSummary?,
+        projects: [MobileProjectSummary],
+        inbox: MobileInboxSnapshot,
+        harnesses: [HarnessInfo]?,
+        activeRuns: [LiveRunSnapshot]?,
+        pendingElicitations: [PendingElicitationItem]?
+    ) {
+        self.protocolVersion = protocolVersion
+        self.runtimeId = runtimeId
+        self.instanceNonce = instanceNonce
+        self.currentSeq = currentSeq
+        self.hostName = hostName
+        self.client = client
+        self.generalWorkspace = generalWorkspace
+        self.projects = projects
+        self.inbox = inbox
+        self.harnesses = harnesses
+        self.activeRuns = activeRuns
+        self.pendingElicitations = pendingElicitations
+    }
 }
 
 /// Cross-device unified inbox entry preserving strict `(runtimeId, projectId, taskId)` isolation.

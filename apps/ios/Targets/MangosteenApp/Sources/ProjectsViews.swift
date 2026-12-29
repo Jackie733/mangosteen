@@ -220,7 +220,7 @@ struct ProjectTasksListView: View {
     @State private var tasks: [MobileTaskSummary] = []
     @State private var searchQuery = ""
     @State private var isLoading = false
-    @State private var errorMessage: String?
+    @State private var errorMessage: String? = nil
 
     var body: some View {
         VStack(spacing: 0) {

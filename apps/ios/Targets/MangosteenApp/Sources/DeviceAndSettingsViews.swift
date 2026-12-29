@@ -133,7 +133,7 @@ struct DeviceDetailView: View {
     let runtimeId: String
 
     @State private var isPinging = false
-    @State private var latestPingMs: Int?
+    @State private var latestPingMs: Int? = nil
     @State private var showRemoveConfirm = false
 
     private var record: PairedRuntimeRecord? {
@@ -441,10 +441,10 @@ struct NotificationsSettingsView: View {
     let appModel: AppModel
 
     @State private var selectedRuntimeId: String = ""
-    @State private var prefs: MobileNotificationPrefsResponse?
+    @State private var prefs: MobileNotificationPrefsResponse? = nil
     @State private var categories = MobileNotificationCategories()
     @State private var isLoading = false
-    @State private var statusMessage: String?
+    @State private var statusMessage: String? = nil
 
     var body: some View {
         ScrollView {
