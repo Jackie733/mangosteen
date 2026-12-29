@@ -32,6 +32,8 @@ import {
   type TaskSummary,
   type WorkspaceKind,
 } from "../core/types.ts";
+import type { AutomationService } from "../hub/automations.ts";
+import { handleAutomationApi } from "./automation_api.ts";
 import type { FeishuChannelManager } from "../hub/channels/feishu_manager.ts";
 import type { HubExecutor } from "../hub/executor.ts";
 import {
@@ -104,6 +106,7 @@ export const findProjectId = (cfg: HubConfig, root: string): string | undefined 
 
 interface HubApiContext {
   defaultRoot: string;
+  automations?: AutomationService;
   /** Present in Hub mode only. */
   feishu?: FeishuChannelManager;
   /** Present in Hub mode only: manages outbound WS tunnels from remote execution nodes. */
@@ -490,6 +493,12 @@ export function createHubApiHandler(context: HubApiContext) {
       ) {
         throw new MangosteenError("capability_unsupported", "节点视图不支持二跳访问其他远端节点项目");
       }
+    }
+
+    if (pathname === "/api/hub/automations" || pathname.startsWith("/api/hub/automations/")) {
+      if (!isLocal || runtimeRole !== "hub") throw new MangosteenError("forbidden", "自动化仅支持本机或 SSH 回环连接");
+      if (!context.automations) throw new MangosteenError("capability_unsupported", "请使用多项目 Hub 运行自动化");
+      return handleAutomationApi(req, pathname, context.automations);
     }
 
     if (pathname === "/api/hub/node-export" || pathname === "/api/hub/node-export/reload") {

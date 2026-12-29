@@ -1,0 +1,59 @@
+name: Mangosteen
+options:
+  bundleIdPrefix: dev.mangosteen
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+packages:
+  MangosteenCrypto:
+    path: Packages/MangosteenCrypto
+  MangosteenProtocol:
+    path: Packages/MangosteenProtocol
+  MangosteenTransport:
+    path: Packages/MangosteenTransport
+  MangosteenStore:
+    path: Packages/MangosteenStore
+  MangosteenDesignSystem:
+    path: Packages/MangosteenDesignSystem
+
+targets:
+  # Strictly single-target (0 Extensions, 0 App Groups) for 100% Free Apple ID & SideStore compatibility.
+  Mangosteen:
+    type: application
+    platform: iOS
+    sources:
+      - path: Targets/MangosteenApp/Sources
+    dependencies:
+      - package: MangosteenCrypto
+      - package: MangosteenProtocol
+      - package: MangosteenTransport
+      - package: MangosteenStore
+      - package: MangosteenDesignSystem
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.mangosteen.ios
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Mangosteen
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Mangosteen 使用局域网直连已配对的开发设备，所有流量均经 Noise 端到端加密。"
+        INFOPLIST_KEY_NSFaceIDUsageDescription: "Mangosteen 使用 Face ID 保护应用解锁与高风险审批/交付操作。"
+        INFOPLIST_KEY_NSCameraUsageDescription: "Mangosteen 仅在扫码配对开发设备时使用相机。"
+    info:
+      path: Targets/MangosteenApp/Info.plist
+      properties:
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.mangosteen.deeplink
+            CFBundleURLSchemes:
+              - mangosteen
+        NSBonjourServices:
+          - _mangosteen._tcp
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true

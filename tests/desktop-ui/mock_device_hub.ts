@@ -1,6 +1,8 @@
 import type { ServerWebSocket } from "bun";
 import { GENERAL_WORKSPACE_ID, SCHEMA_VERSION, type TaskDetail, type TaskSummary } from "../../src/core/types.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
+import type { AutomationService } from "../../src/hub/automations.ts";
+import { handleAutomationApi } from "../../src/server/automation_api.ts";
 
 export interface MockDeviceProjectSpec {
   id: string;
@@ -25,6 +27,7 @@ export interface MockDeviceHubSpec {
   deviceName: string;
   generation: number;
   projects: MockDeviceProjectSpec[];
+  automations?: AutomationService;
 }
 
 export interface RunningMockDeviceHub {
@@ -259,6 +262,13 @@ export function startMockDeviceHub(spec: MockDeviceHubSpec): RunningMockDeviceHu
 
       if (url.pathname === "/api/auth/status") {
         return jsonResponse(req, { required: false, authenticated: true });
+      }
+
+      if (spec.automations && url.pathname.startsWith("/api/hub/automations")) {
+        return handleAutomationApi(req, url.pathname, spec.automations).then((response) => {
+          for (const [name, value] of Object.entries(corsHeadersFor(req))) response.headers.set(name, value);
+          return response;
+        });
       }
 
       if (url.pathname === "/api/hub/state") {

@@ -106,6 +106,7 @@ export interface HubExecutorOptions {
 
 export interface ConsultTaskInput {
   question: string;
+  automation?: true;
   target?: ModelTarget;
   mentions?: TaskFileMention[];
   attachments?: AttachmentMeta[];
@@ -123,6 +124,7 @@ export interface StartRunOptions {
   dispatchReason: RunDispatchReason;
   userText: string;
   consultationQuestion?: string;
+  automation?: true;
   mode?: TaskInteractionMode;
   attachments?: AttachmentMeta[];
   mentions?: TaskFileMention[];

@@ -1,0 +1,25 @@
+services:
+  mangosteen-relay:
+    build:
+      context: ../..
+      dockerfile: deploy/ecs/Dockerfile.relay
+    container_name: mangosteen-blind-relay
+    restart: unless-stopped
+    environment:
+      RELAY_HOST: "0.0.0.0"
+      RELAY_PORT: "8787"
+      # Replace with a strong random secret (e.g. `openssl rand -hex 24`) to prevent third-party abuse.
+      RELAY_TOKEN: "${MANGOSTEEN_RELAY_TOKEN:?Set MANGOSTEEN_RELAY_TOKEN in .env}"
+    ports:
+      - "127.0.0.1:8787:8787"
+    mem_limit: 64m
+
+  bark-server:
+    image: finab/bark-server:latest
+    container_name: mangosteen-bark-server
+    restart: unless-stopped
+    volumes:
+      - ./bark-data:/data
+    ports:
+      - "127.0.0.1:8080:8080"
+    mem_limit: 64m

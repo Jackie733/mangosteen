@@ -1235,7 +1235,7 @@ export function connectMangosteenWs(options: ConnectMangosteenWsOptions = {}): (
                 ephemeral: msg.ephemeral === true,
               });
               const cachedDetail = queryClient.getQueryData<TaskDetailResponse>(qk.task(endedProjectId, endedTaskId));
-              const notice = buildRunEndedNotification({
+              const notice = msg.automation !== true && buildRunEndedNotification({
                 projectId: endedProjectId,
                 taskId: endedTaskId,
                 taskTitle: cachedDetail?.detail.state.title,

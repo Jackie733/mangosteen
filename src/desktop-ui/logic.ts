@@ -26,7 +26,7 @@ export type SettingsSection =
   | "mcp"
   | "connections"
   | "about";
-export type MainView = "inbox" | "workspace";
+export type MainView = "inbox" | "workspace" | "automations";
 export type DesktopSidebarMode = "timeline" | "projects";
 
 export function getDevicesWarningTone(

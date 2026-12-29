@@ -13,6 +13,7 @@ import {
   updateTaskProviderSession,
 } from "../../src/core/engine.ts";
 import { validateTaskState } from "../../src/core/validate.ts";
+import { queryAutomationTask } from "../../src/hub/automation_ask.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { DriverAttachOptions, HarnessRunDriver } from "../../src/hub/drivers/types.ts";
@@ -336,12 +337,7 @@ describe("Stage 2.2 — /ask Cross-Model Read-Only Oracle", () => {
     await executor.shutdownAll();
   });
 
-  test("fails fast with 409 when lead holds write lock, runs concurrently with read-only Plan, and keeps activeRun/activeOracleRun separate", async () => {
-    const { repoRoot } = makeTempGitRepo();
-    await initProject(repoRoot, { name: "OracleConcurrency" });
-    const task = await createTask(repoRoot, { title: "Concurrency Task" });
-    await createTaskWorktree(repoRoot, task.id);
-
+  function makeGatedExecutor() {
     const gates = new Map<string, { resolve: () => void }>();
     const startedKinds: string[] = [];
 
@@ -380,6 +376,50 @@ describe("Stage 2.2 — /ask Cross-Model Read-Only Oracle", () => {
       harnessProbe: async () => harnesses,
       driverRegistry: new RunDriverRegistry([gatedDriver]),
     });
+    return { executor, gates };
+  }
+
+  test("automated /ask returns its own answer and aborts without cancelling a concurrent Plan", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { name: "OracleAutomation" });
+    const { project } = registerHubProject(repoRoot);
+    const task = await createTask(repoRoot, { title: "Automation Task" });
+    await createTaskWorktree(repoRoot, task.id);
+    const { executor, gates } = makeGatedExecutor();
+    const action = { kind: "ask", projectId: project.id, taskId: task.id, question: "检查当前进展" } as const;
+    const controller = new AbortController();
+    try {
+      await executor.dispatchTaskTurn(repoRoot, task.id, {
+        text: "/plan 规划重构步骤",
+        mode: "plan",
+        runnerOverride: { harness: "codex", model: "gpt" },
+      });
+      const first = queryAutomationTask(executor, action, controller.signal);
+      await waitFor(() => gates.has("active_review:1"));
+      gates.get("active_review:1")!.resolve();
+      expect(await first).toEqual({ summary: "ok", text: "ok" });
+
+      const second = queryAutomationTask(executor, action, controller.signal);
+      await waitFor(() => gates.has("active_review:2"));
+      controller.abort(new Error("已取消自动化"));
+      await expect(second).rejects.toThrow("已取消自动化");
+      await waitFor(() => !executor.listActiveRuns(repoRoot).some((r) => r.action === "ask"));
+      expect(executor.listActiveRuns(repoRoot).map((r) => r.action)).toEqual(["plan"]);
+      gates.get("plan:0")!.resolve();
+      await waitFor(() => !executor.isTaskBusy(repoRoot, task.id));
+      expect(readTaskState(repoRoot, task.id).runs.filter((r) => r.action === "ask").map((r) => r.status))
+        .toEqual(["succeeded", "cancelled"]);
+    } finally {
+      await executor.shutdownAll();
+    }
+  });
+
+  test("fails fast with 409 when lead holds write lock, runs concurrently with read-only Plan, and keeps activeRun/activeOracleRun separate", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { name: "OracleConcurrency" });
+    const task = await createTask(repoRoot, { title: "Concurrency Task" });
+    await createTaskWorktree(repoRoot, task.id);
+    const { executor, gates } = makeGatedExecutor();
 
     const server = await startMangosteenServer({
       root: repoRoot,

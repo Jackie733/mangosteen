@@ -41,6 +41,9 @@ import {
   type NodeClientConfig,
   type NodeExportStatus,
 } from "../hub/nodes/types.ts";
+import { AutomationService } from "../hub/automations.ts";
+import { queryAutomationTask } from "../hub/automation_ask.ts";
+import { queryGitee } from "../hub/automation_gitee.ts";
 import { sendWebhookNotification, type AttentionNotificationKind } from "../hub/notifications.ts";
 import { PreviewManager } from "../hub/preview.ts";
 import { createProjectWatchers } from "../hub/project_watchers.ts";
@@ -80,12 +83,14 @@ import {
   type RuntimeEventSource,
 } from "./event_bus.ts";
 import { createHubApiHandler } from "./hub_api.ts";
+import { createMobileSubsystem, type MobileSubsystem } from "./mobile/index.ts";
 import { createProjectApiHandler, httpStatusForError, jsonResponse, readBody } from "./project_api.ts";
 import { createWebAssets } from "./web_assets.ts";
 
 type WsClientData =
-  | { kind: "ui"; scope: RuntimeEventScope; unsubscribe?: () => void }
+  | { kind: "ui"; scope: RuntimeEventScope; isLocal: boolean; unsubscribe?: () => void }
   | { kind: "node"; nodeId: string; nodeName: string; tokenHash: string }
+  | { kind: "mobile"; sessionId?: string }
   | { kind: "terminal"; termId: string; cursor?: number; isLocal?: boolean; unsubscribe?: () => void }
   | { kind: "remote_terminal"; nodeId: string; termId: string; cursor?: number; isLocal?: boolean; tunnelStream?: TunnelStreamHandle };
 
@@ -104,6 +109,8 @@ export interface StartMangosteenServerOptions {
   runtimeId?: string;
   /** Optional pre-resolved instanceNonce (defaults to `readRuntimeLockRecord(hubDir)?.instanceNonce ?? randomUUID()`). */
   instanceNonce?: string;
+  /** Injectable fetch implementation for Bark E2EE push tests. */
+  barkFetchImpl?: typeof fetch;
 }
 
 export interface MangosteenServerHandle {
@@ -264,6 +271,51 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
     });
   };
 
+  let mobileSubsystem: MobileSubsystem | undefined;
+
+  const dispatchMobileBark = (ev: Record<string, unknown>) => {
+    if (!mobileSubsystem) return;
+    if (ev.type === "elicitation.pending" && ev.item && typeof ev.item === "object" && !Array.isArray(ev.item)) {
+      const item = ev.item as { taskId?: unknown; root?: unknown; projectId?: unknown; elicitationId?: unknown };
+      if (typeof item.taskId === "string") {
+        const pid =
+          typeof item.projectId === "string"
+            ? item.projectId
+            : typeof item.root === "string" && hubMode
+              ? findHubProjectIdByRoot(item.root) ?? null
+              : null;
+        mobileSubsystem.notifyAttention({
+          category: "approval",
+          projectId: pid,
+          taskId: item.taskId,
+          elicitationId: typeof item.elicitationId === "string" ? item.elicitationId : null,
+        });
+      }
+      return;
+    }
+    if (ev.type === "task.attention" && typeof ev.taskId === "string") {
+      const kind = typeof ev.kind === "string" ? ev.kind : "attention";
+      const category =
+        kind === "elicitation"
+          ? "approval"
+          : kind === "ready_to_deliver"
+            ? "finished"
+            : "failure";
+      const pid =
+        typeof ev.projectId === "string"
+          ? ev.projectId
+          : typeof ev.root === "string" && hubMode
+            ? findHubProjectIdByRoot(ev.root) ?? null
+            : null;
+      mobileSubsystem.notifyAttention({
+        category,
+        projectId: pid,
+        taskId: ev.taskId,
+        elicitationId: null,
+      });
+    }
+  };
+
   const unsubExecutor = executor.subscribe((ev) => {
     let enrichedEv = ev;
     if (
@@ -279,6 +331,7 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
     broadcastUi(enrichedEv, "local");
     emitHubEvent({ ...enrichedEv, nodeId: LOCAL_NODE_ID });
     dispatchAttentionWebhook(enrichedEv);
+    dispatchMobileBark(enrichedEv);
   });
 
   const { ensureWatcherFor, closeWatcherFor, closeAll: closeAllWatchers } = createProjectWatchers((ev) => {
@@ -616,7 +669,23 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
     return next;
   };
 
+  const automations = hubMode ? new AutomationService(
+    hubDir,
+    async ({ action, token }, previous, now, signal) => {
+      if (action.kind === "ask") return { report: await queryAutomationTask(executor, action, signal), notify: true };
+      return queryGitee(action, token!, previous, now, signal);
+    },
+    (update) => {
+      // Private rule metadata must never enter the shared node export or non-loopback event stream.
+      const message = JSON.stringify({ type: "automation.updated", ...update });
+      for (const ws of uiSockets) {
+        if (ws.data.kind === "ui" && ws.data.isLocal && ws.data.scope === "local") ws.send(message);
+      }
+    },
+  ) : undefined;
+
   const handleApi = createHubApiHandler({
+    automations,
     feishu,
     nodeTunnel,
     remotePreviewProxy,
@@ -649,6 +718,24 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
     handleProjectApi,
   });
 
+  mobileSubsystem = createMobileSubsystem({
+    runtimeId,
+    instanceNonce,
+    hubDir,
+    hubMode,
+    defaultRoot,
+    executor,
+    eventBus,
+    handleHubApi: handleApi,
+    getLanAddressHint: () => {
+      if (actualBoundPort <= 0) return null;
+      const host = hostname === "0.0.0.0" || hostname === "::" ? "127.0.0.1" : hostname;
+      return `${host}:${actualBoundPort}`;
+    },
+    broadcastUi: (ev) => broadcastUi(ev, "local"),
+    barkFetchImpl: options.barkFetchImpl,
+  });
+
   const server = Bun.serve<WsClientData>({
     hostname,
     port: options.port ?? 0,
@@ -664,6 +751,17 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
         const upgraded = bunServer.upgrade(req, {
           data: { kind: "node", nodeId: nodeAuth.nodeId, nodeName: nodeAuth.name, tokenHash: nodeAuth.tokenHash },
         });
+        if (upgraded) return undefined;
+        return new Response("WebSocket upgrade failed", { status: 400 });
+      }
+
+      // Noise-authenticated mobile endpoint (Noise_XX pairing or Noise_IK 1-RTT session).
+      // Rejects cross-origin browser requests while permitting native mobile sockets without Origin.
+      if (url.pathname === "/ws/mobile") {
+        if (isCrossOriginRequest(req, allowedOrigins)) {
+          return new Response("Forbidden", { status: 403 });
+        }
+        const upgraded = bunServer.upgrade(req, { data: { kind: "mobile" } });
         if (upgraded) return undefined;
         return new Response("WebSocket upgrade failed", { status: 400 });
       }
@@ -764,7 +862,7 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
 
       if (url.pathname === "/ws") {
         const scope: RuntimeEventScope = url.searchParams.get("scope") === "local" ? "local" : "all";
-        const upgraded = bunServer.upgrade(req, { data: { kind: "ui", scope } });
+        const upgraded = bunServer.upgrade(req, { data: { kind: "ui", scope, isLocal: local } });
         if (upgraded) return undefined;
         return new Response("WebSocket upgrade failed", { status: 400 });
       }
@@ -801,7 +899,8 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
 
       if (url.pathname.startsWith("/api/")) {
         try {
-          const response = await handleApi(req, url, { isLocal: local });
+          const mobileAdminRes = await mobileSubsystem?.handleAdminApi(req, url, { isLocal: local });
+          const response = mobileAdminRes ?? (await handleApi(req, url, { isLocal: local }));
           const acceptEncoding = req.headers.get("accept-encoding") ?? "";
           const contentType = response.headers.get("content-type") ?? "";
           if (
@@ -843,6 +942,29 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
     },
     websocket: {
       open(ws) {
+        if (ws.data.kind === "mobile") {
+          if (!mobileSubsystem) {
+            ws.close(1011, "mobile subsystem unavailable");
+            return;
+          }
+          ws.data.sessionId = mobileSubsystem.channels.openSession({
+            sendBinary: (data) => {
+              try {
+                ws.sendBinary(data);
+              } catch {
+                // Ignore broken socket.
+              }
+            },
+            close: (code, reason) => {
+              try {
+                ws.close(code ?? 1000, reason ?? "");
+              } catch {
+                // Ignore.
+              }
+            },
+          });
+          return;
+        }
         if (ws.data.kind === "node") {
           nodeTunnel?.handleOpen(ws, ws.data.nodeId, ws.data.nodeName, ws.data.tokenHash);
           return;
@@ -914,6 +1036,9 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
         }
         uiSockets.add(ws);
         const uiData = ws.data;
+        if (automations && uiData.isLocal && uiData.scope === "local") {
+          ws.send(JSON.stringify({ type: "automation.updated", attentionCount: automations.attentionCount }));
+        }
         uiData.unsubscribe = eventBus.subscribe(createUiScopeFilter(uiData.scope), (event) => {
           try {
             ws.send(JSON.stringify(event));
@@ -925,6 +1050,12 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
         });
       },
       message(ws, message) {
+        if (ws.data.kind === "mobile") {
+          if (!mobileSubsystem || !ws.data.sessionId) return;
+          const bin = typeof message === "string" ? Buffer.from(message, "utf8") : message;
+          void mobileSubsystem.channels.handleBinaryMessage(ws.data.sessionId, bin);
+          return;
+        }
         if (ws.data.kind === "node") {
           nodeTunnel?.handleMessage(ws, ws.data.nodeId, message);
           return;
@@ -981,6 +1112,13 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
         }
       },
       close(ws, code, reason) {
+        if (ws.data.kind === "mobile") {
+          if (mobileSubsystem && ws.data.sessionId) {
+            mobileSubsystem.channels.closeSession(ws.data.sessionId);
+            ws.data.sessionId = undefined;
+          }
+          return;
+        }
         if (ws.data.kind === "node") {
           nodeTunnel?.handleClose(ws, ws.data.nodeId, code, reason);
           return;
@@ -1006,6 +1144,9 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
 
   const actualPort = server.port ?? 0;
   actualBoundPort = actualPort;
+  if (!isLoopbackBind(hostname)) {
+    mobileSubsystem?.startBonjour(actualPort);
+  }
   const serverUrl = hubBindUrl(hostname, actualPort);
   const startedAt = Date.now();
   if (hubMode) {
@@ -1057,9 +1198,11 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
       });
       // PR watcher alerts bypass executor events, so forward them to the phone channel explicitly.
       feishu?.notifyAttention({ root: ev.root, taskId: ev.taskId, kind: `pr_${ev.kind}`, title: ev.title, body: ev.body, at });
+      dispatchMobileBark({ type: "task.attention", root: ev.root, taskId: ev.taskId, kind: ev.kind });
     },
   });
   prWatcher.start();
+  automations?.start();
 
   executor.startHarnessDiscovery();
 
@@ -1078,6 +1221,7 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
     root: defaultRoot,
     stop() {
       exportStopped = true;
+      mobileSubsystem?.stop();
       teardownExportTransport();
       feishu?.stop();
       remotePreviewProxy?.stopAll();
@@ -1085,6 +1229,7 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
       handleApi.stop();
       unsubExecutor();
       prWatcher.stop();
+      automations?.stop();
       shutdownPromise ??= executor.shutdownAll();
       previewManager.stopAll();
       terminalManager.closeAll();

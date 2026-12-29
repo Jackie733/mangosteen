@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { GENERAL_WORKSPACE_ID } from "../../core/types.ts";
+import type { AutomationSeed } from "../../hub/automation_types.ts";
+import { toastManager } from "../../web/components/ui/toast.tsx";
 import { api } from "../../web/api.ts";
 import {
   DesktopComposerContext,
@@ -69,6 +71,7 @@ import type {
 } from "../types.ts";
 import { AddDeviceDialog, type AddDeviceTab } from "./AddDeviceDialog.tsx";
 import { AppTopBar } from "./AppTopBar.tsx";
+import { AutomationView } from "./AutomationView.tsx";
 import { DesktopSidebar } from "./DesktopSidebar.tsx";
 import { EditDeviceDialog } from "./EditDeviceDialog.tsx";
 import { InboxView, type InboxFilterMode, type WorkspaceBannerState } from "./InboxView.tsx";
@@ -133,6 +136,8 @@ export function DesktopMainApp() {
   const initialOverview = useMemo(() => readPersistedOverviewState(), []);
   const [sidebarOpen, setSidebarOpen] = useState(initialOverview.sidebarOpen);
   const [activeView, setActiveView] = useState<MainView>("inbox");
+  const [automationSeed, setAutomationSeed] = useState<AutomationSeed | null>(null);
+  const [automationCounts, setAutomationCounts] = useState<Record<string, number>>({});
   const [inboxFilter, setInboxFilter] = useState<InboxFilterMode>(initialOverview.inboxFilter);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("connections");
@@ -822,6 +827,16 @@ export function DesktopMainApp() {
 
     const unsubs = [
       listenTauri("desktop:workspace-changed", scheduleWorkspaceRefresh),
+      listenTauri<{ profileId: string; attentionCount: number; title?: string; body?: string }>(
+        "desktop:automation-updated",
+        ({ profileId, attentionCount, title, body }) => {
+          setAutomationCounts((counts) => counts[profileId] === attentionCount ? counts : { ...counts, [profileId]: attentionCount });
+          if (title && document.hasFocus()) {
+            const device = sourcesRef.current.find((source) => source.profileId === profileId);
+            toastManager.add({ title: device ? `${device.name} · ${title}` : title, description: body });
+          }
+        },
+      ),
       listenTauri<NavigatePayload>("desktop:navigate", (payload) => {
         applyNavigatePayloadRef.current(payload);
       }),
@@ -1010,6 +1025,26 @@ export function DesktopMainApp() {
       setActiveView("inbox");
     });
   }, [settingsSection, syncHash]);
+
+  const openAutomations = useCallback((seed: AutomationSeed | null) => {
+    requestCloseSettingsBeforeAction(() => {
+      setSettingsOpen(false);
+      syncHash(false, settingsSection);
+      setAutomationSeed(seed);
+      setActiveView("automations");
+    });
+  }, [settingsSection, syncHash]);
+
+  useEffect(() => {
+    if (activeView !== "workspace" || !activeSession || !activeProjectId || !selectedTaskId) return;
+    const fromMessage = (event: Event) => {
+      const question = (event as CustomEvent<string>).detail;
+      if (typeof question !== "string" || !question.trim()) return;
+      openAutomations({ profileId: activeSession.profileId, projectId: activeProjectId, taskId: selectedTaskId, question });
+    };
+    window.addEventListener("mgs:automation-from-message", fromMessage);
+    return () => window.removeEventListener("mgs:automation-from-message", fromMessage);
+  }, [activeView, activeSession, activeProjectId, selectedTaskId, openAutomations]);
 
   const handleTaskSelectedFromActiveDevice = useCallback(() => {
     requestCloseSettingsBeforeAction(() => {
@@ -1804,6 +1839,9 @@ export function DesktopMainApp() {
           onNewTask={handleNewTask}
           onNewGeneralChat={handleNewGeneralChat}
           onSelectAllTasks={handleSelectAllTasks}
+          onSelectAutomations={() => openAutomations(null)}
+          automationAttention={sources.reduce((count, source) =>
+            count + (source.status === "online" ? automationCounts[source.profileId] ?? 0 : 0), 0)}
           onOpenSettings={(sec) => {
             if (settingsOpen) {
               closeSettings();
@@ -1925,6 +1963,13 @@ export function DesktopMainApp() {
                 updateResult={updateResult}
                 onCheckUpdate={() => void handleCheckUpdate()}
                 onOpenExternalUrl={(url) => void desktopIpc.openExternalUrl(url).catch(() => {})}
+              />
+            ) : activeView === "automations" ? (
+              <AutomationView
+                sources={sources}
+                initialProfileId={automationSeed?.profileId ?? sources.find((s) => automationCounts[s.profileId] > 0)?.profileId ?? activeSession?.profileId ?? null}
+                seed={automationSeed}
+                onChanged={() => setAutomationSeed(null)}
               />
             ) : (
               <InboxView

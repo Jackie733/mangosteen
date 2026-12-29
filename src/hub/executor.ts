@@ -397,6 +397,11 @@ export class HubExecutor {
     return this.supervisor.getLiveRunCount();
   }
 
+  /** Includes the post-run phase while the reply is still being persisted. */
+  isRunActive(runId: string): boolean {
+    return this.supervisor.getRunHandle(runId) !== undefined;
+  }
+
   getActiveTaskIdsForRoot(root: string): Set<string> {
     return this.supervisor.getActiveTaskIdsForRoot(root);
   }
@@ -434,8 +439,17 @@ export class HubExecutor {
     return this.elicitationBroker.listPending(root ? { root: canonicalRoot(root) } : undefined);
   }
 
-  resolveElicitation(runId: string, elicitationId: string, payload: ElicitationResponsePayload) {
-    return this.elicitationBroker.resolve({ runId, elicitationId, response: payload });
+  getElicitationStatus(elicitationId: string) {
+    return this.elicitationBroker.getStatus(elicitationId);
+  }
+
+  resolveElicitation(
+    runId: string,
+    elicitationId: string,
+    payload: ElicitationResponsePayload,
+    resolvedBy?: string,
+  ) {
+    return this.elicitationBroker.resolve({ runId, elicitationId, response: payload, resolvedBy });
   }
 
   readRunLog(root: string, taskId: string, runId: string): string {
@@ -779,6 +793,7 @@ export class HubExecutor {
       dispatchReason: "slash_ask",
       userText: question,
       consultationQuestion: question,
+      automation: input.automation,
       runnerOverride: target,
       mentions: input.mentions,
       attachments: input.attachments,

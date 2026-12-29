@@ -1,0 +1,42 @@
+# Example Nginx reverse proxy for Mangosteen Blind Relay + self-hosted Bark Server.
+# Keep these on separate subdomains from your existing Authelia/Web portal so:
+# - Relay & Bark never pass through Authelia session cookies
+# - Existing Web/PWA & WireGuard portal stays 100% untouched.
+
+server {
+    listen 443 ssl http2;
+    server_name relay.mgs.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/relay.mgs.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/relay.mgs.example.com/privkey.pem;
+
+    location /v1/ {
+        proxy_pass http://127.0.0.1:8787/v1/;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+
+    location = /health {
+        proxy_pass http://127.0.0.1:8787/health;
+    }
+}
+
+server {
+    listen 443 ssl http2;
+    server_name bark.mgs.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/bark.mgs.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/bark.mgs.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}

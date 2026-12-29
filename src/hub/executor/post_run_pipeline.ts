@@ -317,6 +317,7 @@ export class PostRunPipeline {
             releaseRunBusyState();
             this.deps.emit({
               type: "run.ended",
+              automation: opts.automation,
               root: base,
               taskId: opts.taskId,
               run: {
@@ -430,6 +431,7 @@ export class PostRunPipeline {
             releaseRunBusyState();
             this.deps.emit({
               type: "run.ended",
+              automation: opts.automation,
               root: base,
               taskId: opts.taskId,
               run: {
@@ -1062,7 +1064,7 @@ export class PostRunPipeline {
           // `run.ended` and `task.updated` so any client refetching task detail on `run.ended`
           // immediately observes `isRunning: false` unless a queued turn starts next.
           releaseRunBusyState();
-          this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord });
+          this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord, automation: opts.automation });
           this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
           settledUpdateEmitted = true;
 

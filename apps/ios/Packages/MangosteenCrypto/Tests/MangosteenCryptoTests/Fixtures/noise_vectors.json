@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "prologueHex": "6d616e676f737465656e2d6d6f62696c652d653265652f7631",
+  "keys": {
+    "initiatorStaticPrivateHex": "0101010101010101010101010101010101010101010101010101010101010101",
+    "initiatorStaticPublicHex": "a4e09292b651c278b9772c569f5fa9bb13d906b46ab68c9df9dc2b4409f8a209",
+    "responderStaticPrivateHex": "0202020202020202020202020202020202020202020202020202020202020202",
+    "responderStaticPublicHex": "ce8d3ad1ccb633ec7b70c17814a5c76ecd029685050d344745ba05870e587d59",
+    "responderFingerprint": "CFA5 · 70C6 · 53BD · 212B",
+    "initiatorEphemeralPrivateHex": "0303030303030303030303030303030303030303030303030303030303030303",
+    "initiatorEphemeralPublicHex": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22",
+    "responderEphemeralPrivateHex": "0404040404040404040404040404040404040404040404040404040404040404",
+    "responderEphemeralPublicHex": "ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b"
+  },
+  "xx": {
+    "payload1Hex": "706169722d696e6974",
+    "msg1Hex": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22706169722d696e6974",
+    "payload2Hex": "706169722d72657370",
+    "msg2Hex": "ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10bffcf3d9d7e44ddd1fc370c31ff19ac9b3d6f8d4020d927ab41dd396933d649b85fe7cdadca1cc72585c58c6588d08a7e965022c8fe464b927a6199826ba9ceda8780470a994d0194e9",
+    "payload3Hex": "706169722d66696e",
+    "msg3Hex": "83e4288f16618a236f39315c841e0cf02e8bc3b147052ab0a386bbdd54ed693eec0838ae95e351a1b5ef323122ddc6e3915b8f3ed880239f4e2d36427cb51ed3f894529d1d65c5c5",
+    "handshakeHashHex": "5b9fd4b2fb0dd8ce2c1599f9d56fb72c6607ea9e6b13f1a10d60b862ce7ece6e",
+    "sasCode": "927676",
+    "sasFormatted": "927 676",
+    "transportInitToRespPlainHex": "68656c6c6f2d66726f6d2d696f73",
+    "transportInitToRespCipherHex": "a502aa21c357c2a181545815b8aaa610505c3bbf45d74104c4e639eb39ef",
+    "transportRespToInitPlainHex": "68656c6c6f2d66726f6d2d72756e74696d65",
+    "transportRespToInitCipherHex": "7168692b29ee25a52e1f8eb174ddebae0846117b51ae1aa5b864dde69314374aa56f"
+  },
+  "ik": {
+    "payload1Hex": "696b2d68656c6c6f",
+    "msg1Hex": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef2209a5444ba2d3c4b9d9f3472cb62f7f25ce1bf82ba40434e4226a0fbbd23172b2c311c7b223fc8ac0547df99389d5160d30803ae0b1064e94622c9c0dfda8d1e6c283cd29a039e5b0",
+    "payload2Hex": "696b2d61636b",
+    "msg2Hex": "ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10ba3b054e755afd9883b5a47f9c22d09c79de9a2c20b4d",
+    "handshakeHashHex": "9222f07283caabcae575c9a514b1eee66e23d850faaab9836372c942004e7772",
+    "sasCode": "415547",
+    "transportInitToRespPlainHex": "7270632d736e617073686f74",
+    "transportInitToRespCipherHex": "65a022cfd144ce1aac2b9165a9ca77f1f6807b3d58619ebf538a6c66",
+    "transportRespToInitPlainHex": "6576656e742d7365712d31",
+    "transportRespToInitCipherHex": "f848b46ed2af4de0036a9612a86dddf9f00008e2b0dfb39fc6c008"
+  }
+}
