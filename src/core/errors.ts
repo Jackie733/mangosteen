@@ -10,6 +10,7 @@ export type MangosteenErrorCode =
   | "revision_conflict"
   | "conflict"
   | "already_running"
+  | "runtime_already_running"
   | "invalid_transition"
   | "approval_required"
   | "acceptance_gate_failed"

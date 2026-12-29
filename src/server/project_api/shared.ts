@@ -85,6 +85,7 @@ export function httpStatusForError(error: unknown): number {
       case "conflict":
       case "invalid_transition":
       case "already_running":
+      case "runtime_already_running":
       case "lock_timeout":
       case "schema_mismatch":
         return 409;
