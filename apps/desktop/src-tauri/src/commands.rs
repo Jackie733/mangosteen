@@ -13,15 +13,20 @@ use crate::profiles::{
 };
 use crate::provisioner::{
     check_desktop_update, cross_check_runtime_identity, detect_environment, is_loopback_hub_url,
-    probe_hub_http, probe_local_cli_status, probe_ssh_cli_status, provision_local_mac_hub,
-    provision_local_node, provision_ssh_hub, provision_ssh_node, provision_wsl_hub,
-    provision_wsl_node, set_wsl_keepalive, validate_ssh_target, validate_wsl_distro_name,
-    wait_for_hub_reachable, wake_wsl_and_probe, CliStatusProbe, DesktopEnvironmentInfo,
-    DesktopUpdateCheckResult, HttpHubProbe, ProvisionResult, WslKeepaliveStatus,
+    parse_mobile_export_status_json, probe_hub_http, probe_local_cli_status, probe_ssh_cli_status,
+    provision_local_mac_hub, provision_local_node, provision_or_migrate_ssh_runtime,
+    provision_or_migrate_wsl_runtime, provision_or_upgrade_local_runtime, provision_ssh_hub,
+    provision_ssh_node, provision_wsl_hub, provision_wsl_node, run_mobile_export_local,
+    run_mobile_export_on_ssh, run_mobile_export_on_wsl, set_wsl_keepalive, validate_port,
+    validate_ssh_forward_spec, validate_ssh_target, validate_wsl_distro_name,
+    wait_for_hub_probe_with_scope_local, wait_for_hub_reachable, wake_wsl_and_probe,
+    CliStatusProbe, DesktopEnvironmentInfo, DesktopUpdateCheckResult, HttpHubProbe,
+    HubBootstrapOptions, MobileExportScriptOptions, ProvisionResult, SshForwardSpec,
+    WslKeepaliveStatus,
 };
 use crate::registry::{
     compute_deduplicated_badge_count, merge_workspace_items, now_ms, ConnectionStatus,
-    WorkspaceElicitationItem, WorkspaceInboxTaskItem, WorkspaceSourceSnapshot,
+    MobileExportStatus, WorkspaceElicitationItem, WorkspaceInboxTaskItem, WorkspaceSourceSnapshot,
 };
 use crate::tray::{refresh_tray_menu, show_main_window, update_tray_badge};
 use crate::windows::{
@@ -308,6 +313,8 @@ pub struct ProvisionWslNodeInput {
     pub hub_url: String,
     pub node_id: String,
     pub token: String,
+    #[serde(default)]
+    pub allow_insecure_lan: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -317,6 +324,8 @@ pub struct ProvisionSshNodeInput {
     pub hub_url: String,
     pub node_id: String,
     pub token: String,
+    #[serde(default)]
+    pub allow_insecure_lan: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -325,6 +334,8 @@ pub struct ProvisionLocalNodeInput {
     pub hub_url: String,
     pub node_id: String,
     pub token: String,
+    #[serde(default)]
+    pub allow_insecure_lan: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -333,6 +344,197 @@ pub struct ProvisionHubResponse {
     pub provision: ProvisionResult,
     pub profile: HubProfileView,
     pub profiles: Vec<HubProfileView>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshForwardInput {
+    pub ssh_target: String,
+    pub remote_host: Option<String>,
+    pub remote_port: Option<u16>,
+    pub local_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrateDeviceRuntimeInput {
+    pub kind: String,
+    pub wsl_distro: Option<String>,
+    pub ssh_target: Option<String>,
+    pub port: Option<u16>,
+    pub use_tunnel: Option<bool>,
+    pub name: Option<String>,
+    pub join_workspace: Option<bool>,
+    pub migrate_legacy_node: Option<bool>,
+    pub enable_mobile_export: Option<bool>,
+    pub allow_insecure_lan: Option<bool>,
+    pub ssh_forward: Option<SshForwardInput>,
+    pub enable_wsl_keepalive: Option<bool>,
+    pub force_upgrade: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceRuntimeProvisionResponse {
+    pub profile: HubProfileView,
+    pub profiles: Vec<HubProfileView>,
+    pub snapshot: WorkspaceSnapshot,
+    pub provision: ProvisionResult,
+    pub keepalive_status: Option<WslKeepaliveStatus>,
+    pub keepalive_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetMobileExportInput {
+    pub profile_id: String,
+    pub enabled: bool,
+    pub hub_url: Option<String>,
+    pub node_id: Option<String>,
+    pub token: Option<String>,
+    pub allow_insecure_lan: Option<bool>,
+    pub ssh_forward: Option<SshForwardInput>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetMobileExportResponse {
+    pub profile: HubProfileView,
+    pub mobile_export_status: MobileExportStatus,
+    pub snapshot: WorkspaceSnapshot,
+    pub logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedMigrateDeviceInput {
+    pub kind: HubProfileKind,
+    pub wsl_distro: Option<String>,
+    pub ssh_target: Option<String>,
+    pub port: u16,
+    pub use_tunnel: bool,
+    pub display_name: String,
+    pub join_workspace: bool,
+    pub enable_wsl_keepalive: bool,
+    pub bootstrap_options: HubBootstrapOptions,
+}
+
+pub fn validate_migrate_device_input(
+    input: &MigrateDeviceRuntimeInput,
+) -> Result<ValidatedMigrateDeviceInput, String> {
+    let port = validate_port(input.port.unwrap_or(4318), "服务端口")?;
+    let ssh_forward: Option<SshForwardSpec> = match input.ssh_forward {
+        Some(ref sf) => Some(validate_ssh_forward_spec(
+            &sf.ssh_target,
+            sf.remote_host.as_deref(),
+            sf.remote_port,
+            sf.local_port,
+        )?),
+        None => None,
+    };
+    let migrate_legacy_node = input.migrate_legacy_node.unwrap_or(true);
+    let enable_mobile_export = input.enable_mobile_export.unwrap_or(true);
+    let allow_insecure_lan = input.allow_insecure_lan.unwrap_or(false);
+    let force_upgrade = input.force_upgrade.unwrap_or(false);
+    let join_workspace = input.join_workspace.unwrap_or(true);
+    let custom_name = input
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    match input.kind.trim() {
+        "local_wsl" => {
+            let raw_distro = input
+                .wsl_distro
+                .as_deref()
+                .ok_or_else(|| "WSL 迁移必须指定 wslDistro".to_string())?;
+            let distro = validate_wsl_distro_name(raw_distro)?;
+            let display_name = custom_name.unwrap_or_else(|| format!("本机 WSL ({distro})"));
+            Ok(ValidatedMigrateDeviceInput {
+                kind: HubProfileKind::LocalWsl,
+                wsl_distro: Some(distro),
+                ssh_target: None,
+                port,
+                use_tunnel: false,
+                display_name,
+                join_workspace,
+                enable_wsl_keepalive: input.enable_wsl_keepalive.unwrap_or(false),
+                bootstrap_options: HubBootstrapOptions {
+                    host: "127.0.0.1".to_string(),
+                    port,
+                    force_upgrade,
+                    migrate_legacy_node,
+                    enable_mobile_export,
+                    allow_insecure_lan,
+                    ssh_forward,
+                    preserve_existing_bind: false,
+                },
+            })
+        }
+        "remote_ssh" => {
+            let raw_target = input
+                .ssh_target
+                .as_deref()
+                .ok_or_else(|| "SSH 迁移必须指定 sshTarget".to_string())?;
+            let ssh_target = validate_ssh_target(raw_target)?;
+            let use_tunnel = input.use_tunnel.unwrap_or(true);
+            let bind_host = if use_tunnel { "127.0.0.1" } else { "0.0.0.0" };
+            let display_name = custom_name.unwrap_or_else(|| format!("SSH · {ssh_target}"));
+            Ok(ValidatedMigrateDeviceInput {
+                kind: HubProfileKind::RemoteSsh,
+                wsl_distro: None,
+                ssh_target: Some(ssh_target),
+                port,
+                use_tunnel,
+                display_name,
+                join_workspace,
+                enable_wsl_keepalive: false,
+                bootstrap_options: HubBootstrapOptions {
+                    host: bind_host.to_string(),
+                    port,
+                    force_upgrade,
+                    migrate_legacy_node,
+                    enable_mobile_export,
+                    allow_insecure_lan,
+                    ssh_forward,
+                    preserve_existing_bind: false,
+                },
+            })
+        }
+        other => Err(format!(
+            "不支持的迁移设备类型「{other}」，仅支持 local_wsl 或 remote_ssh"
+        )),
+    }
+}
+
+pub fn validate_set_mobile_export_input(
+    input: &SetMobileExportInput,
+) -> Result<(String, MobileExportScriptOptions), String> {
+    let profile_id = input.profile_id.trim().to_string();
+    if profile_id.is_empty() {
+        return Err("缺少目标设备配置 ID (profileId)".to_string());
+    }
+    let ssh_forward = match input.ssh_forward {
+        Some(ref sf) => Some(validate_ssh_forward_spec(
+            &sf.ssh_target,
+            sf.remote_host.as_deref(),
+            sf.remote_port,
+            sf.local_port,
+        )?),
+        None => None,
+    };
+    let opts = MobileExportScriptOptions {
+        enabled: input.enabled,
+        hub_url: input.hub_url.clone(),
+        node_id: input.node_id.clone(),
+        token: input.token.clone(),
+        allow_insecure_lan: input.allow_insecure_lan.unwrap_or(false),
+        ssh_forward,
+    };
+    // Validate script options early (checks credentials pairing, URL, nodeId, insecure LAN opt-in).
+    let _ = crate::provisioner::build_mobile_export_script(&opts)?;
+    Ok((profile_id, opts))
 }
 
 // ---------- Origin Validation & Identity Helpers ----------
@@ -2892,6 +3094,593 @@ pub async fn desktop_provision_ssh_hub(
     .await
 }
 
+async fn fetch_live_mobile_export_status(
+    state: &DesktopAppState,
+    profile: &HubProfile,
+) -> Option<MobileExportStatus> {
+    let ephemeral_slot = if profile.kind == HubProfileKind::RemoteSsh
+        && profile.use_ssh_tunnel
+        && !profile.include_in_workspace
+    {
+        Some(format!("export-probe:{}", profile.id))
+    } else {
+        None
+    };
+    let effective_url =
+        resolve_effective_profile_url(state, profile, ephemeral_slot.as_deref())
+            .await
+            .ok()?;
+    let bearer = load_hub_password(&state.config_dir, &profile.id);
+    let base = effective_url.trim_end_matches('/');
+    let url = format!("{base}/api/hub/node-export");
+    let resp = apply_bearer_and_origin(
+        state
+            .bridge
+            .client_for(&url)
+            .get(&url)
+            .timeout(Duration::from_secs(5)),
+        base,
+        bearer.as_deref(),
+    )
+    .send()
+    .await
+    .ok();
+
+    if let Some(slot) = ephemeral_slot {
+        state.ssh_tunnel.stop_profile(&slot);
+    }
+
+    let res = resp?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let val = res.json::<Value>().await.ok()?;
+    Some(parse_mobile_export_status_json(&val))
+}
+
+/// 1-click install or legacy `mgs node` -> full Runtime migration for WSL2 or SSH devices.
+/// Offline-safe when target already has up-to-date `mgs` and `forceUpgrade` is false.
+#[tauri::command]
+pub async fn desktop_migrate_device_runtime(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    input: MigrateDeviceRuntimeInput,
+) -> Result<DeviceRuntimeProvisionResponse, String> {
+    require_bundled_origin(&window)?;
+    let validated = validate_migrate_device_input(&input)?;
+
+    let (existing_id, candidate_id, provision, effective_url) = match validated.kind {
+        HubProfileKind::LocalWsl => {
+            let distro = validated.wsl_distro.as_deref().unwrap_or("");
+            let existing = {
+                let cfg = state.config.lock().unwrap();
+                cfg.profiles
+                    .iter()
+                    .find(|p| matches_wsl_profile(p, distro, validated.port))
+                    .map(|p| p.id.clone())
+            };
+            let cand = existing.clone().unwrap_or_else(|| {
+                format!("hub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+            });
+            let prov = provision_or_migrate_wsl_runtime(
+                &app,
+                distro,
+                &validated.bootstrap_options,
+                true,
+            )
+            .await?;
+            let url = prov.url.clone();
+            (existing, cand, prov, url)
+        }
+        HubProfileKind::RemoteSsh => {
+            let ssh_target = validated.ssh_target.as_deref().unwrap_or("");
+            let existing = {
+                let cfg = state.config.lock().unwrap();
+                cfg.profiles
+                    .iter()
+                    .find(|p| matches_ssh_profile(p, ssh_target, validated.port))
+                    .map(|p| p.id.clone())
+            };
+            let cand = existing.clone().unwrap_or_else(|| {
+                format!("hub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+            });
+            let prov = provision_or_migrate_ssh_runtime(
+                &app,
+                ssh_target,
+                &validated.bootstrap_options,
+                validated.use_tunnel,
+                true,
+            )
+            .await?;
+
+            let eff = if validated.use_tunnel {
+                let tunnel_mgr = state.ssh_tunnel.clone();
+                let target_clone = ssh_target.to_string();
+                let pid_clone = cand.clone();
+                let remote_port = validated.port;
+                tauri::async_runtime::spawn_blocking(move || {
+                    tunnel_mgr.ensure_tunnel(&pid_clone, &target_clone, remote_port)
+                })
+                .await
+                .map_err(|e| format!("SSH 隧道任务异常: {e}"))??
+            } else {
+                prov.url.clone()
+            };
+            (existing, cand, prov, eff)
+        }
+        _ => return Err("仅支持 WSL2 或 SSH 设备一键迁移".to_string()),
+    };
+
+    let bearer = existing_id
+        .as_deref()
+        .and_then(|id| load_hub_password(&state.config_dir, id));
+    let http_probe =
+        wait_for_hub_probe_with_scope_local(&effective_url, bearer.as_deref(), Duration::from_secs(15))
+            .await;
+
+    if !http_probe.reachable {
+        if validated.kind == HubProfileKind::RemoteSsh && validated.use_tunnel && existing_id.is_none() {
+            state.ssh_tunnel.stop_profile(&candidate_id);
+        }
+        return Err(http_probe.error.unwrap_or_else(|| {
+            format!("Runtime 迁移脚本已执行，但无法访问 {effective_url}/api/health，请检查服务日志与端口")
+        }));
+    }
+
+    if http_probe.authenticated && !http_probe.supports_scope_local() {
+        return Err(
+            "目标服务已启动，但仍未声明 scope-local 能力（可能仍为旧版二进制或源码仓库未更新），请升级后再试"
+                .to_string(),
+        );
+    }
+
+    let cli_probe = if http_probe.authenticated {
+        match validated.kind {
+            HubProfileKind::LocalWsl => {
+                if let Some(d) = validated.wsl_distro.clone() {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        crate::provisioner::probe_wsl_cli_status(&d)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                } else {
+                    None
+                }
+            }
+            HubProfileKind::RemoteSsh => {
+                if let Some(t) = validated.ssh_target.clone() {
+                    tauri::async_runtime::spawn_blocking(move || probe_ssh_cli_status(&t))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let saved = {
+        let mut cfg = state.config.lock().unwrap();
+        let patch = ProfileMetadataPatch {
+            kind: Some(validated.kind.clone()),
+            wsl_distro: Some(validated.wsl_distro.clone()),
+            ssh_target: Some(validated.ssh_target.clone()),
+            ssh_remote_port: Some(if validated.kind == HubProfileKind::RemoteSsh {
+                Some(validated.port)
+            } else {
+                None
+            }),
+            use_ssh_tunnel: Some(validated.use_tunnel),
+            ..Default::default()
+        };
+        let profile = upsert_profile_with_meta(
+            &mut cfg,
+            Some(candidate_id.clone()),
+            validated.display_name.clone(),
+            provision.url.clone(),
+            true,
+            patch,
+        )?;
+        save_config(&state.config_dir, &cfg)?;
+        profile
+    };
+
+    if validated.join_workspace && http_probe.authenticated {
+        let cfg_snap = state.config.lock().unwrap().clone();
+        match evaluate_identity_and_capability(
+            &cfg_snap,
+            &saved,
+            &http_probe,
+            cli_probe.as_ref(),
+            false,
+        ) {
+            IdentityCheckOutcome::Verified(rt) => {
+                let mut cfg = state.config.lock().unwrap();
+                if let Some(p) = cfg.profiles.iter_mut().find(|p| p.id == saved.id) {
+                    p.runtime_id = Some(rt);
+                    p.include_in_workspace = true;
+                    save_config(&state.config_dir, &cfg)?;
+                }
+                spawn_profile_watcher(app.clone(), saved.id.clone());
+            }
+            IdentityCheckOutcome::UpgradeRequired(msg) => return Err(msg),
+            IdentityCheckOutcome::DuplicateRuntime {
+                existing_profile_name,
+                ..
+            } => {
+                return Err(format!(
+                    "该设备运行时已绑定至已有配置「{existing_profile_name}」，请直接使用已有连接"
+                ));
+            }
+            IdentityCheckOutcome::IdentityMismatch { message, .. } => return Err(message),
+        }
+    } else if saved.include_in_workspace {
+        spawn_profile_watcher(app.clone(), saved.id.clone());
+    }
+
+    let mut keepalive_status = None;
+    let mut keepalive_error = None;
+    if validated.kind == HubProfileKind::LocalWsl && validated.enable_wsl_keepalive {
+        if let Some(distro) = validated.wsl_distro.clone() {
+            match tauri::async_runtime::spawn_blocking(move || set_wsl_keepalive(&distro, true))
+                .await
+                .map_err(|e| format!("配置 WSL 登录保活任务异常: {e}"))
+                .and_then(|r| r)
+            {
+                Ok(ka) => {
+                    {
+                        let mut cfg = state.config.lock().unwrap();
+                        if let Some(p) = cfg.profiles.iter_mut().find(|p| p.id == saved.id) {
+                            p.wsl_keepalive_enabled = true;
+                            let _ = save_config(&state.config_dir, &cfg);
+                        }
+                    }
+                    state.registry.update_keepalive_status(&saved.id, ka.clone());
+                    keepalive_status = Some(ka);
+                }
+                Err(err) => {
+                    let _ = app.emit(
+                        "desktop:provision-log",
+                        crate::provisioner::ProvisionLogEvent {
+                            line: format!("提示：开启 WSL 登录保活未成功（不影响 Runtime 运行）：{err}"),
+                            stream: "stderr".to_string(),
+                        },
+                    );
+                    keepalive_error = Some(err);
+                }
+            }
+        }
+    }
+
+    let mut final_provision = provision;
+    if final_provision.version.is_none() {
+        final_provision.version = http_probe.hub_version.clone();
+    }
+
+    let cfg_clone = state.config.lock().unwrap().clone();
+    refresh_tray_menu(&app, &cfg_clone);
+    emit_workspace_changed_and_badge(&app);
+
+    let profiles = build_profile_views(&state);
+    let profile = profiles
+        .iter()
+        .find(|p| p.id == saved.id)
+        .cloned()
+        .ok_or_else(|| "读取迁移后的设备配置失败".to_string())?;
+    Ok(DeviceRuntimeProvisionResponse {
+        profile,
+        profiles,
+        snapshot: build_workspace_snapshot(&state),
+        provision: final_provision,
+        keepalive_status,
+        keepalive_error,
+    })
+}
+
+/// 1-click upgrade for an existing `upgrade_required` (or online) WSL/SSH/local Runtime profile.
+/// Preserves existing bind host/port, projects, and node export config; never clobbers source installs.
+#[tauri::command]
+pub async fn desktop_upgrade_device_runtime(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    profile_id: String,
+) -> Result<DeviceRuntimeProvisionResponse, String> {
+    require_bundled_origin(&window)?;
+    let clean_id = profile_id.trim();
+    if clean_id.is_empty() {
+        return Err("缺少目标设备配置 ID (profileId)".to_string());
+    }
+
+    let profile = {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles
+            .iter()
+            .find(|p| p.id == clean_id)
+            .cloned()
+            .ok_or_else(|| "未找到目标 Hub 配置".to_string())?
+    };
+
+    let (provision, effective_url) = match profile.kind {
+        HubProfileKind::LocalWsl => {
+            let distro = profile
+                .wsl_distro
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "该 WSL2 配置缺少发行版名称，无法自动升级".to_string())?;
+            let port = profile_url_port(&profile.url);
+            let opts = HubBootstrapOptions {
+                host: "127.0.0.1".to_string(),
+                port,
+                force_upgrade: true,
+                migrate_legacy_node: false,
+                enable_mobile_export: false,
+                allow_insecure_lan: false,
+                ssh_forward: None,
+                preserve_existing_bind: true,
+            };
+            let prov = provision_or_migrate_wsl_runtime(&app, &distro, &opts, true).await?;
+            let eff = prov.url.clone();
+            (prov, eff)
+        }
+        HubProfileKind::RemoteSsh => {
+            let ssh_target = profile
+                .ssh_target
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "该 SSH 配置缺少 SSH 主机名，无法自动升级".to_string())?;
+            let port = profile
+                .ssh_remote_port
+                .unwrap_or_else(|| profile_url_port(&profile.url));
+            let bind_host = if profile.use_ssh_tunnel {
+                "127.0.0.1"
+            } else {
+                "0.0.0.0"
+            };
+            let opts = HubBootstrapOptions {
+                host: bind_host.to_string(),
+                port,
+                force_upgrade: true,
+                migrate_legacy_node: false,
+                enable_mobile_export: false,
+                allow_insecure_lan: false,
+                ssh_forward: None,
+                preserve_existing_bind: true,
+            };
+            let prov = provision_or_migrate_ssh_runtime(
+                &app,
+                &ssh_target,
+                &opts,
+                profile.use_ssh_tunnel,
+                true,
+            )
+            .await?;
+            let eff = resolve_effective_profile_url(&state, &profile, None).await?;
+            (prov, eff)
+        }
+        HubProfileKind::LocalMac => {
+            let port = profile_url_port(&profile.url);
+            let opts = HubBootstrapOptions {
+                host: "127.0.0.1".to_string(),
+                port,
+                force_upgrade: true,
+                migrate_legacy_node: false,
+                enable_mobile_export: false,
+                allow_insecure_lan: false,
+                ssh_forward: None,
+                preserve_existing_bind: true,
+            };
+            let prov = provision_or_upgrade_local_runtime(&app, &opts, true).await?;
+            let eff = prov.url.clone();
+            (prov, eff)
+        }
+        HubProfileKind::ManualUrl => {
+            return Err(
+                "手动 URL 配置缺少本机/WSL/SSH 执行通道，请在目标主机执行升级脚本或改用 WSL / SSH 设备配置"
+                    .to_string(),
+            );
+        }
+    };
+
+    let bearer = load_hub_password(&state.config_dir, &profile.id);
+    let http_probe =
+        wait_for_hub_probe_with_scope_local(&effective_url, bearer.as_deref(), Duration::from_secs(15))
+            .await;
+
+    if !http_probe.reachable {
+        return Err(http_probe.error.unwrap_or_else(|| {
+            format!("升级完成但健康检查超时（{effective_url}/api/health 不可达），请检查远端服务日志")
+        }));
+    }
+    if http_probe.authenticated && !http_probe.supports_scope_local() {
+        return Err(
+            "服务重启后仍未声明 scope-local 能力；若该设备为源码仓库安装模式，请在仓库执行 git pull && bun install 后重启服务"
+                .to_string(),
+        );
+    }
+
+    // Bind runtimeId if previously unbound and valid, then refresh/restart watcher cleanly.
+    if http_probe.authenticated {
+        let cli_probe = match profile.kind {
+            HubProfileKind::LocalWsl => {
+                if let Some(d) = profile.wsl_distro.clone() {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        crate::provisioner::probe_wsl_cli_status(&d)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                } else {
+                    None
+                }
+            }
+            HubProfileKind::RemoteSsh => {
+                if let Some(t) = profile.ssh_target.clone() {
+                    tauri::async_runtime::spawn_blocking(move || probe_ssh_cli_status(&t))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                } else {
+                    None
+                }
+            }
+            HubProfileKind::LocalMac => {
+                tauri::async_runtime::spawn_blocking(probe_local_cli_status)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            }
+            HubProfileKind::ManualUrl => None,
+        };
+        let cfg_snap = state.config.lock().unwrap().clone();
+        if let IdentityCheckOutcome::Verified(rt) = evaluate_identity_and_capability(
+            &cfg_snap,
+            &profile,
+            &http_probe,
+            cli_probe.as_ref(),
+            false,
+        ) {
+            let mut cfg = state.config.lock().unwrap();
+            if let Some(p) = cfg.profiles.iter_mut().find(|p| p.id == profile.id) {
+                if p.runtime_id.is_none() {
+                    p.runtime_id = Some(rt);
+                    let _ = save_config(&state.config_dir, &cfg);
+                }
+            }
+        }
+    }
+
+    if profile.include_in_workspace {
+        spawn_profile_watcher(app.clone(), profile.id.clone());
+    }
+
+    let mut final_provision = provision;
+    if final_provision.version.is_none() {
+        final_provision.version = http_probe.hub_version.clone();
+    }
+
+    let cfg_clone = state.config.lock().unwrap().clone();
+    refresh_tray_menu(&app, &cfg_clone);
+    emit_workspace_changed_and_badge(&app);
+
+    let profiles = build_profile_views(&state);
+    let updated_view = profiles
+        .iter()
+        .find(|p| p.id == profile.id)
+        .cloned()
+        .ok_or_else(|| "读取升级后的设备配置失败".to_string())?;
+    Ok(DeviceRuntimeProvisionResponse {
+        profile: updated_view,
+        profiles,
+        snapshot: build_workspace_snapshot(&state),
+        provision: final_provision,
+        keepalive_status: None,
+        keepalive_error: None,
+    })
+}
+
+/// 1-click enable, disable, or configure outbound mobile export (`mgs node export`) on an existing Runtime.
+#[tauri::command]
+pub async fn desktop_set_mobile_export(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    input: SetMobileExportInput,
+) -> Result<SetMobileExportResponse, String> {
+    require_bundled_origin(&window)?;
+    let (profile_id, opts) = validate_set_mobile_export_input(&input)?;
+
+    let profile = {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| "未找到目标 Hub 配置".to_string())?
+    };
+
+    let (logs, cli_export_json) = match profile.kind {
+        HubProfileKind::LocalWsl => {
+            let distro = profile
+                .wsl_distro
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "该 WSL2 配置缺少发行版名称".to_string())?;
+            run_mobile_export_on_wsl(&app, &distro, &opts).await?
+        }
+        HubProfileKind::RemoteSsh => {
+            let ssh_target = profile
+                .ssh_target
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "该 SSH 配置缺少 SSH 主机名".to_string())?;
+            run_mobile_export_on_ssh(&app, &ssh_target, &opts).await?
+        }
+        HubProfileKind::LocalMac => run_mobile_export_local(&app, &opts).await?,
+        HubProfileKind::ManualUrl => {
+            if !cfg!(target_os = "windows") && is_loopback_hub_url(&profile.url) {
+                run_mobile_export_local(&app, &opts).await?
+            } else {
+                return Err(
+                    "该手动 URL 配置未关联本机/WSL/SSH 执行通道，请在目标设备运行 mgs node export 命令"
+                        .to_string(),
+                );
+            }
+        }
+    };
+
+    // Refresh live `GET /api/hub/node-export` from the target Runtime, falling back to CLI JSON if unreachable.
+    let live_status = fetch_live_mobile_export_status(&state, &profile).await;
+    let mobile_export_status = live_status.unwrap_or_else(|| {
+        cli_export_json
+            .as_ref()
+            .map(parse_mobile_export_status_json)
+            .unwrap_or_else(|| MobileExportStatus {
+                state: if opts.enabled {
+                    "disconnected".to_string()
+                } else {
+                    "disabled".to_string()
+                },
+                enabled: opts.enabled,
+                connected: false,
+                node_id: opts.node_id.clone(),
+                hub_url: opts.hub_url.clone(),
+                error: None,
+            })
+    });
+
+    let _ = state.registry.trigger_refresh(&profile.id);
+    emit_workspace_changed_and_badge(&app);
+
+    let mut snapshot = build_workspace_snapshot(&state);
+    if let Some(src) = snapshot
+        .sources
+        .iter_mut()
+        .find(|s| s.profile_id == profile.id)
+    {
+        src.mobile_export_status = mobile_export_status.clone();
+    }
+
+    let profiles = build_profile_views(&state);
+    let updated_view = profiles
+        .into_iter()
+        .find(|p| p.id == profile.id)
+        .ok_or_else(|| "读取更新后的设备配置失败".to_string())?;
+
+    Ok(SetMobileExportResponse {
+        profile: updated_view,
+        mobile_export_status,
+        snapshot,
+        logs,
+    })
+}
+
 async fn confirm_native_node_provisioning(
     app: &AppHandle,
     target_desc: String,
@@ -2901,15 +3690,15 @@ async fn confirm_native_node_provisioning(
     let app_clone = app.clone();
     let approved = tauri::async_runtime::spawn_blocking(move || {
         let message = format!(
-            "当前工作台请求自动配置并启动执行节点：\n\n• 目标环境：{target_desc}\n• 节点 ID：{node_id}\n• 回连主控 Hub：{hub_url}\n\n确认后将使用你的本机权限在目标环境中安装/配置 mgs node 并连接至上述 Hub 地址。仅在你信任当前主控服务器时允许。"
+            "当前工作台请求将目标环境接入主控 Hub（手机 / 聚合入口）：\n\n• 目标环境：{target_desc}\n• 节点 ID：{node_id}\n• 目标主控 Hub：{hub_url}\n\n确认后将使用你的本机权限执行配置：\n• 若目标环境已安装或运行完整 Mangosteen Runtime，将仅保存凭据并启用出站共享（mgs node export enable），不会重复安装 mgs node 服务；\n• 若目标环境尚未部署完整 Runtime，将以无头执行节点（mgs node）模式安装并连接。\n\n仅在你信任上述主控服务器时允许。"
         );
         app_clone
             .dialog()
             .message(message)
-            .title("确认自动接入执行节点")
+            .title("确认开启节点共享 / 接入执行节点")
             .kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::OkCancelCustom(
-                "允许接入".to_string(),
+                "允许配置".to_string(),
                 "取消".to_string(),
             ))
             .blocking_show()
@@ -2917,7 +3706,7 @@ async fn confirm_native_node_provisioning(
     .await
     .map_err(|e| format!("弹出确认对话框失败: {e}"))?;
     if !approved {
-        return Err("已取消自动接入执行节点".to_string());
+        return Err("已取消节点共享 / 执行节点配置".to_string());
     }
     Ok(())
 }
@@ -2939,8 +3728,15 @@ pub async fn desktop_provision_wsl_node(
         input.node_id.clone(),
     )
     .await?;
-    let result =
-        provision_wsl_node(&app, &distro, &clean_hub_url, &input.node_id, &input.token).await?;
+    let result = provision_wsl_node(
+        &app,
+        &distro,
+        &clean_hub_url,
+        &input.node_id,
+        &input.token,
+        input.allow_insecure_lan.unwrap_or(false),
+    )
+    .await?;
     {
         let mut cfg = state.config.lock().unwrap();
         cfg.node_wsl_map
@@ -2976,6 +3772,7 @@ pub async fn desktop_provision_ssh_node(
         &clean_hub_url,
         &input.node_id,
         &input.token,
+        input.allow_insecure_lan.unwrap_or(false),
     )
     .await
 }
@@ -3004,7 +3801,14 @@ pub async fn desktop_provision_local_node(
         input.node_id.clone(),
     )
     .await?;
-    provision_local_node(&app, &clean_hub_url, &input.node_id, &input.token).await
+    provision_local_node(
+        &app,
+        &clean_hub_url,
+        &input.node_id,
+        &input.token,
+        input.allow_insecure_lan.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -3262,5 +4066,188 @@ mod tests {
             updated_at: 1,
         };
         assert!(!is_profile_local_hub(&tunneled_ssh));
+    }
+
+    #[test]
+    fn validates_migrate_device_and_mobile_export_inputs_strictly() {
+        let valid_wsl = validate_migrate_device_input(&MigrateDeviceRuntimeInput {
+            kind: "local_wsl".into(),
+            wsl_distro: Some("Ubuntu-22.04".into()),
+            ssh_target: None,
+            port: None,
+            use_tunnel: None,
+            name: None,
+            join_workspace: None,
+            migrate_legacy_node: None,
+            enable_mobile_export: None,
+            allow_insecure_lan: None,
+            ssh_forward: Some(SshForwardInput {
+                ssh_target: "tsien@ubuntu".into(),
+                remote_host: None,
+                remote_port: None,
+                local_port: None,
+            }),
+            enable_wsl_keepalive: Some(true),
+            force_upgrade: None,
+        })
+        .unwrap();
+        assert_eq!(valid_wsl.kind, HubProfileKind::LocalWsl);
+        assert_eq!(valid_wsl.port, 4318);
+        assert!(valid_wsl.bootstrap_options.migrate_legacy_node);
+        assert!(valid_wsl.bootstrap_options.enable_mobile_export);
+        assert!(!valid_wsl.bootstrap_options.allow_insecure_lan);
+        assert!(valid_wsl.enable_wsl_keepalive);
+        assert_eq!(
+            valid_wsl.bootstrap_options.ssh_forward.unwrap().local_port,
+            14318
+        );
+
+        let valid_ssh = validate_migrate_device_input(&MigrateDeviceRuntimeInput {
+            kind: "remote_ssh".into(),
+            wsl_distro: None,
+            ssh_target: Some("dev@192.168.1.116".into()),
+            port: Some(4320),
+            use_tunnel: Some(true),
+            name: Some("Ubuntu Prod".into()),
+            join_workspace: Some(true),
+            migrate_legacy_node: Some(true),
+            enable_mobile_export: Some(false),
+            allow_insecure_lan: Some(false),
+            ssh_forward: None,
+            enable_wsl_keepalive: Some(true),
+            force_upgrade: Some(true),
+        })
+        .unwrap();
+        assert_eq!(valid_ssh.kind, HubProfileKind::RemoteSsh);
+        assert_eq!(valid_ssh.bootstrap_options.host, "127.0.0.1");
+        assert_eq!(valid_ssh.port, 4320);
+        assert!(!valid_ssh.enable_wsl_keepalive);
+        assert!(valid_ssh.bootstrap_options.force_upgrade);
+
+        // Rejects invalid kind, port 0, option injection, missing distro/target.
+        assert!(validate_migrate_device_input(&MigrateDeviceRuntimeInput {
+            kind: "manual_url".into(),
+            wsl_distro: None,
+            ssh_target: None,
+            port: None,
+            use_tunnel: None,
+            name: None,
+            join_workspace: None,
+            migrate_legacy_node: None,
+            enable_mobile_export: None,
+            allow_insecure_lan: None,
+            ssh_forward: None,
+            enable_wsl_keepalive: None,
+            force_upgrade: None,
+        })
+        .is_err());
+
+        assert!(validate_migrate_device_input(&MigrateDeviceRuntimeInput {
+            kind: "local_wsl".into(),
+            wsl_distro: Some("Ubuntu;rm -rf /".into()),
+            ssh_target: None,
+            port: Some(4318),
+            use_tunnel: None,
+            name: None,
+            join_workspace: None,
+            migrate_legacy_node: None,
+            enable_mobile_export: None,
+            allow_insecure_lan: None,
+            ssh_forward: None,
+            enable_wsl_keepalive: None,
+            force_upgrade: None,
+        })
+        .is_err());
+
+        assert!(validate_migrate_device_input(&MigrateDeviceRuntimeInput {
+            kind: "remote_ssh".into(),
+            wsl_distro: None,
+            ssh_target: Some("-oProxyCommand=evil".into()),
+            port: Some(4318),
+            use_tunnel: None,
+            name: None,
+            join_workspace: None,
+            migrate_legacy_node: None,
+            enable_mobile_export: None,
+            allow_insecure_lan: None,
+            ssh_forward: None,
+            enable_wsl_keepalive: None,
+            force_upgrade: None,
+        })
+        .is_err());
+
+        assert!(validate_migrate_device_input(&MigrateDeviceRuntimeInput {
+            kind: "local_wsl".into(),
+            wsl_distro: Some("Ubuntu".into()),
+            ssh_target: None,
+            port: Some(0),
+            use_tunnel: None,
+            name: None,
+            join_workspace: None,
+            migrate_legacy_node: None,
+            enable_mobile_export: None,
+            allow_insecure_lan: None,
+            ssh_forward: None,
+            enable_wsl_keepalive: None,
+            force_upgrade: None,
+        })
+        .is_err());
+
+        // Mobile export validation
+        assert!(validate_set_mobile_export_input(&SetMobileExportInput {
+            profile_id: "   ".into(),
+            enabled: false,
+            hub_url: None,
+            node_id: None,
+            token: None,
+            allow_insecure_lan: None,
+            ssh_forward: None,
+        })
+        .is_err());
+
+        assert!(validate_set_mobile_export_input(&SetMobileExportInput {
+            profile_id: "hub-wsl".into(),
+            enabled: false,
+            hub_url: None,
+            node_id: None,
+            token: None,
+            allow_insecure_lan: None,
+            ssh_forward: None,
+        })
+        .is_ok());
+
+        // Enable with existing node_client.json (no creds passed) succeeds.
+        assert!(validate_set_mobile_export_input(&SetMobileExportInput {
+            profile_id: "hub-wsl".into(),
+            enabled: true,
+            hub_url: None,
+            node_id: None,
+            token: None,
+            allow_insecure_lan: None,
+            ssh_forward: None,
+        })
+        .is_ok());
+
+        // Non-loopback HTTP requires explicit allowInsecureLan opt-in.
+        assert!(validate_set_mobile_export_input(&SetMobileExportInput {
+            profile_id: "hub-wsl".into(),
+            enabled: true,
+            hub_url: Some("http://192.168.1.116:4318".into()),
+            node_id: Some("wsl".into()),
+            token: Some("mgsn_validtok".into()),
+            allow_insecure_lan: Some(false),
+            ssh_forward: None,
+        })
+        .is_err());
+        assert!(validate_set_mobile_export_input(&SetMobileExportInput {
+            profile_id: "hub-wsl".into(),
+            enabled: true,
+            hub_url: Some("http://192.168.1.116:4318".into()),
+            node_id: Some("wsl".into()),
+            token: Some("mgsn_validtok".into()),
+            allow_insecure_lan: Some(true),
+            ssh_forward: None,
+        })
+        .is_ok());
     }
 }

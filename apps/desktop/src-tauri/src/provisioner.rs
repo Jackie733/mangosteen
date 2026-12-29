@@ -57,6 +57,11 @@ pub struct ProvisionResult {
     pub version: Option<String>,
     pub service_mode: Option<String>,
     pub logs: Vec<String>,
+    pub mode: Option<String>,
+    pub migrated_legacy_node: bool,
+    pub mobile_export_enabled: bool,
+    pub upgraded_binary: bool,
+    pub backup_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,12 +118,75 @@ pub struct WslKeepaliveStatus {
     pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-struct BootstrapJsonLine {
-    ok: Option<bool>,
-    url: Option<String>,
-    service_mode: Option<String>,
+pub struct BootstrapJsonLine {
+    pub ok: Option<bool>,
+    pub mode: Option<String>,
+    pub url: Option<String>,
+    pub service_mode: Option<String>,
+    #[serde(default)]
+    pub migrated_legacy_node: bool,
+    #[serde(default)]
+    pub mobile_export_enabled: bool,
+    #[serde(default)]
+    pub upgraded_binary: bool,
+    pub backup_dir: Option<String>,
+    pub export_status: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SshForwardSpec {
+    pub ssh_target: String,
+    pub remote_host: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubBootstrapOptions {
+    pub host: String,
+    pub port: u16,
+    pub force_upgrade: bool,
+    pub migrate_legacy_node: bool,
+    pub enable_mobile_export: bool,
+    pub allow_insecure_lan: bool,
+    pub ssh_forward: Option<SshForwardSpec>,
+    pub preserve_existing_bind: bool,
+}
+
+impl HubBootstrapOptions {
+    pub fn simple(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            force_upgrade: false,
+            migrate_legacy_node: false,
+            enable_mobile_export: false,
+            allow_insecure_lan: false,
+            ssh_forward: None,
+            preserve_existing_bind: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobileExportScriptOptions {
+    pub enabled: bool,
+    pub hub_url: Option<String>,
+    pub node_id: Option<String>,
+    pub token: Option<String>,
+    pub allow_insecure_lan: bool,
+    pub ssh_forward: Option<SshForwardSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetMgsState {
+    Missing,
+    Outdated,
+    UpToDate,
+    SourceInstall,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +199,106 @@ pub struct ResolvedHubReleaseInstaller {
 /// explicitly requested deploy/upgrade AND `mgs` is not already installed on the target.
 pub fn should_fetch_remote_installer(has_installed_mgs: bool, allow_remote_download: bool) -> bool {
     !has_installed_mgs && allow_remote_download
+}
+
+/// Pure policy check for Runtime install / migration / upgrade:
+/// - NEVER fetches remote installer for a source-repo install (protects local checkout).
+/// - Offline-safe when `mgs` is already up-to-date and `force_upgrade` is false.
+/// - Fetches installer when `mgs` is missing/outdated or `force_upgrade` is explicitly requested.
+pub fn should_fetch_installer_for_target(
+    state: TargetMgsState,
+    force_upgrade: bool,
+    allow_remote_download: bool,
+) -> bool {
+    if !allow_remote_download {
+        return false;
+    }
+    match state {
+        TargetMgsState::SourceInstall => false,
+        TargetMgsState::Missing | TargetMgsState::Outdated => true,
+        TargetMgsState::UpToDate => force_upgrade,
+    }
+}
+
+pub fn validate_port(port: u16, label: &str) -> Result<u16, String> {
+    if port == 0 {
+        return Err(format!("{label}必须在 1..=65535 范围内"));
+    }
+    Ok(port)
+}
+
+pub fn validate_bind_or_remote_host(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label}不能为空"));
+    }
+    if trimmed.len() > 253 {
+        return Err(format!("{label}过长"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{label}不能以 '-' 开头"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'))
+    {
+        return Err(format!("{label}包含非法字符，仅支持主机名或 IPv4/IPv6 地址"));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_ssh_forward_spec(
+    ssh_target: &str,
+    remote_host: Option<&str>,
+    remote_port: Option<u16>,
+    local_port: Option<u16>,
+) -> Result<SshForwardSpec, String> {
+    let clean_target = validate_ssh_target(ssh_target)?;
+    let clean_remote_host = validate_bind_or_remote_host(
+        remote_host.unwrap_or("127.0.0.1"),
+        "SSH 转发远端监听地址",
+    )?;
+    let clean_remote_port = validate_port(remote_port.unwrap_or(4318), "SSH 转发远端端口")?;
+    let clean_local_port = validate_port(local_port.unwrap_or(14318), "SSH 转发本地端口")?;
+    Ok(SshForwardSpec {
+        ssh_target: clean_target,
+        remote_host: clean_remote_host,
+        remote_port: clean_remote_port,
+        local_port: clean_local_port,
+    })
+}
+
+pub fn is_insecure_non_loopback_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "ws") && !is_loopback_hub_url(raw_url)
+}
+
+pub fn redact_secrets_in_text(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            out = out.replace(trimmed, "[REDACTED]");
+        }
+    }
+    out
+}
+
+pub fn parse_target_mgs_state(stdout: &str) -> TargetMgsState {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("MGS_STATE=") {
+            return match val.trim() {
+                "source" => TargetMgsState::SourceInstall,
+                "up_to_date" => TargetMgsState::UpToDate,
+                "outdated" => TargetMgsState::Outdated,
+                _ => TargetMgsState::Missing,
+            };
+        }
+    }
+    TargetMgsState::Missing
 }
 
 /// Strictly validates an SSH target (`alias`, `user@host`, or `host`) and blocks OpenSSH option injection.
@@ -1219,121 +1387,844 @@ pub async fn detect_environment() -> DesktopEnvironmentInfo {
     }
 }
 
-/// Builds an idempotent POSIX shell script (sent via `sh -s` stdin) that installs `mgs` if absent and starts Hub.
-pub fn build_hub_bootstrap_script(
-    bind_host: &str,
-    port: u16,
+/// Shared POSIX shell helpers for source-install protection and M0/M2 capability detection.
+const POSIX_MGS_DETECTION_HELPERS: &str = r##"is_source_install() {
+  _bin="$1"
+  if [ "${MANGOSTEEN_INSTALL_MODE:-}" = "source" ]; then
+    return 0
+  fi
+  if [ -L "$_bin" ]; then
+    _target="$(readlink -f "$_bin" 2>/dev/null || readlink "$_bin" 2>/dev/null || true)"
+    case "$_target" in
+      *.ts|*.tsx|*.js|*.mjs) return 0 ;;
+    esac
+    if [ -n "$_target" ] && [ -d "$(dirname "$_target")/../../.git" ]; then
+      return 0
+    fi
+  fi
+  case "$_bin" in
+    *.ts|*.tsx) return 0 ;;
+  esac
+  if [ -f "$_bin" ]; then
+    _head="$(dd if="$_bin" bs=256 count=1 2>/dev/null | tr '\0' ' ' || true)"
+    case "$_head" in
+      *"#!/usr/bin/env bun"*|*"src/cli/index.ts"*) return 0 ;;
+    esac
+  fi
+  if [ -f "$HUB_DIR/service.json" ] && grep -Eq '"cliPath"[[:space:]]*:[[:space:]]*"[^"]*\.ts"' "$HUB_DIR/service.json" 2>/dev/null; then
+    return 0
+  fi
+  if [ -n "${TARGET_PORT:-}" ] && command -v curl >/dev/null 2>&1; then
+    _h="$(curl -fsS --max-time 2 "http://127.0.0.1:${TARGET_PORT}/api/health" 2>/dev/null || true)"
+    case "$_h" in
+      *'"installMode":"source"'*|*'"installMode": "source"'*) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+is_mgs_up_to_date() {
+  _bin="$1"
+  _help="$("$_bin" node export status --help 2>&1 || true)"
+  case "$_help" in
+    *"node export"*) return 0 ;;
+  esac
+  _help2="$("$_bin" service hold --help 2>&1 || true)"
+  case "$_help2" in
+    *"service hold"*) return 0 ;;
+  esac
+  if "$_bin" node export status --json >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+"##;
+
+const POSIX_TARGET_MGS_STATE_PROBE: &str = r##"set -u
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+HUB_DIR="${MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}"
+BIN="$(command -v mgs 2>/dev/null || true)"
+if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ]; then echo "MGS_STATE=missing"; exit 0; fi
+if [ "${MANGOSTEEN_INSTALL_MODE:-}" = "source" ]; then echo "MGS_STATE=source"; exit 0; fi
+if [ -L "$BIN" ]; then
+  _t="$(readlink -f "$BIN" 2>/dev/null || readlink "$BIN" 2>/dev/null || true)"
+  case "$_t" in *.ts|*.tsx|*.js|*.mjs) echo "MGS_STATE=source"; exit 0 ;; esac
+  if [ -n "$_t" ] && [ -d "$(dirname "$_t")/../../.git" ]; then echo "MGS_STATE=source"; exit 0; fi
+fi
+case "$BIN" in *.ts|*.tsx) echo "MGS_STATE=source"; exit 0 ;; esac
+if [ -f "$BIN" ]; then
+  _h="$(dd if="$BIN" bs=256 count=1 2>/dev/null | tr '\0' ' ' || true)"
+  case "$_h" in *"#!/usr/bin/env bun"*|*"src/cli/index.ts"*) echo "MGS_STATE=source"; exit 0 ;; esac
+fi
+if [ -f "$HUB_DIR/service.json" ] && grep -Eq '"cliPath"[[:space:]]*:[[:space:]]*"[^"]*\.ts"' "$HUB_DIR/service.json" 2>/dev/null; then
+  echo "MGS_STATE=source"; exit 0
+fi
+_help="$("$BIN" node export status --help 2>&1 || true)"
+case "$_help" in *"node export"*) echo "MGS_STATE=up_to_date"; exit 0 ;; esac
+_help2="$("$BIN" service hold --help 2>&1 || true)"
+case "$_help2" in *"service hold"*) echo "MGS_STATE=up_to_date"; exit 0 ;; esac
+if "$BIN" node export status --json >/dev/null 2>&1; then
+  echo "MGS_STATE=up_to_date"; exit 0
+fi
+echo "MGS_STATE=outdated"
+"##;
+
+/// Offline probe for `mgs` installation / M0+M2 capability / source-repo state in WSL (zero network calls).
+pub fn probe_wsl_mgs_state(distro: &str) -> Result<TargetMgsState, String> {
+    let clean_distro = validate_wsl_distro_name(distro)?;
+    let mut cmd = Command::new("wsl.exe");
+    configure_hidden(&mut cmd);
+    cmd.args(["-d", &clean_distro, "--", "sh", "-s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法调用 wsl.exe 检测发行版「{clean_distro}」: {e}"))?;
+    if let Some(mut stdin_pipe) = child.stdin.take() {
+        let _ = stdin_pipe.write_all(POSIX_TARGET_MGS_STATE_PROBE.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("检测 WSL「{clean_distro}」mgs 状态失败: {e}"))?;
+    if !out.status.success() {
+        return Ok(TargetMgsState::Missing);
+    }
+    Ok(parse_target_mgs_state(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Offline probe for `mgs` installation / M0+M2 capability / source-repo state on an SSH host (zero GitHub calls).
+pub fn probe_ssh_mgs_state(ssh_target: &str) -> Result<TargetMgsState, String> {
+    let clean_target = validate_ssh_target(ssh_target)?;
+    let mut cmd = Command::new("ssh");
+    configure_hidden(&mut cmd);
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "--",
+        &clean_target,
+        "sh -s",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法通过 SSH 检测远端 mgs 状态: {e}"))?;
+    if let Some(mut stdin_pipe) = child.stdin.take() {
+        let _ = stdin_pipe.write_all(POSIX_TARGET_MGS_STATE_PROBE.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("等待 SSH 检测 mgs 状态失败: {e}"))?;
+    if !out.status.success() {
+        return Ok(TargetMgsState::Missing);
+    }
+    Ok(parse_target_mgs_state(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Offline probe for local `mgs` state on macOS/Linux.
+pub fn probe_local_mgs_state() -> TargetMgsState {
+    if cfg!(target_os = "windows") {
+        return TargetMgsState::Missing;
+    }
+    let mut cmd = Command::new("sh");
+    configure_hidden(&mut cmd);
+    cmd.arg("-s")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else {
+        return TargetMgsState::Missing;
+    };
+    if let Some(mut stdin_pipe) = child.stdin.take() {
+        let _ = stdin_pipe.write_all(POSIX_TARGET_MGS_STATE_PROBE.as_bytes());
+    }
+    match child.wait_with_output() {
+        Ok(out) if out.status.success() => {
+            parse_target_mgs_state(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => TargetMgsState::Missing,
+    }
+}
+
+fn format_ssh_forward_remote_host(remote_host: &str) -> String {
+    if remote_host.contains(':') && !remote_host.starts_with('[') && !remote_host.ends_with(']') {
+        format!("[{remote_host}]")
+    } else {
+        remote_host.to_string()
+    }
+}
+
+/// Renders the exact systemd user unit content for `~/.config/systemd/user/mangosteen-node-ssh-tunnel.service`.
+pub fn build_ssh_forward_unit_content(
+    spec: &SshForwardSpec,
+    ssh_bin_expr: &str,
+) -> Result<String, String> {
+    let valid = validate_ssh_forward_spec(
+        &spec.ssh_target,
+        Some(&spec.remote_host),
+        Some(spec.remote_port),
+        Some(spec.local_port),
+    )?;
+    let fmt_remote = format_ssh_forward_remote_host(&valid.remote_host);
+    Ok(format!(
+        "[Unit]\n\
+Description=Mangosteen Node SSH Tunnel Forward\n\
+After=network-online.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+ExecStart={ssh_bin_expr} -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L 127.0.0.1:{local}:{remote}:{rport} -o BatchMode=yes {target}\n\
+Restart=always\n\
+RestartSec=3\n\
+\n\
+[Install]\n\
+WantedBy=default.target\n",
+        local = valid.local_port,
+        remote = fmt_remote,
+        rport = valid.remote_port,
+        target = valid.ssh_target,
+    ))
+}
+
+fn render_ssh_forward_unit_snippet(
+    spec: &SshForwardSpec,
+    update_node_client_json: bool,
+) -> Result<String, String> {
+    let valid = validate_ssh_forward_spec(
+        &spec.ssh_target,
+        Some(&spec.remote_host),
+        Some(spec.remote_port),
+        Some(spec.local_port),
+    )?;
+    let unit_body = build_ssh_forward_unit_content(&valid, "${SSH_BIN}")?;
+    let forward_url = format!("http://127.0.0.1:{}", valid.local_port);
+    let q_forward_url = shell_single_quote(&forward_url);
+    let fmt_remote = format_ssh_forward_remote_host(&valid.remote_host);
+
+    let update_client_block = if update_node_client_json {
+        format!(
+            r#"if [ -f "$HUB_DIR/node_client.json" ]; then
+  MGS_NC_FILE="$HUB_DIR/node_client.json" MGS_NC_URL={q_forward_url} sh -c '
+    set -eu
+    umask 077
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - <<'\''PY'\''
+import json, os
+p = os.environ["MGS_NC_FILE"]
+u = os.environ["MGS_NC_URL"]
+with open(p, "r", encoding="utf-8") as f:
+    d = json.load(f)
+if not isinstance(d, dict) or not d.get("nodeId") or not d.get("token"):
+    raise SystemExit("node_client.json 缺少 nodeId 或 token，无法更新 hubUrl")
+d["hubUrl"] = u
+tmp = p + ".tmp." + str(os.getpid())
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")
+os.replace(tmp, p)
+PY
+    elif command -v node >/dev/null 2>&1 || command -v bun >/dev/null 2>&1; then
+      _js="$(command -v bun 2>/dev/null || command -v node)"
+      "$_js" -e '\''const fs=require("fs");const p=process.env.MGS_NC_FILE;const u=process.env.MGS_NC_URL;const d=JSON.parse(fs.readFileSync(p,"utf8"));if(!d||!d.nodeId||!d.token)process.exit(1);d.hubUrl=u;const t=p+".tmp."+process.pid;fs.writeFileSync(t,JSON.stringify(d,null,2)+"\n",{{mode:0o600}});fs.renameSync(t,p);'\''
+    else
+      _tmp="$MGS_NC_FILE.tmp.$$"
+      sed -E "s|\"hubUrl\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"hubUrl\": \"$MGS_NC_URL\"|" "$MGS_NC_FILE" > "$_tmp"
+      chmod 600 "$_tmp"
+      mv -f "$_tmp" "$MGS_NC_FILE"
+    fi
+  '
+  chmod 600 "$HUB_DIR/node_client.json"
+  echo "已将 node_client.json 的转发地址更新为 {forward_url}（已保留原 nodeId 与令牌）"
+fi
+"#
+        )
+    } else {
+        String::new()
+    };
+
+    Ok(format!(
+        r#"SSH_BIN="$(command -v ssh 2>/dev/null || echo /usr/bin/ssh)"
+UNIT_DIR="${{XDG_CONFIG_HOME:-$HOME/.config}}/systemd/user"
+UNIT_FILE="$UNIT_DIR/mangosteen-node-ssh-tunnel.service"
+mkdir -p "$UNIT_DIR"
+chmod 700 "$UNIT_DIR" 2>/dev/null || true
+cat > "$UNIT_FILE" <<EOF_MGS_SSH_UNIT
+{unit_body}EOF_MGS_SSH_UNIT
+chmod 600 "$UNIT_FILE"
+if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
+  systemctl --user enable --now mangosteen-node-ssh-tunnel.service >/dev/null 2>&1
+  systemctl --user restart mangosteen-node-ssh-tunnel.service >/dev/null 2>&1
+  echo "已安装并启动 SSH 转发用户服务 mangosteen-node-ssh-tunnel.service (127.0.0.1:{local_port} -> {ssh_target}/{fmt_remote}:{remote_port})"
+else
+  echo "当前环境未启用 systemd --user，无法启动 SSH 转发服务 mangosteen-node-ssh-tunnel.service" >&2
+  exit 1
+fi
+{update_client_block}"#,
+        local_port = valid.local_port,
+        ssh_target = valid.ssh_target,
+        remote_port = valid.remote_port,
+    ))
+}
+
+/// Builds a standalone POSIX shell script that installs/starts `~/.config/systemd/user/mangosteen-node-ssh-tunnel.service`
+/// and optionally updates `<hubDir>/node_client.json`'s `hubUrl` to `http://127.0.0.1:<localPort>` without printing the token.
+pub fn build_ssh_forward_unit_script(
+    spec: &SshForwardSpec,
+    update_node_client_json: bool,
+) -> Result<String, String> {
+    let snippet = render_ssh_forward_unit_snippet(spec, update_node_client_json)?;
+    Ok(format!(
+        r#"set -eu
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+HUB_DIR="${{MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}}"
+{snippet}"#
+    ))
+}
+
+fn render_install_binary_block(
     repo: &str,
     installer: Option<&ResolvedHubReleaseInstaller>,
+    missing_error_msg: &str,
 ) -> String {
-    let safe_host = if bind_host == "0.0.0.0" {
-        "0.0.0.0"
-    } else {
-        "127.0.0.1"
-    };
-    let q_host = shell_single_quote(safe_host);
-    let q_repo = shell_single_quote(repo);
-    let display_url = format!(
-        "http://{}:{port}",
-        if safe_host == "0.0.0.0" {
-            "127.0.0.1"
-        } else {
-            safe_host
-        }
-    );
-    let q_json_url = shell_single_quote(
-        &serde_json::to_string(&display_url).unwrap_or_else(|_| "\"\"".to_string()),
-    );
-
-    let install_block = if let Some(rel) = installer {
+    if let Some(rel) = installer {
         let q_install_url = shell_single_quote(&rel.install_script_url);
         let q_tag = shell_single_quote(&rel.tag_name);
+        let q_repo = shell_single_quote(repo);
         format!(
-            r#"  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --hub --host {q_host} --port {port} --json
+            r#"  INSTALL_DIR="$HOME/.local/bin"
+  if [ -n "${{BIN:-}}" ]; then
+    _bin_dir="$(dirname "$BIN")"
+    if [ -w "$_bin_dir" ]; then
+      INSTALL_DIR="$_bin_dir"
+    fi
+  fi
+  mkdir -p "$INSTALL_DIR"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --install-dir "$INSTALL_DIR"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO- {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --hub --host {q_host} --port {port} --json
+    wget -qO- {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --install-dir "$INSTALL_DIR"
   else
     echo "缺少 curl/wget，无法自动下载 mgs" >&2
     exit 1
-  fi"#
+  fi
+  BIN="$INSTALL_DIR/mgs"
+  export PATH="$INSTALL_DIR:$PATH"
+  UPGRADED_BINARY="true""#
         )
     } else {
-        r#"  echo "未找到已安装的 mgs，且当前未获取远端安装包，请先在目标机器手动安装 mgs 或联网后重试部署。" >&2
-  exit 1"#
-            .to_string()
-    };
-
-    format!(
-        r#"set -eu
-export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-BIN="$(command -v mgs 2>/dev/null || true)"
-if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
-if [ -z "$BIN" ]; then
-  echo "未检测到 mgs，正在下载已发布的 Hub 独立版本..."
-{install_block}
-  exit 0
-fi
-echo "检测到已安装 mgs: $BIN"
-SERVICE_MODE="daemon"
-if "$BIN" service install --host {q_host} --port {port} >/dev/null 2>&1; then
-  SERVICE_MODE="service"
-else
-  echo "用户级服务不可用，改用后台守护进程启动..."
-  "$BIN" start --host {q_host} --port {port}
-fi
-printf '{{"ok":true,"mode":"hub","url":%s,"serviceMode":"%s"}}\n' {q_json_url} "$SERVICE_MODE"
-"#
-    )
+        let q_msg = shell_single_quote(missing_error_msg);
+        format!("  echo {q_msg} >&2\n  exit 1")
+    }
 }
 
-/// Builds an idempotent POSIX shell script (sent via `sh -s` stdin) that installs `mgs` if absent and connects a remote Node.
+/// Builds an idempotent POSIX shell script (sent via `sh -s` stdin) for Hub Runtime installation,
+/// upgrade (with outdated detection & source-install protection), safe legacy `mgs node` migration,
+/// optional SSH-forward systemd user unit, and optional mobile-export enablement.
+pub fn build_hub_bootstrap_script(
+    options: &HubBootstrapOptions,
+    repo: &str,
+    installer: Option<&ResolvedHubReleaseInstaller>,
+) -> Result<String, String> {
+    let safe_host = validate_bind_or_remote_host(&options.host, "服务监听地址")?;
+    let port = validate_port(options.port, "服务端口")?;
+    let q_host = shell_single_quote(&safe_host);
+
+    let ssh_forward_snippet = if let Some(ref sf) = options.ssh_forward {
+        render_ssh_forward_unit_snippet(sf, true)?
+    } else {
+        String::new()
+    };
+
+    let install_missing_block = render_install_binary_block(
+        repo,
+        installer,
+        "未找到已安装的 mgs，且当前未获取远端安装包，请先在目标机器手动安装 mgs 或联网后重试部署。",
+    );
+    let upgrade_existing_block = render_install_binary_block(
+        repo,
+        installer,
+        "当前已安装的 mgs 版本过旧，但未获取到远端安装包，请联网后重试一键升级。",
+    );
+
+    let force_upgrade_flag = if options.force_upgrade { "1" } else { "0" };
+    let migrate_legacy_flag = if options.migrate_legacy_node { "1" } else { "0" };
+    let enable_export_flag = if options.enable_mobile_export { "1" } else { "0" };
+    let preserve_bind_flag = if options.preserve_existing_bind { "1" } else { "0" };
+    let export_enable_args = if options.allow_insecure_lan {
+        "node export enable --allow-insecure-lan"
+    } else {
+        "node export enable"
+    };
+
+    let preserve_bind_block = if options.preserve_existing_bind {
+        r#"if [ -f "$HUB_DIR/service.json" ]; then
+  _svc_host="$(sed -nE 's/.*"host"[[:space:]]*:[[:space:]]*"([^"[:space:]]+)".*/\1/p' "$HUB_DIR/service.json" | head -n 1 || true)"
+  case "$_svc_host" in
+    ""|-*|*[!A-Za-z0-9._:\[\]-]*) _svc_host="" ;;
+  esac
+  _svc_port="$(sed -nE 's/.*"port"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' "$HUB_DIR/service.json" | head -n 1 || true)"
+  if [ -n "$_svc_host" ]; then
+    TARGET_HOST="$_svc_host"
+  fi
+  if [ -n "$_svc_port" ] && [ "$_svc_port" -ge 1 ] 2>/dev/null && [ "$_svc_port" -le 65535 ] 2>/dev/null; then
+    TARGET_PORT="$_svc_port"
+  fi
+  echo "保留现有用户服务监听配置: ${TARGET_HOST}:${TARGET_PORT}"
+fi
+"#
+    } else {
+        ""
+    };
+
+    let service_install_invocation = if options.preserve_existing_bind {
+        r#"if "$BIN" service install --host "$TARGET_HOST" --port "$TARGET_PORT" >/dev/null 2>&1; then
+  SERVICE_MODE="service"
+else
+  if [ "$UPGRADED_BINARY" = "true" ] && "$BIN" status --json >/dev/null 2>&1; then
+    if check_no_active_tasks; then
+      "$BIN" stop >/dev/null 2>&1 || true
+      if "$BIN" service install --host "$TARGET_HOST" --port "$TARGET_PORT" >/dev/null 2>&1; then
+        SERVICE_MODE="service"
+      fi
+    fi
+  fi
+  if [ "$SERVICE_MODE" != "service" ]; then
+    echo "用户级服务不可用，改用后台守护进程启动..."
+    if ! "$BIN" restart --host "$TARGET_HOST" --port "$TARGET_PORT" >/dev/null 2>&1; then
+      "$BIN" start --host "$TARGET_HOST" --port "$TARGET_PORT"
+    fi
+  fi
+fi"#
+        .to_string()
+    } else {
+        format!(
+            r#"if "$BIN" service install --host {q_host} --port {port} >/dev/null 2>&1; then
+  SERVICE_MODE="service"
+else
+  if [ "$UPGRADED_BINARY" = "true" ] && "$BIN" status --json >/dev/null 2>&1; then
+    if check_no_active_tasks; then
+      "$BIN" stop >/dev/null 2>&1 || true
+      if "$BIN" service install --host {q_host} --port {port} >/dev/null 2>&1; then
+        SERVICE_MODE="service"
+      fi
+    fi
+  fi
+  if [ "$SERVICE_MODE" != "service" ]; then
+    echo "用户级服务不可用，改用后台守护进程启动..."
+    if ! "$BIN" restart --host {q_host} --port {port} >/dev/null 2>&1; then
+      "$BIN" start --host {q_host} --port {port}
+    fi
+  fi
+fi"#
+        )
+    };
+
+    let ssh_forward_block = if ssh_forward_snippet.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"if [ -z "$BACKUP_DIR" ] && [ -f "$HUB_DIR/node_client.json" ]; then
+  backup_hub_configs
+fi
+{ssh_forward_snippet}"#
+        )
+    };
+
+    Ok(format!(
+        r#"set -eu
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+HUB_DIR="${{MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}}"
+TARGET_HOST={q_host}
+TARGET_PORT={port}
+FORCE_UPGRADE={force_upgrade_flag}
+MIGRATE_LEGACY_NODE={migrate_legacy_flag}
+ENABLE_MOBILE_EXPORT={enable_export_flag}
+PRESERVE_BIND={preserve_bind_flag}
+MIGRATED_LEGACY_NODE="false"
+MOBILE_EXPORT_ENABLED="false"
+UPGRADED_BINARY="false"
+BACKUP_DIR=""
+
+{POSIX_MGS_DETECTION_HELPERS}
+backup_hub_configs() {{
+  umask 077
+  _ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  BACKUP_DIR="$HUB_DIR/backups/pre-runtime-migration-${{_ts}}-$$"
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$HUB_DIR/backups" "$BACKUP_DIR" 2>/dev/null || true
+  for _cfg in hub.json node_client.json node_export.json; do
+    if [ -f "$HUB_DIR/$_cfg" ]; then
+      cp "$HUB_DIR/$_cfg" "$BACKUP_DIR/$_cfg"
+      chmod 600 "$BACKUP_DIR/$_cfg"
+    fi
+  done
+  echo "已安全备份配置到: $BACKUP_DIR"
+}}
+
+check_no_active_tasks() {{
+  case "${{NODE_STATUS_JSON:-}}" in
+    *'"activeTasks":[1-9]'*|*'"activeTasks": [1-9]'*)
+      echo "检测到旧节点存在运行中的任务，已中止迁移。请等待任务完成或先停止任务后再重试。" >&2
+      return 1
+      ;;
+  esac
+  MGS_CHECK_HUB_DIR="$HUB_DIR" MGS_CHECK_PORT="$TARGET_PORT" sh -c '
+    set -eu
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - <<'\''PY'\''
+import glob, json, os, urllib.request
+
+hub_dir = os.environ["MGS_CHECK_HUB_DIR"]
+port = os.environ["MGS_CHECK_PORT"]
+active = []
+
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{{port}}/api/hub/state?scope=local", timeout=1.5) as resp:
+        if resp.status == 200:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+            for r in (data.get("activeRuns") or []):
+                if isinstance(r, dict) and r.get("status") == "running":
+                    active.append(str(r.get("taskId") or r.get("id") or "active-run"))
+except Exception:
+    pass
+
+roots = []
+hub_json = os.path.join(hub_dir, "hub.json")
+if os.path.isfile(hub_json):
+    try:
+        with open(hub_json, "r", encoding="utf-8") as f:
+            hc = json.load(f)
+        for p in (hc.get("projects") or []):
+            if isinstance(p, dict) and isinstance(p.get("root"), str) and p["root"]:
+                roots.append(p["root"])
+    except Exception:
+        pass
+gen_dir = os.path.join(hub_dir, "general")
+if os.path.isdir(gen_dir):
+    roots.append(gen_dir)
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+for root in roots:
+    pattern = os.path.join(root, ".mangosteen", "tasks", "*", "task.json")
+    for path in glob.glob(pattern):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                t = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(t, dict) or t.get("status") == "closed":
+            continue
+        tid = str(t.get("id") or os.path.basename(os.path.dirname(path)))
+        for run in (t.get("runs") or []):
+            if isinstance(run, dict) and run.get("status") == "running":
+                hp = run.get("hubPid")
+                if hp is None or pid_alive(hp):
+                    active.append(tid)
+                    break
+        else:
+            for msg in (t.get("messages") or []):
+                d = msg.get("delegation") if isinstance(msg, dict) else None
+                if isinstance(d, dict) and d.get("status") == "running":
+                    active.append(tid)
+                    break
+
+if active:
+    uniq = sorted(set(active))
+    raise SystemExit("检测到当前机器存在运行中的任务 (" + ", ".join(uniq[:5]) + ")，已中止迁移。请等待在途任务结束或手动停止后再重试。")
+PY
+    elif command -v bun >/dev/null 2>&1 || command -v node >/dev/null 2>&1; then
+      _js_bin="$(command -v bun 2>/dev/null || command -v node)"
+      "$_js_bin" -e '\''
+const fs = require("fs");
+const path = require("path");
+const hubDir = process.env.MGS_CHECK_HUB_DIR;
+const roots = [];
+try {{
+  const hc = JSON.parse(fs.readFileSync(path.join(hubDir, "hub.json"), "utf8"));
+  for (const p of (hc.projects || [])) {{ if (p && p.root) roots.push(p.root); }}
+}} catch {{}}
+const genDir = path.join(hubDir, "general");
+if (fs.existsSync(genDir)) roots.push(genDir);
+function pidAlive(pid) {{ try {{ process.kill(Number(pid), 0); return true; }} catch (e) {{ return e && e.code === "EPERM"; }} }}
+const active = new Set();
+for (const root of roots) {{
+  const tasksDir = path.join(root, ".mangosteen", "tasks");
+  if (!fs.existsSync(tasksDir)) continue;
+  for (const entry of fs.readdirSync(tasksDir)) {{
+    const tf = path.join(tasksDir, entry, "task.json");
+    if (!fs.existsSync(tf)) continue;
+    try {{
+      const t = JSON.parse(fs.readFileSync(tf, "utf8"));
+      if (!t || t.status === "closed") continue;
+      const tid = String(t.id || entry);
+      if ((t.runs || []).some(r => r && r.status === "running" && (r.hubPid == null || pidAlive(r.hubPid)))) {{
+        active.add(tid);
+      }} else if ((t.messages || []).some(m => m && m.delegation && m.delegation.status === "running")) {{
+        active.add(tid);
+      }}
+    }} catch {{}}
+  }}
+}}
+if (active.size > 0) {{
+  console.error("检测到当前机器存在运行中的任务 (" + [...active].slice(0, 5).join(", ") + ")，已中止迁移。请等待在途任务结束或手动停止后再重试。");
+  process.exit(1);
+}}
+'\''
+    else
+      for _tf in "$MGS_CHECK_HUB_DIR"/general/.mangosteen/tasks/*/task.json; do
+        [ -f "$_tf" ] || continue
+        if grep -Eq '"status"[[:space:]]*:[[:space:]]*"running"' "$_tf" 2>/dev/null; then
+          echo "检测到当前机器存在运行中的任务，已中止迁移。请等待在途任务结束或先停止任务后再重试。" >&2
+          exit 1
+        fi
+      done
+    fi
+  '
+}}
+
+BIN="$(command -v mgs 2>/dev/null || true)"
+if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+
+if [ -z "$BIN" ]; then
+  echo "未检测到 mgs，正在下载已发布的 Hub 独立版本..."
+{install_missing_block}
+else
+  echo "检测到已安装 mgs: $BIN"
+  MGS_OUTDATED=0
+  if ! is_mgs_up_to_date "$BIN"; then
+    MGS_OUTDATED=1
+    echo "检测到当前 mgs 版本过旧（缺少 node export / service hold 能力）..."
+  fi
+  if [ "$MGS_OUTDATED" -eq 1 ] || [ "$FORCE_UPGRADE" -eq 1 ]; then
+    if is_source_install "$BIN"; then
+      echo "检测到源码仓库安装模式 ($BIN，installMode=source)，已跳过覆盖二进制文件；请在源码仓库执行 git pull && bun install 更新。"
+      if [ "$MGS_OUTDATED" -eq 1 ]; then
+        echo "当前源码版 mgs 尚未包含 M0/M2 能力，请先拉取最新代码后重试。" >&2
+        exit 1
+      fi
+    else
+      echo "正在下载并升级独立版 mgs 二进制..."
+{upgrade_existing_block}
+    fi
+  fi
+fi
+
+if [ "$MIGRATE_LEGACY_NODE" -eq 1 ]; then
+  LEGACY_NODE_DETECTED=0
+  NODE_STATUS_JSON="$("$BIN" node status --json 2>/dev/null || true)"
+  case "$NODE_STATUS_JSON" in
+    *'"installed":true'*|*'"installed": true'*|*'"active":true'*|*'"active": true'*)
+      LEGACY_NODE_DETECTED=1
+      ;;
+  esac
+  if [ -f "$HUB_DIR/node_service.json" ]; then
+    LEGACY_NODE_DETECTED=1
+  fi
+  _sd_dir="${{XDG_CONFIG_HOME:-$HOME/.config}}/systemd/user"
+  for _unit in "$_sd_dir"/mangosteen-node.service "$_sd_dir"/mangosteen-node-*.service; do
+    if [ -f "$_unit" ]; then
+      LEGACY_NODE_DETECTED=1
+      break
+    fi
+  done
+  for _plist in "$HOME"/Library/LaunchAgents/io.mangosteen.node*.plist; do
+    if [ -f "$_plist" ]; then
+      LEGACY_NODE_DETECTED=1
+      break
+    fi
+  done
+
+  if [ "$LEGACY_NODE_DETECTED" -eq 1 ]; then
+    echo "检测到旧版 mgs node 常驻服务，正在检查是否存在活动任务..."
+    check_no_active_tasks
+    backup_hub_configs
+    echo "正在停止并卸载旧版 mgs node 服务..."
+    "$BIN" node stop >/dev/null 2>&1 || true
+    "$BIN" node uninstall >/dev/null 2>&1 || true
+    if command -v systemctl >/dev/null 2>&1; then
+      for _unit in "$_sd_dir"/mangosteen-node.service "$_sd_dir"/mangosteen-node-*.service; do
+        if [ -f "$_unit" ]; then
+          _uname="$(basename "$_unit")"
+          systemctl --user disable --now "$_uname" >/dev/null 2>&1 || true
+          rm -f "$_unit"
+        fi
+      done
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+    if [ -n "$BACKUP_DIR" ] && [ -f "$BACKUP_DIR/node_client.json" ] && [ ! -f "$HUB_DIR/node_client.json" ]; then
+      echo "检测到 node_client.json 被移除，正在从受保护备份恢复..."
+      mkdir -p "$HUB_DIR"
+      chmod 700 "$HUB_DIR" 2>/dev/null || true
+      cp "$BACKUP_DIR/node_client.json" "$HUB_DIR/node_client.json"
+      chmod 600 "$HUB_DIR/node_client.json"
+    fi
+    MIGRATED_LEGACY_NODE="true"
+  fi
+fi
+
+{preserve_bind_block}SERVICE_MODE="daemon"
+{service_install_invocation}
+
+{ssh_forward_block}if [ "$ENABLE_MOBILE_EXPORT" -eq 1 ]; then
+  if [ -f "$HUB_DIR/node_client.json" ]; then
+    echo "检测到 node_client.json，正在开启出站节点共享..."
+    "$BIN" {export_enable_args}
+    EXPORT_VERIFY_JSON="$("$BIN" node export status --json 2>/dev/null || true)"
+    case "$EXPORT_VERIFY_JSON" in
+      *'"enabled":true'*|*'"enabled": true'*)
+        MOBILE_EXPORT_ENABLED="true"
+        echo "已验证出站节点共享状态：已启用"
+        ;;
+      *)
+        echo "开启出站节点共享后状态校验未通过（node export status 未返回 enabled:true）" >&2
+        exit 1
+        ;;
+    esac
+  else
+    echo "未检测到已有 node_client.json，跳过自动开启手机入口共享（可稍后在设备页配置）"
+  fi
+fi
+
+DISPLAY_HOST="$TARGET_HOST"
+if [ "$DISPLAY_HOST" = "0.0.0.0" ] || [ "$DISPLAY_HOST" = "::" ]; then
+  DISPLAY_HOST="127.0.0.1"
+fi
+DISPLAY_URL="http://${{DISPLAY_HOST}}:${{TARGET_PORT}}"
+ESC_URL="$(printf '%s' "$DISPLAY_URL" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+BACKUP_JSON="null"
+if [ -n "$BACKUP_DIR" ]; then
+  ESC_BACKUP="$(printf '%s' "$BACKUP_DIR" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  BACKUP_JSON="\"$ESC_BACKUP\""
+fi
+FINAL_MODE="hub"
+if [ "$MIGRATED_LEGACY_NODE" = "true" ]; then
+  FINAL_MODE="migrate"
+elif [ "$PRESERVE_BIND" -eq 1 ] && [ "$FORCE_UPGRADE" -eq 1 ]; then
+  FINAL_MODE="upgrade"
+fi
+printf '{{"ok":true,"mode":"%s","url":"%s","serviceMode":"%s","migratedLegacyNode":%s,"mobileExportEnabled":%s,"upgradedBinary":%s,"backupDir":%s}}\n' \
+  "$FINAL_MODE" "$ESC_URL" "$SERVICE_MODE" "$MIGRATED_LEGACY_NODE" "$MOBILE_EXPORT_ENABLED" "$UPGRADED_BINARY" "$BACKUP_JSON"
+"#
+    ))
+}
+
+/// Builds an idempotent POSIX shell script (sent via `sh -s` stdin) that connects a target to an upstream Hub.
+/// M1 §3 compliance: when a full `mgs service` / local Runtime is ALREADY installed or active on the target,
+/// NEVER runs `mgs node install` or `mgs node run`; instead uses `mgs node connect --save-only` + `mgs node export enable`.
 pub fn build_node_bootstrap_script(
     hub_url: &str,
     node_id: &str,
     token: &str,
+    allow_insecure_lan: bool,
     repo: &str,
     installer: Option<&ResolvedHubReleaseInstaller>,
 ) -> String {
     let q_hub = shell_single_quote(hub_url);
     let q_id = shell_single_quote(node_id);
     let q_token = shell_single_quote(token);
-    let q_repo = shell_single_quote(repo);
     let q_json_url = shell_single_quote(
         &serde_json::to_string(hub_url).unwrap_or_else(|_| "\"\"".to_string()),
     );
-
-    let install_block = if let Some(rel) = installer {
-        let q_install_url = shell_single_quote(&rel.install_script_url);
-        let q_tag = shell_single_quote(&rel.tag_name);
-        format!(
-            r#"  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --node-join {q_hub} --node-id {q_id} --node-token {q_token} --json
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO- {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --node-join {q_hub} --node-id {q_id} --node-token {q_token} --json
-  else
-    echo "缺少 curl/wget，无法自动下载 mgs" >&2
-    exit 1
-  fi"#
-        )
+    let install_missing_block = render_install_binary_block(
+        repo,
+        installer,
+        "未找到已安装的 mgs，且无法获取已发布的 Hub 独立版本，请先在目标机器手动安装 mgs。",
+    );
+    let upgrade_existing_block = render_install_binary_block(
+        repo,
+        installer,
+        "当前完整 Runtime 的 mgs 版本过旧，不支持 node export 出站共享，请先升级 Runtime。",
+    );
+    let export_enable_args = if allow_insecure_lan {
+        "node export enable --allow-insecure-lan"
     } else {
-        r#"  echo "未找到已安装的 mgs，且无法获取已发布的 Hub 独立版本，请先在目标机器手动安装 mgs。" >&2
-  exit 1"#
-            .to_string()
+        "node export enable"
     };
 
     format!(
         r#"set -eu
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+HUB_DIR="${{MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}}"
+TARGET_PORT=4318
+UPGRADED_BINARY="false"
+
+{POSIX_MGS_DETECTION_HELPERS}
 BIN="$(command -v mgs 2>/dev/null || true)"
 if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
 if [ -z "$BIN" ]; then
-  echo "未检测到 mgs，正在自动下载安装执行节点..."
-{install_block}
+  echo "未检测到 mgs，正在自动下载安装独立版本..."
+{install_missing_block}
+else
+  echo "检测到已安装 mgs: $BIN"
+fi
+
+HAS_FULL_RUNTIME=0
+SVC_STATUS="$("$BIN" service status --json 2>/dev/null || true)"
+case "$SVC_STATUS" in
+  *'"installed":true'*|*'"installed": true'*|*'"active":true'*|*'"active": true'*|*'"healthy":true'*|*'"healthy": true'*)
+    HAS_FULL_RUNTIME=1
+    ;;
+esac
+if [ "$HAS_FULL_RUNTIME" -eq 0 ]; then
+  HUB_STATUS="$("$BIN" status --json 2>/dev/null || true)"
+  case "$HUB_STATUS" in
+    *'"running":true'*|*'"running": true'*)
+      HAS_FULL_RUNTIME=1
+      ;;
+  esac
+fi
+if [ "$HAS_FULL_RUNTIME" -eq 0 ]; then
+  if command -v curl >/dev/null 2>&1; then
+    _health="$(curl -fsS --max-time 2 "http://127.0.0.1:4318/api/health" 2>/dev/null || true)"
+    case "$_health" in
+      *'"ok":true'*|*'"ok": true'*) HAS_FULL_RUNTIME=1 ;;
+    esac
+  elif command -v wget >/dev/null 2>&1; then
+    _health="$(wget -qO- --timeout=2 "http://127.0.0.1:4318/api/health" 2>/dev/null || true)"
+    case "$_health" in
+      *'"ok":true'*|*'"ok": true'*) HAS_FULL_RUNTIME=1 ;;
+    esac
+  fi
+fi
+
+if [ "$HAS_FULL_RUNTIME" -eq 1 ]; then
+  echo "检测到目标环境已安装/运行完整 Mangosteen Runtime，将启用出站共享（node export），不重复安装 mgs node 服务..."
+  if ! is_mgs_up_to_date "$BIN"; then
+    if is_source_install "$BIN"; then
+      echo "检测到源码仓库安装模式 ($BIN，installMode=source) 且缺少 node export 能力，请先更新源码仓库后重试。" >&2
+      exit 1
+    fi
+    echo "正在升级 mgs 以支持 node export 出站共享..."
+{upgrade_existing_block}
+  fi
+  MGS_NODE_TOKEN={q_token}
+  "$BIN" node connect {q_hub} --id {q_id} --token "$MGS_NODE_TOKEN" --save-only
+  unset MGS_NODE_TOKEN
+  "$BIN" {export_enable_args}
+  printf '{{"ok":true,"mode":"node_export","url":%s,"serviceMode":"runtime_export","migratedLegacyNode":false,"mobileExportEnabled":true,"upgradedBinary":%s,"backupDir":null}}\n' {q_json_url} "$UPGRADED_BINARY"
   exit 0
 fi
-echo "检测到已安装 mgs: $BIN，正在接入主控 Hub..."
-"$BIN" node connect {q_hub} --id {q_id} --token {q_token} --save-only
+
+echo "未检测到完整 Hub Runtime，将以无头执行节点模式接入主控 Hub..."
+MGS_NODE_TOKEN={q_token}
+"$BIN" node connect {q_hub} --id {q_id} --token "$MGS_NODE_TOKEN" --save-only
+unset MGS_NODE_TOKEN
 SERVICE_MODE="daemon"
 if "$BIN" node install >/dev/null 2>&1; then
   SERVICE_MODE="service"
@@ -1341,9 +2232,205 @@ else
   echo "用户级服务不可用，改用后台进程启动节点..."
   nohup "$BIN" node run >/dev/null 2>&1 &
 fi
-printf '{{"ok":true,"mode":"node","url":%s,"serviceMode":"%s"}}\n' {q_json_url} "$SERVICE_MODE"
+printf '{{"ok":true,"mode":"node","url":%s,"serviceMode":"%s","migratedLegacyNode":false,"mobileExportEnabled":false,"upgradedBinary":%s,"backupDir":null}}\n' {q_json_url} "$SERVICE_MODE" "$UPGRADED_BINARY"
 "#
     )
+}
+
+/// Validates and builds a POSIX shell script to enable, disable, or reconfigure mobile export
+/// (`mgs node export enable|disable` + optional `node connect --save-only` + optional SSH forward unit)
+/// on an existing Runtime without leaking tokens to stdout/stderr.
+pub fn build_mobile_export_script(options: &MobileExportScriptOptions) -> Result<String, String> {
+    if !options.enabled {
+        return Ok(format!(
+            r#"set -eu
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+HUB_DIR="${{MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}}"
+{POSIX_MGS_DETECTION_HELPERS}
+BIN="$(command -v mgs 2>/dev/null || true)"
+if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ]; then
+  echo "未在目标设备找到 mgs 可执行文件" >&2
+  exit 1
+fi
+if ! is_mgs_up_to_date "$BIN"; then
+  echo "目标设备的 mgs 版本过旧，不支持 node export，请先点击「一键升级 Runtime」" >&2
+  exit 1
+fi
+echo "正在关闭出站节点共享..."
+"$BIN" node export disable
+EXPORT_RAW="$("$BIN" node export status --json 2>/dev/null | tr '\n\r' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true)"
+EXPORT_JSON="null"
+case "$EXPORT_RAW" in
+  \{{*\}}) EXPORT_JSON="$EXPORT_RAW" ;;
+esac
+printf '{{"ok":true,"mode":"node_export","url":"","serviceMode":"runtime_export","migratedLegacyNode":false,"mobileExportEnabled":false,"upgradedBinary":false,"backupDir":null,"exportStatus":%s}}\n' "$EXPORT_JSON"
+"#
+        ));
+    }
+
+    let valid_sf = match options.ssh_forward {
+        Some(ref sf) => Some(validate_ssh_forward_spec(
+            &sf.ssh_target,
+            Some(&sf.remote_host),
+            Some(sf.remote_port),
+            Some(sf.local_port),
+        )?),
+        None => None,
+    };
+
+    let clean_hub = options
+        .hub_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let clean_id = options
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let clean_tok = options
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let has_any_cred = clean_id.is_some() || clean_tok.is_some();
+    if has_any_cred && (clean_id.is_none() || clean_tok.is_none()) {
+        return Err("配置手机共享入口时，节点 ID 与节点令牌必须同时填写".to_string());
+    }
+    if !has_any_cred && clean_hub.is_some() && valid_sf.is_none() {
+        return Err("修改手机共享入口地址时，请同时填写节点 ID 与节点令牌（或仅通过 SSH 转发更新）".to_string());
+    }
+
+    let mut connect_block = String::new();
+    let mut ssh_forward_block = String::new();
+    let effective_url_for_json: String;
+
+    if let (Some(raw_id), Some(raw_tok)) = (clean_id, clean_tok) {
+        let valid_id = validate_node_identifier(raw_id, "节点 ID")?;
+        if valid_id.eq_ignore_ascii_case("local") {
+            return Err("节点 ID 不能为保留名称 local".to_string());
+        }
+        let valid_tok = validate_node_identifier(raw_tok, "节点 Token")?;
+
+        let target_hub_url = if let Some(ref sf) = valid_sf {
+            ssh_forward_block = render_ssh_forward_unit_snippet(sf, false)?;
+            format!("http://127.0.0.1:{}", sf.local_port)
+        } else {
+            let raw_url = clean_hub
+                .ok_or_else(|| "请填写手机入口 Hub 地址（或开启 SSH 加密转发）".to_string())?;
+            crate::profiles::normalize_hub_url(raw_url)?
+        };
+
+        if !options.allow_insecure_lan && is_insecure_non_loopback_url(&target_hub_url) {
+            return Err(format!(
+                "共享目标 {target_hub_url} 使用明文 HTTP 指向非回环地址，存在令牌泄露风险；请改用 SSH 加密转发 / HTTPS，或显式勾选「允许明文局域网共享」"
+            ));
+        }
+
+        let q_hub = shell_single_quote(&target_hub_url);
+        let q_id = shell_single_quote(&valid_id);
+        let q_tok = shell_single_quote(&valid_tok);
+        connect_block = format!(
+            r#"echo "正在保存节点共享凭据 ({valid_id} -> {target_hub_url})..."
+MGS_NODE_TOKEN={q_tok}
+"$BIN" node connect {q_hub} --id {q_id} --token "$MGS_NODE_TOKEN" --save-only
+unset MGS_NODE_TOKEN
+"#
+        );
+        effective_url_for_json = target_hub_url;
+    } else if let Some(ref sf) = valid_sf {
+        ssh_forward_block = format!(
+            r#"if [ ! -f "$HUB_DIR/node_client.json" ]; then
+  echo "目标设备尚未配置 node_client.json，请先填写节点 ID 与节点令牌" >&2
+  exit 1
+fi
+{}"#,
+            render_ssh_forward_unit_snippet(sf, true)?
+        );
+        effective_url_for_json = format!("http://127.0.0.1:{}", sf.local_port);
+    } else {
+        effective_url_for_json = String::new();
+    }
+
+    let q_json_url = shell_single_quote(
+        &serde_json::to_string(&effective_url_for_json).unwrap_or_else(|_| "\"\"".to_string()),
+    );
+    let export_enable_args = if options.allow_insecure_lan {
+        "node export enable --allow-insecure-lan"
+    } else {
+        "node export enable"
+    };
+
+    Ok(format!(
+        r#"set -eu
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+HUB_DIR="${{MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}}"
+{POSIX_MGS_DETECTION_HELPERS}
+BIN="$(command -v mgs 2>/dev/null || true)"
+if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ]; then
+  echo "未在目标设备找到 mgs 可执行文件" >&2
+  exit 1
+fi
+if ! is_mgs_up_to_date "$BIN"; then
+  echo "目标设备的 mgs 版本过旧，不支持 node export，请先点击「一键升级 Runtime」" >&2
+  exit 1
+fi
+{ssh_forward_block}{connect_block}if [ ! -f "$HUB_DIR/node_client.json" ]; then
+  echo "目标设备尚未配置手机共享凭据（node_client.json），请先填写手机入口 Hub 地址、节点 ID 与令牌" >&2
+  exit 1
+fi
+echo "正在启用出站节点共享并通知本机 Runtime 重新加载..."
+"$BIN" {export_enable_args}
+EXPORT_RAW="$("$BIN" node export status --json 2>/dev/null | tr '\n\r' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true)"
+EXPORT_JSON="null"
+case "$EXPORT_RAW" in
+  \{{*\}}) EXPORT_JSON="$EXPORT_RAW" ;;
+esac
+printf '{{"ok":true,"mode":"node_export","url":%s,"serviceMode":"runtime_export","migratedLegacyNode":false,"mobileExportEnabled":true,"upgradedBinary":false,"backupDir":null,"exportStatus":%s}}\n' {q_json_url} "$EXPORT_JSON"
+"#
+    ))
+}
+
+pub fn parse_mobile_export_status_json(val: &serde_json::Value) -> crate::registry::MobileExportStatus {
+    if !val.is_object() {
+        return crate::registry::MobileExportStatus {
+            state: "unknown".to_string(),
+            ..Default::default()
+        };
+    }
+    let enabled = val.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+    let connected = val.get("connected").and_then(|x| x.as_bool()).unwrap_or(false);
+    let node_id = val
+        .get("nodeId")
+        .and_then(|x| x.as_str())
+        .map(ToString::to_string);
+    let hub_url = val
+        .get("hubUrl")
+        .and_then(|x| x.as_str())
+        .map(ToString::to_string);
+    let error = val
+        .get("error")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string);
+    let state = if !enabled {
+        "disabled"
+    } else if connected {
+        "connected"
+    } else {
+        "disconnected"
+    };
+    crate::registry::MobileExportStatus {
+        state: state.to_string(),
+        enabled,
+        connected,
+        node_id,
+        hub_url,
+        error,
+    }
 }
 
 fn emit_log(app: &AppHandle, line: &str, stream: &str) {
@@ -1356,10 +2443,11 @@ fn emit_log(app: &AppHandle, line: &str, stream: &str) {
     );
 }
 
-fn run_command_streaming(
+fn run_command_streaming_with_redaction(
     app: &AppHandle,
     mut cmd: Command,
     stdin_payload: Option<String>,
+    secrets: Vec<String>,
 ) -> Result<(Vec<String>, Option<BootstrapJsonLine>), String> {
     configure_hidden(&mut cmd);
     cmd.stdin(if stdin_payload.is_some() {
@@ -1389,11 +2477,13 @@ fn run_command_streaming(
     let stderr = child.stderr.take();
 
     let app_err = app.clone();
+    let err_secrets = secrets.clone();
     let stderr_handle = std::thread::spawn(move || {
+        let refs: Vec<&str> = err_secrets.iter().map(String::as_str).collect();
         let mut lines = Vec::new();
         if let Some(err_stream) = stderr {
             for line in BufReader::new(err_stream).lines().map_while(Result::ok) {
-                let clean = line.trim_end().to_string();
+                let clean = redact_secrets_in_text(line.trim_end(), &refs);
                 if !clean.is_empty() {
                     emit_log(&app_err, &clean, "stderr");
                     lines.push(clean);
@@ -1403,11 +2493,12 @@ fn run_command_streaming(
         lines
     });
 
+    let out_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let mut logs = Vec::new();
     let mut parsed_json: Option<BootstrapJsonLine> = None;
     if let Some(out_stream) = stdout {
         for line in BufReader::new(out_stream).lines().map_while(Result::ok) {
-            let clean = line.trim_end().to_string();
+            let clean = redact_secrets_in_text(line.trim_end(), &out_refs);
             if clean.is_empty() {
                 continue;
             }
@@ -1438,10 +2529,39 @@ fn run_command_streaming(
             .or_else(|| logs.last())
             .cloned()
             .unwrap_or_else(|| format!("命令退出码 {:?}", status.code()));
-        return Err(tail);
+        return Err(redact_secrets_in_text(&tail, &out_refs));
     }
 
     Ok((logs, parsed_json))
+}
+
+fn run_command_streaming(
+    app: &AppHandle,
+    cmd: Command,
+    stdin_payload: Option<String>,
+) -> Result<(Vec<String>, Option<BootstrapJsonLine>), String> {
+    run_command_streaming_with_redaction(app, cmd, stdin_payload, Vec::new())
+}
+
+fn provision_result_from_bootstrap(
+    fallback_url: String,
+    version: Option<String>,
+    logs: Vec<String>,
+    parsed: Option<BootstrapJsonLine>,
+) -> ProvisionResult {
+    let p = parsed.unwrap_or_default();
+    ProvisionResult {
+        ok: p.ok.unwrap_or(true),
+        url: p.url.unwrap_or(fallback_url),
+        version,
+        service_mode: p.service_mode,
+        logs,
+        mode: p.mode,
+        migrated_legacy_node: p.migrated_legacy_node,
+        mobile_export_enabled: p.mobile_export_enabled,
+        upgraded_binary: p.upgraded_binary,
+        backup_dir: p.backup_dir,
+    }
 }
 
 fn release_repo() -> String {
@@ -1449,6 +2569,311 @@ fn release_repo() -> String {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_RELEASE_REPO.to_string())
+}
+
+pub async fn wait_for_hub_probe_with_scope_local(
+    url: &str,
+    bearer: Option<&str>,
+    timeout: Duration,
+) -> HttpHubProbe {
+    let deadline = Instant::now() + timeout;
+    let mut last = HttpHubProbe::default();
+    while Instant::now() < deadline {
+        let probe = probe_hub_http(url, bearer).await;
+        if probe.reachable && (probe.supports_scope_local() || (probe.auth_required && !probe.authenticated)) {
+            return probe;
+        }
+        last = probe;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    last
+}
+
+/// Runs install, legacy-node migration, or upgrade on a local macOS/Linux host.
+pub async fn provision_or_upgrade_local_runtime(
+    app: &AppHandle,
+    options: &HubBootstrapOptions,
+    allow_remote_download: bool,
+) -> Result<ProvisionResult, String> {
+    if cfg!(target_os = "windows") {
+        return Err("Windows 本机请使用 WSL2 迁移或升级通道".to_string());
+    }
+    let repo = release_repo();
+    let mgs_state = tauri::async_runtime::spawn_blocking(probe_local_mgs_state)
+        .await
+        .unwrap_or(TargetMgsState::Missing);
+    let installer = if should_fetch_installer_for_target(
+        mgs_state,
+        options.force_upgrade,
+        allow_remote_download,
+    ) {
+        emit_log(app, "正在查询最新已发布的 Hub 独立安装包...", "stdout");
+        match resolve_latest_hub_installer(&repo).await {
+            Ok(rel) => Some(rel),
+            Err(err) => {
+                if options.force_upgrade || matches!(mgs_state, TargetMgsState::Missing | TargetMgsState::Outdated) {
+                    return Err(format!("无法获取最新 Hub 安装包：{err}；请检查网络或 GitHub 访问后重试"));
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let script = build_hub_bootstrap_script(options, &repo, installer.as_ref())?;
+    let app_clone = app.clone();
+    let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-s");
+        run_command_streaming(&app_clone, cmd, Some(script))
+    })
+    .await
+    .map_err(|e| format!("本机 Runtime 任务异常: {e}"))??;
+
+    let fallback_url = format!("http://127.0.0.1:{}", options.port);
+    let resolved_url = parsed
+        .as_ref()
+        .and_then(|p| p.url.clone())
+        .unwrap_or(fallback_url);
+    let version = wait_for_hub_health(&resolved_url, Duration::from_secs(12)).await;
+    Ok(provision_result_from_bootstrap(
+        resolved_url,
+        version,
+        logs,
+        parsed,
+    ))
+}
+
+/// Runs install, legacy-node migration, or upgrade inside a WSL2 distro.
+/// Offline-safe when target `mgs` is already up-to-date and `force_upgrade` is false.
+pub async fn provision_or_migrate_wsl_runtime(
+    app: &AppHandle,
+    distro: &str,
+    options: &HubBootstrapOptions,
+    allow_remote_download: bool,
+) -> Result<ProvisionResult, String> {
+    let clean_distro = validate_wsl_distro_name(distro)?;
+    emit_log(
+        app,
+        &format!("正在 WSL2 发行版「{clean_distro}」中检查 Mangosteen Runtime 环境..."),
+        "stdout",
+    );
+
+    let d_probe = clean_distro.clone();
+    let mgs_state = tauri::async_runtime::spawn_blocking(move || probe_wsl_mgs_state(&d_probe))
+        .await
+        .map_err(|e| format!("探测 WSL mgs 状态异常: {e}"))??;
+
+    let repo = release_repo();
+    let installer = if should_fetch_installer_for_target(
+        mgs_state,
+        options.force_upgrade,
+        allow_remote_download,
+    ) {
+        emit_log(app, "检测到 mgs 缺失或需升级，正在查询最新 Hub 安装包...", "stdout");
+        match resolve_latest_hub_installer(&repo).await {
+            Ok(rel) => Some(rel),
+            Err(err) => {
+                if options.force_upgrade || matches!(mgs_state, TargetMgsState::Missing | TargetMgsState::Outdated) {
+                    return Err(format!("无法获取最新 Hub 安装包：{err}；请检查网络或 GitHub 访问后重试"));
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let script = build_hub_bootstrap_script(options, &repo, installer.as_ref())?;
+    let app_clone = app.clone();
+    let distro_owned = clean_distro.clone();
+    let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args(["-d", &distro_owned, "--", "sh", "-s"]);
+        run_command_streaming(&app_clone, cmd, Some(script))
+    })
+    .await
+    .map_err(|e| format!("WSL2 Runtime 迁移/升级任务异常: {e}"))??;
+
+    let fallback_url = format!("http://127.0.0.1:{}", options.port);
+    let resolved_url = parsed
+        .as_ref()
+        .and_then(|p| p.url.clone())
+        .unwrap_or(fallback_url);
+    let version = wait_for_hub_health(&resolved_url, Duration::from_secs(15)).await;
+    Ok(provision_result_from_bootstrap(
+        resolved_url,
+        version,
+        logs,
+        parsed,
+    ))
+}
+
+/// Runs install, legacy-node migration, or upgrade on a remote SSH host.
+/// Offline-safe when target `mgs` is already up-to-date and `force_upgrade` is false.
+pub async fn provision_or_migrate_ssh_runtime(
+    app: &AppHandle,
+    ssh_target: &str,
+    options: &HubBootstrapOptions,
+    use_tunnel: bool,
+    allow_remote_download: bool,
+) -> Result<ProvisionResult, String> {
+    let clean_target = validate_ssh_target(ssh_target)?;
+    emit_log(
+        app,
+        &format!(
+            "正在通过 SSH 连接 {clean_target} 检查并配置 Mangosteen Runtime（目标端口 {}）...",
+            options.port
+        ),
+        "stdout",
+    );
+
+    let t_probe = clean_target.clone();
+    let mgs_state = tauri::async_runtime::spawn_blocking(move || probe_ssh_mgs_state(&t_probe))
+        .await
+        .map_err(|e| format!("探测远端 SSH mgs 状态异常: {e}"))??;
+
+    let repo = release_repo();
+    let installer = if should_fetch_installer_for_target(
+        mgs_state,
+        options.force_upgrade,
+        allow_remote_download,
+    ) {
+        emit_log(app, "检测到远端 mgs 缺失或需升级，正在查询最新 Hub 安装包...", "stdout");
+        match resolve_latest_hub_installer(&repo).await {
+            Ok(rel) => Some(rel),
+            Err(err) => {
+                if options.force_upgrade || matches!(mgs_state, TargetMgsState::Missing | TargetMgsState::Outdated) {
+                    return Err(format!("无法获取最新 Hub 安装包：{err}；请检查网络或 GitHub 访问后重试"));
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let script = build_hub_bootstrap_script(options, &repo, installer.as_ref())?;
+    let app_clone = app.clone();
+    let target_owned = clean_target.clone();
+    let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "--",
+            &target_owned,
+            "sh -s",
+        ]);
+        run_command_streaming(&app_clone, cmd, Some(script))
+    })
+    .await
+    .map_err(|e| format!("SSH Runtime 迁移/升级任务异常: {e}"))??;
+
+    let fallback_url = if use_tunnel {
+        format!("http://127.0.0.1:{}", options.port)
+    } else {
+        let host_only = clean_target
+            .rsplit('@')
+            .next()
+            .unwrap_or(&clean_target)
+            .to_string();
+        format!("http://{host_only}:{}", options.port)
+    };
+    Ok(provision_result_from_bootstrap(
+        fallback_url,
+        None,
+        logs,
+        parsed,
+    ))
+}
+
+pub async fn run_mobile_export_on_wsl(
+    app: &AppHandle,
+    distro: &str,
+    options: &MobileExportScriptOptions,
+) -> Result<(Vec<String>, Option<serde_json::Value>), String> {
+    let clean_distro = validate_wsl_distro_name(distro)?;
+    let script = build_mobile_export_script(options)?;
+    let secrets: Vec<String> = options
+        .token
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .collect();
+    let app_clone = app.clone();
+    let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args(["-d", &clean_distro, "--", "sh", "-s"]);
+        run_command_streaming_with_redaction(&app_clone, cmd, Some(script), secrets)
+    })
+    .await
+    .map_err(|e| format!("WSL 手机共享配置任务异常: {e}"))??;
+    Ok((logs, parsed.and_then(|p| p.export_status)))
+}
+
+pub async fn run_mobile_export_on_ssh(
+    app: &AppHandle,
+    ssh_target: &str,
+    options: &MobileExportScriptOptions,
+) -> Result<(Vec<String>, Option<serde_json::Value>), String> {
+    let clean_target = validate_ssh_target(ssh_target)?;
+    let script = build_mobile_export_script(options)?;
+    let secrets: Vec<String> = options
+        .token
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .collect();
+    let app_clone = app.clone();
+    let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "--",
+            &clean_target,
+            "sh -s",
+        ]);
+        run_command_streaming_with_redaction(&app_clone, cmd, Some(script), secrets)
+    })
+    .await
+    .map_err(|e| format!("SSH 手机共享配置任务异常: {e}"))??;
+    Ok((logs, parsed.and_then(|p| p.export_status)))
+}
+
+pub async fn run_mobile_export_local(
+    app: &AppHandle,
+    options: &MobileExportScriptOptions,
+) -> Result<(Vec<String>, Option<serde_json::Value>), String> {
+    if cfg!(target_os = "windows") {
+        return Err("Windows 本机请通过 WSL2 设备配置手机入口共享".to_string());
+    }
+    let script = build_mobile_export_script(options)?;
+    let secrets: Vec<String> = options
+        .token
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .collect();
+    let app_clone = app.clone();
+    let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-s");
+        run_command_streaming_with_redaction(&app_clone, cmd, Some(script), secrets)
+    })
+    .await
+    .map_err(|e| format!("本机手机共享配置任务异常: {e}"))??;
+    Ok((logs, parsed.and_then(|p| p.export_status)))
 }
 
 pub async fn provision_local_mac_hub(app: &AppHandle, port: u16) -> Result<ProvisionResult, String> {
@@ -1461,41 +2886,23 @@ pub async fn provision_local_mac_hub(app: &AppHandle, port: u16) -> Result<Provi
             version: Some(version),
             service_mode: Some("existing".to_string()),
             logs: vec!["已复用运行中的本机 Hub".to_string()],
+            mode: Some("hub".to_string()),
+            migrated_legacy_node: false,
+            mobile_export_enabled: false,
+            upgraded_binary: false,
+            backup_dir: None,
         });
     }
 
-    let repo = release_repo();
-    let has_mgs = find_local_mgs_binary().is_some();
-    let installer = if should_fetch_remote_installer(has_mgs, true) {
-        resolve_latest_hub_installer(&repo).await.ok()
-    } else {
-        None
-    };
-    let script = build_hub_bootstrap_script("127.0.0.1", port, &repo, installer.as_ref());
-    let app_clone = app.clone();
-    let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-s");
-        run_command_streaming(&app_clone, cmd, Some(script))
-    })
-    .await
-    .map_err(|e| format!("本机 Hub 部署任务异常: {e}"))??;
-
-    let Some(version) = wait_for_hub_health(&target_url, Duration::from_secs(12)).await else {
+    let opts = HubBootstrapOptions::simple("127.0.0.1", port);
+    let res = provision_or_upgrade_local_runtime(app, &opts, true).await?;
+    if res.version.is_none() {
         return Err(format!(
-            "本机 Hub 启动后健康检查超时（{target_url}/api/health 不可达），请检查部署日志或端口占用"
+            "本机 Hub 启动后健康检查超时（{}/api/health 不可达），请检查部署日志或端口占用",
+            res.url
         ));
-    };
-    Ok(ProvisionResult {
-        ok: true,
-        url: parsed
-            .as_ref()
-            .and_then(|p| p.url.clone())
-            .unwrap_or(target_url),
-        version: Some(version),
-        service_mode: parsed.and_then(|p| p.service_mode),
-        logs,
-    })
+    }
+    Ok(res)
 }
 
 pub async fn provision_wsl_hub(
@@ -1507,7 +2914,7 @@ pub async fn provision_wsl_hub(
     let clean_distro = validate_wsl_distro_name(distro)?;
     let target_url = format!("http://127.0.0.1:{port}");
 
-    // M1: First probe & wake offline — never query GitHub releases if WSL Hub is already reachable or `mgs` is installed.
+    // M1: First probe & wake offline — never query GitHub releases if WSL Hub is already reachable or `mgs` is up-to-date.
     let (probe, _cli, _err) = wake_wsl_and_probe(&clean_distro, &target_url, None, false).await;
     if probe.reachable {
         let version = probe.hub_version.unwrap_or_else(|| "unknown".to_string());
@@ -1522,57 +2929,24 @@ pub async fn provision_wsl_hub(
             version: Some(version),
             service_mode: Some("existing".to_string()),
             logs: vec!["已复用运行中的 WSL2 Hub（离线可用）".to_string()],
+            mode: Some("hub".to_string()),
+            migrated_legacy_node: false,
+            mobile_export_enabled: false,
+            upgraded_binary: false,
+            backup_dir: None,
         });
     }
 
-    emit_log(
-        app,
-        &format!("正在 WSL2 发行版「{clean_distro}」中检查并启动 Mangosteen Hub..."),
-        "stdout",
-    );
-
-    let d_probe = clean_distro.clone();
-    let has_mgs = tauri::async_runtime::spawn_blocking(move || probe_wsl_mgs_binary(&d_probe))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .is_some();
-
-    let repo = release_repo();
-    let installer = if should_fetch_remote_installer(has_mgs, allow_remote_download) {
-        emit_log(app, "未检测到本地 mgs，正在查询最新 Hub 安装包...", "stdout");
-        resolve_latest_hub_installer(&repo).await.ok()
-    } else {
-        None
-    };
-
-    let script = build_hub_bootstrap_script("127.0.0.1", port, &repo, installer.as_ref());
-    let app_clone = app.clone();
-    let distro_owned = clean_distro.clone();
-    let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = Command::new("wsl.exe");
-        cmd.args(["-d", &distro_owned, "--", "sh", "-s"]);
-        run_command_streaming(&app_clone, cmd, Some(script))
-    })
-    .await
-    .map_err(|e| format!("WSL2 部署任务异常: {e}"))??;
-
-    let Some(version) = wait_for_hub_health(&target_url, Duration::from_secs(15)).await else {
+    let opts = HubBootstrapOptions::simple("127.0.0.1", port);
+    let res = provision_or_migrate_wsl_runtime(app, &clean_distro, &opts, allow_remote_download)
+        .await?;
+    if res.version.is_none() {
         return Err(format!(
-            "WSL2「{clean_distro}」启动完成，但 {target_url}/api/health 仍无法访问，请检查 WSL2 systemd 与 localhost 端口转发"
+            "WSL2「{clean_distro}」启动完成，但 {}/api/health 仍无法访问，请检查 WSL2 systemd 与 localhost 端口转发",
+            res.url
         ));
-    };
-    Ok(ProvisionResult {
-        ok: true,
-        url: parsed
-            .as_ref()
-            .and_then(|p| p.url.clone())
-            .unwrap_or(target_url),
-        version: Some(version),
-        service_mode: parsed.and_then(|p| p.service_mode),
-        logs,
-    })
+    }
+    Ok(res)
 }
 
 pub async fn provision_ssh_hub(
@@ -1581,67 +2955,9 @@ pub async fn provision_ssh_hub(
     remote_port: u16,
     use_tunnel: bool,
 ) -> Result<ProvisionResult, String> {
-    let clean_target = validate_ssh_target(ssh_target)?;
     let bind_host = if use_tunnel { "127.0.0.1" } else { "0.0.0.0" };
-    emit_log(
-        app,
-        &format!("正在通过 SSH 连接 {clean_target} 并部署 Mangosteen Hub（监听 {bind_host}:{remote_port}）..."),
-        "stdout",
-    );
-
-    let t_probe = clean_target.clone();
-    let has_mgs = tauri::async_runtime::spawn_blocking(move || probe_ssh_mgs_binary(&t_probe))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .is_some();
-
-    let repo = release_repo();
-    let installer = if should_fetch_remote_installer(has_mgs, true) {
-        resolve_latest_hub_installer(&repo).await.ok()
-    } else {
-        None
-    };
-    let script = build_hub_bootstrap_script(bind_host, remote_port, &repo, installer.as_ref());
-    let app_clone = app.clone();
-    let target_owned = clean_target.clone();
-    let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = Command::new("ssh");
-        cmd.args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=15",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "--",
-            &target_owned,
-            "sh -s",
-        ]);
-        run_command_streaming(&app_clone, cmd, Some(script))
-    })
-    .await
-    .map_err(|e| format!("SSH 部署任务异常: {e}"))??;
-
-    let url = if use_tunnel {
-        format!("http://127.0.0.1:{remote_port}")
-    } else {
-        let host_only = clean_target
-            .rsplit('@')
-            .next()
-            .unwrap_or(&clean_target)
-            .to_string();
-        format!("http://{host_only}:{remote_port}")
-    };
-
-    Ok(ProvisionResult {
-        ok: parsed.as_ref().and_then(|p| p.ok).unwrap_or(true),
-        url,
-        version: None,
-        service_mode: parsed.and_then(|p| p.service_mode),
-        logs,
-    })
+    let opts = HubBootstrapOptions::simple(bind_host, remote_port);
+    provision_or_migrate_ssh_runtime(app, ssh_target, &opts, use_tunnel, true).await
 }
 
 pub async fn provision_wsl_node(
@@ -1650,49 +2966,55 @@ pub async fn provision_wsl_node(
     hub_url: &str,
     node_id: &str,
     token: &str,
+    allow_insecure_lan: bool,
 ) -> Result<ProvisionResult, String> {
     let clean_distro = validate_wsl_distro_name(distro)?;
     let clean_id = validate_node_identifier(node_id, "节点 ID")?;
     let clean_token = validate_node_identifier(token, "节点 Token")?;
     emit_log(
         app,
-        &format!("正在 WSL2「{clean_distro}」中自动接入执行节点 {clean_id}..."),
+        &format!("正在 WSL2「{clean_distro}」中配置节点共享/接入 {clean_id}..."),
         "stdout",
     );
 
     let d_probe = clean_distro.clone();
-    let has_mgs = tauri::async_runtime::spawn_blocking(move || probe_wsl_mgs_binary(&d_probe))
+    let mgs_state = tauri::async_runtime::spawn_blocking(move || probe_wsl_mgs_state(&d_probe))
         .await
         .ok()
         .and_then(Result::ok)
-        .flatten()
-        .is_some();
+        .unwrap_or(TargetMgsState::Missing);
 
     let repo = release_repo();
-    let installer = if should_fetch_remote_installer(has_mgs, true) {
+    let installer = if should_fetch_installer_for_target(mgs_state, false, true) {
         resolve_latest_hub_installer(&repo).await.ok()
     } else {
         None
     };
-    let script =
-        build_node_bootstrap_script(hub_url, &clean_id, &clean_token, &repo, installer.as_ref());
+    let script = build_node_bootstrap_script(
+        hub_url,
+        &clean_id,
+        &clean_token,
+        allow_insecure_lan,
+        &repo,
+        installer.as_ref(),
+    );
     let app_clone = app.clone();
     let distro_owned = clean_distro.clone();
+    let secrets = vec![clean_token];
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("wsl.exe");
         cmd.args(["-d", &distro_owned, "--", "sh", "-s"]);
-        run_command_streaming(&app_clone, cmd, Some(script))
+        run_command_streaming_with_redaction(&app_clone, cmd, Some(script), secrets)
     })
     .await
     .map_err(|e| format!("WSL2 节点接入任务异常: {e}"))??;
 
-    Ok(ProvisionResult {
-        ok: true,
-        url: hub_url.to_string(),
-        version: None,
-        service_mode: parsed.and_then(|p| p.service_mode),
+    Ok(provision_result_from_bootstrap(
+        hub_url.to_string(),
+        None,
         logs,
-    })
+        parsed,
+    ))
 }
 
 pub async fn provision_ssh_node(
@@ -1701,6 +3023,7 @@ pub async fn provision_ssh_node(
     hub_url: &str,
     node_id: &str,
     token: &str,
+    allow_insecure_lan: bool,
 ) -> Result<ProvisionResult, String> {
     let clean_target = validate_ssh_target(ssh_target)?;
     if is_loopback_hub_url(hub_url) {
@@ -1710,28 +3033,34 @@ pub async fn provision_ssh_node(
     let clean_token = validate_node_identifier(token, "节点 Token")?;
     emit_log(
         app,
-        &format!("正在通过 SSH ({clean_target}) 自动接入执行节点 {clean_id}..."),
+        &format!("正在通过 SSH ({clean_target}) 配置节点共享/接入 {clean_id}..."),
         "stdout",
     );
 
     let t_probe = clean_target.clone();
-    let has_mgs = tauri::async_runtime::spawn_blocking(move || probe_ssh_mgs_binary(&t_probe))
+    let mgs_state = tauri::async_runtime::spawn_blocking(move || probe_ssh_mgs_state(&t_probe))
         .await
         .ok()
         .and_then(Result::ok)
-        .flatten()
-        .is_some();
+        .unwrap_or(TargetMgsState::Missing);
 
     let repo = release_repo();
-    let installer = if should_fetch_remote_installer(has_mgs, true) {
+    let installer = if should_fetch_installer_for_target(mgs_state, false, true) {
         resolve_latest_hub_installer(&repo).await.ok()
     } else {
         None
     };
-    let script =
-        build_node_bootstrap_script(hub_url, &clean_id, &clean_token, &repo, installer.as_ref());
+    let script = build_node_bootstrap_script(
+        hub_url,
+        &clean_id,
+        &clean_token,
+        allow_insecure_lan,
+        &repo,
+        installer.as_ref(),
+    );
     let app_clone = app.clone();
     let target_owned = clean_target.clone();
+    let secrets = vec![clean_token];
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("ssh");
         cmd.args([
@@ -1745,18 +3074,17 @@ pub async fn provision_ssh_node(
             &target_owned,
             "sh -s",
         ]);
-        run_command_streaming(&app_clone, cmd, Some(script))
+        run_command_streaming_with_redaction(&app_clone, cmd, Some(script), secrets)
     })
     .await
     .map_err(|e| format!("SSH 节点接入任务异常: {e}"))??;
 
-    Ok(ProvisionResult {
-        ok: true,
-        url: hub_url.to_string(),
-        version: None,
-        service_mode: parsed.and_then(|p| p.service_mode),
+    Ok(provision_result_from_bootstrap(
+        hub_url.to_string(),
+        None,
         logs,
-    })
+        parsed,
+    ))
 }
 
 pub async fn provision_local_node(
@@ -1764,6 +3092,7 @@ pub async fn provision_local_node(
     hub_url: &str,
     node_id: &str,
     token: &str,
+    allow_insecure_lan: bool,
 ) -> Result<ProvisionResult, String> {
     if cfg!(target_os = "windows") {
         return Err("Windows 本机请使用 WSL2 节点接入".to_string());
@@ -1775,35 +3104,43 @@ pub async fn provision_local_node(
     let clean_token = validate_node_identifier(token, "节点 Token")?;
     emit_log(
         app,
-        &format!("正在将本机配置为执行节点 {clean_id} 并接入 {hub_url}..."),
+        &format!("正在将本机配置为节点共享/接入 {clean_id} -> {hub_url}..."),
         "stdout",
     );
 
     let repo = release_repo();
-    let has_mgs = find_local_mgs_binary().is_some();
-    let installer = if should_fetch_remote_installer(has_mgs, true) {
+    let mgs_state = tauri::async_runtime::spawn_blocking(probe_local_mgs_state)
+        .await
+        .unwrap_or(TargetMgsState::Missing);
+    let installer = if should_fetch_installer_for_target(mgs_state, false, true) {
         resolve_latest_hub_installer(&repo).await.ok()
     } else {
         None
     };
-    let script =
-        build_node_bootstrap_script(hub_url, &clean_id, &clean_token, &repo, installer.as_ref());
+    let script = build_node_bootstrap_script(
+        hub_url,
+        &clean_id,
+        &clean_token,
+        allow_insecure_lan,
+        &repo,
+        installer.as_ref(),
+    );
     let app_clone = app.clone();
+    let secrets = vec![clean_token];
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("sh");
         cmd.arg("-s");
-        run_command_streaming(&app_clone, cmd, Some(script))
+        run_command_streaming_with_redaction(&app_clone, cmd, Some(script), secrets)
     })
     .await
     .map_err(|e| format!("本机节点接入任务异常: {e}"))??;
 
-    Ok(ProvisionResult {
-        ok: true,
-        url: hub_url.to_string(),
-        version: None,
-        service_mode: parsed.and_then(|p| p.service_mode),
+    Ok(provision_result_from_bootstrap(
+        hub_url.to_string(),
+        None,
         logs,
-    })
+        parsed,
+    ))
 }
 
 pub async fn wait_for_hub_health(url: &str, timeout: Duration) -> Option<String> {
@@ -2530,12 +3867,10 @@ Host dev_mac
                 "https://github.com/tsien-dev/mangosteen/releases/download/hub-v7.1.0/install.sh"
                     .into(),
         };
-        let hub_script = build_hub_bootstrap_script(
-            "127.0.0.1",
-            4318,
-            "tsien-dev/mangosteen",
-            Some(&installer),
-        );
+        let hub_opts = HubBootstrapOptions::simple("127.0.0.1", 4318);
+        let hub_script =
+            build_hub_bootstrap_script(&hub_opts, "tsien-dev/mangosteen", Some(&installer))
+                .unwrap();
         assert!(hub_script.contains("service install --host '127.0.0.1' --port 4318"));
         assert!(hub_script.contains("--version 'hub-v7.1.0'"));
 
@@ -2544,14 +3879,881 @@ Host dev_mac
             tricky_url,
             "wsl-1",
             "tok_abc",
+            false,
             "tsien-dev/mangosteen",
             Some(&installer),
         );
         assert!(node_script.contains("--version 'hub-v7.1.0'"));
+        assert!(node_script.contains("node export enable"));
         assert!(node_script.contains("node install"));
         assert!(!node_script.contains("node service install"));
         assert!(!node_script.contains(&format!("\"\\\"{tricky_url}\\\"\"")));
         let expected_json_arg = shell_single_quote(&serde_json::to_string(tricky_url).unwrap());
         assert!(node_script.contains(&expected_json_arg));
+
+        #[cfg(unix)]
+        {
+            for script in [&hub_script, &node_script] {
+                let mut child = Command::new("sh")
+                    .arg("-n")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(script.as_bytes())
+                    .unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "POSIX sh -n failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validates_ports_hosts_ssh_forward_installer_policy_and_redaction() {
+        assert!(validate_port(0, "端口").is_err());
+        assert_eq!(validate_port(4318, "端口").unwrap(), 4318);
+
+        assert_eq!(
+            validate_bind_or_remote_host("127.0.0.1", "host").unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            validate_bind_or_remote_host("10.10.0.2", "host").unwrap(),
+            "10.10.0.2"
+        );
+        assert!(validate_bind_or_remote_host("", "host").is_err());
+        assert!(validate_bind_or_remote_host("-bad", "host").is_err());
+        assert!(validate_bind_or_remote_host("127.0.0.1;id", "host").is_err());
+        assert!(validate_bind_or_remote_host("host%h", "host").is_err());
+
+        let sf = validate_ssh_forward_spec("ubuntu-dev", None, None, None).unwrap();
+        assert_eq!(sf.ssh_target, "ubuntu-dev");
+        assert_eq!(sf.remote_host, "127.0.0.1");
+        assert_eq!(sf.remote_port, 4318);
+        assert_eq!(sf.local_port, 14318);
+        assert!(validate_ssh_forward_spec("-oProxyCommand=bad", None, None, None).is_err());
+        assert!(validate_ssh_forward_spec("ubuntu-dev", None, Some(0), None).is_err());
+        assert!(validate_ssh_forward_spec("ubuntu-dev", None, None, Some(0)).is_err());
+
+        assert!(is_insecure_non_loopback_url("http://192.168.1.116:4318"));
+        assert!(is_insecure_non_loopback_url("ws://10.0.0.8:4318"));
+        assert!(!is_insecure_non_loopback_url("http://127.0.0.1:14318"));
+        assert!(!is_insecure_non_loopback_url("http://localhost:4318"));
+        assert!(!is_insecure_non_loopback_url("https://hub.example.com"));
+
+        // Source installs NEVER fetch remote installer even when force_upgrade is true.
+        assert!(!should_fetch_installer_for_target(
+            TargetMgsState::SourceInstall,
+            true,
+            true
+        ));
+        // Up-to-date binary stays offline-safe when force_upgrade is false.
+        assert!(!should_fetch_installer_for_target(
+            TargetMgsState::UpToDate,
+            false,
+            true
+        ));
+        assert!(should_fetch_installer_for_target(
+            TargetMgsState::UpToDate,
+            true,
+            true
+        ));
+        assert!(should_fetch_installer_for_target(
+            TargetMgsState::Outdated,
+            false,
+            true
+        ));
+        assert!(should_fetch_installer_for_target(
+            TargetMgsState::Missing,
+            false,
+            true
+        ));
+        assert!(!should_fetch_installer_for_target(
+            TargetMgsState::Missing,
+            true,
+            false
+        ));
+
+        assert_eq!(
+            parse_target_mgs_state("login banner\nMGS_STATE=source\n"),
+            TargetMgsState::SourceInstall
+        );
+        assert_eq!(
+            parse_target_mgs_state("MGS_STATE=up_to_date\n"),
+            TargetMgsState::UpToDate
+        );
+        assert_eq!(
+            parse_target_mgs_state("MGS_STATE=outdated\n"),
+            TargetMgsState::Outdated
+        );
+        assert_eq!(parse_target_mgs_state(""), TargetMgsState::Missing);
+
+        assert_eq!(
+            redact_secrets_in_text(
+                "connect token=mgsn_secret123 ok",
+                &["mgsn_secret123", ""]
+            ),
+            "connect token=[REDACTED] ok"
+        );
+
+        let conn = parse_mobile_export_status_json(&serde_json::json!({
+            "enabled": true,
+            "connected": true,
+            "nodeId": "wsl",
+            "hubUrl": "http://127.0.0.1:14318"
+        }));
+        assert_eq!(conn.state, "connected");
+        assert!(conn.enabled && conn.connected);
+        let dis = parse_mobile_export_status_json(&serde_json::json!({
+            "enabled": false,
+            "connected": false
+        }));
+        assert_eq!(dis.state, "disabled");
+    }
+
+    #[cfg(unix)]
+    fn run_posix_script_in_env(
+        script: &str,
+        envs: &[(&str, &str)],
+    ) -> (bool, String, String, Option<BootstrapJsonLine>) {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let parsed = stdout.lines().rev().find_map(|line| {
+            let l = line.trim();
+            if l.starts_with('{') && l.ends_with('}') {
+                serde_json::from_str::<BootstrapJsonLine>(l).ok()
+            } else {
+                None
+            }
+        });
+        (out.status.success(), stdout, stderr, parsed)
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &std::path::Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builds_and_executes_ssh_forward_unit_updating_node_client_without_token_leak() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("mgs-ssh-fwd-{}", uuid::Uuid::new_v4()));
+        let home = tmp.join("home");
+        let hub_dir = tmp.join("hub");
+        let bin_dir = tmp.join("bin");
+        let xdg = home.join(".config");
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let sys_log = tmp.join("systemctl.log");
+        write_executable(
+            &bin_dir.join("systemctl"),
+            &format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 0\n", sys_log.display()),
+        );
+        write_executable(&bin_dir.join("ssh"), "#!/bin/sh\nexit 0\n");
+
+        let secret_token = "mgsn_SUPER_SECRET_SSH_FWD_TOKEN_9876";
+        std::fs::write(
+            hub_dir.join("node_client.json"),
+            format!(
+                "{{\n  \"schemaVersion\": 1,\n  \"hubUrl\": \"http://192.168.1.116:4318\",\n  \"nodeId\": \"wsl-dev\",\n  \"token\": \"{secret_token}\"\n}}\n"
+            ),
+        )
+        .unwrap();
+
+        let spec = validate_ssh_forward_spec(
+            "tsien@ubuntu-box",
+            Some("10.10.0.2"),
+            Some(4318),
+            Some(14318),
+        )
+        .unwrap();
+        let script = build_ssh_forward_unit_script(&spec, true).unwrap();
+        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+        let (ok, stdout, stderr, _) = run_posix_script_in_env(
+            &script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env),
+            ],
+        );
+        assert!(ok, "stderr: {stderr}\nstdout: {stdout}");
+        assert!(!stdout.contains(secret_token));
+        assert!(!stderr.contains(secret_token));
+
+        let unit_path = xdg
+            .join("systemd")
+            .join("user")
+            .join("mangosteen-node-ssh-tunnel.service");
+        let unit_text = std::fs::read_to_string(&unit_path).unwrap();
+        assert!(unit_text.contains(
+            "-N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L 127.0.0.1:14318:10.10.0.2:4318"
+        ));
+        assert!(unit_text.contains("tsien@ubuntu-box"));
+        assert!(unit_text.contains("Restart=always"));
+        assert_eq!(
+            std::fs::metadata(&unit_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
+        assert!(sys_calls.contains("--user daemon-reload"));
+        assert!(sys_calls.contains("--user enable --now mangosteen-node-ssh-tunnel.service"));
+        assert!(sys_calls.contains("--user restart mangosteen-node-ssh-tunnel.service"));
+
+        let nc_text = std::fs::read_to_string(hub_dir.join("node_client.json")).unwrap();
+        let nc_json: serde_json::Value = serde_json::from_str(&nc_text).unwrap();
+        assert_eq!(nc_json["hubUrl"], "http://127.0.0.1:14318");
+        assert_eq!(nc_json["nodeId"], "wsl-dev");
+        assert_eq!(nc_json["token"], secret_token);
+        assert_eq!(
+            std::fs::metadata(hub_dir.join("node_client.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_node_migration_blocks_active_tasks_then_migrates_backs_up_and_preserves_client() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("mgs-migrate-{}", uuid::Uuid::new_v4()));
+        let home = tmp.join("home");
+        let hub_dir = tmp.join("hub");
+        let proj_dir = tmp.join("proj-demo");
+        let bin_dir = home.join(".local").join("bin");
+        let xdg = home.join(".config");
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        std::fs::create_dir_all(proj_dir.join(".mangosteen/tasks/task-live01")).unwrap();
+
+        let secret_token = "mgsn_MIGRATION_SECRET_TOKEN_4242";
+        std::fs::write(
+            hub_dir.join("hub.json"),
+            serde_json::json!({
+                "schemaVersion": 1,
+                "projects": [{ "id": "demo", "root": proj_dir.to_str().unwrap() }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            hub_dir.join("node_client.json"),
+            serde_json::json!({
+                "schemaVersion": 1,
+                "hubUrl": "http://127.0.0.1:14318",
+                "nodeId": "wsl",
+                "token": secret_token
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            hub_dir.join("node_service.json"),
+            r#"{"schemaVersion":1,"id":"mangosteen-node.service"}"#,
+        )
+        .unwrap();
+
+        let mgs_log = tmp.join("mgs.log");
+        // Mock mgs intentionally deletes node_client.json on `node uninstall` to verify backup restoration!
+        write_executable(
+            &bin_dir.join("mgs"),
+            &format!(
+                r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+  *"--help"*)
+    echo "mgs node export enable | disable | status"
+    echo "mgs service hold"
+    exit 0
+    ;;
+  "node status --json")
+    echo '{{"installed":true,"active":true,"nodeId":"wsl"}}'
+    exit 0
+    ;;
+  "node stop")
+    exit 0
+    ;;
+  "node uninstall")
+    rm -f "$MANGOSTEEN_HUB_DIR/node_client.json"
+    exit 0
+    ;;
+  "service install"*)
+    exit 0
+    ;;
+  "node export enable"*)
+    echo "enabled"
+    exit 0
+    ;;
+  "node export status --json")
+    echo '{{"enabled":true,"connected":true,"nodeId":"wsl","hubUrl":"http://127.0.0.1:14318"}}'
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+                log = mgs_log.display()
+            ),
+        );
+
+        let opts = HubBootstrapOptions {
+            host: "127.0.0.1".into(),
+            port: 19318,
+            force_upgrade: false,
+            migrate_legacy_node: true,
+            enable_mobile_export: true,
+            allow_insecure_lan: false,
+            ssh_forward: None,
+            preserve_existing_bind: false,
+        };
+        let script = build_hub_bootstrap_script(&opts, "Jackie733/mangosteen", None).unwrap();
+        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+
+        // Case A: active running task MUST abort migration cleanly before stopping anything!
+        std::fs::write(
+            proj_dir.join(".mangosteen/tasks/task-live01/task.json"),
+            serde_json::json!({
+                "id": "task-live01",
+                "status": "open",
+                "runs": [{ "id": "run-1", "status": "running" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (ok_active, _out_a, err_a, _) = run_posix_script_in_env(
+            &script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env),
+            ],
+        );
+        assert!(!ok_active, "migration must fail while active task is running");
+        assert!(
+            err_a.contains("运行中的任务") && err_a.contains("task-live01"),
+            "unexpected stderr: {err_a}"
+        );
+        let calls_a = std::fs::read_to_string(&mgs_log).unwrap_or_default();
+        assert!(!calls_a.contains("node stop"));
+        assert!(!calls_a.contains("node uninstall"));
+        assert!(!calls_a.contains("service install"));
+
+        // Case B: once task is idle/succeeded, migration runs cleanly, backs up (0700), restores node_client.json, enables export.
+        std::fs::write(
+            proj_dir.join(".mangosteen/tasks/task-live01/task.json"),
+            serde_json::json!({
+                "id": "task-live01",
+                "status": "open",
+                "runs": [{ "id": "run-1", "status": "succeeded" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&mgs_log);
+
+        let (ok_clean, stdout, stderr, parsed) = run_posix_script_in_env(
+            &script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env),
+            ],
+        );
+        assert!(ok_clean, "stderr: {stderr}\nstdout: {stdout}");
+        assert!(!stdout.contains(secret_token));
+        assert!(!stderr.contains(secret_token));
+
+        let json = parsed.expect("expected structured BootstrapJsonLine");
+        assert_eq!(json.ok, Some(true));
+        assert_eq!(json.mode.as_deref(), Some("migrate"));
+        assert_eq!(json.service_mode.as_deref(), Some("service"));
+        assert!(json.migrated_legacy_node);
+        assert!(json.mobile_export_enabled);
+        assert!(!json.upgraded_binary);
+        let backup_dir = PathBuf::from(json.backup_dir.expect("backupDir must be reported"));
+        assert!(backup_dir.is_dir());
+        assert_eq!(
+            std::fs::metadata(&backup_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(backup_dir.join("hub.json").is_file());
+        assert!(backup_dir.join("node_client.json").is_file());
+
+        // node_client.json was restored intact after mock `node uninstall` deleted it!
+        let restored = std::fs::read_to_string(hub_dir.join("node_client.json")).unwrap();
+        assert!(restored.contains(secret_token));
+        assert_eq!(
+            std::fs::metadata(hub_dir.join("node_client.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let calls = std::fs::read_to_string(&mgs_log).unwrap();
+        assert!(calls.contains("node stop"));
+        assert!(calls.contains("node uninstall"));
+        assert!(calls.contains("service install --host 127.0.0.1 --port 19318"));
+        assert!(calls.contains("node export enable"));
+        assert!(!calls.contains("--allow-insecure-lan"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_outdated_binary_for_upgrade_and_protects_source_repo_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("mgs-upgrade-{}", uuid::Uuid::new_v4()));
+        let home = tmp.join("home");
+        let hub_dir = tmp.join("hub");
+        let bin_dir = home.join(".local").join("bin");
+        let tools_dir = tmp.join("tools");
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&tools_dir).unwrap();
+
+        let curl_log = tmp.join("curl.log");
+        // Mock curl emits a tiny installer script that writes an upgraded mock `mgs`.
+        write_executable(
+            &tools_dir.join("curl"),
+            &format!(
+                r#"#!/bin/sh
+echo "$*" >> '{log}'
+cat <<'INST'
+#!/bin/sh
+set -eu
+INSTALL_DIR="$HOME/.local/bin"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+    *) shift 1 ;;
+  esac
+done
+cat > "$INSTALL_DIR/mgs" <<'NEWMGS'
+#!/bin/sh
+case "$*" in
+  *"--help"*) echo "mgs node export enable | disable | status"; exit 0 ;;
+  "service install"*) exit 0 ;;
+esac
+exit 0
+NEWMGS
+chmod 755 "$INSTALL_DIR/mgs"
+INST
+"#,
+                log = curl_log.display()
+            ),
+        );
+
+        // Case A: outdated standalone binary gets upgraded automatically!
+        write_executable(
+            &bin_dir.join("mgs"),
+            "#!/bin/sh\ncase \"$*\" in\n  *\"--help\"*) echo \"old mgs v0.9\"; exit 0 ;;\n  \"node export\"*) exit 1 ;;\nesac\nexit 0\n",
+        );
+
+        let installer = ResolvedHubReleaseInstaller {
+            tag_name: "hub-v1.2.0".into(),
+            install_script_url: "https://example.invalid/install.sh".into(),
+        };
+        let opts = HubBootstrapOptions::simple("127.0.0.1", 19319);
+        let script =
+            build_hub_bootstrap_script(&opts, "Jackie733/mangosteen", Some(&installer)).unwrap();
+        let path_env = format!("{}:{}:/usr/bin:/bin", bin_dir.display(), tools_dir.display());
+        let (ok_upg, stdout_u, stderr_u, parsed_u) = run_posix_script_in_env(
+            &script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env),
+            ],
+        );
+        assert!(ok_upg, "stderr: {stderr_u}\nstdout: {stdout_u}");
+        let json_u = parsed_u.unwrap();
+        assert!(json_u.upgraded_binary);
+        assert!(curl_log.is_file());
+
+        // Case B: symlinked source-repo `*.ts` install is NEVER clobbered even with force_upgrade=true!
+        let _ = std::fs::remove_file(&curl_log);
+        let _ = std::fs::remove_file(bin_dir.join("mgs"));
+        let src_cli = tmp.join("repo/src/cli/index.ts");
+        let original_src = "#!/bin/sh\ncase \"$*\" in\n  *\"--help\"*) echo \"mgs node export status\"; exit 0 ;;\n  \"service install\"*) exit 0 ;;\nesac\nexit 0\n";
+        write_executable(&src_cli, original_src);
+        std::os::unix::fs::symlink(&src_cli, bin_dir.join("mgs")).unwrap();
+
+        let force_opts = HubBootstrapOptions {
+            force_upgrade: true,
+            preserve_existing_bind: true,
+            ..HubBootstrapOptions::simple("127.0.0.1", 19319)
+        };
+        let force_script =
+            build_hub_bootstrap_script(&force_opts, "Jackie733/mangosteen", Some(&installer))
+                .unwrap();
+        let (ok_src, stdout_s, stderr_s, parsed_s) = run_posix_script_in_env(
+            &force_script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env),
+            ],
+        );
+        assert!(ok_src, "stderr: {stderr_s}\nstdout: {stdout_s}");
+        assert!(stdout_s.contains("源码仓库安装模式"));
+        assert!(!curl_log.exists(), "curl must NEVER run for source install");
+        assert!(
+            std::fs::symlink_metadata(bin_dir.join("mgs"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "source symlink must stay a symlink"
+        );
+        assert_eq!(std::fs::read_to_string(&src_cli).unwrap(), original_src);
+        assert!(!parsed_s.unwrap().upgraded_binary);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_script_preserves_existing_service_json_bind_host_and_port() {
+        let tmp = std::env::temp_dir().join(format!("mgs-bind-{}", uuid::Uuid::new_v4()));
+        let home = tmp.join("home");
+        let hub_dir = tmp.join("hub");
+        let bin_dir = home.join(".local").join("bin");
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        std::fs::write(
+            hub_dir.join("service.json"),
+            r#"{"schemaVersion":1,"host":"10.10.0.2","port":4399}"#,
+        )
+        .unwrap();
+
+        let mgs_log = tmp.join("mgs.log");
+        write_executable(
+            &bin_dir.join("mgs"),
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n  *\"--help\"*) echo \"mgs node export status\"; exit 0 ;;\nesac\nexit 0\n",
+                mgs_log.display()
+            ),
+        );
+
+        let opts = HubBootstrapOptions {
+            host: "127.0.0.1".into(),
+            port: 4318,
+            force_upgrade: false,
+            migrate_legacy_node: false,
+            enable_mobile_export: false,
+            allow_insecure_lan: false,
+            ssh_forward: None,
+            preserve_existing_bind: true,
+        };
+        let script = build_hub_bootstrap_script(&opts, "Jackie733/mangosteen", None).unwrap();
+        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+        let (ok, stdout, stderr, parsed) = run_posix_script_in_env(
+            &script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env),
+            ],
+        );
+        assert!(ok, "stderr: {stderr}\nstdout: {stdout}");
+        let calls = std::fs::read_to_string(&mgs_log).unwrap();
+        assert!(calls.contains("service install --host 10.10.0.2 --port 4399"));
+        assert_eq!(parsed.unwrap().url.as_deref(), Some("http://10.10.0.2:4399"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_bootstrap_prefers_node_export_over_node_install_when_full_runtime_exists() {
+        let tmp = std::env::temp_dir().join(format!("mgs-node-m1-{}", uuid::Uuid::new_v4()));
+        let home = tmp.join("home");
+        let hub_dir = tmp.join("hub");
+        let bin_dir = home.join(".local").join("bin");
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        let mgs_log = tmp.join("mgs.log");
+        let token = "mgsn_NODE_BOOTSTRAP_SECRET_777";
+
+        // Case A: full Runtime ALREADY installed -> MUST use `node connect --save-only` + `node export enable`, NEVER `node install`/`node run`!
+        write_executable(
+            &bin_dir.join("mgs"),
+            &format!(
+                r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+  *"--help"*) echo "mgs node export enable | disable | status"; exit 0 ;;
+  "service status --json") echo '{{"installed":true,"active":true}}'; exit 0 ;;
+  "node connect"*) echo "saved"; exit 0 ;;
+  "node export enable"*) echo "export enabled"; exit 0 ;;
+esac
+exit 0
+"#,
+                log = mgs_log.display()
+            ),
+        );
+        let script = build_node_bootstrap_script(
+            "http://127.0.0.1:14318",
+            "wsl",
+            token,
+            false,
+            "Jackie733/mangosteen",
+            None,
+        );
+        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+        let (ok_a, stdout_a, stderr_a, parsed_a) = run_posix_script_in_env(
+            &script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env),
+            ],
+        );
+        assert!(ok_a, "stderr: {stderr_a}\nstdout: {stdout_a}");
+        assert!(!stdout_a.contains(token));
+        assert!(!stderr_a.contains(token));
+        let json_a = parsed_a.unwrap();
+        assert_eq!(json_a.mode.as_deref(), Some("node_export"));
+        assert_eq!(json_a.service_mode.as_deref(), Some("runtime_export"));
+        assert!(json_a.mobile_export_enabled);
+        let calls_a = std::fs::read_to_string(&mgs_log).unwrap();
+        assert!(calls_a.contains("node connect http://127.0.0.1:14318 --id wsl"));
+        assert!(calls_a.contains("--save-only"));
+        assert!(calls_a.contains("node export enable"));
+        assert!(!calls_a.contains("node install"));
+        assert!(!calls_a.contains("node run"));
+
+        // Case B: NO full Runtime installed and `/api/health` unreachable -> falls back to headless `node install`.
+        let _ = std::fs::remove_file(&mgs_log);
+        write_executable(&bin_dir.join("curl"), "#!/bin/sh\nexit 1\n");
+        write_executable(&bin_dir.join("wget"), "#!/bin/sh\nexit 1\n");
+        write_executable(
+            &bin_dir.join("mgs"),
+            &format!(
+                r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+  *"--help"*) echo "mgs node export enable"; exit 0 ;;
+  "service status --json") echo '{{"installed":false,"active":false}}'; exit 0 ;;
+  "status --json") echo '{{"running":false}}'; exit 0 ;;
+  "node connect"*) echo "saved"; exit 0 ;;
+  "node install") exit 0 ;;
+esac
+exit 0
+"#,
+                log = mgs_log.display()
+            ),
+        );
+        let (ok_b, stdout_b, stderr_b, parsed_b) = run_posix_script_in_env(
+            &script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env),
+            ],
+        );
+        assert!(ok_b, "stderr: {stderr_b}\nstdout: {stdout_b}");
+        let json_b = parsed_b.unwrap();
+        assert_eq!(json_b.mode.as_deref(), Some("node"));
+        assert_eq!(json_b.service_mode.as_deref(), Some("service"));
+        assert!(!json_b.mobile_export_enabled);
+        let calls_b = std::fs::read_to_string(&mgs_log).unwrap();
+        assert!(calls_b.contains("node install"));
+        assert!(!calls_b.contains("node export enable"));
+
+        // Case C: `service status` says not installed, BUT local `/api/health` is reachable -> MUST still use `node export enable`, NEVER `node install`!
+        let _ = std::fs::remove_file(&mgs_log);
+        write_executable(
+            &bin_dir.join("curl"),
+            "#!/bin/sh\necho '{\"ok\":true,\"version\":\"1.2.0\"}'\nexit 0\n",
+        );
+        let (ok_c, stdout_c, stderr_c, parsed_c) = run_posix_script_in_env(
+            &script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env),
+            ],
+        );
+        assert!(ok_c, "stderr: {stderr_c}\nstdout: {stdout_c}");
+        let json_c = parsed_c.unwrap();
+        assert_eq!(json_c.mode.as_deref(), Some("node_export"));
+        assert_eq!(json_c.service_mode.as_deref(), Some("runtime_export"));
+        assert!(json_c.mobile_export_enabled);
+        let calls_c = std::fs::read_to_string(&mgs_log).unwrap();
+        assert!(calls_c.contains("node export enable"));
+        assert!(!calls_c.contains("node install"));
+        assert!(!calls_c.contains("node run"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mobile_export_script_enforces_validation_and_executes_enable_disable() {
+        // Insecure LAN without opt-in is rejected immediately.
+        assert!(build_mobile_export_script(&MobileExportScriptOptions {
+            enabled: true,
+            hub_url: Some("http://192.168.1.116:4318".into()),
+            node_id: Some("wsl".into()),
+            token: Some("mgsn_abc".into()),
+            allow_insecure_lan: false,
+            ssh_forward: None,
+        })
+        .is_err());
+
+        // Partial credentials rejected.
+        assert!(build_mobile_export_script(&MobileExportScriptOptions {
+            enabled: true,
+            hub_url: Some("https://hub.example.com".into()),
+            node_id: Some("wsl".into()),
+            token: None,
+            allow_insecure_lan: false,
+            ssh_forward: None,
+        })
+        .is_err());
+
+        // Reserved nodeId `local` rejected.
+        assert!(build_mobile_export_script(&MobileExportScriptOptions {
+            enabled: true,
+            hub_url: Some("https://hub.example.com".into()),
+            node_id: Some("local".into()),
+            token: Some("mgsn_abc".into()),
+            allow_insecure_lan: false,
+            ssh_forward: None,
+        })
+        .is_err());
+
+        // Real execution of enable (with credentials + ssh_forward) and disable.
+        let tmp = std::env::temp_dir().join(format!("mgs-export-{}", uuid::Uuid::new_v4()));
+        let home = tmp.join("home");
+        let hub_dir = tmp.join("hub");
+        let bin_dir = home.join(".local").join("bin");
+        let xdg = home.join(".config");
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        let mgs_log = tmp.join("mgs.log");
+        let token = "mgsn_MOBILE_EXPORT_SECRET_555";
+
+        write_executable(&bin_dir.join("systemctl"), "#!/bin/sh\nexit 0\n");
+        write_executable(&bin_dir.join("ssh"), "#!/bin/sh\nexit 0\n");
+        write_executable(
+            &bin_dir.join("mgs"),
+            &format!(
+                r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+  *"--help"*) echo "mgs node export enable | disable | status"; exit 0 ;;
+  "node connect"*)
+    printf '{{"schemaVersion":1,"hubUrl":"http://127.0.0.1:14318","nodeId":"wsl","token":"ok"}}\n' > "$MANGOSTEEN_HUB_DIR/node_client.json"
+    exit 0
+    ;;
+  "node export enable"*)
+    echo "enabled"
+    exit 0
+    ;;
+  "node export disable"*)
+    echo "disabled"
+    exit 0
+    ;;
+  "node export status --json")
+    echo '{{"enabled":true,"connected":true,"nodeId":"wsl","hubUrl":"http://127.0.0.1:14318"}}'
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+                log = mgs_log.display()
+            ),
+        );
+
+        let enable_script = build_mobile_export_script(&MobileExportScriptOptions {
+            enabled: true,
+            hub_url: None,
+            node_id: Some("wsl".into()),
+            token: Some(token.into()),
+            allow_insecure_lan: false,
+            ssh_forward: Some(validate_ssh_forward_spec("ubuntu", None, None, None).unwrap()),
+        })
+        .unwrap();
+        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+        let (ok_en, stdout_en, stderr_en, parsed_en) = run_posix_script_in_env(
+            &enable_script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env),
+            ],
+        );
+        assert!(ok_en, "stderr: {stderr_en}\nstdout: {stdout_en}");
+        assert!(!stdout_en.contains(token));
+        assert!(!stderr_en.contains(token));
+        let json_en = parsed_en.unwrap();
+        assert!(json_en.mobile_export_enabled);
+        let export_status = parse_mobile_export_status_json(json_en.export_status.as_ref().unwrap());
+        assert_eq!(export_status.state, "connected");
+        assert_eq!(export_status.node_id.as_deref(), Some("wsl"));
+
+        let disable_script = build_mobile_export_script(&MobileExportScriptOptions {
+            enabled: false,
+            hub_url: None,
+            node_id: None,
+            token: None,
+            allow_insecure_lan: false,
+            ssh_forward: None,
+        })
+        .unwrap();
+        let (ok_dis, stdout_dis, stderr_dis, parsed_dis) = run_posix_script_in_env(
+            &disable_script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env),
+            ],
+        );
+        assert!(ok_dis, "stderr: {stderr_dis}\nstdout: {stdout_dis}");
+        assert!(!parsed_dis.unwrap().mobile_export_enabled);
+        assert!(hub_dir.join("node_client.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

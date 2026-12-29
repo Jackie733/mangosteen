@@ -271,7 +271,7 @@ pub fn run() {
             commands::desktop_tray_answer_elicitation,
             // Native Dialog
             commands::desktop_pick_directory,
-            // Unified Provisioning & Auto-Update
+            // Unified Provisioning, Migration, Upgrade, Mobile Export & Auto-Update
             commands::desktop_detect_environment,
             commands::desktop_provision_local_hub,
             commands::desktop_provision_wsl_hub,
@@ -279,6 +279,9 @@ pub fn run() {
             commands::desktop_provision_local_node,
             commands::desktop_provision_wsl_node,
             commands::desktop_provision_ssh_node,
+            commands::desktop_migrate_device_runtime,
+            commands::desktop_upgrade_device_runtime,
+            commands::desktop_set_mobile_export,
             commands::desktop_check_update,
         ])
         .on_menu_event(|app_handle, event| {
