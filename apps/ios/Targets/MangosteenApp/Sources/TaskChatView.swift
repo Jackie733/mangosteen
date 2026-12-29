@@ -103,137 +103,154 @@ struct TaskChatView: View {
         appModel.taskDetailRevisionByKey[key] ?? 0
     }
 
+    private var liveStreamLength: Int {
+        guard let runId = activeRunId else { return 0 }
+        return appModel.liveTextByRun[runId]?.count ?? 0
+    }
+
+    private var messageCount: Int {
+        taskState?.messages.count ?? 0
+    }
+
     var body: some View {
+        mainLayout
+            .navigationTitle(taskState?.title ?? "任务对话")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .tabBar)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        activeSheet = .menu
+                    } label: {
+                        Label("任务工具", systemImage: "square.grid.2x2")
+                    }
+                }
+            }
+            .task(id: revisionSignal) {
+                await loadDetail()
+            }
+            .onAppear {
+                if draftText.isEmpty {
+                    draftText = appModel.draftText(for: key)
+                }
+            }
+            .onChange(of: draftText) { _, newVal in
+                appModel.saveDraft(runtimeId: key.runtimeId, projectId: key.projectId, taskId: key.taskId, text: newVal)
+            }
+            .onChange(of: pickedPhotos) { _, items in
+                Task { await loadPickedImages(items) }
+            }
+            .alert("停止当前运行？", isPresented: $showStopConfirm) {
+                Button("取消", role: .cancel) {}
+                Button("停止运行", role: .destructive) {
+                    Task { await stopCurrentRun() }
+                }
+            } message: {
+                Text("将向电脑端发送中止信号并结束当前 Agent 轮次，已修改的代码会保留在工作区。")
+            }
+            .sheet(item: $activeSheet) { sheet in
+                toolSheetContent(sheet)
+            }
+    }
+
+    private var mainLayout: some View {
         VStack(spacing: 0) {
             if let state = taskState {
                 contextStrip(state: state)
             }
-
             if !isOnline {
                 offlineNoticeBanner
             }
-
-            ScrollViewReader { proxy in
-                ZStack(alignment: .bottomTrailing) {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 14) {
-                            if isLoading && taskState == nil {
-                                ProgressView("加载任务对话…")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.top, 48)
-                            } else if let errorText, taskState == nil {
-                                PlumEmptyState(
-                                    icon: "exclamationmark.triangle",
-                                    title: "暂时无法读取任务",
-                                    subtitle: errorText,
-                                    actionTitle: "重试"
-                                ) {
-                                    Task { await loadDetail() }
-                                }
-                            } else if let state = taskState {
-                                if let elic = liveElicitation {
-                                    inlineElicitationBanner(elic)
-                                }
-
-                                ForEach(state.messages) { msg in
-                                    messageView(msg)
-                                }
-
-                                if let activeRun = detailResponse?.activeRun {
-                                    liveStreamingCard(activeRun)
-                                }
-
-                                Color.clear
-                                    .frame(height: 1)
-                                    .id("chat-bottom-anchor")
-                                    .onAppear { isPinnedToBottom = true }
-                                    .onDisappear { isPinnedToBottom = false }
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                    }
-                    .background(PlumColors.canvas)
-                    .scrollDismissesKeyboard(.interactively)
-                    .onChange(of: activeRunId.flatMap { appModel.liveTextByRun[$0]?.count } ?? 0) { _, _ in
-                        if isPinnedToBottom {
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
-                            }
-                        }
-                    }
-                    .onChange(of: taskState?.messages.count ?? 0) { _, _ in
-                        if isPinnedToBottom {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
-                            }
-                        }
-                    }
-
-                    if !isPinnedToBottom {
-                        Button {
-                            isPinnedToBottom = true
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
-                            }
-                        } label: {
-                            Label("回到底部", systemImage: "arrow.down")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(PlumColors.paper)
-                                .foregroundStyle(PlumColors.brand)
-                                .clipShape(Capsule())
-                                .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
-                        }
-                        .padding(14)
-                    }
-                }
-            }
-
+            conversationStreamView
             if let queued = taskState?.queuedTurns, !queued.isEmpty {
                 queuedTurnsStrip(queued)
             }
-
             composerBar
         }
-        .navigationTitle(taskState?.title ?? "任务对话")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    activeSheet = .menu
-                } label: {
-                    Label("任务工具", systemImage: "square.grid.2x2")
+    }
+
+    private var conversationStreamView: some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    conversationLazyStack
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                }
+                .background(PlumColors.canvas)
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: liveStreamLength) { _, _ in
+                    scrollToBottomIfPinned(proxy: proxy, duration: 0.15)
+                }
+                .onChange(of: messageCount) { _, _ in
+                    scrollToBottomIfPinned(proxy: proxy, duration: 0.2)
+                }
+
+                if !isPinnedToBottom {
+                    jumpToBottomButton(proxy: proxy)
                 }
             }
         }
-        .task(id: revisionSignal) {
-            await loadDetail()
-        }
-        .onAppear {
-            if draftText.isEmpty {
-                draftText = appModel.draftText(for: key)
+    }
+
+    private var conversationLazyStack: some View {
+        LazyVStack(alignment: .leading, spacing: 14) {
+            if isLoading && taskState == nil {
+                ProgressView("加载任务对话…")
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 48)
+            } else if let errorText, taskState == nil {
+                PlumEmptyState(
+                    icon: "exclamationmark.triangle",
+                    title: "暂时无法读取任务",
+                    subtitle: errorText,
+                    actionTitle: "重试"
+                ) {
+                    Task { await loadDetail() }
+                }
+            } else if let state = taskState {
+                if let elic = liveElicitation {
+                    inlineElicitationBanner(elic)
+                }
+                ForEach(state.messages) { msg in
+                    messageView(msg)
+                }
+                if let activeRun = detailResponse?.activeRun {
+                    liveStreamingCard(activeRun)
+                }
+                Color.clear
+                    .frame(height: 1)
+                    .id("chat-bottom-anchor")
+                    .onAppear { isPinnedToBottom = true }
+                    .onDisappear { isPinnedToBottom = false }
             }
         }
-        .onChange(of: draftText) { _, newVal in
-            appModel.saveDraft(runtimeId: key.runtimeId, projectId: key.projectId, taskId: key.taskId, text: newVal)
+    }
+
+    private func scrollToBottomIfPinned(proxy: ScrollViewProxy, duration: Double) {
+        guard isPinnedToBottom else { return }
+        withAnimation(.easeOut(duration: duration)) {
+            proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
         }
-        .onChange(of: pickedPhotos) { _, items in
-            Task { await loadPickedImages(items) }
-        }
-        .alert("停止当前运行？", isPresented: $showStopConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("停止运行", role: .destructive) {
-                Task { await stopCurrentRun() }
+    }
+
+    private func jumpToBottomButton(proxy: ScrollViewProxy) -> some View {
+        Button {
+            isPinnedToBottom = true
+            withAnimation(.easeOut(duration: 0.2)) {
+                proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
             }
-        } message: {
-            Text("将向电脑端发送中止信号并结束当前 Agent 轮次，已修改的代码会保留在工作区。")
+        } label: {
+            Label("回到底部", systemImage: "arrow.down")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(PlumColors.paper)
+                .foregroundStyle(PlumColors.brand)
+                .clipShape(Capsule())
+                .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
         }
-        .sheet(item: $activeSheet) { sheet in
-            toolSheetContent(sheet)
-        }
+        .padding(14)
     }
 
     // MARK: - Top Context & Status Strips
@@ -838,7 +855,7 @@ struct TaskChatView: View {
                 onExecutePlan: {
                     activeSheet = nil
                     Task {
-                        try? await appModel.sendTurn(key: key, text: "请严格按照当前确认的方案开始实施。", mode: "auto", dispatch: "send")
+                        _ = try? await appModel.sendTurn(key: key, text: "请严格按照当前确认的方案开始实施。", mode: "auto", dispatch: "send")
                         await loadDetail()
                     }
                 }
