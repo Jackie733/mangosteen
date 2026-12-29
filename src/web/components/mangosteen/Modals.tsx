@@ -42,7 +42,11 @@ import { Spinner } from "../ui/spinner.tsx";
 import { Switch } from "../ui/switch.tsx";
 import { McpSettingsSection } from "./McpSettingsSection.tsx";
 import { ProjectDirectoryBrowser } from "./ProjectDirectoryBrowser.tsx";
-import { SettingsDialogLayout, type SettingsNavGroup } from "./SettingsDialogLayout.tsx";
+import {
+  SettingsCloseButton,
+  SettingsDialogLayout,
+  type SettingsNavGroup,
+} from "./SettingsDialogLayout.tsx";
 
 export function AddProjectModal() {
   const open = useUiStore((s) => s.addProjectOpen);
@@ -530,9 +534,7 @@ export function ProjectSettingsModal() {
       bodyOverride={bodyOverride}
       footer={
         <>
-          <DialogClose render={<Button type="button" variant="ghost" />}>
-            取消
-          </DialogClose>
+          <SettingsCloseButton>取消</SettingsCloseButton>
           {project && (
             <Button
               type="button"

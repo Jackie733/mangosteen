@@ -37,7 +37,6 @@ import { queryClient, qk, useHubStateQuery } from "../../queries.ts";
 import { useUiStore, type GlobalSettingsSection, type ThemeMode } from "../../stores/uiStore.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
-import { DialogClose } from "../ui/dialog.tsx";
 import { Empty, EmptyContent, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
 import { Input } from "../ui/input.tsx";
 import { Label } from "../ui/label.tsx";
@@ -52,7 +51,11 @@ import {
   type NodeOperationNotice,
   type NodeOperationState,
 } from "./NodesSettingsSection.tsx";
-import { SettingsDialogLayout, type SettingsNavGroup } from "./SettingsDialogLayout.tsx";
+import {
+  SettingsCloseButton,
+  SettingsDialogLayout,
+  type SettingsNavGroup,
+} from "./SettingsDialogLayout.tsx";
 
 export function GlobalSettingsModal() {
   const open = useUiStore((s) => s.globalSettingsOpen);
@@ -509,9 +512,7 @@ export function GlobalSettingsModal() {
               放弃
             </Button>
           )}
-          <DialogClose render={<Button type="button" variant="ghost" />}>
-            关闭
-          </DialogClose>
+          <SettingsCloseButton>关闭</SettingsCloseButton>
           {anyDirty && (
             <Button
               type="button"

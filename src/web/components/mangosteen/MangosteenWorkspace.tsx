@@ -33,6 +33,10 @@ import { AttentionQueueDialog } from "./AttentionQueueDialog.tsx";
 import { CenterStage } from "./CenterStage.tsx";
 import { FileLinkProvider } from "./FileLinkContext.tsx";
 import { RightPanel } from "./RightPanel.tsx";
+import {
+  dispatchRequestCloseSettings,
+  WORKSPACE_CANVAS_HOST_ID,
+} from "./SettingsDialogLayout.tsx";
 import type { DeliveryBusyAction } from "./TaskDeliveryBar.tsx";
 import { TaskDeliveryDialog } from "./TaskDeliveryDialog.tsx";
 import { WidgetActionProvider, type WidgetActionHandlers } from "./WidgetActionContext.tsx";
@@ -123,12 +127,53 @@ export function MangosteenWorkspace({
 } = {}) {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
+  const taskSelectionVersion = useUiStore((s) => s.taskSelectionVersion);
+  const desktopInboxOpen = useUiStore((s) => s.desktopInboxOpen);
+  const settingsAnyOpen = useUiStore((s) => s.globalSettingsOpen || s.settingsOpen);
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   const setRightPanelOpen = useUiStore((s) => s.setRightPanelOpen);
   const showRightPanelTab = useUiStore((s) => s.showRightPanelTab);
   const markTaskRead = useUiStore((s) => s.markTaskRead);
   const showToast = useUiStore((s) => s.showToast);
+
+  // When Settings is rendered in-canvas on Desktop/Tablet, navigating to a task, new task,
+  // or Inbox in the Left Navigator requests closing Settings (which either closes cleanly or
+  // triggers the dirty-state leave confirmation AlertDialog).
+  const prevNavCloseRef = useRef({ taskSelectionVersion, desktopInboxOpen });
+  useEffect(() => {
+    const prev = prevNavCloseRef.current;
+    prevNavCloseRef.current = { taskSelectionVersion, desktopInboxOpen };
+    if (mobileMode) return;
+    if (
+      prev.taskSelectionVersion === taskSelectionVersion &&
+      prev.desktopInboxOpen === desktopInboxOpen
+    ) {
+      return;
+    }
+    const ui = useUiStore.getState();
+    if (ui.globalSettingsOpen || ui.settingsOpen) {
+      dispatchRequestCloseSettings({ restoreFocus: false });
+    }
+  }, [mobileMode, taskSelectionVersion, desktopInboxOpen]);
+
+  // Also close in-canvas Settings if the user re-clicks the already-selected task or New Task
+  // button in the Left Navigator (which does not increment taskSelectionVersion).
+  useEffect(() => {
+    if (mobileMode || !settingsAnyOpen) return;
+    const onDocumentClick = (event: MouseEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const navTrigger = target.closest(
+        '#mgs-sidebar [data-testid^="task-select-btn-"], #mgs-sidebar [data-testid="sidebar-new-task-btn"], #mgs-sidebar [data-testid^="new-task-btn-"], [data-testid="tablet-icon-rail"] [data-testid="tablet-rail-new-task-btn"]',
+      );
+      if (navTrigger) {
+        dispatchRequestCloseSettings({ restoreFocus: false });
+      }
+    };
+    document.addEventListener("click", onDocumentClick);
+    return () => document.removeEventListener("click", onDocumentClick);
+  }, [mobileMode, settingsAnyOpen]);
 
   const isMediumOverlayInspector = !mobileMode && shellTier === "medium" && rightPanelOpen && Boolean(selectedTaskId);
 
@@ -1357,6 +1402,10 @@ export function MangosteenWorkspace({
               scratchTarget={scratchTarget}
               onConsumeScratchTarget={handleConsumeScratchTarget}
               shellTier={shellTier}
+            />
+            <div
+              id={WORKSPACE_CANVAS_HOST_ID}
+              className="pointer-events-none absolute inset-0 z-[var(--z-dialog)] overflow-hidden"
             />
           </>
         )}

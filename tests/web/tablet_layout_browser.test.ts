@@ -307,13 +307,14 @@ describe("Mangosteen Phase 3 Browser E2E — Tablet Medium Tier & Full-Canvas Se
     }
   }, 45_000);
 
-  runTest("full-canvas settings view: wide layout, dirty-state leave confirmation (anyDirty & feishuDirty), and focus restoration", async () => {
+  runTest("in-canvas settings view: fills joined paper card with zero backdrop, dirty-state leave confirmation (anyDirty & feishuDirty), sidebar click-to-close, and focus restoration", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
       name: "SettingsRepo",
       automation: { autoCheck: false, autoHeal: false },
     });
     registerHubProject(repoRoot);
+    const task = await createTask(repoRoot, { title: "侧栏点击切回任务" });
 
     const executor = new HubExecutor({ initialHarnesses: [mockCodexHarness()] });
     const server = await startMangosteenServer({
@@ -343,27 +344,45 @@ describe("Mangosteen Phase 3 Browser E2E — Tablet Medium Tier & Full-Canvas Se
       await page.goto(server.url, { waitUntil: "networkidle0" });
       await page.waitForSelector('[data-testid="sidebar-settings-btn"]', { visible: true, timeout: 10_000 });
 
-      // 1. Open Global Settings from sidebar button -> verify wide full-canvas dimensions (> 900px, not cramped 672px).
+      // 1. Open Global Settings from sidebar button -> verify true in-canvas full-card fill with zero dimmed modal backdrop.
       await page.focus('[data-testid="sidebar-settings-btn"]');
       await page.click('[data-testid="sidebar-settings-btn"]');
       await page.waitForSelector('[data-testid="global-settings-modal"]', { visible: true, timeout: 5_000 });
 
       const modalMetrics = await page.evaluate(() => {
         const modal = document.querySelector('[data-testid="global-settings-modal"]')!;
+        const paper = document.querySelector(".mangosteen-workspace-desktop")!;
+        const sidebar = document.getElementById("mgs-sidebar")!;
         const nav = modal.querySelector('[data-testid="settings-sidebar-nav"]')!;
         const rect = modal.getBoundingClientRect();
+        const paperRect = paper.getBoundingClientRect();
+        const sidebarRect = sidebar.getBoundingClientRect();
         return {
           layout: modal.getAttribute("data-layout"),
+          hasBackdrop: Boolean(document.querySelector('[data-slot="dialog-backdrop"]')),
+          hasBackButton: Boolean(modal.querySelector('[data-testid="settings-back-btn"]')),
           width: Math.round(rect.width),
           height: Math.round(rect.height),
+          paperWidth: Math.round(paperRect.width),
+          paperHeight: Math.round(paperRect.height),
+          matchesPaperLeft: Math.abs(rect.left - paperRect.left) <= 2,
+          matchesPaperTop: Math.abs(rect.top - paperRect.top) <= 2,
+          sidebarStaysVisible: sidebarRect.width >= 220 && sidebarRect.right <= rect.left + 2,
           navTabs: Array.from(nav.querySelectorAll('[data-testid^="settings-nav-"]')).map((el) =>
             el.getAttribute("data-testid"),
           ),
         };
       });
-      expect(modalMetrics.layout).toBe("full-canvas");
+      expect(modalMetrics.layout).toBe("in-canvas");
+      expect(modalMetrics.hasBackdrop).toBe(false);
+      expect(modalMetrics.hasBackButton).toBe(true);
+      expect(modalMetrics.matchesPaperLeft).toBe(true);
+      expect(modalMetrics.matchesPaperTop).toBe(true);
+      expect(Math.abs(modalMetrics.width - modalMetrics.paperWidth)).toBeLessThanOrEqual(2);
+      expect(Math.abs(modalMetrics.height - modalMetrics.paperHeight)).toBeLessThanOrEqual(2);
+      expect(modalMetrics.sidebarStaysVisible).toBe(true);
       expect(modalMetrics.width).toBeGreaterThanOrEqual(1000);
-      expect(modalMetrics.height).toBeGreaterThanOrEqual(700);
+      expect(modalMetrics.height).toBeGreaterThanOrEqual(800);
       expect(modalMetrics.navTabs).toEqual([
         "settings-nav-general",
         "settings-nav-nodes",
@@ -379,13 +398,13 @@ describe("Mangosteen Phase 3 Browser E2E — Tablet Medium Tier & Full-Canvas Se
       await page.keyboard.press("Escape");
       await page.waitForSelector('[data-testid="settings-dirty-leave-dialog"]', { visible: true, timeout: 5_000 });
 
-      // Stay in Settings -> modal stays open and unsaved edit remains intact.
+      // Stay in Settings -> view stays open and unsaved edit remains intact.
       await page.click('[data-testid="settings-dirty-stay-btn"]');
       await page.waitForSelector('[data-testid="settings-dirty-leave-dialog"]', { hidden: true, timeout: 5_000 });
       expect(await page.$('[data-testid="global-settings-modal"]')).not.toBeNull();
       expect(await page.$('[data-testid="settings-dirty-indicator"]')).not.toBeNull();
 
-      // Discard & close -> modal closes, edits reset, and focus returns to invoking button.
+      // Discard & close -> view closes, edits reset, and focus returns to invoking button.
       await page.keyboard.press("Escape");
       await page.waitForSelector('[data-testid="settings-dirty-leave-dialog"]', { visible: true, timeout: 5_000 });
       await page.click('[data-testid="settings-dirty-discard-btn"]');
@@ -406,6 +425,24 @@ describe("Mangosteen Phase 3 Browser E2E — Tablet Medium Tier & Full-Canvas Se
       await page.keyboard.press("Escape");
       await page.waitForSelector('[data-testid="settings-dirty-leave-dialog"]', { visible: true, timeout: 5_000 });
       await page.click('[data-testid="settings-dirty-discard-btn"]');
+      await page.waitForSelector('[data-testid="global-settings-modal"]', { hidden: true, timeout: 5_000 });
+      await page.waitForFunction(
+        () => document.activeElement?.getAttribute("data-testid") === "sidebar-settings-btn",
+        { timeout: 3_000 },
+      );
+
+      // 4. Clicking a task in the Left Navigator while clean Settings is open closes Settings immediately.
+      await page.click('[data-testid="sidebar-settings-btn"]');
+      await page.waitForSelector('[data-testid="global-settings-modal"]', { visible: true, timeout: 5_000 });
+      await page.waitForSelector(`[data-testid="task-select-btn-${task.id}"]`, { visible: true, timeout: 5_000 });
+      await page.click(`[data-testid="task-select-btn-${task.id}"]`);
+      await page.waitForSelector('[data-testid="global-settings-modal"]', { hidden: true, timeout: 5_000 });
+
+      // 5. Clicking back button closes clean Settings and restores focus.
+      await page.focus('[data-testid="sidebar-settings-btn"]');
+      await page.click('[data-testid="sidebar-settings-btn"]');
+      await page.waitForSelector('[data-testid="global-settings-modal"]', { visible: true, timeout: 5_000 });
+      await page.click('[data-testid="settings-back-btn"]');
       await page.waitForSelector('[data-testid="global-settings-modal"]', { hidden: true, timeout: 5_000 });
       await page.waitForFunction(
         () => document.activeElement?.getAttribute("data-testid") === "sidebar-settings-btn",
