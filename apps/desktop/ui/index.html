@@ -143,12 +143,12 @@
                 </p>
                 <div class="cta-grid">
                   <button type="button" class="cta-card" id="cta-connect-wsl" data-focus-key="cta:wsl">
-                    <span class="cta-card-title" id="cta-connect-wsl-title">连接本机 WSL</span>
-                    <span class="cta-card-desc" id="cta-connect-wsl-desc">离线直连并按需唤醒本机 WSL 发行版中的 Mangosteen 服务。</span>
+                    <span class="cta-card-title" id="cta-connect-wsl-title">连接 / 迁移本机 WSL</span>
+                    <span class="cta-card-desc" id="cta-connect-wsl-desc">一键安装或从旧 mgs node 无损迁移 Runtime，也可离线直连并唤醒已有 WSL2 服务。</span>
                   </button>
                   <button type="button" class="cta-card" id="cta-add-ssh" data-focus-key="cta:ssh">
                     <span class="cta-card-title">添加 SSH 设备</span>
-                    <span class="cta-card-desc">通过独立 SSH 加密隧道直连 Ubuntu / Linux 服务器，不经过公网中转。</span>
+                    <span class="cta-card-desc">一键安装/迁移 Runtime 或通过独立 SSH 加密隧道直连 Ubuntu / Linux 服务器。</span>
                   </button>
                   <button type="button" class="cta-card" id="cta-add-existing" data-focus-key="cta:existing">
                     <span class="cta-card-title">添加已有服务</span>
@@ -306,11 +306,20 @@
           <div class="status-banner-copy" id="status-banner-text"></div>
         </div>
 
-        <!-- Live Provisioning Log Console -->
+        <!-- Structured Migration / Upgrade Result Summary -->
+        <div class="provision-summary" id="provision-result-summary" role="status" aria-live="polite" hidden></div>
+
+        <!-- Live Provisioning Log Console (Collapsible) -->
         <div class="log-console" id="provision-log-panel" hidden>
           <div class="log-console-header">
-            <span>部署日志</span>
-            <button type="button" class="btn btn-xs btn-ghost" id="btn-clear-log">收起</button>
+            <div class="log-console-title">
+              <span>部署 / 迁移日志</span>
+              <span class="badge" id="provision-log-count">0 行</span>
+            </div>
+            <div class="log-console-actions">
+              <button type="button" class="btn btn-xs btn-ghost" id="btn-toggle-log" aria-expanded="true">折叠</button>
+              <button type="button" class="btn btn-xs btn-ghost" id="btn-clear-log">关闭</button>
+            </div>
           </div>
           <pre class="log-console-body" id="provision-log-body"></pre>
         </div>
@@ -346,9 +355,9 @@
               <button type="button" role="tab" aria-selected="false" class="tab-btn" id="tab-manual">添加已有服务</button>
             </div>
 
-            <!-- Tab 1: Local WSL / Local Service (Offline-safe connect OR explicit deploy) -->
+            <!-- Tab 1: Local WSL / Local Service (One-Click Install/Migrate OR Offline-Safe Direct Connect) -->
             <form class="col" id="wsl-form">
-              <div class="section-title" id="wsl-form-title">连接本机 WSL2 中的 Mangosteen 服务</div>
+              <div class="section-title" id="wsl-form-title">一键安装、迁移或直连本机 WSL2 Runtime</div>
               <label class="field">
                 <span>WSL2 发行版名称</span>
                 <input type="text" id="wsl-field-distro" list="wsl-distro-datalist" placeholder="例如：Ubuntu-24.04" />
@@ -364,21 +373,73 @@
                   <input type="number" id="wsl-field-port" value="4318" min="1" max="65535" />
                 </label>
               </div>
-              <label class="checkbox-label">
-                <input type="checkbox" id="wsl-chk-join" checked />
-                <span>身份验证通过后立即加入工作空间</span>
-              </label>
+
+              <div class="option-checklist">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="wsl-chk-migrate-node" checked />
+                  <span>自动停卸旧 <code class="mono">mgs node</code> 并保留已有手机共享配置</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="wsl-chk-enable-export" checked />
+                  <span>迁移后自动启用「共享到手机入口」（如检测到旧 <code class="mono">node_client.json</code>）</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="wsl-chk-keepalive" />
+                  <span>登录后保持此 WSL 在线（注册 Windows 登录任务，默认关闭）</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="wsl-chk-join" checked />
+                  <span>身份验证通过后立即加入工作空间</span>
+                </label>
+              </div>
+
+              <details class="collapsible-section" id="wsl-ssh-forward-details">
+                <summary>可选：为 WSL → Ubuntu 自动配置 SSH 加密转发</summary>
+                <div class="collapsible-body">
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="wsl-chk-ssh-forward" />
+                    <span>通过 systemd user unit 维持 <code class="mono">ssh -L</code> 转发（避免明文 LAN WS）</span>
+                  </label>
+                  <div class="ssh-forward-fields" id="wsl-ssh-forward-fields" hidden>
+                    <div class="ssh-chips" id="wsl-ssh-host-chips" hidden></div>
+                    <label class="field">
+                      <span>Ubuntu SSH 目标（~/.ssh/config 别名或 user@host）</span>
+                      <input type="text" id="wsl-fwd-ssh-target" placeholder="例如：ubuntu-dev 或 tsien@192.168.1.116" />
+                    </label>
+                    <div class="field-grid-ports">
+                      <label class="field">
+                        <span>Ubuntu 监听地址</span>
+                        <input type="text" id="wsl-fwd-remote-host" value="127.0.0.1" placeholder="127.0.0.1" />
+                      </label>
+                      <label class="field">
+                        <span>远端端口</span>
+                        <input type="number" id="wsl-fwd-remote-port" value="4318" min="1" max="65535" />
+                      </label>
+                      <label class="field">
+                        <span>本地转发端口</span>
+                        <input type="number" id="wsl-fwd-local-port" value="14318" min="1" max="65535" />
+                      </label>
+                    </div>
+                  </div>
+                  <label class="checkbox-label" style="margin-top:4px;">
+                    <input type="checkbox" id="wsl-chk-allow-insecure-lan" />
+                    <span>允许旧配置以明文非回环地址启用手机共享（不推荐，建议改用 SSH 转发）</span>
+                  </label>
+                </div>
+              </details>
+
               <p class="muted" style="font-size:11.5px;">
-                离线直连只唤醒并校验本机已安装服务，不会访问外网；仅在首次安装或需要更新服务时点击「部署并安装」。
+                「直接连接已有服务」仅离线唤醒并校验已安装服务；首次安装或从旧节点迁移请点击「安装 / 从旧节点迁移 Runtime」（已有最新 mgs 时同样离线安全）。
               </p>
               <div class="form-actions">
-                <button type="button" class="btn" id="btn-wsl-deploy">部署并安装</button>
-                <button type="submit" class="btn btn-primary" id="btn-wsl-connect">连接本机 WSL</button>
+                <button type="button" class="btn" id="btn-wsl-connect">直接连接已有服务</button>
+                <button type="submit" class="btn btn-primary" id="btn-wsl-migrate">安装 / 从旧节点迁移 Runtime</button>
               </div>
             </form>
 
-            <!-- Tab 2: SSH Device (Existing SSH Tunnel OR One-Click Deploy) -->
+            <!-- Tab 2: SSH Device (Existing SSH Tunnel OR One-Click Install/Upgrade/Migrate) -->
             <form class="col" id="ssh-form" hidden>
+              <div class="section-title">一键安装/迁移或连接远程 SSH 设备 Runtime</div>
               <div class="ssh-chips" id="ssh-host-chips" hidden></div>
               <label class="field">
                 <span>SSH 主机（支持 ~/.ssh/config 别名或 user@host）</span>
@@ -394,13 +455,63 @@
                   <input type="number" id="ssh-field-port" value="4318" min="1" max="65535" />
                 </label>
               </div>
-              <label class="checkbox-label">
-                <input type="checkbox" id="ssh-chk-tunnel" checked />
-                <span>使用独立 SSH 本地加密隧道（推荐：失败不回退裸地址）</span>
-              </label>
+
+              <div class="option-checklist">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="ssh-chk-tunnel" checked />
+                  <span>使用独立 SSH 本地加密隧道（推荐：失败不回退裸地址）</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="ssh-chk-migrate-node" checked />
+                  <span>自动停卸旧 <code class="mono">mgs node</code> 并保留已有手机共享配置</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="ssh-chk-enable-export" checked />
+                  <span>迁移后自动启用「共享到手机入口」（如检测到旧 <code class="mono">node_client.json</code>）</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="ssh-chk-join" checked />
+                  <span>身份验证通过后立即加入工作空间</span>
+                </label>
+              </div>
+
+              <details class="collapsible-section" id="ssh-advanced-details">
+                <summary>可选：远端出站 SSH 转发与高级选项</summary>
+                <div class="collapsible-body">
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="ssh-chk-ssh-forward" />
+                    <span>在远端设备配置出站 <code class="mono">ssh -L</code> 加密转发至手机聚合入口</span>
+                  </label>
+                  <div class="ssh-forward-fields" id="ssh-ssh-forward-fields" hidden>
+                    <label class="field">
+                      <span>聚合入口 SSH 目标</span>
+                      <input type="text" id="ssh-fwd-ssh-target" placeholder="例如：ubuntu-hub 或 user@host" />
+                    </label>
+                    <div class="field-grid-ports">
+                      <label class="field">
+                        <span>远端监听地址</span>
+                        <input type="text" id="ssh-fwd-remote-host" value="127.0.0.1" placeholder="127.0.0.1" />
+                      </label>
+                      <label class="field">
+                        <span>远端端口</span>
+                        <input type="number" id="ssh-fwd-remote-port" value="4318" min="1" max="65535" />
+                      </label>
+                      <label class="field">
+                        <span>本地转发端口</span>
+                        <input type="number" id="ssh-fwd-local-port" value="14318" min="1" max="65535" />
+                      </label>
+                    </div>
+                  </div>
+                  <label class="checkbox-label" style="margin-top:4px;">
+                    <input type="checkbox" id="ssh-chk-allow-insecure-lan" />
+                    <span>允许旧配置以明文非回环地址启用手机共享（不推荐）</span>
+                  </label>
+                </div>
+              </details>
+
               <div class="form-actions">
                 <button type="button" class="btn" id="btn-ssh-connect-existing">连接已有 SSH 服务</button>
-                <button type="submit" class="btn btn-primary" id="btn-ssh-deploy">SSH 自动部署并加入</button>
+                <button type="submit" class="btn btn-primary" id="btn-ssh-migrate">安装 / 升级并迁移 Runtime</button>
               </div>
             </form>
 
@@ -434,6 +545,118 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- ================================================================
+       MODAL: CONFIGURE MOBILE EXPORT SHARING (desktop_set_mobile_export)
+       ================================================================ -->
+  <div
+    class="modal-backdrop"
+    id="mobile-export-modal"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="mobile-export-modal-title"
+    hidden
+  >
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div class="modal-title-wrap">
+          <h2 class="modal-title" id="mobile-export-modal-title">配置共享到手机入口</h2>
+          <span class="badge badge-device" id="mobile-export-device-badge"></span>
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost" id="btn-close-mobile-export-modal" aria-label="关闭弹窗">✕</button>
+      </div>
+
+      <form class="modal-body" id="mobile-export-form" novalidate>
+        <p class="muted" style="font-size:12px;">
+          让此设备向手机聚合入口（如 Ubuntu Hub）建立出站共享连接。桌面直连与退出桌面均不受影响。
+        </p>
+
+        <div class="status-banner" id="mobile-export-modal-banner" role="alert" hidden>
+          <div class="status-banner-copy" id="mobile-export-modal-banner-text"></div>
+        </div>
+
+        <div class="modal-hint-card" id="mobile-export-configured-hint" hidden></div>
+
+        <div class="collapsible-section is-inline-box">
+          <label class="checkbox-label">
+            <input type="checkbox" id="me-chk-ssh-forward" />
+            <span>自动建立 SSH 加密转发（推荐：填写 Ubuntu SSH 主机与端口，避免明文 LAN WS）</span>
+          </label>
+          <div class="ssh-forward-fields" id="me-ssh-forward-fields" hidden>
+            <div class="ssh-chips" id="me-ssh-host-chips" hidden></div>
+            <label class="field">
+              <span>Ubuntu SSH 主机（~/.ssh/config 别名或 user@host）</span>
+              <input type="text" id="me-ssh-target" placeholder="例如：ubuntu-dev 或 tsien@192.168.1.116" />
+            </label>
+            <div class="field-grid-ports">
+              <label class="field">
+                <span>Ubuntu 监听地址</span>
+                <input type="text" id="me-ssh-remote-host" value="127.0.0.1" placeholder="127.0.0.1" />
+              </label>
+              <label class="field">
+                <span>远端端口</span>
+                <input type="number" id="me-ssh-remote-port" value="4318" min="1" max="65535" />
+              </label>
+              <label class="field">
+                <span>本地转发端口</span>
+                <input type="number" id="me-ssh-local-port" value="14318" min="1" max="65535" />
+              </label>
+            </div>
+            <div class="muted" id="me-ssh-effective-url" style="font-size:11.5px;"></div>
+          </div>
+        </div>
+
+        <label class="field" id="me-hub-url-field">
+          <span>手机入口 Hub 地址（<code class="mono">hubUrl</code>）</span>
+          <input type="text" id="me-field-hub-url" placeholder="例如：http://127.0.0.1:14318 或 https://hub.example.com" />
+        </label>
+
+        <div class="field-row">
+          <label class="field" style="flex:1;">
+            <span>节点 ID（<code class="mono">nodeId</code>）</span>
+            <input type="text" id="me-field-node-id" placeholder="例如：wsl" />
+          </label>
+          <label class="field" style="flex:1.25;">
+            <span>节点令牌（<code class="mono">token</code>，绝不回显）</span>
+            <input
+              type="password"
+              id="me-field-token"
+              placeholder="输入节点令牌"
+              autocomplete="new-password"
+              spellcheck="false"
+            />
+          </label>
+        </div>
+
+        <div class="insecure-lan-gate" id="me-insecure-lan-box" role="alert" hidden>
+          <div class="insecure-lan-gate-title">安全提示：检测到非回环明文地址（http:// / ws://）</div>
+          <p class="insecure-lan-gate-desc">
+            明文局域网连接会直接传输节点令牌与控制流量，不受 WireGuard 保护。建议勾选上方「自动建立 SSH 加密转发」或改用 <code class="mono">https://</code> / <code class="mono">wss://</code>。
+          </p>
+          <label class="checkbox-label insecure-lan-gate-check">
+            <input type="checkbox" id="me-chk-allow-insecure-lan" />
+            <span>我已了解明文局域网风险，仍允许使用该非加密地址开启共享</span>
+          </label>
+        </div>
+
+        <div class="log-console" id="me-log-panel" hidden>
+          <div class="log-console-header">
+            <div class="log-console-title">
+              <span>执行日志</span>
+              <span class="badge" id="me-log-count">0 行</span>
+            </div>
+            <button type="button" class="btn btn-xs btn-ghost" id="btn-me-toggle-log" aria-expanded="true">折叠</button>
+          </div>
+          <pre class="log-console-body" id="me-log-body"></pre>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn" id="btn-cancel-mobile-export">取消</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-mobile-export">保存并开启共享</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <script src="./app.js"></script>

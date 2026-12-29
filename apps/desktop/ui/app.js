@@ -114,8 +114,11 @@
   const btnConnectWslOffline = $("btn-connect-wsl-offline");
   const btnQuickstart = $("btn-quickstart");
 
-  // Provisioning log
+  // Provisioning log & summary
+  const provisionResultSummary = $("provision-result-summary");
   const logPanel = $("provision-log-panel");
+  const provisionLogCount = $("provision-log-count");
+  const btnToggleLog = $("btn-toggle-log");
   const logBody = $("provision-log-body");
   const btnClearLog = $("btn-clear-log");
 
@@ -129,9 +132,21 @@
   const wslDistroDatalist = $("wsl-distro-datalist");
   const wslFieldName = $("wsl-field-name");
   const wslFieldPort = $("wsl-field-port");
+  const wslChkMigrateNode = $("wsl-chk-migrate-node");
+  const wslChkEnableExport = $("wsl-chk-enable-export");
+  const wslChkKeepalive = $("wsl-chk-keepalive");
   const wslChkJoin = $("wsl-chk-join");
-  const btnWslDeploy = $("btn-wsl-deploy");
+  const wslSshForwardDetails = $("wsl-ssh-forward-details");
+  const wslChkSshForward = $("wsl-chk-ssh-forward");
+  const wslSshForwardFields = $("wsl-ssh-forward-fields");
+  const wslSshHostChips = $("wsl-ssh-host-chips");
+  const wslFwdSshTarget = $("wsl-fwd-ssh-target");
+  const wslFwdRemoteHost = $("wsl-fwd-remote-host");
+  const wslFwdRemotePort = $("wsl-fwd-remote-port");
+  const wslFwdLocalPort = $("wsl-fwd-local-port");
+  const wslChkAllowInsecureLan = $("wsl-chk-allow-insecure-lan");
   const btnWslConnect = $("btn-wsl-connect");
+  const btnWslMigrate = $("btn-wsl-migrate");
 
   const sshForm = $("ssh-form");
   const sshHostChips = $("ssh-host-chips");
@@ -139,8 +154,47 @@
   const sshFieldName = $("ssh-field-name");
   const sshFieldPort = $("ssh-field-port");
   const sshChkTunnel = $("ssh-chk-tunnel");
+  const sshChkMigrateNode = $("ssh-chk-migrate-node");
+  const sshChkEnableExport = $("ssh-chk-enable-export");
+  const sshChkJoin = $("ssh-chk-join");
+  const sshAdvancedDetails = $("ssh-advanced-details");
+  const sshChkSshForward = $("ssh-chk-ssh-forward");
+  const sshSshForwardFields = $("ssh-ssh-forward-fields");
+  const sshFwdSshTarget = $("ssh-fwd-ssh-target");
+  const sshFwdRemoteHost = $("ssh-fwd-remote-host");
+  const sshFwdRemotePort = $("ssh-fwd-remote-port");
+  const sshFwdLocalPort = $("ssh-fwd-local-port");
+  const sshChkAllowInsecureLan = $("ssh-chk-allow-insecure-lan");
   const btnSshConnectExisting = $("btn-ssh-connect-existing");
-  const btnSshDeploy = $("btn-ssh-deploy");
+  const btnSshMigrate = $("btn-ssh-migrate");
+
+  // Mobile Export Config Modal
+  const mobileExportModal = $("mobile-export-modal");
+  const mobileExportDeviceBadge = $("mobile-export-device-badge");
+  const btnCloseMobileExportModal = $("btn-close-mobile-export-modal");
+  const mobileExportForm = $("mobile-export-form");
+  const mobileExportModalBanner = $("mobile-export-modal-banner");
+  const mobileExportModalBannerText = $("mobile-export-modal-banner-text");
+  const mobileExportConfiguredHint = $("mobile-export-configured-hint");
+  const meChkSshForward = $("me-chk-ssh-forward");
+  const meSshForwardFields = $("me-ssh-forward-fields");
+  const meSshHostChips = $("me-ssh-host-chips");
+  const meSshTarget = $("me-ssh-target");
+  const meSshRemoteHost = $("me-ssh-remote-host");
+  const meSshRemotePort = $("me-ssh-remote-port");
+  const meSshLocalPort = $("me-ssh-local-port");
+  const meSshEffectiveUrl = $("me-ssh-effective-url");
+  const meFieldHubUrl = $("me-field-hub-url");
+  const meFieldNodeId = $("me-field-node-id");
+  const meFieldToken = $("me-field-token");
+  const meInsecureLanBox = $("me-insecure-lan-box");
+  const meChkAllowInsecureLan = $("me-chk-allow-insecure-lan");
+  const meLogPanel = $("me-log-panel");
+  const meLogCount = $("me-log-count");
+  const btnMeToggleLog = $("btn-me-toggle-log");
+  const meLogBody = $("me-log-body");
+  const btnCancelMobileExport = $("btn-cancel-mobile-export");
+  const btnSubmitMobileExport = $("btn-submit-mobile-export");
 
   const form = $("profile-form");
   const formTitle = $("form-title");
@@ -167,7 +221,18 @@
   let hasRestoredOverviewState = false;
   const inFlightElicits = new Set();
   const inFlightKeepalive = new Set();
+  const inFlightUpgrades = new Set();
+  const inFlightMobileExport = new Set();
   const pendingRebindConfirmIds = new Set();
+  const deviceOpState = new Map(); // profileId -> { kind, status, title, logs, collapsed, summary, error }
+  let activeLogTarget = { kind: "manage" };
+  let manageLogLines = [];
+  let manageLogCollapsed = false;
+  let modalTargetSource = null;
+  let modalSubmitting = false;
+  let modalLogLines = [];
+  let modalLogCollapsed = false;
+  let lastModalTriggerEl = null;
 
   // Persisted Workspace Home View State (restored on desktop_open_overview)
   let viewMode = "workspace"; // "workspace" | "manage"
@@ -338,26 +403,170 @@
     }
   }
 
+  function syncManageLogView() {
+    provisionLogCount.textContent = `${manageLogLines.length} 行`;
+    logBody.hidden = manageLogCollapsed;
+    btnToggleLog.textContent = manageLogCollapsed ? "展开" : "折叠";
+    btnToggleLog.setAttribute("aria-expanded", String(!manageLogCollapsed));
+  }
+
+  function syncModalLogView() {
+    meLogCount.textContent = `${modalLogLines.length} 行`;
+    meLogBody.hidden = modalLogCollapsed;
+    btnMeToggleLog.textContent = modalLogCollapsed ? "展开" : "折叠";
+    btnMeToggleLog.setAttribute("aria-expanded", String(!modalLogCollapsed));
+  }
+
+  function appendManageLog(line) {
+    if (!line) return;
+    manageLogLines.push(line);
+    logPanel.hidden = false;
+    logBody.textContent = manageLogLines.join("\n");
+    syncManageLogView();
+    if (!manageLogCollapsed) {
+      logBody.scrollTop = logBody.scrollHeight;
+    }
+  }
+
+  function appendModalLog(line) {
+    if (!line) return;
+    modalLogLines.push(line);
+    meLogPanel.hidden = false;
+    meLogBody.textContent = modalLogLines.join("\n");
+    syncModalLogView();
+    if (!modalLogCollapsed) {
+      meLogBody.scrollTop = meLogBody.scrollHeight;
+    }
+  }
+
+  function appendDeviceLog(profileId, line) {
+    if (!line || !profileId) return;
+    let op = deviceOpState.get(profileId);
+    if (!op) {
+      op = {
+        kind: "upgrade",
+        status: "running",
+        title: "正在执行设备操作…",
+        logs: [],
+        collapsed: false,
+        summary: null,
+        error: null,
+      };
+      deviceOpState.set(profileId, op);
+    }
+    op.logs.push(line);
+    const bodyEl = document.getElementById(`device-log-body-${profileId}`);
+    const countEl = document.getElementById(`device-log-count-${profileId}`);
+    if (bodyEl) {
+      bodyEl.textContent = op.logs.join("\n");
+      if (!op.collapsed) {
+        bodyEl.scrollTop = bodyEl.scrollHeight;
+      }
+    }
+    if (countEl) {
+      countEl.textContent = `${op.logs.length} 行`;
+    }
+  }
+
   function appendLog(line) {
     if (!line) return;
-    logPanel.hidden = false;
-    logBody.textContent += (logBody.textContent ? "\n" : "") + line;
-    logBody.scrollTop = logBody.scrollHeight;
+    if (activeLogTarget?.kind === "modal" && !mobileExportModal.hidden) {
+      appendModalLog(line);
+      if (activeLogTarget.profileId) {
+        appendDeviceLog(activeLogTarget.profileId, line);
+      }
+      return;
+    }
+    if (activeLogTarget?.kind === "device" && activeLogTarget.profileId) {
+      appendDeviceLog(activeLogTarget.profileId, line);
+      return;
+    }
+    appendManageLog(line);
   }
 
   function resetLog() {
+    manageLogLines = [];
+    manageLogCollapsed = false;
     logBody.textContent = "";
     logPanel.hidden = false;
+    syncManageLogView();
+  }
+
+  function clearProvisionResultSummary() {
+    provisionResultSummary.hidden = true;
+    provisionResultSummary.replaceChildren();
+  }
+
+  function renderProvisionSummaryInto(container, summary, actions = []) {
+    container.replaceChildren();
+    if (!summary) {
+      container.hidden = true;
+      return;
+    }
+    container.hidden = false;
+    container.className = `provision-summary${summary.warning ? " is-warn" : ""}`;
+
+    const head = document.createElement("div");
+    head.className = "provision-summary-head";
+
+    const title = document.createElement("div");
+    title.className = "provision-summary-title";
+    title.textContent = summary.title;
+    head.appendChild(title);
+
+    if (actions.length > 0) {
+      const actWrap = document.createElement("div");
+      actWrap.className = "status-banner-actions";
+      for (const act of actions) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `btn btn-xs${act.primary ? " btn-primary" : ""}${act.ghost ? " btn-ghost" : ""}`;
+        btn.textContent = act.label;
+        btn.onclick = act.onClick;
+        actWrap.appendChild(btn);
+      }
+      head.appendChild(actWrap);
+    }
+    container.appendChild(head);
+
+    if (Array.isArray(summary.items) && summary.items.length > 0) {
+      const grid = document.createElement("div");
+      grid.className = "provision-summary-grid";
+      for (const item of summary.items) {
+        const cell = document.createElement("div");
+        cell.className = "provision-summary-item";
+
+        const label = document.createElement("span");
+        label.className = "provision-summary-label";
+        label.textContent = item.label;
+
+        const val = document.createElement("span");
+        val.className = `provision-summary-val${item.mono ? " mono" : ""}`;
+        val.textContent = item.value;
+
+        cell.appendChild(label);
+        cell.appendChild(val);
+        grid.appendChild(cell);
+      }
+      container.appendChild(grid);
+    }
+
+    if (summary.warning) {
+      const warn = document.createElement("div");
+      warn.className = "provision-summary-warn";
+      warn.textContent = summary.warning;
+      container.appendChild(warn);
+    }
   }
 
   function setBusy(nextBusy) {
     busy = nextBusy;
     btnQuickstart.disabled = nextBusy;
     btnConnectWslOffline.disabled = nextBusy;
-    btnWslDeploy.disabled = nextBusy;
+    btnWslMigrate.disabled = nextBusy;
     btnWslConnect.disabled = nextBusy;
     btnSshConnectExisting.disabled = nextBusy;
-    btnSshDeploy.disabled = nextBusy;
+    btnSshMigrate.disabled = nextBusy;
     btnSave.disabled = nextBusy;
     btnTest.disabled = nextBusy;
   }
@@ -1442,6 +1651,550 @@
     return cell;
   }
 
+  async function upgradeDeviceRuntime(profileId, options = {}) {
+    if (!invoke || inFlightUpgrades.has(profileId)) return;
+    const fromManage = Boolean(options.fromManage);
+    const source = workspaceSnapshot?.sources?.find((s) => s.profileId === profileId);
+    const prof = profiles.find((p) => p.id === profileId);
+    const displayName = source?.name || prof?.name || profileId;
+
+    inFlightUpgrades.add(profileId);
+    const op = {
+      kind: "upgrade",
+      status: "running",
+      title: `正在一键升级「${displayName}」Runtime…`,
+      logs: [],
+      collapsed: false,
+      summary: null,
+      error: null,
+    };
+    deviceOpState.set(profileId, op);
+
+    if (fromManage) {
+      activeLogTarget = { kind: "manage" };
+      clearProvisionResultSummary();
+      resetLog();
+      setManageStatus(`正在一键升级「${displayName}」Runtime…`, "info");
+    } else {
+      activeLogTarget = { kind: "device", profileId };
+      setWorkspaceBanner(`正在一键升级「${displayName}」Runtime，进度日志将实时显示在设备卡片中…`, "info");
+    }
+
+    renderWorkspace();
+    if (viewMode === "manage") renderProfiles();
+
+    try {
+      const res = await invoke("desktop_upgrade_device_runtime", { profileId });
+      if (Array.isArray(res?.provision?.logs) && res.provision.logs.length > 0) {
+        if (fromManage && manageLogLines.length === 0) {
+          for (const line of res.provision.logs) appendManageLog(line);
+        } else if (!fromManage && op.logs.length === 0) {
+          op.logs = [...res.provision.logs];
+        }
+      }
+      if (Array.isArray(res?.profiles)) profiles = res.profiles;
+      if (res?.snapshot) workspaceSnapshot = res.snapshot;
+
+      const summary = ui.formatProvisionSummary(res, `「${displayName}」Runtime 升级完成`);
+      op.status = "ok";
+      op.title = summary.title;
+      op.summary = summary;
+      op.collapsed = true;
+
+      if (fromManage) {
+        setManageStatus("");
+        renderProvisionSummaryInto(provisionResultSummary, summary, [
+          { label: "查看设备页", primary: true, onClick: () => { overviewState.wsTab = "devices"; setViewMode("workspace"); } },
+          { label: "关闭摘要", ghost: true, onClick: () => clearProvisionResultSummary() },
+        ]);
+        scrollManageFeedbackIntoView();
+      } else {
+        setWorkspaceBanner(
+          `「${displayName}」Runtime 已升级完成${res?.provision?.version ? `（v${res.provision.version}）` : ""}并重新同步。`,
+          res?.keepaliveError ? "warn" : "ok",
+        );
+      }
+    } catch (err) {
+      const classified = ui.classifyMigrationError(err);
+      op.status = "err";
+      op.title = `升级「${displayName}」失败`;
+      op.error = classified;
+      op.collapsed = false;
+
+      if (fromManage) {
+        setManageStatus(`${classified.headline}：${classified.hint}（${classified.raw}）`, "err");
+        manageLogCollapsed = false;
+        syncManageLogView();
+      } else {
+        setWorkspaceBanner(`升级「${displayName}」失败：${classified.headline}`, "err");
+      }
+    } finally {
+      inFlightUpgrades.delete(profileId);
+      activeLogTarget = { kind: "manage" };
+      renderWorkspace();
+      if (viewMode === "manage") renderProfiles();
+    }
+  }
+
+  function setMobileExportModalBanner(text, tone = "err") {
+    if (!text) {
+      mobileExportModalBanner.hidden = true;
+      mobileExportModalBannerText.textContent = "";
+      return;
+    }
+    mobileExportModalBanner.hidden = false;
+    mobileExportModalBanner.className = `status-banner ${tone}`;
+    mobileExportModalBannerText.textContent = text;
+  }
+
+  function populateSshChipsInto(container, targetInput, onPick) {
+    container.replaceChildren();
+    const hosts = Array.isArray(envInfo?.sshHosts) ? envInfo.sshHosts : [];
+    if (hosts.length === 0) {
+      container.hidden = true;
+      return;
+    }
+    container.hidden = false;
+    const label = document.createElement("span");
+    label.className = "ssh-chips-label";
+    label.textContent = "~/.ssh/config：";
+    container.appendChild(label);
+    for (const host of hosts.slice(0, 8)) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "chip-btn";
+      chip.textContent = host;
+      chip.onclick = () => {
+        targetInput.value = host;
+        targetInput.dispatchEvent(new Event("input", { bubbles: true }));
+        if (onPick) onPick(host);
+      };
+      container.appendChild(chip);
+    }
+  }
+
+  function syncMobileExportModalState() {
+    const useSshForward = meChkSshForward.checked;
+    meSshForwardFields.hidden = !useSshForward;
+
+    const localPort = ui.parsePortOrDefault(meSshLocalPort.value, 14318);
+    if (useSshForward) {
+      meSshEffectiveUrl.textContent = `生效 Hub 地址：http://127.0.0.1:${localPort}（通过加密 SSH 隧道转发至 Ubuntu，自动避免明文 LAN WS）`;
+      meFieldHubUrl.disabled = true;
+      meFieldHubUrl.placeholder = `将自动使用 http://127.0.0.1:${localPort}`;
+    } else {
+      meSshEffectiveUrl.textContent = "";
+      meFieldHubUrl.disabled = false;
+      meFieldHubUrl.placeholder = "例如：http://127.0.0.1:14318 或 https://hub.example.com";
+    }
+
+    const effectiveHubUrl = useSshForward
+      ? `http://127.0.0.1:${localPort}`
+      : meFieldHubUrl.value.trim();
+    const needsInsecureGate = !useSshForward && ui.isInsecurePlaintextLanUrl(effectiveHubUrl);
+    meInsecureLanBox.hidden = !needsInsecureGate;
+    if (!needsInsecureGate) {
+      meChkAllowInsecureLan.checked = false;
+    }
+
+    btnSubmitMobileExport.disabled =
+      modalSubmitting || (needsInsecureGate && !meChkAllowInsecureLan.checked);
+    btnSubmitMobileExport.textContent = modalSubmitting ? "正在保存并开启…" : "保存并开启共享";
+  }
+
+  function openMobileExportModal(source, options = {}) {
+    if (!source) return;
+    modalTargetSource = source;
+    modalSubmitting = false;
+    lastModalTriggerEl = options.triggerEl || document.activeElement || null;
+
+    mobileExportDeviceBadge.textContent = source.name || source.profileId;
+    const info = source.mobileExportStatus || {};
+    const configured = ui.isMobileExportConfigured(info);
+
+    meChkSshForward.checked = Boolean(options.preferSshForward);
+    meSshTarget.value = "";
+    meSshRemoteHost.value = "127.0.0.1";
+    meSshRemotePort.value = "4318";
+    meSshLocalPort.value = "14318";
+    meFieldHubUrl.value = info.hubUrl || "";
+    meFieldNodeId.value = info.nodeId || (source.wslDistro ? "wsl" : "");
+    // NEVER echo any stored token into the form.
+    meFieldToken.value = "";
+    meFieldToken.placeholder = configured
+      ? "输入新令牌以更新凭据；仅改 SSH 转发或确认明文可留空"
+      : "输入节点令牌（密码框，绝不回显）";
+    meChkAllowInsecureLan.checked = false;
+
+    if (configured) {
+      mobileExportConfiguredHint.hidden = false;
+      mobileExportConfiguredHint.textContent = `当前设备已保存共享配置：节点 ${info.nodeId || "未命名"} → ${
+        info.hubUrl || "未知地址"
+      }。节点令牌受保护不回显；如需更新地址或节点 ID，请重新填写节点令牌。`;
+    } else {
+      mobileExportConfiguredHint.hidden = true;
+      mobileExportConfiguredHint.textContent = "";
+    }
+
+    populateSshChipsInto(meSshHostChips, meSshTarget);
+
+    modalLogLines = [];
+    modalLogCollapsed = false;
+    meLogBody.textContent = "";
+    meLogPanel.hidden = true;
+    syncModalLogView();
+
+    setMobileExportModalBanner(options.notice || "", options.noticeTone || "warn");
+
+    mobileExportModal.hidden = false;
+    syncMobileExportModalState();
+
+    requestAnimationFrame(() => {
+      if (meChkSshForward.checked) {
+        meSshTarget.focus();
+      } else if (!meFieldHubUrl.value.trim()) {
+        meFieldHubUrl.focus();
+      } else if (!meFieldNodeId.value.trim()) {
+        meFieldNodeId.focus();
+      } else if (!configured) {
+        meFieldToken.focus();
+      } else if (!meInsecureLanBox.hidden) {
+        meChkAllowInsecureLan.focus();
+      } else {
+        meFieldHubUrl.focus();
+      }
+    });
+  }
+
+  function closeMobileExportModal() {
+    if (modalSubmitting) return;
+    // Always clear sensitive token input immediately on close.
+    meFieldToken.value = "";
+    mobileExportModal.hidden = true;
+    modalTargetSource = null;
+    setMobileExportModalBanner("");
+    if (lastModalTriggerEl && typeof lastModalTriggerEl.focus === "function" && lastModalTriggerEl.isConnected) {
+      lastModalTriggerEl.focus();
+    }
+    lastModalTriggerEl = null;
+  }
+
+  async function toggleMobileExportDirect(source, nextEnabled, triggerEl) {
+    if (!invoke || !source || inFlightMobileExport.has(source.profileId)) return;
+    const info = source.mobileExportStatus || {};
+    const configured = ui.isMobileExportConfigured(info);
+
+    if (nextEnabled) {
+      if (!configured) {
+        openMobileExportModal(source, { triggerEl });
+        return;
+      }
+      if (ui.isInsecurePlaintextLanUrl(info.hubUrl)) {
+        openMobileExportModal(source, {
+          triggerEl,
+          notice: "检测到已保存的共享入口为非回环明文地址，请确认安全风险或改用 SSH 加密转发后再开启共享。",
+          noticeTone: "warn",
+        });
+        return;
+      }
+    }
+
+    const profileId = source.profileId;
+    inFlightMobileExport.add(profileId);
+    const op = {
+      kind: "mobile_export",
+      status: "running",
+      title: nextEnabled ? `正在开启「${source.name}」共享到手机入口…` : `正在关闭「${source.name}」共享到手机入口…`,
+      logs: [],
+      collapsed: true,
+      summary: null,
+      error: null,
+    };
+    deviceOpState.set(profileId, op);
+    activeLogTarget = { kind: "device", profileId };
+    renderWorkspace();
+
+    try {
+      const res = await invoke("desktop_set_mobile_export", {
+        input: {
+          profileId,
+          enabled: Boolean(nextEnabled),
+          hubUrl: null,
+          nodeId: null,
+          token: null,
+          allowInsecureLan: false,
+          sshForward: null,
+        },
+      });
+      if (Array.isArray(res?.logs) && res.logs.length > 0 && op.logs.length === 0) {
+        op.logs = [...res.logs];
+      }
+      if (res?.snapshot) workspaceSnapshot = res.snapshot;
+      if (res?.profile) {
+        const idx = profiles.findIndex((p) => p.id === res.profile.id);
+        if (idx >= 0) profiles[idx] = res.profile;
+      }
+      deviceOpState.delete(profileId);
+      const st = res?.mobileExportStatus;
+      setWorkspaceBanner(
+        nextEnabled
+          ? `已开启「${source.name}」共享到手机入口${st?.nodeId ? `（节点 ${st.nodeId}）` : ""}。`
+          : `已关闭「${source.name}」共享到手机入口（已保留凭据，下次可一键重新开启）。`,
+        "ok",
+      );
+    } catch (err) {
+      const classified = ui.classifyMigrationError(err);
+      op.status = "err";
+      op.title = nextEnabled ? `开启「${source.name}」共享失败` : `关闭「${source.name}」共享失败`;
+      op.error = classified;
+      op.collapsed = false;
+      if (nextEnabled && (classified.isMissingClientConfig || classified.isInsecureLanBlock)) {
+        deviceOpState.delete(profileId);
+        openMobileExportModal(source, {
+          triggerEl,
+          notice: `${classified.headline}：${classified.hint}`,
+          noticeTone: "warn",
+        });
+      } else {
+        setWorkspaceBanner(`${op.title}：${classified.headline}`, "err");
+      }
+    } finally {
+      inFlightMobileExport.delete(profileId);
+      activeLogTarget = { kind: "manage" };
+      renderWorkspace();
+    }
+  }
+
+  async function handleMobileExportSubmit(e) {
+    e.preventDefault();
+    if (!invoke || !modalTargetSource || modalSubmitting) return;
+
+    const source = modalTargetSource;
+    const info = source.mobileExportStatus || {};
+    const alreadyConfigured = ui.isMobileExportConfigured(info);
+
+    const useSshForward = meChkSshForward.checked;
+    const sshForward = ui.buildSshForwardInput({
+      enabled: useSshForward,
+      sshTarget: meSshTarget.value,
+      remoteHost: meSshRemoteHost.value,
+      remotePort: meSshRemotePort.value,
+      localPort: meSshLocalPort.value,
+    });
+
+    if (useSshForward && !sshForward) {
+      setMobileExportModalBanner("已开启 SSH 加密转发，请填写 Ubuntu SSH 主机（例如 ubuntu-dev 或 user@host）。", "warn");
+      meSshTarget.focus();
+      return;
+    }
+
+    const rawHubUrl = meFieldHubUrl.value.trim();
+    const rawNodeId = meFieldNodeId.value.trim();
+    const rawToken = meFieldToken.value.trim();
+
+    if (!useSshForward && !rawHubUrl) {
+      setMobileExportModalBanner("请填写手机入口 Hub 地址，或勾选上方「自动建立 SSH 加密转发」。", "warn");
+      meFieldHubUrl.focus();
+      return;
+    }
+
+    if (!useSshForward && ui.isInsecurePlaintextLanUrl(rawHubUrl) && !meChkAllowInsecureLan.checked) {
+      setMobileExportModalBanner("检测到非回环明文地址，请勾选风险确认项或改用 SSH 加密转发。", "warn");
+      meChkAllowInsecureLan.focus();
+      return;
+    }
+
+    let sendHubUrl = null;
+    let sendNodeId = null;
+    let sendToken = null;
+
+    if (rawToken) {
+      if (!rawNodeId) {
+        setMobileExportModalBanner("填写节点令牌时必须同时填写节点 ID（例如 wsl）。", "warn");
+        meFieldNodeId.focus();
+        return;
+      }
+      sendHubUrl = useSshForward ? null : rawHubUrl;
+      sendNodeId = rawNodeId;
+      sendToken = rawToken;
+    } else if (!alreadyConfigured) {
+      if (!rawNodeId) {
+        setMobileExportModalBanner("首次配置共享入口需要填写节点 ID 与节点令牌。", "warn");
+        meFieldNodeId.focus();
+        return;
+      }
+      setMobileExportModalBanner("首次配置共享入口需要填写节点令牌（不会回显或写入日志）。", "warn");
+      meFieldToken.focus();
+      return;
+    } else {
+      const nodeChanged = Boolean(rawNodeId && info.nodeId && rawNodeId !== info.nodeId);
+      const urlChanged = !useSshForward && Boolean(rawHubUrl && info.hubUrl && rawHubUrl !== info.hubUrl);
+      if (nodeChanged || urlChanged) {
+        setMobileExportModalBanner("修改 Hub 地址或节点 ID 需要重新填写节点令牌以写入配置。", "warn");
+        meFieldToken.focus();
+        return;
+      }
+    }
+
+    modalSubmitting = true;
+    setMobileExportModalBanner("");
+    modalLogLines = [];
+    modalLogCollapsed = false;
+    meLogBody.textContent = "";
+    meLogPanel.hidden = false;
+    syncModalLogView();
+    syncMobileExportModalState();
+    activeLogTarget = { kind: "modal", profileId: source.profileId };
+    inFlightMobileExport.add(source.profileId);
+
+    try {
+      const res = await invoke("desktop_set_mobile_export", {
+        input: {
+          profileId: source.profileId,
+          enabled: true,
+          hubUrl: sendHubUrl,
+          nodeId: sendNodeId,
+          token: sendToken,
+          allowInsecureLan: Boolean(!useSshForward && meChkAllowInsecureLan.checked),
+          sshForward,
+        },
+      });
+      // Immediately clear sensitive token from DOM before any further UI updates.
+      meFieldToken.value = "";
+      if (res?.snapshot) workspaceSnapshot = res.snapshot;
+      if (res?.profile) {
+        const idx = profiles.findIndex((p) => p.id === res.profile.id);
+        if (idx >= 0) profiles[idx] = res.profile;
+      }
+      deviceOpState.delete(source.profileId);
+
+      const st = res?.mobileExportStatus;
+      modalSubmitting = false;
+      closeMobileExportModal();
+      setWorkspaceBanner(
+        `已配置并开启「${source.name}」共享到手机入口${st?.nodeId ? `（节点 ${st.nodeId}）` : ""}${
+          sshForward ? ` · SSH 加密转发 127.0.0.1:${sshForward.localPort}` : ""
+        }。`,
+        "ok",
+      );
+      renderWorkspace();
+    } catch (err) {
+      const classified = ui.classifyMigrationError(err);
+      setMobileExportModalBanner(`${classified.headline}：${classified.hint}（${classified.raw}）`, "err");
+      modalLogCollapsed = false;
+      syncModalLogView();
+    } finally {
+      modalSubmitting = false;
+      inFlightMobileExport.delete(source.profileId);
+      activeLogTarget = { kind: "manage" };
+      if (!mobileExportModal.hidden) {
+        syncMobileExportModalState();
+      }
+      renderWorkspace();
+    }
+  }
+
+  function renderDeviceInlineOp(card, s) {
+    const op = deviceOpState.get(s.profileId);
+    if (!op) return;
+
+    const wrap = document.createElement("div");
+    wrap.className = "device-inline-op";
+
+    if (op.status === "ok" && op.summary) {
+      const sumBox = document.createElement("div");
+      renderProvisionSummaryInto(sumBox, op.summary, [
+        {
+          label: "关闭",
+          ghost: true,
+          onClick: () => {
+            deviceOpState.delete(s.profileId);
+            renderWorkspace();
+          },
+        },
+      ]);
+      wrap.appendChild(sumBox);
+    } else if (op.status === "err" && op.error) {
+      const errBanner = document.createElement("div");
+      errBanner.className = "status-banner err";
+      const copy = document.createElement("div");
+      copy.className = "status-banner-copy";
+      const strong = document.createElement("strong");
+      strong.textContent = op.error.headline;
+      const hint = document.createElement("div");
+      hint.style.marginTop = "2px";
+      hint.textContent = `${op.error.hint}${op.error.raw && op.error.raw !== op.error.headline ? `（${op.error.raw}）` : ""}`;
+      copy.appendChild(strong);
+      copy.appendChild(hint);
+
+      const acts = document.createElement("div");
+      acts.className = "status-banner-actions";
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "btn btn-xs btn-ghost";
+      closeBtn.textContent = "关闭";
+      closeBtn.onclick = () => {
+        deviceOpState.delete(s.profileId);
+        renderWorkspace();
+      };
+      acts.appendChild(closeBtn);
+      errBanner.appendChild(copy);
+      errBanner.appendChild(acts);
+      wrap.appendChild(errBanner);
+    }
+
+    if (op.status === "running" || op.logs.length > 0) {
+      const consoleBox = document.createElement("div");
+      consoleBox.className = "log-console";
+
+      const head = document.createElement("div");
+      head.className = "log-console-header";
+
+      const titleWrap = document.createElement("div");
+      titleWrap.className = "log-console-title";
+      const titleSpan = document.createElement("span");
+      titleSpan.textContent = op.status === "running" ? op.title : "升级 / 配置日志";
+      const countBadge = document.createElement("span");
+      countBadge.className = "badge";
+      countBadge.id = `device-log-count-${s.profileId}`;
+      countBadge.textContent = `${op.logs.length} 行`;
+      titleWrap.appendChild(titleSpan);
+      titleWrap.appendChild(countBadge);
+
+      const actWrap = document.createElement("div");
+      actWrap.className = "log-console-actions";
+
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "btn btn-xs btn-ghost";
+      toggleBtn.textContent = op.collapsed ? "展开日志" : "折叠日志";
+      toggleBtn.setAttribute("aria-expanded", String(!op.collapsed));
+      toggleBtn.onclick = () => {
+        op.collapsed = !op.collapsed;
+        const bodyEl = document.getElementById(`device-log-body-${s.profileId}`);
+        if (bodyEl) bodyEl.hidden = op.collapsed;
+        toggleBtn.textContent = op.collapsed ? "展开日志" : "折叠日志";
+        toggleBtn.setAttribute("aria-expanded", String(!op.collapsed));
+      };
+      actWrap.appendChild(toggleBtn);
+
+      head.appendChild(titleWrap);
+      head.appendChild(actWrap);
+
+      const pre = document.createElement("pre");
+      pre.className = "log-console-body";
+      pre.id = `device-log-body-${s.profileId}`;
+      pre.hidden = Boolean(op.collapsed);
+      pre.textContent = op.logs.length > 0 ? op.logs.join("\n") : "等待输出实时进度日志…";
+
+      consoleBox.appendChild(head);
+      consoleBox.appendChild(pre);
+      wrap.appendChild(consoleBox);
+    }
+
+    card.appendChild(wrap);
+  }
+
   function renderDevicesPanel(sources, unjoined) {
     const onlineCount = sources.filter((s) => s.status === "online" && !s.stale).length;
     devicesSummary.textContent = `已加入 ${sources.length} 台设备（${onlineCount} 台在线）· 每台设备分别展示 4 项独立状态`;
@@ -1451,6 +2204,8 @@
       const card = document.createElement("article");
       card.className = `device-card status-${s.status}`;
       card.setAttribute("aria-label", `设备 ${s.name}`);
+
+      const isUpgrading = inFlightUpgrades.has(s.profileId);
 
       // Header
       const header = document.createElement("div");
@@ -1497,14 +2252,25 @@
       const actions = document.createElement("div");
       actions.className = "device-card-actions";
 
-      const openBtn = document.createElement("button");
-      openBtn.type = "button";
-      openBtn.className = "btn btn-sm btn-primary";
-      openBtn.textContent = "进入工作台";
-      openBtn.disabled = s.status !== "online";
-      openBtn.dataset.focusKey = `dev-open:${s.profileId}`;
-      openBtn.onclick = () => void openDeviceWorkspace(s.profileId, s.runtimeId, "local", "/");
-      actions.appendChild(openBtn);
+      if (s.status === "upgrade_required") {
+        const upgradeBtn = document.createElement("button");
+        upgradeBtn.type = "button";
+        upgradeBtn.className = "btn btn-sm btn-primary";
+        upgradeBtn.textContent = isUpgrading ? "正在升级 Runtime…" : "一键升级 Runtime";
+        upgradeBtn.disabled = isUpgrading;
+        upgradeBtn.dataset.focusKey = `dev-upgrade:${s.profileId}`;
+        upgradeBtn.onclick = () => void upgradeDeviceRuntime(s.profileId, { fromManage: false });
+        actions.appendChild(upgradeBtn);
+      } else {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "btn btn-sm btn-primary";
+        openBtn.textContent = "进入工作台";
+        openBtn.disabled = s.status !== "online";
+        openBtn.dataset.focusKey = `dev-open:${s.profileId}`;
+        openBtn.onclick = () => void openDeviceWorkspace(s.profileId, s.runtimeId, "local", "/");
+        actions.appendChild(openBtn);
+      }
 
       const retryBtn = document.createElement("button");
       retryBtn.type = "button";
@@ -1572,16 +2338,20 @@
         const alert = document.createElement("div");
         alert.className = "profile-alert warn";
         const msg = document.createElement("span");
-        msg.textContent = "该服务版本较旧，未声明 scope-local 能力，不参与工作空间聚合。请升级服务或使用原聚合视图打开。";
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "btn btn-xs btn-warn";
-        btn.textContent = "打开原聚合视图";
-        btn.onclick = () => void openDeviceWorkspace(s.profileId, s.runtimeId, "aggregated", "/");
+        msg.textContent =
+          "该服务版本较旧，未声明 scope-local 能力，暂不参与工作空间聚合。点击上方「一键升级 Runtime」自动保留项目与共享配置完成升级。";
+        const legacyBtn = document.createElement("button");
+        legacyBtn.type = "button";
+        legacyBtn.className = "btn btn-xs btn-warn";
+        legacyBtn.textContent = "打开原聚合视图";
+        legacyBtn.onclick = () => void openDeviceWorkspace(s.profileId, s.runtimeId, "aggregated", "/");
         alert.appendChild(msg);
-        alert.appendChild(btn);
+        alert.appendChild(legacyBtn);
         card.appendChild(alert);
       }
+
+      // Inline live upgrade/mobile-export progress log & result summary
+      renderDeviceInlineOp(card, s);
 
       // 4 Independent Statuses (NEVER one green dot for everything!)
       const grid = document.createElement("div");
@@ -1593,8 +2363,55 @@
       // 2. 桌面直连
       grid.appendChild(createStatusCell("2. 桌面直连", ui.directStatusMeta(s.directStatus, s)));
 
-      // 3. 共享到手机入口
-      grid.appendChild(createStatusCell("3. 共享到手机入口", ui.mobileExportMeta(s.mobileExportStatus)));
+      // 3. 共享到手机入口 (interactive 1-click toggle + configure modal)
+      const meMeta = ui.mobileExportMeta(s.mobileExportStatus);
+      const meCell = createStatusCell("3. 共享到手机入口", meMeta);
+      const meBusy = inFlightMobileExport.has(s.profileId);
+      const meBlocked =
+        s.status === "identity_mismatch" ||
+        s.status === "upgrade_required" ||
+        s.mobileExportStatus?.state === "unsupported";
+
+      const meRow = document.createElement("div");
+      meRow.className = "mobile-export-actions";
+
+      const meGroup = document.createElement("div");
+      meGroup.className = "mobile-export-action-group";
+
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = meMeta.enabled ? "btn btn-xs btn-danger" : "btn btn-xs btn-primary";
+      toggleBtn.textContent = meBusy
+        ? "处理中…"
+        : meMeta.enabled
+          ? "关闭共享"
+          : "开启共享";
+      toggleBtn.disabled = meBusy || meBlocked;
+      toggleBtn.dataset.focusKey = `dev-export-toggle:${s.profileId}`;
+      toggleBtn.title = meBlocked
+        ? s.status === "upgrade_required"
+          ? "请先一键升级 Runtime"
+          : "当前设备状态不可配置手机共享"
+        : meMeta.enabled
+          ? "停止向手机入口共享（保留配置，下次可一键恢复）"
+          : meMeta.configured
+            ? "使用已保存配置一键开启共享"
+            : "填写手机入口配置并开启共享";
+      toggleBtn.onclick = () => void toggleMobileExportDirect(s, !meMeta.enabled, toggleBtn);
+      meGroup.appendChild(toggleBtn);
+
+      const cfgBtn = document.createElement("button");
+      cfgBtn.type = "button";
+      cfgBtn.className = "btn btn-xs";
+      cfgBtn.textContent = "配置共享入口";
+      cfgBtn.disabled = meBusy || meBlocked;
+      cfgBtn.dataset.focusKey = `dev-export-config:${s.profileId}`;
+      cfgBtn.onclick = () => openMobileExportModal(s, { triggerEl: cfgBtn });
+      meGroup.appendChild(cfgBtn);
+
+      meRow.appendChild(meGroup);
+      meCell.appendChild(meRow);
+      grid.appendChild(meCell);
 
       // 4. 保活 (with interactive toggle for WSL)
       const kaMeta = ui.keepaliveMeta(s.keepaliveStatus, s);
@@ -1872,10 +2689,20 @@
       const actions = document.createElement("div");
       actions.className = "profile-actions";
 
+      if (p.connectionStatus === "upgrade_required") {
+        const upgBtn = document.createElement("button");
+        upgBtn.type = "button";
+        upgBtn.className = "btn btn-sm btn-primary";
+        upgBtn.textContent = inFlightUpgrades.has(p.id) ? "升级中…" : "一键升级 Runtime";
+        upgBtn.disabled = inFlightUpgrades.has(p.id);
+        upgBtn.onclick = () => void upgradeDeviceRuntime(p.id, { fromManage: true });
+        actions.appendChild(upgBtn);
+      }
+
       if (!p.includeInWorkspace) {
         const joinBtn = document.createElement("button");
         joinBtn.type = "button";
-        joinBtn.className = "btn btn-sm btn-primary";
+        joinBtn.className = `btn btn-sm${p.connectionStatus === "upgrade_required" ? "" : " btn-primary"}`;
         joinBtn.textContent = "加入工作空间";
         joinBtn.disabled = isMismatch;
         joinBtn.onclick = () => void joinWorkspaceProfile(p.id, true);
@@ -1945,33 +2772,19 @@
 
     // Update onboarding WSL/local CTA wording based on OS
     if (!isWindows) {
-      ctaConnectWslTitle.textContent = "连接本机服务";
-      ctaConnectWslDesc.textContent = "自动识别或启动本机 Mangosteen 服务并加入工作空间。";
+      ctaConnectWslTitle.textContent = "连接 / 迁移本机服务";
+      ctaConnectWslDesc.textContent = "一键安装、升级本机 Mangosteen Runtime 或直接连接已有本机服务。";
       tabWsl.textContent = "本机服务";
-      wslFormTitle.textContent = "连接本机 WSL2 或本机服务";
+      wslFormTitle.textContent = "一键安装、迁移或直连本机 WSL2 / 本机服务";
     }
 
-    // SSH ~/.ssh/config quick-pick chips
-    sshHostChips.innerHTML = "";
-    if (Array.isArray(env.sshHosts) && env.sshHosts.length > 0) {
-      sshHostChips.hidden = false;
-      const label = document.createElement("span");
-      label.className = "ssh-chips-label";
-      label.textContent = "~/.ssh/config：";
-      sshHostChips.appendChild(label);
-      for (const host of env.sshHosts.slice(0, 8)) {
-        const chip = document.createElement("button");
-        chip.type = "button";
-        chip.className = "chip-btn";
-        chip.textContent = host;
-        chip.onclick = () => {
-          sshFieldTarget.value = host;
-          if (!sshFieldName.value.trim()) sshFieldName.value = host;
-        };
-        sshHostChips.appendChild(chip);
-      }
-    } else {
-      sshHostChips.hidden = true;
+    // SSH ~/.ssh/config quick-pick chips (SSH form + WSL SSH forward + Mobile Export modal)
+    populateSshChipsInto(sshHostChips, sshFieldTarget, (host) => {
+      if (!sshFieldName.value.trim()) sshFieldName.value = host;
+    });
+    populateSshChipsInto(wslSshHostChips, wslFwdSshTarget);
+    if (!mobileExportModal.hidden) {
+      populateSshChipsInto(meSshHostChips, meSshTarget);
     }
 
     // Populate WSL datalist & quickstart dropdown
@@ -2004,18 +2817,22 @@
           quickstartTitle.textContent = "本机 WSL2 服务已就绪";
           quickstartBadge.hidden = false;
           quickstartBadge.textContent = env.localHubVersion ? `v${env.localHubVersion}` : "在线";
-          quickstartDesc.textContent = "检测到 127.0.0.1:4318 正在运行，可直接离线连接并加入工作空间。";
+          quickstartDesc.textContent =
+            "检测到 127.0.0.1:4318 正在运行，可直接离线连接并加入工作空间，或一键升级 / 从旧节点迁移 Runtime。";
           btnConnectWslOffline.className = "btn btn-primary";
+          btnConnectWslOffline.textContent = "直接连接已有服务";
           btnQuickstart.className = "btn";
-          btnQuickstart.textContent = "部署 / 重装服务";
+          btnQuickstart.textContent = "安装 / 迁移 Runtime";
         } else {
-          quickstartTitle.textContent = "连接或部署本机 WSL2 服务";
+          quickstartTitle.textContent = "连接或迁移本机 WSL2 Runtime";
           quickstartBadge.hidden = false;
           quickstartBadge.textContent = `${distros.length} 个 WSL2`;
-          quickstartDesc.textContent = "已安装服务请直接点击「离线连接并加入」（自动唤醒不访问外网）；首次使用可点击「部署并安装」。";
+          quickstartDesc.textContent =
+            "一键安装或从旧 mgs node 无损迁移（自动备份并保留手机共享凭据）；若已安装服务也可直接离线连接。";
           btnConnectWslOffline.className = "btn";
+          btnConnectWslOffline.textContent = "直接连接已有服务";
           btnQuickstart.className = "btn btn-primary";
-          btnQuickstart.textContent = "部署并安装";
+          btnQuickstart.textContent = "安装 / 从旧节点迁移 Runtime";
         }
       } else {
         quickstartTitle.textContent = "未检测到本机 WSL2 发行版";
@@ -2056,6 +2873,7 @@
       return;
     }
     setBusy(true);
+    clearProvisionResultSummary();
     setManageStatus(`正在离线唤醒并校验 WSL2（${distro}）中的 Mangosteen 服务…`, "info");
     try {
       const res = await invoke("desktop_connect_wsl_profile", {
@@ -2079,6 +2897,75 @@
     }
   }
 
+  function scrollManageFeedbackIntoView() {
+    if (viewMode !== "manage" || !manageView) return;
+    manageView.scrollTop = 0;
+  }
+
+  async function runDeviceMigration(input, options = {}) {
+    if (busy || !invoke) return;
+    const targetLabel = options.targetLabel || (input.kind === "local_wsl" ? `WSL2（${input.wslDistro}）` : `SSH（${input.sshTarget}）`);
+    setBusy(true);
+    clearProvisionResultSummary();
+    activeLogTarget = { kind: "manage" };
+    resetLog();
+    setManageStatus(`正在 ${targetLabel} 安装 / 迁移 Runtime，请留意下方实时日志…`, "info");
+    scrollManageFeedbackIntoView();
+
+    try {
+      const res = await invoke("desktop_migrate_device_runtime", { input });
+      if (Array.isArray(res?.provision?.logs) && res.provision.logs.length > 0 && manageLogLines.length === 0) {
+        for (const line of res.provision.logs) appendManageLog(line);
+      }
+      if (Array.isArray(res?.profiles)) {
+        profiles = res.profiles;
+      } else {
+        profiles = await invoke("desktop_list_profiles").catch(() => profiles);
+      }
+      if (res?.snapshot) {
+        workspaceSnapshot = res.snapshot;
+      } else {
+        await loadWorkspaceSnapshot();
+      }
+      renderProfiles();
+      renderWorkspace();
+
+      const summary = ui.formatProvisionSummary(res, `${targetLabel} Runtime 安装 / 迁移完成`);
+      setManageStatus("");
+      renderProvisionSummaryInto(provisionResultSummary, summary, [
+        {
+          label: "前往工作空间",
+          primary: true,
+          onClick: () => setViewMode("workspace"),
+        },
+        {
+          label: "查看设备状态",
+          onClick: () => {
+            overviewState.wsTab = "devices";
+            setViewMode("workspace");
+          },
+        },
+        {
+          label: "关闭摘要",
+          ghost: true,
+          onClick: () => clearProvisionResultSummary(),
+        },
+      ]);
+      scrollManageFeedbackIntoView();
+    } catch (err) {
+      const classified = ui.classifyMigrationError(err);
+      setManageStatus(`${classified.headline}：${classified.hint}（${classified.raw}）`, "err");
+      manageLogCollapsed = false;
+      syncManageLogView();
+      if (classified.isInsecureLanBlock && options.detailsEl) {
+        options.detailsEl.open = true;
+      }
+      scrollManageFeedbackIntoView();
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleQuickstart() {
     if (busy || !envInfo || !invoke) return;
     if (envInfo.platform !== "windows" && envInfo.localHubReachable) {
@@ -2089,24 +2976,48 @@
       }
     }
 
+    if (envInfo.platform === "windows") {
+      const distro = wslDistroSelect.value || wslFieldDistro.value.trim();
+      if (!distro) {
+        setManageStatus("请先选择一个 WSL2 发行版。", "warn");
+        return;
+      }
+      wslFieldDistro.value = distro;
+      const sshForward = ui.buildSshForwardInput({
+        enabled: wslChkSshForward.checked,
+        sshTarget: wslFwdSshTarget.value,
+        remoteHost: wslFwdRemoteHost.value,
+        remotePort: wslFwdRemotePort.value,
+        localPort: wslFwdLocalPort.value,
+      });
+      await runDeviceMigration(
+        {
+          kind: "local_wsl",
+          wslDistro: distro,
+          sshTarget: null,
+          port: ui.parsePortOrDefault(wslFieldPort.value, 4318),
+          useTunnel: null,
+          name: wslFieldName.value.trim() || null,
+          joinWorkspace: wslChkJoin.checked,
+          migrateLegacyNode: wslChkMigrateNode.checked,
+          enableMobileExport: wslChkEnableExport.checked,
+          allowInsecureLan: wslChkAllowInsecureLan.checked,
+          sshForward,
+          enableWslKeepalive: wslChkKeepalive.checked,
+          forceUpgrade: false,
+        },
+        { targetLabel: `WSL2（${distro}）`, detailsEl: wslSshForwardDetails },
+      );
+      return;
+    }
+
     setBusy(true);
+    clearProvisionResultSummary();
+    activeLogTarget = { kind: "manage" };
     resetLog();
     try {
-      let res;
-      if (envInfo.platform === "windows") {
-        const distro = wslDistroSelect.value || wslFieldDistro.value.trim();
-        if (!distro) {
-          setManageStatus("请先选择一个 WSL2 发行版。", "warn");
-          return;
-        }
-        setManageStatus(`正在 WSL2（${distro}）中部署并启动 Mangosteen 服务…`, "info");
-        res = await invoke("desktop_provision_wsl_hub", {
-          input: { distro, port: 4318, name: null },
-        });
-      } else {
-        setManageStatus("正在本机部署并启动 Mangosteen 服务…", "info");
-        res = await invoke("desktop_provision_local_hub", { port: 4318 });
-      }
+      setManageStatus("正在本机部署并启动 Mangosteen 服务…", "info");
+      const res = await invoke("desktop_provision_local_hub", { port: 4318 });
       profiles = res.profiles || (await invoke("desktop_list_profiles"));
       if (res?.profile?.id && !res.profile.includeInWorkspace) {
         await invoke("desktop_join_workspace", { profileId: res.profile.id }).catch(() => {});
@@ -2205,6 +3116,10 @@
   tabWsl.onclick = () => switchManageTab("wsl");
   tabSsh.onclick = () => switchManageTab("ssh");
   tabManual.onclick = () => switchManageTab("manual");
+  btnToggleLog.onclick = () => {
+    manageLogCollapsed = !manageLogCollapsed;
+    syncManageLogView();
+  };
   btnClearLog.onclick = () => {
     logPanel.hidden = true;
   };
@@ -2214,49 +3129,119 @@
     void handleConnectWslOffline(distro, 4318, null, true);
   };
 
-  wslForm.onsubmit = (e) => {
-    e.preventDefault();
+  wslChkSshForward.onchange = () => {
+    wslSshForwardFields.hidden = !wslChkSshForward.checked;
+    if (wslChkSshForward.checked) {
+      wslFwdSshTarget.focus();
+    }
+  };
+  sshChkSshForward.onchange = () => {
+    sshSshForwardFields.hidden = !sshChkSshForward.checked;
+    if (sshChkSshForward.checked) {
+      sshFwdSshTarget.focus();
+    }
+  };
+
+  // Mobile Export Modal Event Bindings
+  btnCloseMobileExportModal.onclick = () => closeMobileExportModal();
+  btnCancelMobileExport.onclick = () => closeMobileExportModal();
+  mobileExportModal.addEventListener("click", (event) => {
+    if (event.target === mobileExportModal) {
+      closeMobileExportModal();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !mobileExportModal.hidden) {
+      event.preventDefault();
+      closeMobileExportModal();
+    }
+  });
+  meChkSshForward.onchange = () => syncMobileExportModalState();
+  meSshLocalPort.addEventListener("input", () => syncMobileExportModalState());
+  meFieldHubUrl.addEventListener("input", () => syncMobileExportModalState());
+  meChkAllowInsecureLan.onchange = () => syncMobileExportModalState();
+  btnMeToggleLog.onclick = () => {
+    modalLogCollapsed = !modalLogCollapsed;
+    syncModalLogView();
+  };
+  mobileExportForm.onsubmit = (e) => void handleMobileExportSubmit(e);
+
+  // WSL Form: Secondary Offline-Safe Direct Connect vs Primary 1-Click Install/Migrate
+  btnWslConnect.onclick = () => {
     const distro = wslFieldDistro.value.trim();
-    const port = Number.parseInt(wslFieldPort.value, 10) || 4318;
+    const port = ui.parsePortOrDefault(wslFieldPort.value, 4318);
     const name = wslFieldName.value.trim() || null;
     void handleConnectWslOffline(distro, port, name, wslChkJoin.checked);
   };
 
-  btnWslDeploy.onclick = async () => {
+  wslForm.onsubmit = async (e) => {
+    e.preventDefault();
     if (busy || !invoke) return;
     const distro = wslFieldDistro.value.trim();
-    const port = Number.parseInt(wslFieldPort.value, 10) || 4318;
+    const port = ui.parsePortOrDefault(wslFieldPort.value, 4318);
     const name = wslFieldName.value.trim() || null;
-    if (envInfo?.platform === "windows" && !distro) {
-      setManageStatus("请先填写 WSL2 发行版名称。", "warn");
+
+    if (!distro) {
+      if (envInfo?.platform !== "windows") {
+        setBusy(true);
+        clearProvisionResultSummary();
+        activeLogTarget = { kind: "manage" };
+        resetLog();
+        try {
+          setManageStatus("正在本机部署 Mangosteen Runtime…", "info");
+          const res = await invoke("desktop_provision_local_hub", { port });
+          profiles = res.profiles || (await invoke("desktop_list_profiles"));
+          if (wslChkJoin.checked && res?.profile?.id && !res.profile.includeInWorkspace) {
+            await invoke("desktop_join_workspace", { profileId: res.profile.id }).catch(() => {});
+            profiles = await invoke("desktop_list_profiles").catch(() => profiles);
+          }
+          renderProfiles();
+          await loadWorkspaceSnapshot();
+          setManageStatus("本机服务部署完成并已保存配置。", "ok");
+        } catch (err) {
+          setManageStatus(`部署失败：${String(err)}`, "err");
+        } finally {
+          setBusy(false);
+        }
+        return;
+      }
+      setManageStatus("请先填写或选择 WSL2 发行版名称。", "warn");
+      wslFieldDistro.focus();
       return;
     }
-    setBusy(true);
-    resetLog();
-    try {
-      let res;
-      if (distro) {
-        setManageStatus(`正在 WSL2（${distro}）中部署 Mangosteen 服务…`, "info");
-        res = await invoke("desktop_provision_wsl_hub", {
-          input: { distro, port, name },
-        });
-      } else {
-        setManageStatus("正在本机部署 Mangosteen 服务…", "info");
-        res = await invoke("desktop_provision_local_hub", { port });
-      }
-      profiles = res.profiles || (await invoke("desktop_list_profiles"));
-      if (wslChkJoin.checked && res?.profile?.id && !res.profile.includeInWorkspace) {
-        await invoke("desktop_join_workspace", { profileId: res.profile.id }).catch(() => {});
-        profiles = await invoke("desktop_list_profiles").catch(() => profiles);
-      }
-      renderProfiles();
-      await loadWorkspaceSnapshot();
-      setManageStatus("部署完成并已保存配置。", "ok");
-    } catch (err) {
-      setManageStatus(`部署失败：${String(err)}`, "err");
-    } finally {
-      setBusy(false);
+
+    const sshForward = ui.buildSshForwardInput({
+      enabled: wslChkSshForward.checked,
+      sshTarget: wslFwdSshTarget.value,
+      remoteHost: wslFwdRemoteHost.value,
+      remotePort: wslFwdRemotePort.value,
+      localPort: wslFwdLocalPort.value,
+    });
+    if (wslChkSshForward.checked && !sshForward) {
+      wslSshForwardDetails.open = true;
+      setManageStatus("已勾选 WSL → Ubuntu SSH 加密转发，请填写 Ubuntu SSH 目标。", "warn");
+      wslFwdSshTarget.focus();
+      return;
     }
+
+    await runDeviceMigration(
+      {
+        kind: "local_wsl",
+        wslDistro: distro,
+        sshTarget: null,
+        port,
+        useTunnel: null,
+        name,
+        joinWorkspace: wslChkJoin.checked,
+        migrateLegacyNode: wslChkMigrateNode.checked,
+        enableMobileExport: wslChkEnableExport.checked,
+        allowInsecureLan: wslChkAllowInsecureLan.checked,
+        sshForward,
+        enableWslKeepalive: wslChkKeepalive.checked,
+        forceUpgrade: false,
+      },
+      { targetLabel: `WSL2（${distro}）`, detailsEl: wslSshForwardDetails },
+    );
   };
 
   btnSshConnectExisting.onclick = async () => {
@@ -2266,10 +3251,11 @@
       setManageStatus("请填写 SSH 主机（如 user@192.168.1.116 或 ~/.ssh/config 别名）。", "warn");
       return;
     }
-    const remotePort = Number.parseInt(sshFieldPort.value, 10) || 4318;
+    const remotePort = ui.parsePortOrDefault(sshFieldPort.value, 4318);
     const useTunnel = sshChkTunnel.checked;
     const name = sshFieldName.value.trim() || `SSH · ${sshTarget}`;
     setBusy(true);
+    clearProvisionResultSummary();
     setManageStatus(`正在建立 SSH 连接并校验 ${sshTarget} 身份…`, "info");
     try {
       const beforeIds = new Set(profiles.map((p) => p.id));
@@ -2291,10 +3277,11 @@
       });
       profiles = nextProfiles;
       const created = nextProfiles.find((p) => !beforeIds.has(p.id)) || nextProfiles[nextProfiles.length - 1];
-      if (created) {
+      if (created && sshChkJoin.checked) {
         await joinWorkspaceProfile(created.id, true);
       } else {
         renderProfiles();
+        setManageStatus(`已保存 SSH 连接「${name}」。`, "ok");
       }
     } catch (err) {
       setManageStatus(`添加 SSH 设备失败：${String(err)}`, "err");
@@ -2309,33 +3296,45 @@
     const sshTarget = sshFieldTarget.value.trim();
     if (!sshTarget) {
       setManageStatus("请填写 SSH 主机（如 user@192.168.1.116）。", "warn");
+      sshFieldTarget.focus();
       return;
     }
-    const remotePort = Number.parseInt(sshFieldPort.value, 10) || 4318;
+    const remotePort = ui.parsePortOrDefault(sshFieldPort.value, 4318);
     const useTunnel = sshChkTunnel.checked;
     const name = sshFieldName.value.trim() || null;
 
-    setBusy(true);
-    resetLog();
-    setManageStatus(`正在通过 SSH 向 ${sshTarget} 部署 Mangosteen 服务…`, "info");
-    try {
-      const res = await invoke("desktop_provision_ssh_hub", {
-        input: { sshTarget, name, remotePort, useTunnel },
-      });
-      profiles = res.profiles || (await invoke("desktop_list_profiles"));
-      if (res?.profile?.id && !res.profile.includeInWorkspace) {
-        await invoke("desktop_join_workspace", { profileId: res.profile.id }).catch(() => {});
-        profiles = await invoke("desktop_list_profiles").catch(() => profiles);
-      }
-      renderProfiles();
-      await loadWorkspaceSnapshot();
-      setManageStatus(`SSH 部署成功${useTunnel ? "并已建立独立本地加密隧道" : ""}。`, "ok");
-      setViewMode("workspace");
-    } catch (err) {
-      setManageStatus(`SSH 部署失败：${String(err)}`, "err");
-    } finally {
-      setBusy(false);
+    const sshForward = ui.buildSshForwardInput({
+      enabled: sshChkSshForward.checked,
+      sshTarget: sshFwdSshTarget.value,
+      remoteHost: sshFwdRemoteHost.value,
+      remotePort: sshFwdRemotePort.value,
+      localPort: sshFwdLocalPort.value,
+    });
+    if (sshChkSshForward.checked && !sshForward) {
+      sshAdvancedDetails.open = true;
+      setManageStatus("已勾选远端出站 SSH 转发，请填写聚合入口 SSH 目标。", "warn");
+      sshFwdSshTarget.focus();
+      return;
     }
+
+    await runDeviceMigration(
+      {
+        kind: "remote_ssh",
+        wslDistro: null,
+        sshTarget,
+        port: remotePort,
+        useTunnel,
+        name,
+        joinWorkspace: sshChkJoin.checked,
+        migrateLegacyNode: sshChkMigrateNode.checked,
+        enableMobileExport: sshChkEnableExport.checked,
+        allowInsecureLan: sshChkAllowInsecureLan.checked,
+        sshForward,
+        enableWslKeepalive: false,
+        forceUpgrade: false,
+      },
+      { targetLabel: `SSH（${sshTarget}）`, detailsEl: sshAdvancedDetails },
+    );
   };
 
   btnReset.onclick = () => resetForm();

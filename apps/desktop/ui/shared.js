@@ -213,8 +213,241 @@
     };
   }
 
+  function isLoopbackHostname(rawHost) {
+    let host = String(rawHost || "").trim().toLowerCase();
+    if (!host) return false;
+    if (host.startsWith("[") && host.endsWith("]")) {
+      host = host.slice(1, -1);
+    }
+    while (host.endsWith(".")) {
+      host = host.slice(0, -1);
+    }
+    if (!host) return false;
+    if (host === "localhost" || host.endsWith(".localhost")) return true;
+    if (host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
+    const ipv4Match = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (ipv4Match) {
+      return (
+        Number(ipv4Match[1]) <= 255 &&
+        Number(ipv4Match[2]) <= 255 &&
+        Number(ipv4Match[3]) <= 255
+      );
+    }
+    return false;
+  }
+
+  function isInsecurePlaintextLanUrl(rawUrl) {
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed) return false;
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return false;
+    }
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== "http:" && proto !== "ws:") return false;
+    return !isLoopbackHostname(parsed.hostname);
+  }
+
+  function isMobileExportConfigured(info) {
+    if (!info || typeof info !== "object") return false;
+    if (info.configured === true) return true;
+    if (info.enabled === true) return true;
+    if (info.state === "connected" || info.state === "disconnected") return true;
+    return Boolean(String(info.hubUrl || "").trim() && String(info.nodeId || "").trim());
+  }
+
+  function parsePortOrDefault(raw, fallback) {
+    const n = Number.parseInt(String(raw ?? "").trim(), 10);
+    if (Number.isInteger(n) && n >= 1 && n <= 65535) return n;
+    return fallback;
+  }
+
+  function buildSshForwardInput(opts) {
+    if (!opts || !opts.enabled) return null;
+    const sshTarget = String(opts.sshTarget || "").trim();
+    if (!sshTarget) return null;
+    const remoteHost = String(opts.remoteHost || "").trim() || "127.0.0.1";
+    const remotePort = parsePortOrDefault(opts.remotePort, 4318);
+    const localPort = parsePortOrDefault(opts.localPort, 14318);
+    return {
+      sshTarget,
+      remoteHost,
+      remotePort,
+      localPort,
+    };
+  }
+
+  function formatProvisionSummary(res, contextLabel) {
+    const provision = res?.provision || {};
+    const profile = res?.profile || null;
+    const keepaliveStatus = res?.keepaliveStatus || null;
+    const keepaliveError = res?.keepaliveError || null;
+
+    const items = [];
+    if (provision.version) {
+      items.push({
+        label: "Runtime 版本",
+        value: `v${provision.version}${provision.upgradedBinary ? "（已安装/升级）" : "（已是最新）"}`,
+        tone: "ok",
+      });
+    } else if (provision.upgradedBinary) {
+      items.push({ label: "Runtime 二进制", value: "已安装 / 升级", tone: "ok" });
+    }
+
+    if (provision.migratedLegacyNode) {
+      items.push({
+        label: "旧节点迁移",
+        value: "已安全停卸旧 mgs node 并保留共享凭据",
+        tone: "ok",
+      });
+    }
+
+    if (provision.backupDir) {
+      items.push({
+        label: "配置备份目录",
+        value: String(provision.backupDir),
+        mono: true,
+      });
+    }
+
+    if (provision.mobileExportEnabled) {
+      items.push({
+        label: "共享到手机入口",
+        value: "已自动启用出站共享",
+        tone: "ok",
+      });
+    }
+
+    if (profile) {
+      items.push({
+        label: "工作空间",
+        value: profile.includeInWorkspace
+          ? `已加入工作空间（${profile.name || profile.id}）`
+          : `已保存配置（${profile.name || profile.id}）`,
+        tone: profile.includeInWorkspace ? "ok" : "info",
+      });
+    }
+
+    if (keepaliveStatus?.enabled) {
+      items.push({
+        label: "WSL 登录后保活",
+        value: keepaliveStatus.taskName
+          ? `已开启（${keepaliveStatus.taskName}）`
+          : "已开启",
+        tone: "ok",
+      });
+    }
+
+    const title = contextLabel || (provision.migratedLegacyNode
+      ? "Runtime 安装与旧节点迁移完成"
+      : provision.upgradedBinary
+        ? "Runtime 升级完成"
+        : "Runtime 已就绪");
+
+    return {
+      title,
+      items,
+      warning: keepaliveError ? `保活提示（非致命）：${keepaliveError}` : null,
+    };
+  }
+
+  function classifyMigrationError(err) {
+    const raw = String(err || "").trim();
+    const lower = raw.toLowerCase();
+
+    const isActiveTaskBlock =
+      lower.includes("active task") ||
+      lower.includes("running task") ||
+      lower.includes("active_tasks") ||
+      raw.includes("活动任务") ||
+      raw.includes("运行中任务") ||
+      raw.includes("正在运行的任务");
+
+    const isInsecureLanBlock =
+      lower.includes("allow-insecure-lan") ||
+      lower.includes("allowinsecurelan") ||
+      lower.includes("insecure_lan") ||
+      raw.includes("明文") ||
+      raw.includes("非回环");
+
+    const isSourceInstallBlock =
+      lower.includes("installmode=source") ||
+      lower.includes("source-repo") ||
+      lower.includes("symlink") ||
+      raw.includes("源码安装") ||
+      raw.includes("软链接");
+
+    const isMissingClientConfig =
+      lower.includes("node_client") ||
+      lower.includes("not configured") ||
+      raw.includes("未配置") ||
+      raw.includes("尚未配置");
+
+    if (isActiveTaskBlock) {
+      return {
+        headline: "存在运行中任务，已安全中止迁移",
+        hint: "为防止中断进行中的 Agent 任务或审批，请先等待任务完成或手动停止后重试。",
+        raw,
+        isActiveTaskBlock: true,
+        isInsecureLanBlock: false,
+        isSourceInstallBlock: false,
+        isMissingClientConfig: false,
+      };
+    }
+
+    if (isInsecureLanBlock) {
+      return {
+        headline: "明文局域网地址被安全策略拦截",
+        hint: "建议配置「自动建立 SSH 加密转发」或改用 https:// / wss://；如确需局域网明文连接，请显式勾选允许明文地址确认项。",
+        raw,
+        isActiveTaskBlock: false,
+        isInsecureLanBlock: true,
+        isSourceInstallBlock: false,
+        isMissingClientConfig: false,
+      };
+    }
+
+    if (isSourceInstallBlock) {
+      return {
+        headline: "检测到源码方式安装的 mgs，已跳过自动覆盖",
+        hint: "为保护本地开发仓库，请在源码仓库中拉取最新代码并重新构建，或改用独立发行版二进制。",
+        raw,
+        isActiveTaskBlock: false,
+        isInsecureLanBlock: false,
+        isSourceInstallBlock: true,
+        isMissingClientConfig: false,
+      };
+    }
+
+    if (isMissingClientConfig) {
+      return {
+        headline: "尚未配置手机共享入口凭据",
+        hint: "请点击「配置共享入口」填写手机入口 Hub 地址、节点 ID 与节点令牌（或配置 SSH 加密转发）。",
+        raw,
+        isActiveTaskBlock: false,
+        isInsecureLanBlock: false,
+        isSourceInstallBlock: false,
+        isMissingClientConfig: true,
+      };
+    }
+
+    return {
+      headline: raw || "操作失败",
+      hint: "请展开下方日志查看详细输出并排查后重试。",
+      raw,
+      isActiveTaskBlock: false,
+      isInsecureLanBlock: false,
+      isSourceInstallBlock: false,
+      isMissingClientConfig: false,
+    };
+  }
+
   function mobileExportMeta(info) {
     const state = info?.state || "unknown";
+    const configured = isMobileExportConfigured(info);
+    const enabled = Boolean(info?.enabled || state === "connected" || state === "disconnected");
     let label = "状态未知";
     let tone = "muted";
     let detail = info?.error || "";
@@ -230,17 +463,21 @@
     } else if (state === "disabled") {
       label = "未开启共享";
       tone = "muted";
-      detail = detail || "仅本机直连可用，未向手机入口共享";
+      if (!detail && configured && info?.nodeId && info?.hubUrl) {
+        detail = `已保存配置（${info.nodeId} → ${info.hubUrl}），可一键重新开启`;
+      } else {
+        detail = detail || "仅本机直连可用，未向手机入口共享";
+      }
     } else if (state === "unsupported") {
       label = "不支持";
       tone = "muted";
-      detail = detail || "当前服务版本不支持出站共享查询";
+      detail = detail || "当前服务版本不支持出站共享，请先一键升级 Runtime";
     } else {
       label = "不可查询";
       tone = "muted";
       detail = detail || "服务不可达，无法读取共享状态";
     }
-    return { label, tone, detail };
+    return { label, tone, detail, configured, enabled };
   }
 
   function keepaliveMeta(info, source) {
@@ -687,6 +924,13 @@
     directStatusMeta,
     mobileExportMeta,
     keepaliveMeta,
+    isLoopbackHostname,
+    isInsecurePlaintextLanUrl,
+    isMobileExportConfigured,
+    parsePortOrDefault,
+    buildSshForwardInput,
+    formatProvisionSummary,
+    classifyMigrationError,
     profileKindLabel,
     shortId,
     formatRelativeTime,
