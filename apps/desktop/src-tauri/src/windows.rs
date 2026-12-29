@@ -256,6 +256,21 @@ pub fn hide_tray_popover(app: &AppHandle) {
     }
 }
 
+/// Shows/focuses the main desktop window and dispatches in-place navigation to the New Task Composer.
+/// Works both when the bundled UI is already mounted and on cold start (via `pending_navigation`).
+pub fn open_main_new_task(app: &AppHandle) {
+    hide_quickbar(app);
+    hide_tray_popover(app);
+    crate::tray::show_main_window(app);
+    let state = app.state::<crate::DesktopAppState>();
+    let _ = crate::commands::dispatch_main_navigation(
+        app,
+        &state,
+        crate::commands::NavigatePayload::new_task(),
+        crate::launcher_url(),
+    );
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn register_quickbar_shortcut(
     app: &AppHandle,
@@ -288,7 +303,7 @@ pub fn register_quickbar_shortcut(
 
     let bind_result = gs.on_shortcut(parsed, |app_handle, _shortcut, event| {
         if event.state() == ShortcutState::Pressed {
-            toggle_quickbar(app_handle);
+            open_main_new_task(app_handle);
         }
     });
 
@@ -297,7 +312,7 @@ pub fn register_quickbar_shortcut(
             if let Ok(prev_parsed) = prev.parse::<Shortcut>() {
                 let _ = gs.on_shortcut(prev_parsed, |app_handle, _shortcut, event| {
                     if event.state() == ShortcutState::Pressed {
-                        toggle_quickbar(app_handle);
+                        open_main_new_task(app_handle);
                     }
                 });
             }

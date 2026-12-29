@@ -526,6 +526,7 @@ mod tests {
                 })
                 .collect(),
             inbox: WorkspaceInboxSnapshot::default(),
+            tasks: vec![],
             elicitations: vec![],
         }
     }

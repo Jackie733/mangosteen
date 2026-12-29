@@ -1,8 +1,8 @@
 use crate::bridge::{BridgeRouteMode, BridgeRouteRegistration, BridgeRouteSnapshot};
 use crate::deeplink::{DeepLinkTarget, DeeplinkNotice};
 use crate::editors::{
-    detect_installed_editors, detect_wsl_distros, launch_in_editor, launch_in_file_manager,
-    launch_in_terminal, EditorEnvironmentInfo, OpenInEditorRequest,
+    detect_installed_editors, detect_wsl_distros, invalidate_wsl_distro_cache, launch_in_editor,
+    launch_in_file_manager, launch_in_terminal, EditorEnvironmentInfo, OpenInEditorRequest,
 };
 use crate::hub_watcher::{emit_workspace_changed_and_badge, spawn_profile_watcher};
 use crate::keychain::{delete_hub_password, has_hub_password, load_hub_password, store_hub_password};
@@ -25,8 +25,9 @@ use crate::provisioner::{
     WslKeepaliveStatus,
 };
 use crate::registry::{
-    compute_deduplicated_badge_count, merge_workspace_items, now_ms, ConnectionStatus,
-    MobileExportStatus, WorkspaceElicitationItem, WorkspaceInboxTaskItem, WorkspaceSourceSnapshot,
+    compute_deduplicated_badge_count, merge_workspace_items, merge_workspace_tasks, now_ms,
+    ConnectionStatus, MobileExportStatus, WorkspaceElicitationItem, WorkspaceInboxTaskItem,
+    WorkspaceSourceSnapshot,
 };
 use crate::tray::{refresh_tray_menu, show_main_window, update_tray_badge};
 use crate::windows::{
@@ -69,6 +70,13 @@ impl NavigatePayload {
     pub fn inbox() -> Self {
         Self {
             view: Some("inbox".to_string()),
+            ..Default::default()
+        }
+    }
+
+    pub fn new_task() -> Self {
+        Self {
+            view: Some("new-task".to_string()),
             ..Default::default()
         }
     }
@@ -172,6 +180,7 @@ pub struct DesktopInfo {
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceSnapshot {
     pub sources: Vec<WorkspaceSourceSnapshot>,
+    pub merged_tasks: Vec<WorkspaceInboxTaskItem>,
     pub merged_attention: Vec<WorkspaceInboxTaskItem>,
     pub merged_running: Vec<WorkspaceInboxTaskItem>,
     pub merged_elicitations: Vec<WorkspaceElicitationItem>,
@@ -974,6 +983,7 @@ fn build_workspace_snapshot_from(
     cfg: DesktopConfig,
 ) -> WorkspaceSnapshot {
     let sources = registry.build_joined_source_snapshots(&cfg, bridge);
+    let merged_tasks = merge_workspace_tasks(&sources);
     let (merged_attention, merged_running, merged_elicitations) = merge_workspace_items(&sources);
     let badge_count = compute_deduplicated_badge_count(&sources);
     let unjoined_profiles = cfg
@@ -984,6 +994,7 @@ fn build_workspace_snapshot_from(
         .collect();
     WorkspaceSnapshot {
         sources,
+        merged_tasks,
         merged_attention,
         merged_running,
         merged_elicitations,
@@ -3111,6 +3122,7 @@ pub async fn desktop_detect_environment(
     state: State<'_, DesktopAppState>,
 ) -> Result<DesktopEnvironmentInfo, String> {
     let _ = resolve_caller_origin(&window, &state)?;
+    invalidate_wsl_distro_cache();
     Ok(detect_environment().await)
 }
 
@@ -4530,6 +4542,13 @@ mod tests {
         let inbox_json = serde_json::to_value(&inbox_nav).unwrap();
         assert_eq!(inbox_json["view"], "inbox");
 
+        let new_task_nav = NavigatePayload::new_task();
+        let new_task_json = serde_json::to_value(&new_task_nav).unwrap();
+        assert_eq!(new_task_json["view"], "new-task");
+        assert_eq!(new_task_json["settingsSection"], serde_json::Value::Null);
+        assert_eq!(new_task_json["project"], serde_json::Value::Null);
+        assert_eq!(new_task_json["task"], serde_json::Value::Null);
+
         // Route query parsing for `desktop_open_workspace`.
         assert_eq!(
             parse_project_and_task_from_route(Some("/?project=demo&task=task-abc123")),
@@ -4549,6 +4568,16 @@ mod tests {
         *pending.lock().unwrap() = Some(launcher_nav.clone());
         assert_eq!(take_pending_navigation_from(&pending, &mounted, true), Some(launcher_nav));
         assert_eq!(take_pending_navigation_from(&pending, &mounted, true), None);
+
+        // Cold-start global shortcut queues `{ view: "new-task" }` and delivers it once on mount.
+        let cold_pending = Mutex::new(Some(new_task_nav.clone()));
+        let cold_mounted = AtomicBool::new(false);
+        assert_eq!(
+            take_pending_navigation_from(&cold_pending, &cold_mounted, true),
+            Some(new_task_nav)
+        );
+        assert!(cold_mounted.load(Ordering::Relaxed));
+        assert_eq!(take_pending_navigation_from(&cold_pending, &cold_mounted, true), None);
     }
 
     #[tokio::test]
@@ -4880,6 +4909,101 @@ mod tests {
             .unwrap()
         };
         assert!(!snap2.unjoined_profiles[0].has_password);
+        let snap2_json = serde_json::to_value(&snap2).unwrap();
+        assert!(snap2_json["mergedTasks"].is_array());
+        assert!(snap2_json["mergedAttention"].is_array());
+        assert!(snap2_json["mergedRunning"].is_array());
+        assert!(snap2_json["mergedElicitations"].is_array());
+        assert!(snap2_json["badgeCount"].is_number());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn workspace_snapshot_exposes_camel_case_tasks_and_merged_tasks_for_online_sources() {
+        use crate::bridge::{start_local_bridge, BridgeRoutingStrategy};
+        use crate::registry::{
+            parse_source_snapshot_payload, ConnectionRegistry, SourceOnlineUpdate,
+        };
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let started_bridge = start_local_bridge(None, BridgeRoutingStrategy::SubdomainSinglePort)
+            .await
+            .unwrap();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("mgs-cmd-tasks-{}", uuid::Uuid::new_v4()));
+        let rt_id = "11111111-1111-4111-8111-111111111111";
+
+        let mut cfg = DesktopConfig::default();
+        let mut p = test_profile("hub-wsl", "WSL", Some(rt_id));
+        p.include_in_workspace = true;
+        cfg.profiles.push(p);
+
+        let registry = Arc::new(ConnectionRegistry::default());
+        let (gen, _stop, _refresh) =
+            registry.begin_profile_watcher("hub-wsl", Some(rt_id.to_string()));
+        let state_json = serde_json::json!({
+            "scope": "local",
+            "runtimeId": rt_id,
+            "generalWorkspace": {
+                "id": "__general__",
+                "name": "通用对话",
+                "openCount": 1,
+                "openTasks": [
+                    { "id": "task-g1", "title": "General Q", "status": "open", "derivedStatus": "idle", "updatedAt": 1000 }
+                ]
+            },
+            "projects": [
+                {
+                    "id": "demo",
+                    "name": "Demo",
+                    "root": "/home/me/demo",
+                    "nodeId": "local",
+                    "openCount": 1,
+                    "openTasks": [
+                        { "id": "task-p1", "title": "Project task", "status": "open", "derivedStatus": "idle", "updatedAt": 2000 }
+                    ]
+                }
+            ]
+        });
+        let (projects, inbox, tasks, elicitations, mobile_export_status) =
+            parse_source_snapshot_payload("hub-wsl", "WSL", rt_id, gen, &state_json, None, None);
+        assert!(registry.apply_online_snapshot(
+            "hub-wsl",
+            gen,
+            SourceOnlineUpdate {
+                runtime_id: rt_id.into(),
+                effective_url: "http://127.0.0.1:4318".into(),
+                hub_version: Some("7.2.0".into()),
+                capabilities: vec!["scope-local".into()],
+                pid: Some(123),
+                projects,
+                inbox,
+                tasks,
+                elicitations,
+                mobile_export_status,
+                keepalive_status: Default::default(),
+                node_runtime_aliases: HashMap::new(),
+                seen_at: 3000,
+            },
+        ));
+
+        let snap = build_workspace_snapshot_from(&tmp_dir, &registry, &started_bridge.state, cfg);
+        assert_eq!(snap.sources.len(), 1);
+        assert_eq!(snap.sources[0].tasks.len(), 2);
+        assert_eq!(snap.merged_tasks.len(), 2);
+        assert_eq!(snap.merged_tasks[0].task_id, "task-p1");
+        assert_eq!(snap.merged_tasks[1].task_id, "task-g1");
+        assert!(snap.merged_tasks[1].is_general);
+        assert_eq!(snap.merged_tasks[1].project_id, "__general__");
+
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["mergedTasks"].as_array().unwrap().len(), 2);
+        assert_eq!(json["sources"][0]["tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(json["mergedTasks"][0]["taskId"], "task-p1");
+        assert_eq!(json["mergedTasks"][1]["isGeneral"], true);
+        assert_eq!(json["mergedTasks"][1]["projectId"], "__general__");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

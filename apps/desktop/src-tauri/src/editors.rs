@@ -2,6 +2,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const WSL_DISTRO_CACHE_TTL: Duration = Duration::from_secs(30);
+static WSL_DISTRO_CACHE: OnceLock<Mutex<Option<(Instant, Vec<String>)>>> = OnceLock::new();
+
+fn wsl_distro_cache() -> &'static Mutex<Option<(Instant, Vec<String>)>> {
+    WSL_DISTRO_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_wsl_distro_cache() {
+    if let Ok(mut guard) = wsl_distro_cache().lock() {
+        *guard = None;
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -290,16 +305,45 @@ pub fn parse_wsl_distro_list(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
-pub fn detect_wsl_distros() -> Vec<String> {
+fn detect_wsl_distros_uncached() -> Vec<String> {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(out) = Command::new("wsl.exe").args(["-l", "-q"]).output() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args(["-l", "-q"])
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = cmd.output() {
             if out.status.success() {
                 return parse_wsl_distro_list(&out.stdout);
             }
         }
     }
     Vec::new()
+}
+
+fn detect_wsl_distros_with<F>(now: Instant, probe: F) -> Vec<String>
+where
+    F: FnOnce() -> Vec<String>,
+{
+    if let Ok(guard) = wsl_distro_cache().lock() {
+        if let Some((cached_at, distros)) = guard.as_ref() {
+            if now.saturating_duration_since(*cached_at) < WSL_DISTRO_CACHE_TTL {
+                return distros.clone();
+            }
+        }
+    }
+    let fresh = probe();
+    if let Ok(mut guard) = wsl_distro_cache().lock() {
+        *guard = Some((now, fresh.clone()));
+    }
+    fresh
+}
+
+pub fn detect_wsl_distros() -> Vec<String> {
+    detect_wsl_distros_with(Instant::now(), detect_wsl_distros_uncached)
 }
 
 pub fn linux_path_to_wsl_unc(distro: &str, linux_path: &str) -> String {
@@ -752,5 +796,51 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_file);
         assert_eq!(file_spec.program, "open");
         assert_eq!(file_spec.args, vec!["-R".to_string(), tmp_file.to_str().unwrap().to_string()]);
+    }
+
+    #[test]
+    fn detect_wsl_distros_cache_hits_within_ttl_expires_and_invalidates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        invalidate_wsl_distro_cache();
+        let calls = AtomicUsize::new(0);
+        let t0 = Instant::now();
+
+        let first = detect_wsl_distros_with(t0, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec!["Ubuntu-22.04".to_string()]
+        });
+        assert_eq!(first, vec!["Ubuntu-22.04".to_string()]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Within 30s TTL: returns cached value without invoking probe again.
+        let second = detect_wsl_distros_with(t0 + Duration::from_secs(10), || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec!["Debian".to_string()]
+        });
+        assert_eq!(second, vec!["Ubuntu-22.04".to_string()]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Manual invalidation forces a fresh probe immediately even within TTL.
+        invalidate_wsl_distro_cache();
+        let third = detect_wsl_distros_with(t0 + Duration::from_secs(12), || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec!["Ubuntu-22.04".to_string(), "Debian".to_string()]
+        });
+        assert_eq!(
+            third,
+            vec!["Ubuntu-22.04".to_string(), "Debian".to_string()]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // After 30s TTL expires: re-probes automatically.
+        let fourth = detect_wsl_distros_with(t0 + Duration::from_secs(45), || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec!["Arch".to_string()]
+        });
+        assert_eq!(fourth, vec!["Arch".to_string()]);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        invalidate_wsl_distro_cache();
     }
 }

@@ -183,6 +183,7 @@ pub struct WorkspaceSourceSnapshot {
     pub keepalive_status: WslKeepaliveStatus,
     pub projects: Vec<WorkspaceProjectSummary>,
     pub inbox: WorkspaceInboxSnapshot,
+    pub tasks: Vec<WorkspaceInboxTaskItem>,
     pub elicitations: Vec<WorkspaceElicitationItem>,
 }
 
@@ -195,6 +196,7 @@ pub struct SourceOnlineUpdate {
     pub pid: Option<u32>,
     pub projects: Vec<WorkspaceProjectSummary>,
     pub inbox: WorkspaceInboxSnapshot,
+    pub tasks: Vec<WorkspaceInboxTaskItem>,
     pub elicitations: Vec<WorkspaceElicitationItem>,
     pub mobile_export_status: MobileExportStatus,
     pub keepalive_status: WslKeepaliveStatus,
@@ -229,6 +231,7 @@ struct ProfileConnectionEntry {
     keepalive_status: WslKeepaliveStatus,
     projects: Vec<WorkspaceProjectSummary>,
     inbox: WorkspaceInboxSnapshot,
+    tasks: Vec<WorkspaceInboxTaskItem>,
     elicitations: Vec<WorkspaceElicitationItem>,
     node_runtime_aliases: HashMap<String, String>,
     watcher_stop_tx: Option<watch::Sender<bool>>,
@@ -252,6 +255,7 @@ impl ProfileConnectionEntry {
             keepalive_status: WslKeepaliveStatus::default(),
             projects: Vec::new(),
             inbox: WorkspaceInboxSnapshot::default(),
+            tasks: Vec::new(),
             elicitations: Vec::new(),
             node_runtime_aliases: HashMap::new(),
             watcher_stop_tx: None,
@@ -263,6 +267,7 @@ impl ProfileConnectionEntry {
         self.status = status;
         self.error = err;
         self.inbox = WorkspaceInboxSnapshot::default();
+        self.tasks.clear();
         self.elicitations.clear();
         for p in &mut self.projects {
             p.online = false;
@@ -436,6 +441,40 @@ pub fn merge_workspace_items(
     (attention, running, elicitations)
 }
 
+/// Merges all open tasks across all online non-stale joined sources, deduplicating by
+/// `(runtimeId, projectId, taskId)` and sorting by `updatedAt` descending with deterministic
+/// `(runtimeId, projectId, taskId)` tie-breaking.
+pub fn merge_workspace_tasks(sources: &[WorkspaceSourceSnapshot]) -> Vec<WorkspaceInboxTaskItem> {
+    let mut merged = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+
+    for source in sources {
+        if source.status != ConnectionStatus::Online || source.stale {
+            continue;
+        }
+        for item in &source.tasks {
+            let key = (
+                item.runtime_id.clone(),
+                item.project_id.clone(),
+                item.task_id.clone(),
+            );
+            if seen.insert(key) {
+                merged.push(item.clone());
+            }
+        }
+    }
+
+    merged.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.runtime_id.cmp(&b.runtime_id))
+            .then_with(|| a.project_id.cmp(&b.project_id))
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+
+    merged
+}
+
 /// Parses a local-scoped `/api/hub/state?scope=local` (+ optional `/api/hub/attention?scope=local`
 /// and `/api/hub/node-export`) JSON payload into normalized per-source snapshots.
 pub fn parse_source_snapshot_payload(
@@ -449,6 +488,7 @@ pub fn parse_source_snapshot_payload(
 ) -> (
     Vec<WorkspaceProjectSummary>,
     WorkspaceInboxSnapshot,
+    Vec<WorkspaceInboxTaskItem>,
     Vec<WorkspaceElicitationItem>,
     MobileExportStatus,
 ) {
@@ -628,6 +668,18 @@ pub fn parse_source_snapshot_payload(
         )
     };
 
+    // Extract ALL open tasks across `generalWorkspace.openTasks` and `projects[*].openTasks`,
+    // deduplicating by `(runtimeId, projectId, taskId)` and overlaying live inbox/elicitation state.
+    let tasks = extract_all_open_tasks(
+        profile_id,
+        profile_name,
+        runtime_id,
+        generation,
+        state_json,
+        &inbox,
+        &elicitations,
+    );
+
     let mobile_export_status = match node_export_json {
         Some(v) if v.is_object() => {
             let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -667,7 +719,248 @@ pub fn parse_source_snapshot_payload(
         },
     };
 
-    (projects, inbox, elicitations, mobile_export_status)
+    (projects, inbox, tasks, elicitations, mobile_export_status)
+}
+
+fn extract_all_open_tasks(
+    profile_id: &str,
+    profile_name: &str,
+    runtime_id: &str,
+    generation: u64,
+    state_json: &Value,
+    inbox: &WorkspaceInboxSnapshot,
+    elicitations: &[WorkspaceElicitationItem],
+) -> Vec<WorkspaceInboxTaskItem> {
+    let mut inbox_by_key: HashMap<(String, String, String), &WorkspaceInboxTaskItem> =
+        HashMap::new();
+    for item in &inbox.all_active {
+        let key = (
+            item.runtime_id.clone(),
+            item.project_id.clone(),
+            item.task_id.clone(),
+        );
+        inbox_by_key.entry(key).or_insert(item);
+    }
+
+    let mut running_keys: HashSet<(String, String)> = HashSet::new();
+    if let Some(runs) = state_json.get("activeRuns").and_then(|v| v.as_array()) {
+        for r in runs {
+            if let Some(nid) = r.get("nodeId").and_then(|v| v.as_str()) {
+                if !nid.is_empty() && nid != "local" {
+                    continue;
+                }
+            }
+            if r.get("status").and_then(|v| v.as_str()) == Some("running") {
+                if let Some(tid) = r.get("taskId").and_then(|v| v.as_str()) {
+                    let pid = r.get("projectId").and_then(|v| v.as_str()).unwrap_or("");
+                    if pid.contains("::") {
+                        continue;
+                    }
+                    running_keys.insert((pid.to_string(), tid.to_string()));
+                }
+            }
+        }
+    }
+
+    let mut elicit_counts: HashMap<(String, String), u64> = HashMap::new();
+    for e in elicitations {
+        if let Some(tid) = e.task_id.as_deref().filter(|s| !s.is_empty()) {
+            let pid = e.project_id.as_deref().unwrap_or("");
+            *elicit_counts
+                .entry((pid.to_string(), tid.to_string()))
+                .or_insert(0) += 1;
+        }
+    }
+
+    let mut tasks = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+
+    let mut ingest = |project_id: &str, project_name: &str, is_general: bool, raw_tasks: &[Value]| {
+        for task in raw_tasks {
+            if task.get("status").and_then(|v| v.as_str()).unwrap_or("open") != "open" {
+                continue;
+            }
+            let Some(task_id) = task
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let key = (
+                runtime_id.to_string(),
+                project_id.to_string(),
+                task_id.to_string(),
+            );
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+
+            let inbox_overlay = inbox_by_key.get(&key).copied();
+            let base_status = task
+                .get("derivedStatus")
+                .and_then(|v| v.as_str())
+                .unwrap_or("idle");
+            let base_running = task
+                .get("isRunning")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(base_status == "running");
+            let base_waiting = task
+                .get("waitingElicitationCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let live_elicits = elicit_counts
+                .get(&(project_id.to_string(), task_id.to_string()))
+                .copied()
+                .unwrap_or(0)
+                + if !project_id.is_empty() {
+                    elicit_counts
+                        .get(&(String::new(), task_id.to_string()))
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+
+            let waiting_elicitation_count = base_waiting
+                .max(live_elicits)
+                .max(inbox_overlay.map(|i| i.waiting_elicitation_count).unwrap_or(0));
+
+            let is_running = base_running
+                || running_keys.contains(&(project_id.to_string(), task_id.to_string()))
+                || running_keys.contains(&(String::new(), task_id.to_string()))
+                || inbox_overlay.is_some_and(|i| i.is_running);
+
+            let attention_reason = inbox_overlay
+                .and_then(|i| i.attention_reason.clone())
+                .or_else(|| {
+                    task.get("attentionReason")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                });
+
+            let effective_status = if waiting_elicitation_count > 0
+                || base_status == "needs_attention"
+                || inbox_overlay.is_some_and(|i| i.derived_status == "needs_attention")
+            {
+                "needs_attention"
+            } else if let Some(ov) = inbox_overlay.filter(|i| is_attention_status(&i.derived_status))
+            {
+                ov.derived_status.as_str()
+            } else if is_attention_status(base_status) {
+                base_status
+            } else if is_running {
+                "running"
+            } else {
+                inbox_overlay
+                    .map(|i| i.derived_status.as_str())
+                    .unwrap_or(base_status)
+            };
+
+            let updated_at = task
+                .get("updatedAt")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .max(inbox_overlay.map(|i| i.updated_at).unwrap_or(0));
+
+            tasks.push(WorkspaceInboxTaskItem {
+                profile_id: profile_id.to_string(),
+                runtime_id: runtime_id.to_string(),
+                profile_name: profile_name.to_string(),
+                generation,
+                project_id: project_id.to_string(),
+                project_name: project_name.to_string(),
+                is_general,
+                task_id: task_id.to_string(),
+                title: task
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(task_id)
+                    .to_string(),
+                derived_status: effective_status.to_string(),
+                is_running,
+                updated_at,
+                attention_reason,
+                waiting_elicitation_count,
+                task: task.clone(),
+                source_order: 0,
+            });
+        }
+    };
+
+    if let Some(gw) = state_json.get("generalWorkspace").filter(|v| v.is_object()) {
+        if let Some(raw_tasks) = gw.get("openTasks").and_then(|v| v.as_array()) {
+            let id = gw
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("__general__");
+            let name = gw
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("通用对话");
+            ingest(id, name, true, raw_tasks);
+        }
+    }
+
+    if let Some(projects) = state_json.get("projects").and_then(|v| v.as_array()) {
+        for p in projects {
+            if let Some(nid) = p.get("nodeId").and_then(|v| v.as_str()) {
+                if !nid.is_empty() && nid != "local" {
+                    continue;
+                }
+            }
+            let Some(id) = p.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if id.contains("::") {
+                continue;
+            }
+            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+            let is_general = id == "__general__";
+            if let Some(raw_tasks) = p.get("openTasks").and_then(|v| v.as_array()) {
+                ingest(id, name, is_general, raw_tasks);
+            }
+        }
+    }
+
+    // Backfill any active inbox tasks that might not have appeared under `openTasks`.
+    for item in &inbox.all_active {
+        let key = (
+            item.runtime_id.clone(),
+            item.project_id.clone(),
+            item.task_id.clone(),
+        );
+        if seen.insert(key) {
+            let mut cloned = item.clone();
+            let live_elicits = elicit_counts
+                .get(&(cloned.project_id.clone(), cloned.task_id.clone()))
+                .copied()
+                .unwrap_or(0);
+            if live_elicits > cloned.waiting_elicitation_count {
+                cloned.waiting_elicitation_count = live_elicits;
+                cloned.derived_status = "needs_attention".to_string();
+            }
+            if running_keys.contains(&(cloned.project_id.clone(), cloned.task_id.clone())) {
+                cloned.is_running = true;
+            }
+            tasks.push(cloned);
+        }
+    }
+
+    tasks.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.runtime_id.cmp(&b.runtime_id))
+            .then_with(|| a.project_id.cmp(&b.project_id))
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    for (i, item) in tasks.iter_mut().enumerate() {
+        item.source_order = i;
+    }
+
+    tasks
 }
 
 fn parse_backend_inbox_entry(
@@ -714,12 +1007,14 @@ fn parse_backend_inbox_entry(
         .or_else(|| task.get("isRunning").and_then(|v| v.as_bool()))
         .unwrap_or(derived_status == "running");
     let updated_at = task.get("updatedAt").and_then(|v| v.as_u64()).unwrap_or(0);
-    let attention_reason = task
+    let attention_reason = item
         .get("attentionReason")
+        .or_else(|| task.get("attentionReason"))
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
-    let waiting_elicitation_count = task
+    let waiting_elicitation_count = item
         .get("waitingElicitationCount")
+        .or_else(|| task.get("waitingElicitationCount"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
@@ -1099,6 +1394,7 @@ impl ConnectionRegistry {
         entry.keepalive_status = update.keepalive_status;
         entry.projects = update.projects;
         entry.inbox = update.inbox;
+        entry.tasks = update.tasks;
         entry.elicitations = update.elicitations;
         entry.node_runtime_aliases = update.node_runtime_aliases;
         true
@@ -1342,6 +1638,11 @@ impl ConnectionRegistry {
             } else {
                 WorkspaceInboxSnapshot::default()
             };
+            let tasks = if normalized_status == ConnectionStatus::Online {
+                entry.map(|e| e.tasks.clone()).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let elicitations = if normalized_status == ConnectionStatus::Online {
                 entry.map(|e| e.elicitations.clone()).unwrap_or_default()
             } else {
@@ -1376,6 +1677,7 @@ impl ConnectionRegistry {
                 keepalive_status,
                 projects,
                 inbox,
+                tasks,
                 elicitations,
             });
         }
@@ -1470,6 +1772,7 @@ mod tests {
             mobile_export_status: MobileExportStatus::default(),
             keepalive_status: WslKeepaliveStatus::default(),
             projects: vec![],
+            tasks: attention.clone(),
             inbox: WorkspaceInboxSnapshot {
                 all_active: attention.clone(),
                 attention,
@@ -1551,7 +1854,7 @@ mod tests {
                 "running": []
             }
         });
-        let (projects, inbox, elicits, mobile) = parse_source_snapshot_payload(
+        let (projects, inbox, tasks, elicits, mobile) = parse_source_snapshot_payload(
             "p-wsl",
             "WSL",
             "11111111-1111-4111-8111-111111111111",
@@ -1562,6 +1865,7 @@ mod tests {
         );
         // Remote-scoped `wsl::leak` was defensively stripped; only `__general__` + `demo` remain.
         assert_eq!(projects.len(), 2);
+        assert_eq!(tasks.len(), 1);
         assert_eq!(mobile.state, "connected");
 
         assert!(reg.apply_online_snapshot(
@@ -1575,6 +1879,7 @@ mod tests {
                 pid: Some(42),
                 projects,
                 inbox,
+                tasks,
                 elicitations: elicits,
                 mobile_export_status: mobile,
                 keepalive_status: WslKeepaliveStatus::default(),
@@ -1646,6 +1951,7 @@ mod tests {
         assert_eq!(snaps[0].projects.len(), 2);
         assert!(snaps[0].projects.iter().all(|p| p.stale && !p.online && p.running_count == 0 && p.attention_count == 0));
         assert!(snaps[0].inbox.attention.is_empty());
+        assert!(snaps[0].tasks.is_empty());
         assert_eq!(snaps[0].last_seen_at, Some(2000));
 
         // Advancing generation drops late writes from gen1!
@@ -1663,5 +1969,201 @@ mod tests {
             None,
             None,
         ));
+    }
+
+    #[test]
+    fn extracts_all_open_tasks_with_live_overlay_and_merges_online_non_stale_sources() {
+        let rt_wsl = "11111111-1111-4111-8111-111111111111";
+        let rt_mac = "22222222-2222-4222-8222-222222222222";
+
+        let wsl_state = serde_json::json!({
+            "scope": "local",
+            "runtimeId": rt_wsl,
+            "generalWorkspace": {
+                "id": "__general__",
+                "name": "通用对话",
+                "openCount": 2,
+                "openTasks": [
+                    { "id": "task-gen-idle", "title": "General chat", "status": "open", "derivedStatus": "idle", "updatedAt": 1500 },
+                    { "id": "task-gen-closed", "title": "Closed chat", "status": "closed", "derivedStatus": "closed", "updatedAt": 9999 }
+                ]
+            },
+            "projects": [
+                {
+                    "id": "demo",
+                    "name": "Demo",
+                    "root": "/home/me/demo",
+                    "nodeId": "local",
+                    "openCount": 3,
+                    "openTasks": [
+                        { "id": "task-idle", "title": "Ordinary open task", "status": "open", "derivedStatus": "idle", "updatedAt": 1200 },
+                        { "id": "task-idle", "title": "Duplicate task id", "status": "open", "derivedStatus": "idle", "updatedAt": 1100 },
+                        { "id": "task-overlay", "title": "Needs live overlay", "status": "open", "derivedStatus": "idle", "isRunning": false, "updatedAt": 1300 }
+                    ]
+                },
+                {
+                    "id": "remote::leak",
+                    "name": "Remote Leak",
+                    "root": "/leak",
+                    "nodeId": "remote-1",
+                    "openTasks": [
+                        { "id": "task-leak", "title": "Should not appear", "status": "open", "derivedStatus": "idle", "updatedAt": 5000 }
+                    ]
+                }
+            ],
+            "inbox": {
+                "attention": [{
+                    "projectId": "demo",
+                    "projectName": "Demo",
+                    "isGeneral": false,
+                    "derivedStatus": "needs_attention",
+                    "isRunning": true,
+                    "task": {
+                        "id": "task-overlay",
+                        "title": "Needs live overlay",
+                        "status": "open",
+                        "derivedStatus": "needs_attention",
+                        "isRunning": true,
+                        "attentionReason": "等待用户输入",
+                        "waitingElicitationCount": 1,
+                        "updatedAt": 1400
+                    }
+                }],
+                "running": []
+            }
+        });
+        let wsl_attention = serde_json::json!({
+            "elicitations": [
+                {
+                    "projectId": "demo",
+                    "projectName": "Demo",
+                    "taskId": "task-overlay",
+                    "runId": "run-1",
+                    "elicitationId": "elicit-1",
+                    "message": "Confirm?"
+                },
+                {
+                    "projectId": "demo",
+                    "projectName": "Demo",
+                    "taskId": "task-overlay",
+                    "runId": "run-1",
+                    "elicitationId": "elicit-2",
+                    "message": "Confirm again?"
+                }
+            ]
+        });
+
+        let (_projects, wsl_inbox, wsl_tasks, wsl_elicits, _) = parse_source_snapshot_payload(
+            "p-wsl",
+            "WSL",
+            rt_wsl,
+            1,
+            &wsl_state,
+            Some(&wsl_attention),
+            None,
+        );
+        // Should contain: general idle, demo idle (deduped), demo overlay — excluding closed & remote leak.
+        assert_eq!(wsl_tasks.len(), 3);
+        let gen_item = wsl_tasks
+            .iter()
+            .find(|t| t.task_id == "task-gen-idle")
+            .unwrap();
+        assert!(gen_item.is_general);
+        assert_eq!(gen_item.project_id, "__general__");
+        assert_eq!(gen_item.derived_status, "idle");
+
+        let overlay_item = wsl_tasks
+            .iter()
+            .find(|t| t.task_id == "task-overlay")
+            .unwrap();
+        assert!(!overlay_item.is_general);
+        assert_eq!(overlay_item.derived_status, "needs_attention");
+        assert!(overlay_item.is_running);
+        assert_eq!(overlay_item.attention_reason.as_deref(), Some("等待用户输入"));
+        assert_eq!(overlay_item.waiting_elicitation_count, 2);
+        assert_eq!(overlay_item.updated_at, 1400);
+
+        let mut src_wsl = sample_source("p-wsl", rt_wsl, "WSL", ConnectionStatus::Online, vec![], vec![]);
+        src_wsl.inbox = wsl_inbox;
+        src_wsl.tasks = wsl_tasks;
+        src_wsl.elicitations = wsl_elicits;
+
+        // Second online device with same updatedAt as WSL's `task-gen-idle` (1500) to verify deterministic tie-break.
+        let mut src_mac = sample_source("p-mac", rt_mac, "Mac", ConnectionStatus::Online, vec![], vec![]);
+        src_mac.tasks = vec![
+            WorkspaceInboxTaskItem {
+                profile_id: "p-mac".into(),
+                runtime_id: rt_mac.into(),
+                profile_name: "Mac".into(),
+                generation: 1,
+                project_id: "__general__".into(),
+                project_name: "通用对话".into(),
+                is_general: true,
+                task_id: "task-mac-tie".into(),
+                title: "Mac tie".into(),
+                derived_status: "idle".into(),
+                is_running: false,
+                updated_at: 1500,
+                attention_reason: None,
+                waiting_elicitation_count: 0,
+                task: serde_json::json!({ "id": "task-mac-tie", "updatedAt": 1500 }),
+                source_order: 0,
+            },
+            WorkspaceInboxTaskItem {
+                profile_id: "p-mac".into(),
+                runtime_id: rt_mac.into(),
+                profile_name: "Mac".into(),
+                generation: 1,
+                project_id: "app".into(),
+                project_name: "App".into(),
+                is_general: false,
+                task_id: "task-mac-newest".into(),
+                title: "Mac newest".into(),
+                derived_status: "idle".into(),
+                is_running: false,
+                updated_at: 2000,
+                attention_reason: None,
+                waiting_elicitation_count: 0,
+                task: serde_json::json!({ "id": "task-mac-newest", "updatedAt": 2000 }),
+                source_order: 1,
+            },
+        ];
+
+        // Offline and stale sources must NEVER appear in `merged_tasks`.
+        let mut src_offline = sample_source(
+            "p-off",
+            "33333333-3333-4333-8333-333333333333",
+            "Off",
+            ConnectionStatus::Offline,
+            vec![("demo", "task-off", "idle", 9999)],
+            vec![],
+        );
+        src_offline.stale = true;
+
+        let mut src_stale_online = sample_source(
+            "p-stale",
+            "44444444-4444-4444-8444-444444444444",
+            "Stale",
+            ConnectionStatus::Online,
+            vec![("demo", "task-stale", "idle", 9999)],
+            vec![],
+        );
+        src_stale_online.stale = true;
+
+        let merged = merge_workspace_tasks(&[src_mac, src_wsl, src_offline, src_stale_online]);
+        let ids: Vec<(&str, &str)> = merged
+            .iter()
+            .map(|t| (t.profile_id.as_str(), t.task_id.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("p-mac", "task-mac-newest"),
+                ("p-wsl", "task-gen-idle"),
+                ("p-mac", "task-mac-tie"),
+                ("p-wsl", "task-overlay"),
+                ("p-wsl", "task-idle"),
+            ]
+        );
     }
 }

@@ -356,7 +356,7 @@ async fn fetch_source_snapshot(
         }
     }
 
-    let (projects, inbox, elicitations, mobile_export_status) = parse_source_snapshot_payload(
+    let (projects, inbox, tasks, elicitations, mobile_export_status) = parse_source_snapshot_payload(
         &profile.id,
         &profile.name,
         &runtime_id,
@@ -386,6 +386,7 @@ async fn fetch_source_snapshot(
         pid,
         projects,
         inbox,
+        tasks,
         elicitations,
         mobile_export_status,
         keepalive_status,
