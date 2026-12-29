@@ -12,9 +12,9 @@ Mangosteen is a single-machine, multi-project **Conversational Async Worktree Co
 
 ## Key Directories
 
-- `src/core/`: task contracts, atomic storage, Git/Worktree 4-level lifecycle, transparent checks/delivery, and portable `SKILL.md` discovery.
-- `src/hub/`: unified L1 `HubExecutor`, prompt builder (`prompt.ts`), multi-CLI drivers (`drivers/`, `codex_app_server.ts`), `ApprovalBroker` / `ElicitationBroker`, routing, discovery, pricing, telemetry, and sandbox preview manager.
-- `src/cli/`, `src/server/`: lean `mgs` CLI (`open/start/stop/restart/status/check/serve/init/tasks/diagnose/service`) and HTTP/WebSocket Hub server.
+- `src/core/`: task contracts, atomic storage, Git/Worktree 4-level lifecycle, transparent checks/delivery, portable `SKILL.md` discovery, single-owner runtime lease (`runtime_lease.ts`), and outbound node export config (`node_export.ts`).
+- `src/hub/`: unified L1 `HubExecutor`, prompt builder (`prompt.ts`), multi-CLI drivers (`drivers/`, `codex_app_server.ts`), `approval_policy.ts` / `ElicitationBroker`, routing, discovery, pricing, telemetry, and sandbox preview manager.
+- `src/cli/`, `src/server/`: lean `mgs` CLI (`open/start/stop/restart/status/check/serve/init/tasks/diagnose/service/node`) and HTTP/WebSocket Hub server (`event_bus.ts` for UI/tunnel event fan-out).
 - `src/web/`: React 19 client (`components/mangosteen/`, `queries.ts`, `stores/`). `queries.ts` owns server state; `stores/` holds UI, per-task draft, and live stream state.
 
 ## Development Commands

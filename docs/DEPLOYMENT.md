@@ -1,17 +1,22 @@
-# 用户级部署与访问检查
+# 用户级部署、多 Runtime 架构与访问检查
 
-Mangosteen 以单机多项目主控 Hub 为中心，使用当前用户的源码、Git 仓库、Agent CLI 及认证目录；同时支持其他机器（如 Windows WSL2、Linux 开发机或另一台 Mac）以无头执行节点（`mgs node`）通过主动出站 WebSocket 隧道接入同一主控 Hub 统一管理。macOS 使用 LaunchAgent，Linux 和 WSL2 使用 `systemd --user`；Linux / WSL2 下执行 `mgs service install` 与 `mgs node install` 时默认尝试无 `sudo` 启用当前用户的 `loginctl enable-linger`（可用 `--no-linger` 跳过，权限拒绝或不可用时自动降级并给出手动命令）。不安装系统服务、不调用 `sudo`、不修改 `/etc/wsl.conf`、不自动写入 Windows `.wslconfig` 或计划任务，也不提供原生 Windows Bun 服务。Hub 默认只监听 `127.0.0.1:4318`；显式以 `mgs service install --host 0.0.0.0` 安装才启用局域网访问，并以访问密码保护（见 §3）。
+Mangosteen 采用**本地优先、多 Runtime 独立执行**架构：
 
-macOS 已用 Bun 1.4.4 完成隔离部署验收：生产依赖冻结安装、完整 deploy 脚本、真实 launchd 安装/状态/幂等安装/启停/重启/崩溃恢复/卸载；卸载保留项目及 Hub 数据。HTTP health/HTML/JS/CSS、WebSocket `/ws`、CLI 冒烟检查均通过，Chromium 实际加载 Web 并添加切换项目。Linux 主机可访问用户级 systemd，但 Bun 下载超时，未完成运行验收；WSL2、Windows 客户端、重新登录及重启恢复未验证，需按文末流程验收。Hub 健康不等于外部模型执行成功。
+- **每台开发机运行独立常驻 Runtime**：macOS、Linux 与 WSL2 各自以当前用户运行独立的 `mgs serve` / `mgs service install` 实例（复用本机源码、Git 仓库、Agent CLI 及凭据），同一 `<hubDir>` 受单一所有者进程锁 `<hubDir>/runtime.lock` 保护（记录 `bootId` 与进程启动时间，冲突时以退出码 `78` 退出，systemd 配合 `RestartPreventExitStatus=78` 防止无限重启），并持久化唯一身份 `<hubDir>/runtime.json`（`runtimeId`）。
+- **桌面端直连各台 Runtime**：Mangosteen Desktop 通过单固定端口 `*.localhost` 子域名 Bridge（`p-<hash>.localhost`）、按配置独立的本机回环或 `ssh -L` 隧道、`?scope=local` 本机视图与 `runtimeId` 身份绑定，将多台设备聚合到内置「工作空间首页（Workspace Home）」。Ubuntu 或公网离线时，Windows 仍可独立管理本机 WSL；WSL 未启动时，桌面仍可独立操作 Ubuntu。
+- **可选移动端聚合入口（WireGuard）**：一台常在线的 Linux/Ubuntu Runtime 可继续兼任移动端聚合网关；其他设备的完整 Runtime 通过显式授权 `mgs node export enable` 向该入口建立出站隧道共享项目，**不再**在已有完整 Runtime 上安装第二个 `mgs node run` 服务。无头 `mgs node` 仅作为不运行本地 Web/Hub 时的互斥部署方式保留。
+- **用户级边界**：macOS 使用 LaunchAgent，Linux 和 WSL2 使用 `systemd --user`（默认尝试无 `sudo` 启用 `loginctl enable-linger`，可传 `--no-linger` 跳过）。不安装系统服务、不调用 `sudo`、不修改 `/etc/wsl.conf`、**绝不自动修改 Windows `%UserProfile%\.wslconfig`**，也不提供原生 Windows Bun 服务。WSL 登录后保活通过桌面端**默认关闭、用户主动开启**的 Windows 登录计划任务运行 `mgs service hold` 实现。Hub 默认只监听 `127.0.0.1:4318`；显式以 `mgs service install --host 0.0.0.0` 安装才启用局域网访问，并以访问密码保护（见 §3）。
+
+macOS 已用 Bun 1.4.4 完成隔离部署验收：生产依赖冻结安装、完整 deploy 脚本、真实 launchd 安装/状态/幂等安装/启停/重启/崩溃恢复/卸载；卸载保留项目及 Hub 数据。HTTP health/HTML/JS/CSS、WebSocket `/ws`、CLI 冒烟检查均通过，Chromium 实际加载 Web 并添加切换项目。Linux 主机、WSL2、Windows 桌面端真机保活、重新登录及重启恢复需按 §8 与 §12 实机验收。Hub 健康不等于外部模型执行成功。
 
 ## 1. 准备
 
-- 安装 Git 和建议的当前稳定版 Bun，确认 `git --version`、`bun --version` 可运行。不在部署脚本中下载 Bun、升级系统或拉取 Git。
-- 将源码放在该用户可读、长期保留的固定绝对路径；不要部署后移动或删除源码、依赖、Bun。服务启动仍会构建 Web 资源，不能只保留静态页面。
+- 安装 Git 和建议的当前稳定版 Bun，确认 `git --version`、`bun --version` 可运行（若采用单文件二进制分发，见 §9，目标机无需预装 Bun 或 `git clone`）。不在部署脚本中下载 Bun、升级系统或拉取 Git。
+- 源码部署时，将源码放在该用户可读、长期保留的固定绝对路径；不要部署后移动或删除源码、依赖、Bun。服务启动仍会构建 Web 资源，不能只保留静态页面。
 - 在同一用户下安装并登录所需 Agent CLI，先在终端确认能使用。安装不会修改外部 CLI 登录状态。服务不继承交互 shell 的临时环境、API key 或 shell 初始化文件；持久环境只有 HOME、安装时的 PATH、MANGOSTEEN_HUB_DIR，以及在安装时捕获的标准代理变量（见下）。PATH 只保留绝对目录并包含 Bun 所在目录。
 - `mgs service install` 会从执行安装的当前 shell 捕获 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 及对应小写形式共 8 个标准代理变量，写入 systemd/launchd 服务定义，使 Hub 及其启动的 Agent CLI 子进程走系统代理。其余变量（包括 API key）仍绝不落盘。含代理变量的定义文件权限为 `0600`（代理 URL 可能内嵌凭据）；未设置任何代理变量时，服务定义与旧版本逐字节一致，不会触发无意义的重装。
 - 确认端口空闲；冲突会报错，不会自动换端口。部署已有 Hub 时，若改用新端口，会先检查新端口，再停止任何服务。若已有未托管 Hub，先用 `mgs stop` 停止；不要自动终止仍在执行任务的进程。
-- 实测 Bun 1.4.4 通过 `bun install --production --frozen-lockfile` 及上述运行时检查；旧系统 Bun 1.0.0 的冻结安装失败。1.4.4 是本次测试版本，不是最低兼容版本声明，建议使用当前稳定版。实际部署和验收请记录所用版本；若 `--frozen-lockfile` 报锁文件格式不支持，升级 Bun，不要删除锁文件绕过检查。临时下载运行时仅用于此次隔离验证，不是部署脚本的行为。
+- 实测 Bun 1.4.4 通过 `bun install --production --frozen-lockfile` 及上述运行时检查；旧系统 Bun 1.0.0 的冻结安装失败。1.4.4 是本次测试版本，不是最低兼容版本声明，建议使用当前稳定版。实际部署和验收请记录所用版本；若 `--frozen-lockfile` 报锁文件格式不支持，升级 Bun，不要删除锁文件绕过检查。
 
 ### macOS
 
@@ -25,7 +30,7 @@ macOS 已用 Bun 1.4.4 完成隔离部署验收：生产依赖冻结安装、完
 systemctl --user show-environment
 ```
 
-失败时先修复用户会话；安装程序不会创建总线或调用 `sudo`。unit 位于 `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/mangosteen-hub-<hash>.service`；如设置 XDG_CONFIG_HOME，必须使用绝对路径。
+失败时先修复用户会话；安装程序不会创建总线或调用 `sudo`。unit 位于 `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/mangosteen-hub-<hash>.service`（包含 `RestartPreventExitStatus=78`）；如设置 XDG_CONFIG_HOME，必须使用绝对路径。
 
 **会话断开保活（linger）**：
 
@@ -39,7 +44,7 @@ sudo loginctl enable-linger "$USER"
 
 - 即便使用 `root` 通过 SSH 登录，由于服务依然托管在 `systemd --user`（`user@0.service`）下，断开 SSH 或机器重启后的自动保活同样依赖 linger（`root` 为 UID 0，安装时通常可直接无 `sudo` 启用成功）。
 - `mgs service status`、`mgs node status` 与 `mgs status`（含 `--json`）会实时返回 `linger` 字段（`enabled` / `disabled` / `unavailable`）；非 `enabled` 时会明确提示「断开会话或注销后不保活」。
-- 卸载服务（`uninstall`）**不会**执行 `loginctl disable-linger`，避免影响同一用户下同时托管的另一服务（Hub / Node）或其他用户级 systemd 单元。
+- 卸载服务（`uninstall`）**不会**执行 `loginctl disable-linger`，避免影响同一用户下同时托管的另一服务或其他用户级 systemd 单元。
 
 ### WSL2
 
@@ -52,21 +57,15 @@ systemd=true
 
 保存所有发行版中的工作后，在 Windows 运行 `wsl --shutdown`，再进入发行版。该命令会停止所有发行版。检查 `systemctl --user show-environment` 可达后再部署；仅看到 PID 1 是 systemd 不足以证明用户会话可用。安装脚本不修改 `/etc/wsl.conf`。
 
-**WSL2 空闲保活边界与配置**：
+**WSL2 空闲保活：`mgs service hold` + 可选 Windows 登录任务（绝不自动改 `.wslconfig`）**：
 
-WSL2 保活分为两层：发行版内部由 `systemd --user` 与 `linger` 负责（安装时同样默认尝试无 `sudo` 启用，可用 `--no-linger` 跳过）；但 Windows 宿主机在关闭全部 WSL 终端窗口后仍会按空闲超时回收发行版实例与 WSL2 虚拟机。如需在关闭所有终端后保持 WSL2 内的 Hub 或 `mgs node` 持续在线，请按 [Microsoft：WSL 高级设置配置（`.wslconfig`）](https://learn.microsoft.com/en-us/windows/wsl/wsl-config) 由用户手动编辑 Windows 侧 `%UserProfile%\.wslconfig`：
+WSL2 保活分为两层：发行版内部由 `systemd --user` 与 `linger` 负责（安装时默认尝试无 `sudo` 启用，可用 `--no-linger` 跳过）；Windows 宿主机侧则在无活动客户端进程时按空闲超时回收发行版。
 
-```ini
-[general]
-# 发行版在无前台会话/用户进程后的空闲超时（毫秒，默认 15000）；-1 表示禁用自动关闭
-instanceIdleTimeout=-1
-
-[wsl2]
-# WSL2 虚拟机在所有发行版停止后的空闲超时（毫秒，默认 60000，仅 Windows 11 支持）；负值如 -1 表示不自动关闭 VM
-vmIdleTimeout=-1
-```
-
-保存所有发行版中的工作后，在 Windows PowerShell 执行 `wsl --shutdown` 再重新进入目标发行版使 `.wslconfig` 生效。Mangosteen **不会**自动修改 `%UserProfile%\.wslconfig` 或创建 Windows 计划任务；Windows 重启后仍需先启动一次目标发行版及用户会话，不承诺 Windows 开机即自动可用。
+- **推荐方式（按发行版显式开启）**：
+  - `mgs service hold [--interval <ms>]` 是一个轻量阻塞客户端：定期探测本机 Runtime 健康状态（**不争抢 `runtime.lock`**），本机服务短暂重启或不可用时保持存活，仅在收到 `SIGINT`/`SIGTERM` 时退出。
+  - 在 Mangosteen Desktop 的设备设置中提供**「登录后保持此 WSL 在线」**开关（默认关闭）。仅在用户主动开启后，Desktop 通过 `schtasks.exe` 为当前用户注册登录计划任务，无窗口运行 `wsl.exe -d <distro> --exec <mgs 绝对路径> service hold`，使该 WSL 发行版在关闭所有终端或退出桌面后仍维持在线（供手机端经聚合入口访问）；关闭开关即删除该任务。
+  - Desktop 直连 WSL 配置时，若回环端口未就绪，会自动执行 `wsl.exe -d <distro> --exec mgs status --json` 按需唤醒发行版并核验 `runtimeId`。
+- **绝不自动修改 `%UserProfile%\.wslconfig`**：全局 `.wslconfig` 影响所有发行版且受 WSL 版本差异影响，Mangosteen 仅在诊断时给出提示，绝不写入 `.wslconfig`。若用户更希望自行手动配置全局空闲超时，可参考 [Microsoft：WSL 高级设置配置（`.wslconfig`）](https://learn.microsoft.com/en-us/windows/wsl/wsl-config)（如 `instanceIdleTimeout=-1`、`vmIdleTimeout=-1`），但 Windows 睡眠/休眠期间仍不承诺后台执行。
 
 ## 2. 安装 → 检查 → Web
 
@@ -112,13 +111,14 @@ mgs service install --host 0.0.0.0
 - 故障排查可离线执行 `mgs diagnose --bundle [输出路径]`（支持 `--days N`、`--task <id>`、`--keep-home`），自动对 Bearer/API Key/JWT/URL 凭据/Webhook/Home 路径脱敏并严格限制诊断包在 4 MiB 以内，绝不导出 `auth.json` 凭据值。
 - 不要以绑定 `0.0.0.0` 作为本地访问故障的回退；共享网络中应同时用系统防火墙限制来源。
 
-## 4. 生命周期、日志与命名空间
+## 4. 生命周期、Runtime 进程锁/身份、日志与命名空间
 
 ```sh
 mgs service start
 mgs service stop
 mgs service restart
 mgs service status
+mgs service hold [--interval <ms>]
 # 既有命令也遵循服务所有权：
 mgs start
 mgs open
@@ -127,7 +127,18 @@ mgs restart
 mgs status
 ```
 
-安装后，既有 start/open/stop/restart 由服务管理器处理，不再另起 detached Hub 或直接给托管 PID 发停止信号。open 仅在健康后打开浏览器；start/open 保留当前项目注册语义。显式传入不同端口或非 loopback host 会报错，需重新安装配置。`mgs status` 保留 Hub 信息并增加 service 状态；`mgs service status` 的 installed、active（管理器状态）、healthy（运行时探针）是不同事实，查询不会启动服务；Linux / WSL2 下还会实时返回 `linger`（`enabled` / `disabled` / `unavailable`），未启用时明确提示断开会话或注销后不保活。需要机器可读结果可加全局 `--json`。
+### 单一所有者进程锁（`runtime.lock`）与持久身份（`runtime.json`）
+
+- **独占进程锁 `<hubDir>/runtime.lock`**（权限 `0600`）：`mgs serve`、`mgs node run` 与前台 `mgs node connect` 在启动执行器与恢复 orphan runs 之前必须获取租约，退出清理完成后释放。锁记录 `{schemaVersion:1, pid, bootId, startTicks, port, instanceNonce}`：
+  - Linux 读取 `/proc/sys/kernel/random/boot_id` 与 `/proc/<pid>/stat` 第 22 列（进程启动时间）；macOS 读取 `sysctl kern.boottime` 与 `ps -o lstart= -p <pid>`。
+  - 若 `bootId` 不同、`pid === process.pid`、进程已不存在或 `startTicks` 不一致，则判定为过期锁并自动回收（解决 WSL / systemd 冷启动后 PID 复用导致服务无法拉起的问题）。
+  - 若另一个实例确实在运行，立即报 `runtime_already_running` 并以**退出码 `78`** 退出。`mgs service install` 与 `mgs node install` 生成的 systemd unit 均包含 `RestartPreventExitStatus=78`，阻止 systemd 循环拉起冲突实例。
+  - **注意**：旧版本二进制不识别 `runtime.lock`，因此从旧版 `mgs node` 迁移到完整 Runtime 时必须先停用并卸载旧服务（见 §12）。
+- **持久身份 `<hubDir>/runtime.json`**（权限 `0600`）：首次拿到进程锁时原子生成 `{schemaVersion:1, runtimeId}`（UUID v4）。若文件损坏会明确报错 `corrupt_record`，不会静默替换新 ID。`runtimeId`、`protocolVersion` 与 `capabilities`（如 `runtime-id`、`attached-runtime`、`scope-local`）统一暴露在 `mgs status --json`、`/api/health`、`/api/hub/state` 以及节点隧道 hello 握手中。
+
+### 服务控制与命名空间
+
+安装后，既有 `start`/`open`/`stop`/`restart` 由服务管理器处理，不再另起 detached Hub 或直接给托管 PID 发停止信号。`open` 仅在健康后打开浏览器；`start`/`open` 保留当前项目注册语义。显式传入不同端口或非 loopback host 会报错，需重新安装配置。`mgs status` 保留 Hub 信息并增加 `runtimeId`、`capabilities` 与 `service` 状态；`mgs service status` 的 `installed`、`active`（管理器状态）、`healthy`（运行时探针）是不同事实，查询不会启动服务；Linux / WSL2 下还会实时返回 `linger`（`enabled` / `disabled` / `unavailable`），未启用时明确提示断开会话或注销后不保活。需要机器可读结果可加全局 `--json`。
 
 macOS stop 使用 bootout，避免 KeepAlive 立即拉回；保留 plist，下次登录仍会自动加载。Linux stop 不取消 enable，下次用户会话仍可启动。缺失或损坏的安装配置、丢失定义、管理器不可达均应诊断为错误，不回退到伪装的后台部署。
 
@@ -181,7 +192,7 @@ mgs service uninstall
 
 卸载仅停用并移除本应用拥有的定义与安装记录；保留项目、`.mangosteen/`、hubDir 数据、认证、日志、源码及依赖。重复卸载应安全；部分失败不代表卸载成功，检查返回错误和管理器状态。
 
-备份项目 `.mangosteen/` 及 hubDir 前先停服务，避免复制到不一致状态。恢复时保留业务数据，但不要复用旧 `daemon.json` 中的 PID 或另一机器的 service.json/服务定义；在目标用户和机器重新安装服务，并重新验证。不要删除外部 CLI 认证目录。
+备份项目 `.mangosteen/` 及 hubDir 前先停服务，避免复制到不一致状态。恢复时保留业务数据，但不要复用旧 `daemon.json` 中的 PID、`runtime.lock` 或另一机器的 `service.json`/服务定义；在目标用户和机器重新安装服务，并重新验证。不要删除外部 CLI 认证目录。
 
 ### 主动选择前台运行
 
@@ -193,7 +204,7 @@ bun run serve --root "$HOME"
 bun run dev
 ```
 
-保持终端存活；不要在已托管同一 Hub 时另开此前台进程。未安装服务时，`mgs start`/`mgs open` 仍提供原有未托管后台模式。`mgs serve` 默认即为多项目 Hub 模式并监听 `127.0.0.1:4318`（确需单项目模式可传 `--single`，确需随机端口时显式传入 `--port 0`）。
+保持终端存活；不要在已托管同一 Hub 时另开此前台进程（同 `<hubDir>` 会触发 `runtime.lock` 冲突并以退出码 `78` 退出）。未安装服务时，`mgs start`/`mgs open` 仍提供原有未托管后台模式。`mgs serve` 默认即为多项目 Hub 模式并监听 `127.0.0.1:4318`（确需单项目模式可传 `--single`，确需随机端口时显式传入 `--port 0`）。
 
 ### MCP 服务管理
 
@@ -202,59 +213,113 @@ bun run dev
 - 配置与密钥（环境变量 / HTTP 请求头）仅保存在对应设备的 `<hubDir>/mcp.json` 与 `<hubDir>/mcp-projects/<hash>.json`（权限 `0600`），**绝不写入仓库文件**，也不会回显给浏览器；
 - 会话启动时将通过 ACP `mcpServers` 与 Codex `config.mcp_servers` 原生注入给底层 Agent。
 
-## 6. 多设备执行节点（`mgs node`）
+## 6. 多设备出站共享（`mgs node export`）、SSH 转发与无头节点（`mgs node`）
 
-主控 Hub 开启局域网或 Tailscale 访问后，可在其他设备（如 WSL2 / Linux / macOS）以无头节点接入，无需在远端设备开放入站端口：
+### 6.1 完整 Runtime 出站共享（推荐：桌面直连 + 手机聚合共享）
 
-1. 在主控 Hub Web UI「全局设置 → 设备节点」创建节点（或 CLI 管理），系统生成绑定该节点的独立 Bearer 令牌（以 scrypt 哈希存于主控 `<hubDir>/nodes.json`，权限 `0600`）。
-2. 在远端设备执行接入与服务安装：
+当开发机（如 WSL2）已运行独立常驻 Runtime（`mgs service install`）时，若同时希望在手机端经聚合入口（如 Ubuntu）看到该机器上的项目，使用**显式出站共享**，与本机 Web/Desktop 共用同一个 `HubExecutor` 和 `RuntimeEventBus`，**绝不**再安装第二个 `mgs node run` 服务：
+
+1. 在聚合入口 Hub（如 Ubuntu）注册节点并获取独立令牌（`mgs nodes add <id>` 或 Web UI「全局设置 → 设备节点」；主控侧仅存 scrypt 哈希于 `<hubDir>/nodes.json`，权限 `0600`）。
+2. 在本机 Runtime 写入连接凭据并显式开启共享：
 
 ```sh
-# 写入节点配置（<hubDir>/node.json，权限 0600），不占用前台终端
-mgs node connect http://<主控地址>:4318 --id wsl --token <令牌> --save-only
+# 1) 写入上游连接凭据（<hubDir>/node_client.json，权限 0600），不启动第二个进程
+mgs node connect http://127.0.0.1:14318 --id wsl --token <令牌> --save-only
+
+# 2) 显式启用出站共享（原子写入 <hubDir>/node_export.json，并通过本机回环重载）
+mgs node export enable
+
+# 3) 查看共享与真实连接状态（服务离线时诚实报告"服务不可达"，不误报已连接）
+mgs node export status --json
+
+# 4) 停用出站共享（幂等移除 node_export.json 并重载断开上游，不影响本机任务/终端/预览）
+mgs node export disable
+```
+
+- **配置文件为唯一事实来源 + 回环显式重载**：
+  - `mgs node export enable` 先校验 `node_client.json`，再在锁保护下原子写入 `<hubDir>/node_export.json`（`{schemaVersion:1, hubUrl, nodeId}`，权限 `0600`，不复制令牌）；若本机服务可达，调用仅限本机的 `POST /api/hub/node-export/reload` 立即生效；服务未运行时提示「下次启动时生效」。不使用文件监听，也不做定期轮询。
+  - `mgs node export status` 调用仅限本机的 `GET /api/hub/node-export`，返回 `{enabled, connected, nodeId, hubUrl, error}`（绝不回显令牌）。
+  - **明文非回环拦截**：若 `hubUrl` 为非回环的明文 `http://` 或 `ws://`，`enable` 默认报错拒绝并建议改用 SSH 转发或 WireGuard；仅当确认处于受信任局域网并显式传入 `--allow-insecure-lan` 时放行。
+  - 仅完整多项目 Runtime 加载 `node_export.json`（`--single` 模式不加载），默认关闭共享。上游断线或停用共享只释放隧道与订阅，绝不中断本机正在运行的任务、PTY、预览或桌面端连接；重连后先同步全量快照。
+
+### 6.2 WSL → Ubuntu 加密链路：`ssh -L` systemd user unit（默认推荐）
+
+不要让节点隧道走明文局域网 `ws://`，也**绝不**走公网域名的 `/ws/node`。推荐在 WSL 中使用 `systemd --user` 维持一条持久 `ssh -L` 转发（复用已有 SSH 密钥，无需 `sudo`）：
+
+```ini
+# ~/.config/systemd/user/mangosteen-node-ssh-tunnel.service
+[Unit]
+Description=Mangosteen SSH Forward to Ubuntu Hub
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L 127.0.0.1:14318:127.0.0.1:4318 <ubuntu-ssh-host>
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+> 若 Ubuntu Hub 仅绑定在特定私网/WireGuard IP（而非 `127.0.0.1`），将上述目标地址 `127.0.0.1:4318` 替换为 Ubuntu 实际监听地址。启用命令：`systemctl --user daemon-reload && systemctl --user enable --now mangosteen-node-ssh-tunnel.service`。随后将 WSL 的 `node_client.json` `hubUrl` 指向 `http://127.0.0.1:14318`。若 Windows/WSL 本身已是 WireGuard peer，也可直接指向 WireGuard 私网地址。
+
+### 6.3 挂接隧道（Attached Runtime）安全边界
+
+- **一律非本机信任（`isLocal=false`）**：通过出站隧道发来的请求复用 `runtimeRole: "node"` 受限视图，并**强制按 `isLocal=false` 处理**；即便 WSL → Ubuntu 经 `ssh -L` 转发使连接源看起来来自回环地址，也不会继承任何本机权限。
+- **禁止越权与递归控制**：经隧道视图调用二跳/嵌套节点代理、节点管理、`/api/hub/restart` 或 `/api/hub/upgrade` 一律返回 `capability_unsupported`。重启和升级必须直连所属 Runtime 本身执行。
+- **终端与预览隔离**：远程终端在 HTTP 与 WebSocket 两侧均检查所属 Runtime 的 `terminal.allowRemote`（关闭时断开远程终端流而不杀本机 PTY）；沙箱预览继续通过 `touchActivePort` 仅放行 `PreviewManager` 活跃端口防 SSRF。
+- **作用域隔离**：发往上游的事件仅限本机注册项目、运行与审批，排除回流远端事件及 WSL 本机通用会话（手机端仍使用聚合入口的通用会话）。
+
+### 6.4 传统无头执行节点（`mgs node`，与完整 Runtime 互斥）
+
+仅在**不需要本机 Web/Desktop 直连**的纯远端机器上使用无头节点模式（与完整 Runtime 共用同一 `<hubDir>` 时会被 `runtime.lock` 以退出码 `78` 阻止；`scripts/install.sh --node-join` 检测到已有完整 Runtime 时会自动改用 `node export enable`）：
+
+```sh
+# 写入节点配置（<hubDir>/node_client.json，权限 0600），不占用前台终端
+mgs node connect http://<主控地址>:4318 --id <nodeId> --token <令牌> --save-only
 # 如远端 Agent CLI 需要代理，先在当前 shell 导出 http_proxy/https_proxy/all_proxy/no_proxy
 # Linux / WSL2 默认尝试无 sudo 启用 linger（可加 --no-linger 跳过）
 mgs node install
 mgs node status
 ```
 
-- **生命周期管理**：支持 `mgs node start / stop / restart / status / uninstall`；macOS 使用独立 LaunchAgent，Linux/WSL2 使用独立 `systemd --user` unit，不监听任何 TCP 端口。重装失败时会自动回滚恢复既有配置与运行状态。Linux / WSL2 下 `mgs node status`（含 `--json`）同步报告 `linger` 状态与未启用保活提示；WSL2 节点如需在关闭全部终端后继续保持在线，请按 §1 WSL2 配置 `%UserProfile%\.wslconfig`。
-- **按设备独立配置**：每个节点可在 Web UI「全局设置 → CLI 与模型 / 自定义 ACP」中独立刷新本机 CLI、管理模型可见性与自定义 ACP Agent；飞书渠道也会按设备节点独立记住 `/model` 选择。
-- **远端沙箱预览与跨设备转入**：
-  - 远端节点启动沙箱预览后，主控 Hub 自动分配独立动态端口，通过节点隧道穿透 HTTP（含 Cookie/重定向）与 WebSocket（支持 Vite/Next 等热更新），同时仅放行远端节点 `PreviewManager` 当前活跃端口以防 SSRF。
-  - 通用会话支持跨设备直接转入在线远端节点项目（自动搬运 `plan.md`、`handoff.md`、摘要与附件）。
-- **令牌轮换与吊销**：在主控 Hub 重置令牌或移除节点后，既有在线隧道连接会被自动断开，需使用新令牌重新执行 `mgs node connect ... --save-only` 并 `mgs node restart`。
+- **生命周期管理**：支持 `mgs node start / stop / restart / status / uninstall`；macOS 使用独立 LaunchAgent，Linux/WSL2 使用独立 `systemd --user` unit（同样含 `RestartPreventExitStatus=78`），不监听任何 TCP 端口。重装失败时会自动回滚恢复既有配置与运行状态。
+- **按设备独立配置**：每个节点/Runtime 可独立刷新本机 CLI、管理模型可见性与自定义 ACP Agent；飞书渠道也会按设备独立记住 `/model` 选择。
+- **远端沙箱预览与跨设备转入**：远端启动沙箱预览后，聚合入口自动分配独立动态端口穿透 HTTP（含 Cookie/重定向）与 WebSocket；通用会话支持跨设备直接转入在线节点项目（自动搬运 `plan.md`、`handoff.md`、摘要与附件）。
+- **令牌轮换与吊销**：在聚合入口重置令牌或移除节点后，既有在线隧道会被自动断开，需使用新令牌重新执行 `mgs node connect ... --save-only` 并重新加载/重启（完整 Runtime 执行 `mgs node export enable`；无头节点执行 `mgs node restart`）。
 
 ## 7. Windows / WSL2 边界
 
-Windows 浏览器 HTTP/WebSocket 依赖 WSL2 localhost forwarding 及实际网络配置。在 PowerShell 检查：
+Windows 浏览器与 Mangosteen Desktop 访问 WSL2 Runtime 依赖 WSL2 localhost forwarding 及实际网络配置。在 PowerShell 检查：
 
 ```powershell
 Invoke-RestMethod http://localhost:4318/api/health
 ```
 
-再打开 `http://localhost:4318`，确认 Web 真实加载和 WebSocket 已连接。连接失败应检查发行版是否启动、用户服务是否 active/healthy、端口及 WSL 网络配置；不要以绑定 `0.0.0.0` 作为故障回退。登录、自动启动或网络测试失败不能标记为“已支持成功”。
+再打开 `http://localhost:4318`（或使用 Desktop 直连该 WSL 配置），确认 Web 真实加载、`/api/health` 返回 `runtimeId` 且 WebSocket 已连接。连接失败应检查发行版是否启动（Desktop 连接时会自动通过 `wsl.exe -d <distro> --exec mgs status --json` 唤醒）、用户服务是否 active/healthy、端口及 WSL 网络配置；不要以绑定 `0.0.0.0` 作为故障回退。登录、自动启动或网络测试失败不能标记为“已支持成功”。
 
 ## 8. 目标机器验收清单
 
-使用空闲端口（如 14318）、独立临时 hubDir 和临时 Git 项目，所有命令明确传入同一 MANGOSTEEN_HUB_DIR，不操作用户原有服务：
+使用空闲端口（如 14318）、独立临时 hubDir 和临时 Git 项目，所有命令明确传入同一 `MANGOSTEEN_HUB_DIR`，不操作用户原有服务：
 
-1. 记录平台、Bun 版本；初始化临时项目，deploy → service status，确认 installed/active/healthy 全 true，再运行 deploy:check，逐项 PASS。
+1. 记录平台、Bun 版本；初始化临时项目，deploy → `mgs service status`，确认 `installed`/`active`/`healthy` 全 true，确认 `mgs status --json` 返回非空 `runtimeId` 与 `capabilities`，再运行 `mgs check`，逐项 PASS。
 2. 浏览器确认实际 Web 而非 fallback，能添加/切换项目且 WebSocket 已连接；不必触发付费 Agent 任务。
-3. `mgs stop` 后至少等 6 秒，确认端口仍不可达；`mgs open` 通过管理器恢复且只有一个 Hub；restart 后恢复健康。
-4. 重复 install，确认健康 PID 不变。仅对专用测试 Hub 注入崩溃，确认管理器自动恢复；不要对真实任务进程操作。
-5. **Linux / Ubuntu 断开 SSH 保活验收**（同时覆盖 `mgs service` 与 `mgs node`）：
-   - 在 SSH 会话中执行 `mgs service install`（或 `mgs node install`），检查 `mgs service status --json` / `mgs node status --json` 中的 `linger` 字段。若目标机允许无 `sudo` 启用，应直接为 `enabled`；若受 polkit 限制降级为 `disabled`，确认安装仍成功且输出可复制的 `sudo loginctl enable-linger <user>`，手动执行该命令后再次检查 `status --json` 变为 `enabled`。
-   - 记录当前 Hub PID（`mgs status --json`）或节点进程 PID（`systemctl --user show <id> -p MainPID`），断开该用户的**全部** SSH / 登录会话，等待至少 30 秒（超过 `systemd-logind` 会话回收延迟）；期间可从另一台设备探测 Hub `/api/health` 或在主控 Hub 查看节点在线状态。重新 SSH 登录后核对 PID 未变化且服务保持健康/在线。
-   - 验证 `--no-linger`：在未启用 linger 的测试用户上执行 `mgs service install --no-linger` / `mgs node install --no-linger`，确认 `status` 诚实展示 `linger: "disabled"` 并提示「断开会话或注销后不保活」；在已启用 linger 的用户上执行 `--no-linger`，确认不会关闭已有 linger（仍为 `enabled`）。
-6. **macOS / WSL2 重新登录与空闲保活验收**：
+3. **单一所有者进程锁验收**：在服务运行中尝试对同一 `MANGOSTEEN_HUB_DIR` 启动第二个 `mgs serve` 或 `mgs node run`，确认立即报错 `runtime_already_running` 并以退出码 `78` 退出；确认 systemd unit 含 `RestartPreventExitStatus=78`；模拟冷启动后的过期锁（`bootId` 不一致或已退出 PID），确认可自动回收并正常启动。
+4. `mgs stop` 后至少等 6 秒，确认端口仍不可达；`mgs open` 通过管理器恢复且只有一个 Hub；restart 后恢复健康。
+5. 重复 install，确认健康 PID 不变。仅对专用测试 Hub 注入崩溃，确认管理器自动恢复；不要对真实任务进程操作。
+6. **Linux / Ubuntu 断开 SSH 保活验收**（覆盖 `mgs service` 与 `mgs node`）：
+   - 在 SSH 会话中执行 `mgs service install`（或 `mgs node install`），检查 `status --json` 中的 `linger` 字段。若允许无 `sudo` 启用应为 `enabled`；受 polkit 限制降级为 `disabled` 时确认输出可复制的 `sudo loginctl enable-linger <user>`，手动执行后变为 `enabled`。
+   - 记录当前进程 PID，断开该用户的**全部** SSH / 登录会话，等待至少 30 秒，重新登录后核对 PID 未变化且服务保持健康/在线。
+   - 验证 `--no-linger` 不关闭已启用的 linger。
+7. **macOS / WSL2 保活与出站共享验收**：
    - macOS 重新登录后检查服务恢复。
-   - WSL2 在按 §1 配置 `%UserProfile%\.wslconfig`（`instanceIdleTimeout=-1`、`vmIdleTimeout=-1`）并执行 `wsl --shutdown` 重启后，启动发行版并确认服务健康，关闭全部 WSL 终端窗口等待至少 60 秒，从 Windows PowerShell 运行 `wsl --list --running` 与 `Invoke-RestMethod http://localhost:<port>/api/health` 确认发行版与服务持续在线，再做浏览器验收；Windows 重启后重新进入该用户会话检查恢复。
-7. uninstall 后确认管理器不再注册且端口关闭（Linux 下确认不关闭已有 linger），项目和 Hub 数据仍在，再清理自己创建的临时资源。
+   - WSL2 开启 Desktop「登录后保持此 WSL 在线」任务（运行 `mgs service hold`），关闭全部 WSL 终端窗口并退出 Desktop 等待至少 60 秒，从 PowerShell 运行 `wsl --list --running` 与 `Invoke-RestMethod http://localhost:<port>/api/health` 确认发行版与 Runtime 持续在线；同时验证 `mgs node export status --json` 与聚合入口访问正常。Windows 睡眠不纳入后台执行承诺。
+8. uninstall 后确认管理器不再注册且端口关闭（Linux 下确认不关闭已有 linger），项目和 Hub 数据仍在，再清理自己创建的临时资源。
 
 必须分别记录 macOS、真实 Linux systemd user 会话及真实 WSL2 的结果。无 systemd 容器或注入的管理器测试不能替代实机验收；不可达环境应标记“未验证”，不能宣称跨平台运行已证实。
 
-## 9. 独立单文件二进制分发与桌面端一键部署
+## 9. 独立单文件二进制分发、安装脚本与桌面端多 Runtime
 
 除源码目录部署（`bun run deploy`）外，Mangosteen 支持构建自包含单文件 `mgs` 二进制（内嵌预构建前端 Web UI 资源，目标机器无需预装 Bun 或 `git clone`）：
 
@@ -262,46 +327,59 @@ Invoke-RestMethod http://localhost:4318/api/health
 # 在当前平台编译单文件二进制并生成 dist/manifest.json（含 SHA256）
 bun run build:binary
 
-# 终端一键安装并启动 Hub（自动识别 macOS / Linux / WSL2 架构，无 sudo）
+# 终端一键安装并启动独立 Runtime（自动识别 macOS / Linux / WSL2，无 sudo）
 curl -fsSL https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/install.sh | sh -s -- --hub
+
+# 从旧版无头 mgs node 安全迁移到完整 Runtime（自动检查活动任务、0700 备份、停卸旧 node、安装 Hub 并恢复出站共享）
+curl -fsSL https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/install.sh | sh -s -- --hub --migrate-node
+
+# 在已有完整 Runtime 上显式配置出站共享（不安装 mgs node run）
+curl -fsSL https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/install.sh | sh -s -- \
+  --node-export http://127.0.0.1:14318 --node-id wsl --node-token <令牌>
 ```
 
+- **`scripts/install.sh` 安全升级与迁移标志**：
+  - `--migrate-node`：与 `--hub` 搭配使用时，先检查是否存在活动任务（有运行中任务则拒绝迁移）；以 `0700` 权限备份 `<hubDir>` 配置文件（`hub.json`、`node_client.json`、`node_export.json`，文件 `0600`，绝不打印令牌）至 `<hubDir>/backups/pre-runtime-migration-<timestamp>/`；停止并卸载旧 `mgs node` 服务（必要时从备份恢复 `node_client.json`）；安装完整 `mgs service`；若设置了 `--enable-export` 或迁移前存在 `node_client.json`，自动运行 `mgs node export enable`（仅在显式传入 `--allow-insecure-lan` 时透传该参数）。
+  - `--node-export [<hubUrl>]`：在已有完整 Runtime 上通过 `mgs node connect --save-only` + `mgs node export enable` 配置出站共享，绝不安装 `mgs node run`。
+  - `--node-join <hubUrl> --node-id <id> --node-token <token>`：若目标机器已安装/运行完整 `mgs service` Runtime，自动切换为 `node connect --save-only` + `node export enable`，绝不并行安装第二个 `mgs node` 服务；仅在无完整 Runtime 时安装无头 `mgs node`。
+  - `--allow-insecure-lan`：仅在显式传入时转发给 `mgs node export enable`。
+  - **源码安装保护**：若目标 `mgs` 路径为指向 `*.ts` 的符号链接（如 `bun link`），跳过二进制覆盖，避免破坏本地源码开发环境。
 - **CI 发布产物**：[.github/workflows/release.yml](../.github/workflows/release.yml) 在推送 `hub-v*` tag 或手动 `workflow_dispatch` 时构建 `mgs-linux-x64`、`mgs-linux-arm64`、`mgs-darwin-arm64`，并同步产出 `manifest.json` 与 `install.sh`。
-- **桌面端一键托管**：
-  - **macOS / Windows WSL2 单机**：启动页自动探测本机 Hub 与 WSL2 发行版，点击即可自动下载/拉起 `mgs` 并进入工作台。
-  - **SSH 远程部署 + 本地加密隧道**：启动页自动读取 `~/.ssh/config` 主机，默认通过 SSH 在远端仅监听 `127.0.0.1:4318` 并由桌面端维护 `ssh -L` 加密隧道，免开放防火墙端口。
-  - **一键接入执行节点**：桌面端在「全局设置 → 设备节点」中可直接一键接入本机 WSL2（自动绑定编辑器 WSL 映射）或通过 SSH 一键部署远端 Linux/Mac 节点。
-- **UI 内闭环更新与重启**：
-  - 「全局设置 → 通用 → 服务版本与更新」展示 Hub 版本（含独立二进制/源码模式）、Desktop 版本，支持检查更新、一键更新并重启 Hub（自动重连刷新）及检查桌面端安装包更新。
-  - 「全局设置 → 设备节点」对在线远端节点提供一键「更新」与「重启」按钮（经现有节点出站隧道下发）。
+- **桌面端多 Runtime 直连架构**：
+  - **单固定端口 `*.localhost` 子域名 Bridge**：Desktop 仅监听一个持久化固定端口，按配置分配 `p-<profileId 短哈希>.localhost` 子域名路由，天然隔离不同设备的 `localStorage` 与 Cookie（Web 端存储键同时叠加 `runtimeId` 前缀作第二道防线），并按 Host 与连接代次注入对应配置钥匙串中的 Bearer 凭据，彻底杜绝切换设备时的迟到请求串台。（若特定平台的 WebView 不支持 `*.localhost`，退回为按配置持久化固定端口。）
+  - **`?scope=local` 本机视图与身份绑定**：Desktop 详情与工作空间聚合请求强制附带 `scope=local`（`/api/hub/state?scope=local`、`/api/hub/attention?scope=local`、`/ws?scope=local`），确保 Ubuntu 上代理的 `wsl::demo` 不会与直连 WSL 重复出现；首次可信连接将 `profileId` 与 `runtimeId` 绑定，若目标 ID 异常变更则进入 `identity_mismatch` 阻断写入；缺少 `scope-local` 能力的旧服务标为 `upgrade_required` 并以单机模式打开。
+  - **统一工作空间首页（Workspace Home）**：内置页面并发维持各已加入设备的独立隧道与 watcher，统一呈现跨设备收件箱、全部项目列表、每台设备的 4 项独立状态（本机服务 / 桌面直连 / 手机出站共享 / 保活）、多设备快捷栏与托盘，并支持带 `runtime=<uuid>` 参数的深链 `mangosteen://open?runtime=<uuid>&project=...&task=...`。
+  - **一键安装、迁移与升级**：支持对 WSL2/SSH 设备一键部署/升级独立 Runtime、一键迁移旧节点与切换手机出站共享；目标已有最新版本 `mgs` 时支持纯离线直连，不依赖访问 GitHub。
 
 ## 10. 产品版本与双轨发布规范
 
 - **产品版本与存储 Schema 解耦**：Hub 与 Desktop 均采用标准语义化版本（`MAJOR.MINOR.PATCH`，自 `1.0.0` 起），仅反映对外产品发布节奏，不跟随内部架构演进或磁盘存储格式编号（`schemaVersion`）跳变。
 - **双轨 Git Tag 约定**：
-  - **Hub / CLI**：推送 `hub-v<version>`（如 `hub-v1.0.0`）触发 [.github/workflows/release.yml](../.github/workflows/release.yml)，构建各平台单文件二进制、`manifest.json` 与 `install.sh` 并创建草稿 Release。
-  - **Desktop 客户端**：推送 `desktop-v<version>`（如 `desktop-v1.0.0`）触发 [.github/workflows/desktop-release.yml](../.github/workflows/desktop-release.yml)，构建 Windows（NSIS/MSI）与 macOS（DMG）安装包并创建草稿 Release。
+  - **Hub / CLI**：推送 `hub-v<version>`（如 `hub-v1.2.0`）触发 [.github/workflows/release.yml](../.github/workflows/release.yml)，构建各平台单文件二进制、`manifest.json` 与 `install.sh` 并创建草稿 Release。
+  - **Desktop 客户端**：推送 `desktop-v<version>`（如 `desktop-v1.1.0`）触发 [.github/workflows/desktop-release.yml](../.github/workflows/desktop-release.yml)，构建 Windows（NSIS/MSI）与 macOS（DMG）安装包并创建草稿 Release。
 - **版本单一事实来源**：
   - Hub / CLI 运行时与协议握手统一读取根目录 `package.json` 的 `version`（编译二进制时内嵌至 `embedded_web_assets`）。
   - Desktop 版本需同步更新 `apps/desktop/package.json`、`apps/desktop/src-tauri/Cargo.toml`、`apps/desktop/src-tauri/tauri.conf.json` 与 `apps/desktop/src-tauri/Cargo.lock`。
 
+## 11. 外网移动访问（HTTPS 网关 + WireGuard → 可选聚合入口）
 
-## 11. 外网移动访问（HTTPS 网关 + WireGuard → 统一主控）
+Mangosteen 桌面端直连各台 Runtime，而移动端继续沿用单一公网域名与一台常在线的聚合入口 Runtime（通常为 Ubuntu，默认端口 `4318`）：视口宽度 `< 768px` 自动呈现专为触屏优化的单栏 `MobileShell`（收件箱、全项目、完整对话/新建任务/审批/交付、底部 Sheet 承载变更/计划/检查），`>= 768px` 呈现宽屏桌面工作台，并在设置菜单支持手动切换「自动 / 移动版 / 桌面版」。历史远端深链（如 `/?project=wsl%3A%3Ademo&task=task-abc123`）继续由聚合入口解析并经出站隧道路由到对应 Runtime。
 
-Mangosteen 桌面端与移动端共用同一个主控服务（默认端口 `4318`）：视口宽度 `< 768px` 自动呈现专为触屏优化的单栏 `MobileShell`（收件箱、全项目、完整对话/新建任务/审批/交付、底部 Sheet 承载变更/计划/检查），`>= 768px` 呈现宽屏桌面工作台，并在设置菜单支持手动切换「自动 / 移动版 / 桌面版」。
+推荐采用 **公网 ECS HTTPS 反向代理 + 双因素认证网关（如 Authelia）+ 私有 WireGuard 隧道** 架构：
 
-如需通过公网域名（例如 `https://mgs.example.com`）与飞书卡片深链在手机端远程访问本机主控，推荐采用 **公网 HTTPS 反向代理 + 双因素认证网关（如 Authelia）+ 私有 WireGuard 隧道** 架构：
-
-1. **网络隔离**：本机与公网中转机之间建立点对点 WireGuard 隧道，双端防火墙（`nftables` / `ufw`）仅允许中转机隧道 IP 访问本机主控端口 `4318`，继续阻断 SSH、开发预览等其他端口；公网不直接暴露本机。
+1. **网络与加密边界**：
+   - ECS 与 Ubuntu 聚合入口之间建立点对点 WireGuard 隧道，双端防火墙（`nftables` / `ufw`）仅允许中转机隧道 IP 访问 Ubuntu 端口 `4318`，继续阻断 SSH、开发预览等其他端口；公网不直接暴露内网机器。
+   - **重要安全边界**：公网 ECS 负责终止 HTTPS，**WireGuard 保护的是 ECS → Ubuntu 这一段链路，而非手机到 Runtime 的端到端加密**。ECS 不安装 Mangosteen，不保存项目注册表、执行凭据或任务数据。
+   - Ubuntu 通过出站隧道转发到其他 Runtime（如 WSL）的请求一律按 **`isLocal=false`** 处理（详见 §6.3）。
 2. **公网网关（Nginx + Authelia 2FA）**：
    - 强制 HTTPS 与单用户双因素认证及登录限流；
-   - 仅向本机透传主控会话 Cookie（`mgs_session`），不透传网关 Cookie，并清除 `Authorization` 头；
-   - 封禁 `/ws/node`（返回 `404`），为 `/ws`（及按需 `/ws/terminal`）配置 WebSocket 升级与长超时（如 `3600s`）；
+   - 仅向聚合入口透传会话 Cookie（`mgs_session`），不透传网关 Cookie，并**清除外部传入的 `Authorization` 头**；
+   - **封禁公网 `/ws/node`（强制返回 `404`）**，禁止公网直接接入节点隧道；为 `/ws`（及按需 `/ws/terminal`）配置 WebSocket 升级与长超时（如 `3600s`）；
    - 页面导航 `/` 未认证时 `302` 跳转认证页；`/api/` 与 `/ws` 未认证时返回 `401` 并附带 `X-Mgs-Gateway-Auth: required` 响应头，前端检测到后自动刷新顶层页面完成重新认证并保留 `?project=&task=` 路由。
-3. **本机主控配置**：
+3. **聚合入口配置**：
    - 在服务环境中配置 `MANGOSTEEN_ALLOW_ORIGINS=https://mgs.example.com` 放行外网同源请求；
-   - 如不希望在外网开放 Web 终端，在全局设置中将 `terminal.allowRemote` 保持关闭（`false`）；
-   - 将飞书通知 `publicBaseUrl` 设为 `https://mgs.example.com`，即可从飞书消息直接点击打开手机端 `MobileShell` 对应任务。
+   - 如不希望在外网开放 Web 终端，在各台 Runtime 的全局设置中将 `terminal.allowRemote` 保持关闭（`false`）；
+   - 飞书与外部 webhook 仍由聚合入口统一汇总，将 `publicBaseUrl` 设为 `https://mgs.example.com`（不在 WSL 上重复配置同一飞书渠道），即可从飞书消息直接点击打开手机端 `MobileShell` 对应任务。
 
 ### Authelia 会话超时与移动端保活配置
 
@@ -331,3 +409,111 @@ storage:
 
 - 登录 Authelia 时勾选 **Remember Me**，会话才会应用 `remember_me: '30d'`。
 - **iOS PWA Cookie 隔离**：iOS Safari 与「添加到主屏幕」的独立 PWA 各自拥有隔离的 Cookie 容器；首次添加到主屏幕启动时需在 PWA 内单独完成一次 Authelia 登录并勾选 Remember Me，此后即可独立持久保持会话。
+
+## 12. M1 迁移与安全回滚操作手册（Ubuntu → Desktop → WSL）
+
+本手册用于将现有「Ubuntu 主控 + WSL 无头 `mgs node`」平滑升级为「每台设备独立 Runtime + 桌面直连 + 手机沿用聚合入口」架构。建议先在隔离的临时 `MANGOSTEEN_HUB_DIR` 上演练一遍，再安排生产维护窗口。
+
+### 12.1 前置准备与状态记录
+
+1. 备份当前可用的 Desktop 安装包与桌面配置，以及 Ubuntu、WSL 的旧 `mgs` 二进制与用户服务参数。
+2. 分别在 Ubuntu 和 WSL 记录：用户名、实际 `hubDir`、监听地址与端口、WSL 发行版名称、节点 ID、代理环境变量，以及一条可正常打开的手机端深链（如 `https://mgs.example.com/?project=wsl%3A%3Ademo&task=...`）。**切勿在终端日志或工单中打印任何令牌或密码。**
+3. 核实 Windows 可访问 WSL 回环端口（`http://localhost:4318`），并确认从 SSH 侧可访问 Ubuntu Hub 实际监听地址（若 Ubuntu 仅绑定内网/WireGuard IP，后续转发目标须使用该地址，切勿改写网关依赖的监听地址）。
+
+### 12.2 步骤一：先升级 Ubuntu Runtime
+
+1. 保持原 `hubDir`、节点注册（`nodes.json`）、监听地址与 ECS/WireGuard 网关配置不变，将 Ubuntu 的 `mgs` 升级至新版本（`v1.2.0+`）并重装/重启服务：
+
+   ```sh
+   # 二进制安装用户：
+   curl -fsSL https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/install.sh | sh -s -- --hub --host <原监听地址> --port <原端口>
+   # 或源码部署用户：
+   mgs stop && bun run deploy
+   ```
+
+2. 验证：
+   - `mgs status --json` 返回非空 `runtimeId` 且 `capabilities` 包含 `runtime-id`、`attached-runtime`、`scope-local`；
+   - `systemctl --user cat <hub-unit>` 确认已包含 `RestartPreventExitStatus=78`；
+   - 旧版 WSL `mgs node` 仍保持在线，原手机端历史深链可正常打开。
+   - **严禁**在 Ubuntu 上另起第二套 Hub。
+
+### 12.3 步骤二：升级 Mangosteen Desktop
+
+1. 安装新版 Mangosteen Desktop（`v1.1.0+`）。
+2. 启动后核对已有 Ubuntu SSH 配置可正常直连、完成 `runtimeId` 身份绑定并以 `scope=local` 视图加载（不重复混入远端节点项目）。
+
+### 12.4 步骤三：迁移 WSL（旧无头节点 → 独立 Runtime + 出站共享）
+
+1. **确认空闲**：确保 WSL 上无正在执行的任务、待处理审批或需保留的 PTY/沙箱预览，并记录 `mgs node status --json`。
+2. **执行迁移**（以下二选一：一键脚本/桌面迁移，或手动分步）：
+   - **方式 A（推荐：一键脚本迁移）**：
+
+     ```sh
+     # 自动校验无活动任务 → 0700 备份 hub.json/node_client.json/node_export.json → 停卸旧 mgs node → 安装完整 Runtime → 恢复出站共享
+     curl -fsSL https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/install.sh | sh -s -- --hub --migrate-node --host 127.0.0.1 --port 4318
+     ```
+
+     > 若迁移前 `node_client.json` 指向非回环明文局域网地址，建议先按第 4 步切换为 `ssh -L` 回环转发后再执行 `mgs node export enable`；仅在明确信任局域网时追加 `--allow-insecure-lan`。
+
+   - **方式 B（手动分步迁移）**：
+
+     ```sh
+     # 1) 停止旧无头节点并确认已退出
+     mgs node stop
+     mgs node status --json
+
+     # 2) 一致性备份 hubDir 关键配置（mode 0700，绝不打印令牌）及本机项目 .mangosteen/
+     TS="$(date -u +%Y%m%dT%H%M%SZ)"
+     (umask 077 && mkdir -p "$HOME/.mangosteen-hub/backups/pre-runtime-migration-$TS")
+     for f in hub.json node_client.json node_export.json; do
+       [ -f "$HOME/.mangosteen-hub/$f" ] && (umask 077 && cp "$HOME/.mangosteen-hub/$f" "$HOME/.mangosteen-hub/backups/pre-runtime-migration-$TS/$f")
+     done
+
+     # 3) 卸载旧节点服务，核实 node_client.json 仍在（若丢失则从备份恢复）
+     mgs node uninstall
+     ls -la "$HOME/.mangosteen-hub/node_client.json"
+
+     # 4) 升级二进制并安装独立 Runtime（同用户、同 hubDir、保留代理环境变量，不搬迁项目目录）
+     mgs service install --host 127.0.0.1 --port 4318
+     ```
+
+3. **验证本机 Runtime 与桌面直连**：
+   - 在 WSL 检查 `mgs service status --json` 与 `mgs status --json`（确认 `runtimeId` 已生成且服务健康）；
+   - 在 Windows PowerShell 验证 `Invoke-RestMethod http://localhost:4318/api/health`；
+   - 在 Desktop 添加/绑定该 WSL 配置加入工作空间，并按需在设备页开启**「登录后保持此 WSL 在线」**（注册 `mgs service hold` 登录任务）。
+4. **启用 WSL → Ubuntu SSH 转发并开启出站共享**：
+   - 按 §6.2 在 WSL 安装并启动 `mangosteen-node-ssh-tunnel.service`（转发 `127.0.0.1:14318` → Ubuntu Hub）；
+   - 若此前 `node_client.json` 指向局域网直连地址，更新为转发地址（使用既有节点 ID 与令牌）：
+
+     ```sh
+     mgs node connect http://127.0.0.1:14318 --id <原nodeId> --token <令牌> --save-only
+     ```
+
+   - 确认本机项目完整后启用出站共享并双向核验：
+
+     ```sh
+     mgs node export enable
+     mgs node export status --json
+     ```
+
+   - 在 Ubuntu 设备页确认同一节点 ID 重新上线，且原手机端深链可继续打开同一任务。
+
+### 12.5 步骤四：核心双路径验收
+
+- **路径 1（无 Ubuntu / 无 ECS）**：断开 Ubuntu 与 ECS 后冷启动 Windows，打开 Desktop，确认无需等待 SSH 超时即可直接进入 WSL 查看项目并创建本地任务。
+- **路径 2（无桌面进程）**：完全退出 Desktop，确认手机端通过原 HTTPS 域名 + WireGuard 仍可同时访问 Ubuntu 与 WSL 的项目和审批（WSL 由登录保活任务与 `ssh -L` unit 维持在线）。
+
+### 12.6 安全回滚流程（Rollback）
+
+出现以下任一情况应立即停止迁移并回滚：身份不匹配、项目缺失、原手机链路持续无法恢复、存在双执行器并发风险。
+
+> 若仅本机 Runtime 正常而上游共享暂时断连，可保持本机运行（界面显示「共享已断开」），排查 SSH 转发或网络后再验收，无需回滚。
+
+按以下严格顺序回滚：
+
+1. **停止写入**：暂停新增任务/操作，等待 WSL 上在途任务执行完成。
+2. **关闭出站共享**：在 WSL 运行 `mgs node export disable`。
+3. **停用并卸载新装 WSL Runtime 服务**：运行 `mgs service stop && mgs service uninstall`，确认进程已完全退出且 `runtime.lock` 已释放。
+4. **恢复旧二进制与连接配置**：恢复旧版 `mgs` 二进制及备份目录中的 `node_client.json`（权限 `0600`）。**切勿**用迁移前快照覆盖迁移后新产生的任务数据，也**切勿**跨机器复制 `runtime.lock`、`daemon.json` 或 `service.json`。
+5. **恢复无头节点服务**：运行 `mgs node install`，检查 `mgs node status --json`，在 Ubuntu 与手机端复查历史深链恢复正常。
+6. **按需恢复桌面配置**：如有需要恢复旧版 Desktop 配置。Ubuntu 侧可保持已升级版本（向下兼容旧节点）；Windows 登录保活任务亦可安全保留。
