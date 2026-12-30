@@ -162,16 +162,27 @@ function ProfileKindIcon({ kind }: { kind: string }) {
 }
 
 function DeviceInlineOpLog({
+  profileId,
   op,
   onDismiss,
 }: {
+  profileId: string;
   op: DeviceOpProgress;
   onDismiss: () => void;
 }) {
   const [expanded, setExpanded] = useState(op.status !== "ok");
 
+  useEffect(() => {
+    if (op.status === "running" || op.status === "err") {
+      setExpanded(true);
+    }
+  }, [op.status]);
+
   return (
-    <div className="space-y-2 border-t border-border/70 bg-[var(--surface-sunken)]/45 px-4 py-3">
+    <div
+      data-testid={`device-inline-op-${profileId}`}
+      className="space-y-2 border-t border-border/70 bg-[var(--surface-sunken)]/45 px-4 py-3"
+    >
       {op.status === "ok" && op.summary && (
         <Alert variant={op.summary.warning ? "warning" : "success"}>
           <AlertTitle className="text-xs">{op.summary.title}</AlertTitle>
@@ -703,7 +714,7 @@ export function SettingsCanvas({
                     </div>
                   )}
 
-                  {/* Saved devices: clean hairline-divided rows + collapsible 4-status detail drawer */}
+                  {/* Saved devices: distinct breathing cards + clean layered details */}
                   {profiles.length === 0 ? (
                     <Empty className="rounded-xl border border-dashed border-border py-12">
                       <EmptyHeader>
@@ -725,12 +736,15 @@ export function SettingsCanvas({
                   ) : (
                     <div
                       data-testid="settings-profile-list"
-                      className="overflow-hidden rounded-xl border border-border bg-[var(--surface-paper)] divide-y divide-border/70"
+                      className="space-y-3"
                     >
                       {profiles.map((profile) => {
                         const badge = profileStatusBadgeMeta(profile);
                         const primaryAction = getProfilePrimaryAction(profile);
                         const subtitle = getProfileSubtitle(profile);
+                        const isLocalBundled =
+                          profile.kind === "local_windows" || profile.kind === "local_mac";
+                        const isWsl = profile.kind === "local_wsl";
                         const isUpgrading = inFlightUpgrades.has(profile.id);
                         const isBusy = busyProfileId === profile.id || isUpgrading;
                         const matchedSource = sourceByProfileId.get(profile.id) ?? null;
@@ -761,12 +775,24 @@ export function SettingsCanvas({
                           : null;
                         const isExportBusy = inFlightMobileExport.has(profile.id);
                         const isKeepaliveBusy = inFlightKeepalive.has(profile.id);
+                        const hubVersion =
+                          matchedSource?.localServiceStatus?.version ||
+                          matchedSource?.hubVersion ||
+                          null;
+                        const pid =
+                          typeof matchedSource?.localServiceStatus?.pid === "number"
+                            ? matchedSource.localServiceStatus.pid
+                            : null;
 
                         return (
-                          <div key={profile.id} data-testid={`profile-row-${profile.id}`}>
-                            {/* Main Compact Row */}
-                            <div className="flex items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-accent/35">
-                              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <div
+                            key={profile.id}
+                            data-testid={`profile-row-${profile.id}`}
+                            className="overflow-hidden rounded-xl border border-border bg-[var(--surface-paper)] transition-colors"
+                          >
+                            {/* Card Summary Header */}
+                            <div className="flex items-center justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-accent/30">
+                              <div className="flex min-w-0 flex-1 items-center gap-3">
                                 {matchedSource ? (
                                   <button
                                     type="button"
@@ -786,7 +812,7 @@ export function SettingsCanvas({
                                   <span className="-ml-1 inline-block size-6 shrink-0" aria-hidden="true" />
                                 )}
 
-                                <div className="grid size-8 shrink-0 place-items-center rounded-lg border border-border bg-[var(--surface-sunken)]">
+                                <div className="grid size-9 shrink-0 place-items-center rounded-lg border border-border/80 bg-[var(--surface-sunken)]">
                                   <ProfileKindIcon kind={profile.kind} />
                                 </div>
 
@@ -797,7 +823,7 @@ export function SettingsCanvas({
                                   }}
                                 >
                                   <div className="flex flex-wrap items-center gap-2">
-                                    <span className="truncate text-sm font-medium text-foreground">
+                                    <span className="truncate text-sm font-semibold text-foreground">
                                       {profile.name}
                                     </span>
                                     <StatusBadge
@@ -806,21 +832,40 @@ export function SettingsCanvas({
                                     >
                                       {badge.label}
                                     </StatusBadge>
-                                    {profile.runtimeId && (
+                                    {hubVersion && (
                                       <span
-                                        className="hidden font-mono text-[11px] text-muted-foreground sm:inline"
-                                        title={`runtimeId: ${profile.runtimeId}`}
+                                        data-testid={`profile-version-${profile.id}`}
+                                        className="font-mono text-xs text-muted-foreground"
                                       >
-                                        {shortId(profile.runtimeId)}
+                                        v{hubVersion}
+                                      </span>
+                                    )}
+                                    {isLocalBundled && (
+                                      <span
+                                        data-testid={`profile-bundled-badge-${profile.id}`}
+                                        className="hidden text-xs text-muted-foreground sm:inline"
+                                      >
+                                        · 随桌面端同步
                                       </span>
                                     )}
                                   </div>
-                                  <p
-                                    className="mt-0.5 truncate text-xs text-muted-foreground"
-                                    title={subtitle}
-                                  >
-                                    {subtitle}
-                                  </p>
+                                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                                    <span className="truncate" title={subtitle}>
+                                      {subtitle}
+                                    </span>
+                                    {exportMeta?.enabled && (
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-sunken)] px-1.5 py-0.5 text-xs text-foreground/80">
+                                        <StatusDot tone={exportMeta.tone} />
+                                        <span>手机共享</span>
+                                      </span>
+                                    )}
+                                    {isWsl && kaMeta?.enabled && (
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-sunken)] px-1.5 py-0.5 text-xs text-foreground/80">
+                                        <StatusDot tone={kaMeta.tone} />
+                                        <span>登录保活</span>
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
                               </div>
 
@@ -921,7 +966,7 @@ export function SettingsCanvas({
                                         onClick={() => onUpgradeProfile(profile.id)}
                                       >
                                         <ArrowUpCircle aria-hidden="true" className="size-3.5" />
-                                        <span>升级服务</span>
+                                        <span>{isLocalBundled ? "检查/修复本机服务" : "升级服务"}</span>
                                       </MenuItem>
                                     )}
                                     {canConfigureMobileExport && matchedSource && (
@@ -957,7 +1002,7 @@ export function SettingsCanvas({
 
                             {/* Contextual Alert Strip ONLY for actionable error/upgrade states */}
                             {matchedSource && matchedSource.status === "identity_mismatch" && (
-                              <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-[var(--status-danger-soft)] px-4 py-2 text-xs text-[var(--status-danger-text)]">
+                              <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-[var(--status-danger-soft)] px-4 py-2.5 text-xs text-[var(--status-danger-text)]">
                                 <span>
                                   身份变更：已绑定 {shortId(matchedSource.runtimeId)}，当前探测到{" "}
                                   {shortId(matchedSource.observedRuntimeId) || "未知"}，已阻断访问。
@@ -973,7 +1018,7 @@ export function SettingsCanvas({
                             )}
 
                             {matchedSource && matchedSource.status === "auth_required" && (
-                              <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-[var(--status-warning-soft)] px-4 py-2 text-xs text-[var(--status-warning-text)]">
+                              <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-[var(--status-warning-soft)] px-4 py-2.5 text-xs text-[var(--status-warning-text)]">
                                 <span>{matchedSource.error || "该设备需要访问密码认证，请点击编辑更新密码。"}</span>
                                 <Button size="xs" variant="outline" onClick={() => onEditProfile(profile)}>
                                   编辑密码
@@ -981,145 +1026,166 @@ export function SettingsCanvas({
                               </div>
                             )}
 
-                            {/* Inline Live Operation Progress / Result */}
+                            {/* Inline Per-Device Live Operation Progress / Result */}
                             {op && (
-                              <DeviceInlineOpLog op={op} onDismiss={() => onDismissDeviceOp(profile.id)} />
+                              <DeviceInlineOpLog
+                                profileId={profile.id}
+                                op={op}
+                                onDismiss={() => onDismissDeviceOp(profile.id)}
+                              />
                             )}
 
-                            {/* Collapsible 4 Independent Statuses Panel for Joined Devices */}
+                            {/* Collapsible Layered Detail Drawer (No 1-4 numbering, no N/A filler) */}
                             {matchedSource && isExpanded && localMeta && directMeta && exportMeta && kaMeta && (
                               <div
                                 data-testid={`device-status-grid-${profile.id}`}
-                                className="border-t border-border/70 bg-[var(--surface-sunken)]/35"
+                                className="space-y-3 border-t border-border/70 bg-[var(--surface-sunken)]/30 px-4 py-4"
                               >
-                                <div className="grid grid-cols-1 sm:grid-cols-2">
-                                  {/* 1. 本机服务 */}
-                                  <div className="border-b border-border/60 px-4 py-2.5 sm:border-r">
-                                    <div className="flex items-center justify-between gap-2">
-                                      <span className="text-xs font-medium text-muted-foreground">
-                                        1. 本机服务
-                                      </span>
-                                      <span
-                                        className={cn(
-                                          "inline-flex items-center gap-1.5 text-xs font-medium",
-                                          toneToTextClass(localMeta.tone),
-                                        )}
-                                      >
-                                        <StatusDot tone={localMeta.tone} />
-                                        <span>{localMeta.label}</span>
-                                      </span>
-                                    </div>
-                                    <p className="mt-1 truncate text-xs text-muted-foreground" title={localMeta.detail}>
-                                      {localMeta.detail}
-                                    </p>
-                                  </div>
-
-                                  {/* 2. 桌面直连 */}
-                                  <div className="border-b border-border/60 px-4 py-2.5">
-                                    <div className="flex items-center justify-between gap-2">
-                                      <span className="text-xs font-medium text-muted-foreground">
-                                        2. 桌面直连
-                                      </span>
-                                      <span
-                                        className={cn(
-                                          "inline-flex items-center gap-1.5 text-xs font-medium",
-                                          toneToTextClass(directMeta.tone),
-                                        )}
-                                      >
-                                        <StatusDot tone={directMeta.tone} />
-                                        <span>{directMeta.label}</span>
-                                      </span>
-                                    </div>
-                                    <p className="mt-1 truncate text-xs text-muted-foreground" title={directMeta.detail}>
+                                {/* Layer 1: Compact Runtime & Connection Summary Strip */}
+                                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-0.5 text-xs">
+                                  <span
+                                    className={cn(
+                                      "inline-flex items-center gap-1.5 font-medium",
+                                      toneToTextClass(localMeta.tone),
+                                    )}
+                                  >
+                                    <StatusDot tone={localMeta.tone} />
+                                    <span>{localMeta.label}</span>
+                                  </span>
+                                  <span
+                                    className={cn(
+                                      "inline-flex items-center gap-1.5 font-medium",
+                                      toneToTextClass(directMeta.tone),
+                                    )}
+                                  >
+                                    <StatusDot tone={directMeta.tone} />
+                                    <span>{directMeta.label}</span>
+                                  </span>
+                                  {pid && (
+                                    <span className="font-mono text-muted-foreground">
+                                      PID {pid}
+                                    </span>
+                                  )}
+                                  {matchedSource.runtimeId && (
+                                    <span
+                                      className="font-mono text-muted-foreground"
+                                      title={`runtimeId: ${matchedSource.runtimeId}`}
+                                    >
+                                      ID {shortId(matchedSource.runtimeId)}
+                                    </span>
+                                  )}
+                                  {directMeta.detail && (
+                                    <span className="text-muted-foreground">
                                       {directMeta.detail}
-                                    </p>
-                                  </div>
+                                    </span>
+                                  )}
+                                </div>
 
-                                  {/* 3. 共享到手机入口 */}
-                                  <div className="border-b border-border/60 px-4 py-2.5 sm:border-b-0 sm:border-r">
-                                    <div className="flex items-center justify-between gap-2">
-                                      <span className="text-xs font-medium text-muted-foreground">
-                                        3. 共享到手机入口
-                                      </span>
-                                      <div className="flex items-center gap-2">
-                                        <span
-                                          className={cn(
-                                            "inline-flex items-center gap-1.5 text-xs font-medium",
-                                            toneToTextClass(exportMeta.tone),
-                                          )}
+                                {/* Layer 2: Applicable Capability Rows (Mobile Share + WSL Keepalive only for WSL) */}
+                                <div className="overflow-hidden rounded-lg border border-border/70 bg-[var(--surface-paper)] divide-y divide-border/60">
+                                  {/* 共享到手机入口 */}
+                                  <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
+                                    <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                                      <Smartphone
+                                        aria-hidden="true"
+                                        className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+                                      />
+                                      <div className="min-w-0">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <span className="text-xs font-medium text-foreground">
+                                            共享到手机入口
+                                          </span>
+                                          <span
+                                            className={cn(
+                                              "inline-flex items-center gap-1 text-xs",
+                                              toneToTextClass(exportMeta.tone),
+                                            )}
+                                          >
+                                            <StatusDot tone={exportMeta.tone} />
+                                            <span>{exportMeta.label}</span>
+                                          </span>
+                                        </div>
+                                        <p
+                                          className="mt-0.5 truncate text-xs text-muted-foreground"
+                                          title={exportMeta.detail}
                                         >
-                                          <StatusDot tone={exportMeta.tone} />
-                                          <span>{exportMeta.label}</span>
-                                        </span>
-                                        <Switch
-                                          size="sm"
-                                          checked={exportMeta.enabled}
-                                          disabled={isExportBusy || !canConfigureMobileExport}
-                                          aria-label={`切换 ${profile.name} 共享到手机入口`}
-                                          data-testid={`device-export-switch-${profile.id}`}
-                                          onCheckedChange={(checked) =>
-                                            onToggleMobileExport(matchedSource, checked)
-                                          }
-                                        />
+                                          {exportMeta.detail}
+                                        </p>
                                       </div>
                                     </div>
-                                    <div className="mt-1 flex items-center justify-between gap-2">
-                                      <p
-                                        className="min-w-0 truncate text-xs text-muted-foreground"
-                                        title={exportMeta.detail}
-                                      >
-                                        {exportMeta.detail}
-                                      </p>
+
+                                    <div className="flex shrink-0 items-center gap-2">
                                       <Button
                                         size="xs"
                                         variant="ghost"
                                         disabled={isExportBusy || !canConfigureMobileExport}
                                         data-testid={`device-export-config-btn-${profile.id}`}
-                                        className="shrink-0 text-muted-foreground hover:text-foreground"
+                                        className="text-muted-foreground hover:text-foreground"
                                         onClick={() => onConfigureMobileExport(matchedSource)}
                                       >
                                         <SlidersHorizontal aria-hidden="true" className="size-3" />
                                         <span>配置…</span>
                                       </Button>
+                                      <Switch
+                                        size="sm"
+                                        checked={exportMeta.enabled}
+                                        disabled={isExportBusy || !canConfigureMobileExport}
+                                        aria-label={`切换 ${profile.name} 共享到手机入口`}
+                                        data-testid={`device-export-switch-${profile.id}`}
+                                        onCheckedChange={(checked) =>
+                                          onToggleMobileExport(matchedSource, checked)
+                                        }
+                                      />
                                     </div>
                                   </div>
 
-                                  {/* 4. WSL 登录后保持在线 */}
-                                  <div className="px-4 py-2.5">
-                                    <div className="flex items-center justify-between gap-2">
-                                      <span className="text-xs font-medium text-muted-foreground">
-                                        4. WSL 登录后保持在线
-                                      </span>
-                                      <div className="flex items-center gap-2">
-                                        <span
-                                          className={cn(
-                                            "inline-flex items-center gap-1.5 text-xs font-medium",
-                                            toneToTextClass(kaMeta.tone),
-                                          )}
-                                        >
-                                          <StatusDot tone={kaMeta.tone} />
-                                          <span>{kaMeta.label}</span>
-                                        </span>
-                                        {(matchedSource.kind === "local_wsl" || kaMeta.supported) && (
-                                          <Switch
-                                            size="sm"
-                                            checked={kaMeta.enabled}
-                                            disabled={!kaMeta.supported || isKeepaliveBusy}
-                                            aria-label={`为 ${profile.name} 开启 WSL 登录后保持在线`}
-                                            data-testid={`device-keepalive-switch-${profile.id}`}
-                                            onCheckedChange={(checked) =>
-                                              onToggleWslKeepalive(profile.id, checked)
-                                            }
-                                          />
-                                        )}
+                                  {/* WSL 登录后保持在线 — ONLY rendered for WSL devices */}
+                                  {isWsl && (
+                                    <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
+                                      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                                        <Terminal
+                                          aria-hidden="true"
+                                          className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+                                        />
+                                        <div className="min-w-0">
+                                          <div className="flex flex-wrap items-center gap-2">
+                                            <span className="text-xs font-medium text-foreground">
+                                              WSL 登录后保持在线
+                                            </span>
+                                            <span
+                                              className={cn(
+                                                "inline-flex items-center gap-1 text-xs",
+                                                toneToTextClass(kaMeta.tone),
+                                              )}
+                                            >
+                                              <StatusDot tone={kaMeta.tone} />
+                                              <span>{kaMeta.label}</span>
+                                            </span>
+                                          </div>
+                                          <p
+                                            className="mt-0.5 truncate text-xs text-muted-foreground"
+                                            title={kaMeta.detail}
+                                          >
+                                            {kaMeta.detail}
+                                          </p>
+                                        </div>
                                       </div>
+
+                                      <Switch
+                                        size="sm"
+                                        checked={kaMeta.enabled}
+                                        disabled={!kaMeta.supported || isKeepaliveBusy}
+                                        aria-label={`为 ${profile.name} 开启 WSL 登录后保持在线`}
+                                        data-testid={`device-keepalive-switch-${profile.id}`}
+                                        onCheckedChange={(checked) =>
+                                          onToggleWslKeepalive(profile.id, checked)
+                                        }
+                                      />
                                     </div>
-                                    <p className="mt-1 truncate text-xs text-muted-foreground" title={kaMeta.detail}>
-                                      {kaMeta.detail}
-                                    </p>
-                                  </div>
+                                  )}
                                 </div>
 
+                                {/* Layer 3: Terminal Security & Service Maintenance */}
                                 {isJoinedOnline && (
                                   <DeviceOperationalControls
                                     source={matchedSource}
@@ -1414,7 +1480,7 @@ export function SettingsCanvas({
                               data-testid="about-version"
                               className="rounded-md bg-[var(--surface-sunken)] px-2 py-0.5 font-mono text-xs text-muted-foreground"
                             >
-                              v{desktopInfo?.version || "1.1.0"}
+                              v{desktopInfo?.version || "1.1.1"}
                             </span>
                           </div>
                           <p className="mt-1 text-xs text-muted-foreground">

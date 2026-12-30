@@ -32,7 +32,27 @@ $targetKey = "windows-$arch.exe"
 $artifactName = "mgs-$targetKey"
 
 if ($Version -eq "latest") {
-  $manifestUrl = "https://github.com/$Repo/releases/latest/download/manifest.json"
+  # Explicitly resolve the newest published non-desktop Hub release (`hub-v*`),
+  # because GitHub `/releases/latest` may point at a `desktop-v*` release without `manifest.json`.
+  $manifestUrl = $null
+  try {
+    $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=20" -Headers @{ "User-Agent" = "mangosteen-install-ps1"; "Accept" = "application/vnd.github+json" } -TimeoutSec 30
+    foreach ($rel in $releases) {
+      if ($rel.draft -or $rel.prerelease) { continue }
+      $relTag = [string]$rel.tag_name
+      if ([string]::IsNullOrWhiteSpace($relTag) -or $relTag.StartsWith("desktop-v")) { continue }
+      $asset = $rel.assets | Where-Object { $_.name -eq "manifest.json" } | Select-Object -First 1
+      if ($asset -and $asset.browser_download_url) {
+        $manifestUrl = [string]$asset.browser_download_url
+        break
+      }
+    }
+  } catch {
+    # Fallback to /releases/latest/download/manifest.json below
+  }
+  if (-not $manifestUrl) {
+    $manifestUrl = "https://github.com/$Repo/releases/latest/download/manifest.json"
+  }
 } else {
   $tag = if ($Version.StartsWith("hub-v")) { $Version } elseif ($Version.StartsWith("v")) { "hub-$Version" } else { "hub-v$Version" }
   $manifestUrl = "https://github.com/$Repo/releases/download/$tag/manifest.json"
@@ -63,7 +83,8 @@ $oldPath = Join-Path $InstallDir "mgs.exe.old"
 
 try {
   Write-Info "Downloading $artifactName (v$($manifest.version)) ..."
-  Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpPath -Headers @{ "User-Agent" = "mangosteen-install-ps1" } -TimeoutSec 180
+  # Use a generous timeout (30 min) so slow-but-steady downloads do not get killed at 3 minutes.
+  Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpPath -Headers @{ "User-Agent" = "mangosteen-install-ps1" } -TimeoutSec 1800
   $actualSha = (Get-FileHash -Path $tmpPath -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($actualSha -ne $expectedSha) {
     throw "SHA256 verification failed: expected $expectedSha, got $actualSha"

@@ -902,23 +902,38 @@ export function DesktopMainApp() {
         if (!notice?.message) return;
         showDesktopToast(notice.message, notice.kind === "identity_mismatch" ? "err" : "warn");
       }),
-      listenTauri<{ line?: string }>("desktop:provision-log", (payload) => {
+      listenTauri<{ line?: string; profileId?: string | null }>("desktop:provision-log", (payload) => {
         const line = payload?.line;
         if (typeof line !== "string" || !line) return;
+        const scopedProfileId =
+          typeof payload?.profileId === "string" && payload.profileId.trim()
+            ? payload.profileId.trim()
+            : null;
         const target = activeLogTargetRef.current;
-        if (target.kind === "modal") {
-          setModalLogs((prev) => [...prev, line]);
+
+        // If the backend tagged this log line with a specific profileId, ALWAYS route to that
+        // device (or its open modal) so concurrent operations on multiple devices never cross-talk.
+        if (scopedProfileId) {
+          if (target.kind === "modal" && target.profileId === scopedProfileId) {
+            setModalLogs((prev) => [...prev, line]);
+            return;
+          }
+          setDeviceOps((prev) => {
+            const cur = prev.get(scopedProfileId);
+            if (cur) {
+              const next = new Map(prev);
+              next.set(scopedProfileId, { ...cur, logs: [...cur.logs, line] });
+              return next;
+            }
+            return prev;
+          });
           return;
         }
-        if (target.kind === "device") {
-          setDeviceOps((prev) => {
-            const next = new Map(prev);
-            const cur = next.get(target.profileId);
-            if (cur) {
-              next.set(target.profileId, { ...cur, logs: [...cur.logs, line] });
-            }
-            return next;
-          });
+
+        // Unscoped events belong to global add/migrate operations (`manageLog`) — never let a
+        // concurrent per-device upgrade hijack them into an unrelated device card.
+        if (target.kind === "modal") {
+          setModalLogs((prev) => [...prev, line]);
           return;
         }
         setManageLog((prev) =>
@@ -1117,87 +1132,70 @@ export function DesktopMainApp() {
       const prof = profiles.find((p) => p.id === profileId);
       const displayName = source?.name || prof?.name || profileId;
 
+      const isLocalBundled = prof?.kind === "local_windows" || prof?.kind === "local_mac";
+      const runningTitle = isLocalBundled
+        ? `正在检查/同步「${displayName}」本机服务…`
+        : `正在升级「${displayName}」服务…`;
+
+      // Per-device upgrade logs are always routed by backend `profileId`, so never touch
+      // `activeLogTargetRef` (avoiding interference with concurrent global migrations/modals).
+      void fromSettings;
       setInFlightUpgrades((prev) => new Set(prev).add(profileId));
-      if (fromSettings) {
-        activeLogTargetRef.current = { kind: "manage" };
-        setManageLog({
-          running: true,
-          title: `正在一键升级「${displayName}」Runtime…`,
-          lines: [],
-          summary: null,
+      setDeviceOps((prev) => {
+        const next = new Map(prev);
+        next.set(profileId, {
+          kind: "upgrade",
+          status: "running",
+          title: runningTitle,
+          logs: [],
         });
-      } else {
-        activeLogTargetRef.current = { kind: "device", profileId };
-        setDeviceOps((prev) => {
-          const next = new Map(prev);
-          next.set(profileId, {
-            kind: "upgrade",
-            status: "running",
-            title: `正在一键升级「${displayName}」Runtime…`,
-            logs: [],
-          });
-          return next;
-        });
-      }
+        return next;
+      });
 
       try {
         const res = await desktopIpc.upgradeDeviceRuntime(profileId);
         if (Array.isArray(res?.profiles)) setProfiles(res.profiles);
         if (res?.snapshot) setSnapshot(res.snapshot);
-        const summary = formatProvisionSummary(res, `「${displayName}」Runtime 升级完成`);
+        const summary = formatProvisionSummary(
+          res,
+          isLocalBundled ? `「${displayName}」本机服务检查完成` : `「${displayName}」服务升级完成`,
+        );
         const resLogs = Array.isArray(res?.provision?.logs) ? res.provision.logs : [];
 
-        if (fromSettings) {
-          setManageLog((prev) => ({
-            running: false,
+        showDesktopToast(summary.title, "ok");
+        setDeviceOps((prev) => {
+          const next = new Map(prev);
+          const cur = next.get(profileId);
+          next.set(profileId, {
+            kind: "upgrade",
+            status: "ok",
             title: summary.title,
-            lines: prev && prev.lines.length > 0 ? prev.lines : resLogs,
+            logs: cur && cur.logs.length > 0 ? cur.logs : resLogs,
             summary,
-          }));
-        } else {
-          showDesktopToast(summary.title, "ok");
-          setDeviceOps((prev) => {
-            const next = new Map(prev);
-            const cur = next.get(profileId);
-            next.set(profileId, {
-              kind: "upgrade",
-              status: "ok",
-              title: summary.title,
-              logs: cur && cur.logs.length > 0 ? cur.logs : resLogs,
-              summary,
-            });
-            return next;
           });
-        }
+          return next;
+        });
       } catch (err) {
         const classified = classifyMigrationError(err);
-        if (fromSettings) {
-          showDesktopToast(`${classified.headline}：${classified.hint}`, "err");
-          setManageLog((prev) =>
-            prev ? { ...prev, running: false, title: `升级「${displayName}」失败` } : null,
-          );
-        } else {
-          showDesktopToast(`${classified.headline}：${classified.hint}`, "err");
-          setDeviceOps((prev) => {
-            const next = new Map(prev);
-            const cur = next.get(profileId);
-            next.set(profileId, {
-              kind: "upgrade",
-              status: "err",
-              title: `升级「${displayName}」失败`,
-              logs: cur?.logs ?? [],
-              error: classified,
-            });
-            return next;
+        showDesktopToast(`${classified.headline}：${classified.hint}`, "err");
+        setDeviceOps((prev) => {
+          const next = new Map(prev);
+          const cur = next.get(profileId);
+          next.set(profileId, {
+            kind: "upgrade",
+            status: "err",
+            title: `升级「${displayName}」失败`,
+            logs: cur?.logs ?? [],
+            error: classified,
           });
-        }
+          return next;
+        });
       } finally {
         setInFlightUpgrades((prev) => {
           const next = new Set(prev);
           next.delete(profileId);
           return next;
         });
-        activeLogTargetRef.current = { kind: "manage" };
       }
     },
     [inFlightUpgrades, profiles, sources],
@@ -1253,7 +1251,6 @@ export function DesktopMainApp() {
       }
 
       setInFlightMobileExport((prev) => new Set(prev).add(source.profileId));
-      activeLogTargetRef.current = { kind: "device", profileId: source.profileId };
       try {
         const res = await desktopIpc.setMobileExport({
           profileId: source.profileId,
@@ -1293,7 +1290,6 @@ export function DesktopMainApp() {
           next.delete(source.profileId);
           return next;
         });
-        activeLogTargetRef.current = { kind: "manage" };
       }
     },
     [inFlightMobileExport],

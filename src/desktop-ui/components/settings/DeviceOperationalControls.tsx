@@ -84,19 +84,38 @@ export function DeviceOperationalControls({
     }
   };
 
+  const isLocalBundled = source.kind === "local_windows" || source.kind === "local_mac";
+
   return (
-    <div
-      data-testid={`device-ops-strip-${source.profileId}`}
-      className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 px-4 py-2.5"
-    >
-      <div className="flex min-w-0 items-center gap-2.5">
-        <TerminalSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="text-xs font-medium text-foreground">允许局域网访问交互终端</span>
-        {allowRemoteTerminal && (
-          <Badge size="sm" variant="warning">
-            授予本机 Shell 权限
-          </Badge>
-        )}
+    <div data-testid={`device-ops-strip-${source.profileId}`} className="space-y-3">
+      {/* Security Setting Row */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/70 bg-[var(--surface-paper)] px-3.5 py-2.5">
+        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+          <TerminalSquare
+            aria-hidden="true"
+            className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+          />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-foreground">
+                允许局域网访问交互终端
+              </span>
+              {allowRemoteTerminal && (
+                <Badge size="sm" variant="warning">
+                  授予本机 Shell 权限
+                </Badge>
+              )}
+            </div>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {!canEditRemoteTerminal
+                ? "仅本机或 SSH 加密隧道连接可修改终端安全策略"
+                : allowRemoteTerminal
+                  ? "已向局域网客户端开放此设备的交互式终端权限"
+                  : "关闭时仅允许通过本机安全通道使用交互终端"}
+            </p>
+          </div>
+        </div>
+
         <Switch
           size="sm"
           checked={Boolean(allowRemoteTerminal)}
@@ -105,36 +124,40 @@ export function DeviceOperationalControls({
           data-testid={`device-remote-terminal-switch-${source.profileId}`}
           onCheckedChange={(checked) => void handleToggleRemoteTerminal(Boolean(checked))}
         />
-        {!canEditRemoteTerminal && (
-          <span className="text-[11px] text-muted-foreground">仅本机或 SSH 隧道可修改</span>
-        )}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1.5">
-        {onUpgrade && (
+      {/* Maintenance Actions Footer */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+        <span className="text-xs text-muted-foreground">
+          {isLocalBundled ? "本机服务随桌面端内置版本自动同步" : "可随时重启或更新该设备的后台服务"}
+        </span>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {onUpgrade && !isLocalBundled && (
+            <Button
+              size="xs"
+              variant="outline"
+              loading={upgrading}
+              disabled={upgrading || restarting}
+              data-testid={`device-upgrade-hub-btn-${source.profileId}`}
+              onClick={onUpgrade}
+            >
+              <ArrowUpCircle aria-hidden="true" className="size-3.5" />
+              <span>升级服务</span>
+            </Button>
+          )}
           <Button
             size="xs"
             variant="outline"
-            loading={upgrading}
-            disabled={upgrading || restarting}
-            data-testid={`device-upgrade-hub-btn-${source.profileId}`}
-            onClick={onUpgrade}
+            loading={restarting}
+            disabled={!baseUrl || restarting || upgrading}
+            data-testid={`device-restart-hub-btn-${source.profileId}`}
+            onClick={() => void handleRestartHub()}
           >
-            <ArrowUpCircle aria-hidden="true" className="size-3" />
-            <span>升级服务</span>
+            <RotateCcw aria-hidden="true" className="size-3.5" />
+            <span>重启服务</span>
           </Button>
-        )}
-        <Button
-          size="xs"
-          variant="outline"
-          loading={restarting}
-          disabled={!baseUrl || restarting || upgrading}
-          data-testid={`device-restart-hub-btn-${source.profileId}`}
-          onClick={() => void handleRestartHub()}
-        >
-          <RotateCcw aria-hidden="true" className="size-3" />
-          <span>重启服务</span>
-        </Button>
+        </div>
       </div>
     </div>
   );

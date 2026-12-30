@@ -2,10 +2,11 @@ use crate::editors::detect_wsl_distros;
 use crate::profiles::{default_local_hub_port, profile_short_hash, profile_url_port};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -49,6 +50,8 @@ pub struct DesktopEnvironmentInfo {
 pub struct ProvisionLogEvent {
     pub line: String,
     pub stream: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -198,8 +201,10 @@ pub enum TargetMgsState {
 pub struct ResolvedHubReleaseInstaller {
     pub tag_name: String,
     pub install_script_url: String,
+    pub manifest_url: Option<String>,
     pub linux_x64_url: Option<String>,
     pub linux_arm64_url: Option<String>,
+    pub windows_x64_url: Option<String>,
 }
 
 impl ResolvedHubReleaseInstaller {
@@ -1254,9 +1259,221 @@ pub fn wsl_keepalive_task_name(distro: &str) -> Result<String, String> {
     Ok(format!("MangosteenWslKeepalive-{sanitized}-{short}"))
 }
 
-/// Builds the exact `schtasks.exe` `/Create` arguments for a per-user windowless ONLOGON task
-/// running `wsl.exe -d <distro> --exec <abs_mgs_path> service hold`.
+/// Decodes raw stdout/stderr bytes from Windows CLI utilities (`schtasks.exe`, `whoami.exe`, etc.).
+/// Tries UTF-8 first, then Windows OEM / ANSI code pages (e.g. GBK / CP936 on zh-CN Windows) so
+/// localized messages never degrade into replacement-character (`\u{FFFD}`) mojibake.
+pub fn decode_windows_cli_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(decoded) = decode_windows_multibyte_codepage(bytes, 1 /* CP_OEMCP */)
+            .or_else(|| decode_windows_multibyte_codepage(bytes, 0 /* CP_ACP */))
+        {
+            return decoded;
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(target_os = "windows")]
+fn decode_windows_multibyte_codepage(bytes: &[u8], code_page: u32) -> Option<String> {
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    if bytes.len() > i32::MAX as usize {
+        return None;
+    }
+    let len = bytes.len() as i32;
+    for flags in [MB_ERR_INVALID_CHARS, 0] {
+        // SAFETY: passing null output buffer with cch_wide_char = 0 queries required UTF-16 length.
+        let required = unsafe {
+            MultiByteToWideChar(code_page, flags, bytes.as_ptr(), len, std::ptr::null_mut(), 0)
+        };
+        if required <= 0 {
+            continue;
+        }
+        let mut wide = vec![0u16; required as usize];
+        // SAFETY: `wide` has exact capacity `required` returned by the length query.
+        let written = unsafe {
+            MultiByteToWideChar(
+                code_page,
+                flags,
+                bytes.as_ptr(),
+                len,
+                wide.as_mut_ptr(),
+                required,
+            )
+        };
+        if written > 0 {
+            wide.truncate(written as usize);
+            return Some(String::from_utf16_lossy(&wide));
+        }
+    }
+    None
+}
+
+fn xml_escape_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Encodes a UTF-8 string as UTF-16LE with BOM (`0xFF 0xFE`), matching `encoding="UTF-16"` XML
+/// expected by Windows Task Scheduler (`schtasks.exe /Create /XML`).
+pub fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_current_user_id() -> Option<String> {
+    let username = std::env::var("USERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let domain = std::env::var("USERDOMAIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(user) = username {
+        return Some(match domain {
+            Some(dom) => format!("{dom}\\{user}"),
+            None => user,
+        });
+    }
+    let mut cmd = Command::new("whoami.exe");
+    configure_hidden(&mut cmd);
+    cmd.stdin(Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let who = decode_windows_cli_output(&out.stdout).trim().to_string();
+    if who.is_empty() {
+        None
+    } else {
+        Some(who)
+    }
+}
+
+/// Builds a per-user Windows Task Scheduler 1.2 XML definition for WSL logon keepalive.
+/// Explicitly scopes `<LogonTrigger><UserId>` and `<Principal><UserId>` to the current user with
+/// `InteractiveToken` + `LeastPrivilege`, which allows standard non-admin users to register an
+/// `ONLOGON` task without triggering UAC / `Access is denied`.
 /// Never modifies `%USERPROFILE%\.wslconfig`.
+pub fn build_wsl_keepalive_task_xml(
+    distro: &str,
+    abs_mgs_path: &str,
+    user_id: Option<&str>,
+) -> Result<String, String> {
+    let clean_distro = validate_wsl_distro_name(distro)?;
+    let clean_bin = validate_wsl_abs_binary_path(abs_mgs_path)?;
+    let distro_arg = if clean_distro.contains(' ') {
+        format!("\"{clean_distro}\"")
+    } else {
+        clean_distro.clone()
+    };
+    let exec_args = format!(
+        "--headless wsl.exe -d {distro_arg} --exec {clean_bin} service hold"
+    );
+    let clean_user = user_id.map(str::trim).filter(|s| !s.is_empty());
+    let trigger_user_xml = clean_user
+        .map(|u| format!("\n      <UserId>{}</UserId>", xml_escape_text(u)))
+        .unwrap_or_default();
+    let principal_user_xml = clean_user
+        .map(|u| format!("\n      <UserId>{}</UserId>", xml_escape_text(u)))
+        .unwrap_or_default();
+    let description = format!("Mangosteen WSL2 logon keepalive ({clean_distro})");
+
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>{desc}</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>{trigger_user}
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">{principal_user}
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>conhost.exe</Command>
+      <Arguments>{args}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        desc = xml_escape_text(&description),
+        trigger_user = trigger_user_xml,
+        principal_user = principal_user_xml,
+        args = xml_escape_text(&exec_args),
+    ))
+}
+
+/// Builds the exact `schtasks.exe` `/Create /XML` arguments for registering a per-user keepalive task.
+pub fn build_schtasks_create_xml_args(distro: &str, xml_path: &Path) -> Result<Vec<String>, String> {
+    let task_name = wsl_keepalive_task_name(distro)?;
+    Ok(vec![
+        "/Create".to_string(),
+        "/F".to_string(),
+        "/TN".to_string(),
+        task_name,
+        "/XML".to_string(),
+        xml_path.to_string_lossy().to_string(),
+    ])
+}
+
+/// Builds the legacy `schtasks.exe` `/Create` arguments (retained for command validation tests).
 pub fn build_schtasks_create_args(distro: &str, abs_mgs_path: &str) -> Result<Vec<String>, String> {
     let clean_distro = validate_wsl_distro_name(distro)?;
     let clean_bin = validate_wsl_abs_binary_path(abs_mgs_path)?;
@@ -1387,7 +1604,7 @@ pub fn query_wsl_keepalive_status(distro: Option<&str>, configured_enabled: bool
         cmd.args(&args).stdin(Stdio::null());
         match cmd.output() {
             Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
+                let text = decode_windows_cli_output(&out.stdout);
                 let (registered, active, status_label) = parse_schtasks_query_output(&text);
                 WslKeepaliveStatus {
                     supported: true,
@@ -1437,16 +1654,28 @@ pub fn set_wsl_keepalive(distro: &str, enabled: bool) -> Result<WslKeepaliveStat
             let abs_mgs = probe_wsl_mgs_binary(&clean_distro)?.ok_or_else(|| {
                 format!("无法在 WSL「{clean_distro}」中解析 mgs 绝对路径，请先安装 mgs")
             })?;
-            let args = build_schtasks_create_args(&clean_distro, &abs_mgs)?;
+            let current_user = resolve_windows_current_user_id();
+            let xml_content =
+                build_wsl_keepalive_task_xml(&clean_distro, &abs_mgs, current_user.as_deref())?;
+            let tmp_xml = std::env::temp_dir().join(format!(
+                "mangosteen-wsl-keepalive-{}.xml",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::write(&tmp_xml, encode_utf16le_with_bom(&xml_content))
+                .map_err(|e| format!("写入 Windows 计划任务 XML 失败: {e}"))?;
+
+            let args = build_schtasks_create_xml_args(&clean_distro, &tmp_xml)?;
             let mut cmd = Command::new("schtasks.exe");
             configure_hidden(&mut cmd);
             cmd.args(&args).stdin(Stdio::null());
-            let out = cmd
+            let out_res = cmd
                 .output()
-                .map_err(|e| format!("调用 schtasks.exe 注册登录任务失败: {e}"))?;
+                .map_err(|e| format!("调用 schtasks.exe 注册登录任务失败: {e}"));
+            let _ = std::fs::remove_file(&tmp_xml);
+            let out = out_res?;
             if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let err = decode_windows_cli_output(&out.stderr).trim().to_string();
+                let stdout = decode_windows_cli_output(&out.stdout).trim().to_string();
                 return Err(format!(
                     "注册 Windows 登录保活任务失败: {}",
                     if !err.is_empty() { err } else { stdout }
@@ -1478,8 +1707,8 @@ pub fn set_wsl_keepalive(distro: &str, enabled: bool) -> Result<WslKeepaliveStat
             if !out.status.success() {
                 let combined = format!(
                     "{} {}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
+                    decode_windows_cli_output(&out.stdout),
+                    decode_windows_cli_output(&out.stderr)
                 )
                 .to_ascii_lowercase();
                 // Idempotent when already deleted.
@@ -1494,12 +1723,15 @@ pub fn set_wsl_keepalive(distro: &str, enabled: bool) -> Result<WslKeepaliveStat
 
 // ---------- Hub Release Installer Lookup (ONLY invoked on explicit deploy/upgrade) ----------
 
-/// Selects the newest non-draft Hub release (never `desktop-v*`) that includes `install.sh`.
+/// Selects the newest published stable Hub release (never draft, prerelease, or `desktop-v*`)
+/// that includes `install.sh`.
 pub fn select_latest_hub_release_installer(
     releases: &[serde_json::Value],
 ) -> Option<ResolvedHubReleaseInstaller> {
     for rel in releases {
-        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
+            || rel.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
+        {
             continue;
         }
         let tag = rel
@@ -1528,8 +1760,10 @@ pub fn select_latest_hub_release_installer(
             return Some(ResolvedHubReleaseInstaller {
                 tag_name: tag.to_string(),
                 install_script_url: url,
+                manifest_url: find_asset("manifest.json"),
                 linux_x64_url: find_asset("mgs-linux-x64"),
                 linux_arm64_url: find_asset("mgs-linux-arm64"),
+                windows_x64_url: find_asset("mgs-windows-x64.exe"),
             });
         }
     }
@@ -2204,9 +2438,9 @@ fn render_install_binary_block(
     done
   fi
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 240 {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --install-dir "$INSTALL_DIR"
+    curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 60 {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --install-dir "$INSTALL_DIR"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO- --timeout=30 --tries=2 {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --install-dir "$INSTALL_DIR"
+    wget -qO- --dns-timeout=15 --connect-timeout=15 --read-timeout=60 --tries=3 {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --install-dir "$INSTALL_DIR"
   else
     echo "缺少 curl/wget，无法自动下载 mgs" >&2
     exit 1
@@ -2229,7 +2463,7 @@ pub fn build_hub_bootstrap_script(
     repo: &str,
     installer: Option<&ResolvedHubReleaseInstaller>,
 ) -> Result<String, String> {
-    build_hub_bootstrap_script_inner(options, repo, installer, false)
+    build_hub_bootstrap_script_inner(options, repo, installer, false, false)
 }
 
 fn build_hub_bootstrap_script_inner(
@@ -2237,6 +2471,7 @@ fn build_hub_bootstrap_script_inner(
     repo: &str,
     installer: Option<&ResolvedHubReleaseInstaller>,
     pre_upgraded_binary: bool,
+    force_restart_service: bool,
 ) -> Result<String, String> {
     let safe_host = validate_bind_or_remote_host(&options.host, "服务监听地址")?;
     let port = validate_port(options.port, "服务端口")?;
@@ -2264,6 +2499,7 @@ fn build_hub_bootstrap_script_inner(
     let enable_export_flag = if options.enable_mobile_export { "1" } else { "0" };
     let preserve_bind_flag = if options.preserve_existing_bind { "1" } else { "0" };
     let initial_upgraded_binary = if pre_upgraded_binary { "true" } else { "false" };
+    let force_restart_flag = if force_restart_service { "1" } else { "0" };
     let export_enable_args = if options.allow_insecure_lan {
         "node export enable --allow-insecure-lan"
     } else {
@@ -2293,12 +2529,12 @@ fi
     let service_install_invocation = if options.preserve_existing_bind {
         r#"if "$BIN" service install --host "$TARGET_HOST" --port "$TARGET_PORT" >/dev/null 2>&1; then
   SERVICE_MODE="service"
-  if [ "$UPGRADED_BINARY" = "true" ]; then
-    echo "正在重启用户级服务以加载新版二进制..."
+  if [ "$UPGRADED_BINARY" = "true" ] || [ "$FORCE_RESTART_SERVICE" = "1" ]; then
+    echo "正在重启用户级服务以加载当前二进制..."
     "$BIN" service restart >/dev/null
   fi
 else
-  if [ "$UPGRADED_BINARY" = "true" ] && "$BIN" status --json >/dev/null 2>&1; then
+  if { [ "$UPGRADED_BINARY" = "true" ] || [ "$FORCE_RESTART_SERVICE" = "1" ]; } && "$BIN" status --json >/dev/null 2>&1; then
     if check_no_active_tasks; then
       "$BIN" stop >/dev/null 2>&1 || true
       if "$BIN" service install --host "$TARGET_HOST" --port "$TARGET_PORT" >/dev/null 2>&1; then
@@ -2318,12 +2554,12 @@ fi"#
         format!(
             r#"if "$BIN" service install --host {q_host} --port {port} >/dev/null 2>&1; then
   SERVICE_MODE="service"
-  if [ "$UPGRADED_BINARY" = "true" ]; then
-    echo "正在重启用户级服务以加载新版二进制..."
+  if [ "$UPGRADED_BINARY" = "true" ] || [ "$FORCE_RESTART_SERVICE" = "1" ]; then
+    echo "正在重启用户级服务以加载当前二进制..."
     "$BIN" service restart >/dev/null
   fi
 else
-  if [ "$UPGRADED_BINARY" = "true" ] && "$BIN" status --json >/dev/null 2>&1; then
+  if {{ [ "$UPGRADED_BINARY" = "true" ] || [ "$FORCE_RESTART_SERVICE" = "1" ]; }} && "$BIN" status --json >/dev/null 2>&1; then
     if check_no_active_tasks; then
       "$BIN" stop >/dev/null 2>&1 || true
       if "$BIN" service install --host {q_host} --port {port} >/dev/null 2>&1; then
@@ -2365,6 +2601,7 @@ PRESERVE_BIND={preserve_bind_flag}
 MIGRATED_LEGACY_NODE="false"
 MOBILE_EXPORT_ENABLED="false"
 UPGRADED_BINARY="{initial_upgraded_binary}"
+FORCE_RESTART_SERVICE="{force_restart_flag}"
 BACKUP_DIR=""
 
 {POSIX_MGS_DETECTION_HELPERS}
@@ -2967,17 +3204,26 @@ pub fn parse_mobile_export_status_json(val: &serde_json::Value) -> crate::regist
     }
 }
 
-fn emit_log(app: &AppHandle, line: &str, stream: &str) {
+fn emit_log_for(app: &AppHandle, profile_id: Option<&str>, line: &str, stream: &str) {
     let _ = app.emit(
         "desktop:provision-log",
         ProvisionLogEvent {
             line: line.to_string(),
             stream: stream.to_string(),
+            profile_id: profile_id.map(str::to_string),
         },
     );
 }
 
-const DEFAULT_STREAMING_COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
+fn emit_log(app: &AppHandle, line: &str, stream: &str) {
+    emit_log_for(app, None, line, stream);
+}
+
+/// Idle (no-output) timeout for streaming bootstrap/upgrade commands.
+/// Commands that keep producing progress logs are NOT killed prematurely on slow networks.
+const DEFAULT_STREAMING_COMMAND_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Generous upper-bound safety ceiling for any single streaming command (30 minutes).
+const DEFAULT_STREAMING_COMMAND_MAX_TOTAL: Duration = Duration::from_secs(30 * 60);
 
 fn run_command_streaming_with_redaction(
     app: &AppHandle,
@@ -2985,21 +3231,57 @@ fn run_command_streaming_with_redaction(
     stdin_payload: Option<String>,
     secrets: Vec<String>,
 ) -> Result<(Vec<String>, Option<BootstrapJsonLine>), String> {
-    run_command_streaming_with_timeout(
+    run_command_streaming_with_redaction_for(app, None, cmd, stdin_payload, secrets)
+}
+
+fn run_command_streaming_with_redaction_for(
+    app: &AppHandle,
+    profile_id: Option<&str>,
+    cmd: Command,
+    stdin_payload: Option<String>,
+    secrets: Vec<String>,
+) -> Result<(Vec<String>, Option<BootstrapJsonLine>), String> {
+    run_command_streaming_with_timeout_for(
         app,
+        profile_id,
         cmd,
         stdin_payload,
         secrets,
-        DEFAULT_STREAMING_COMMAND_TIMEOUT,
+        DEFAULT_STREAMING_COMMAND_IDLE_TIMEOUT,
+        DEFAULT_STREAMING_COMMAND_MAX_TOTAL,
     )
 }
 
-fn run_command_streaming_with_timeout(
+fn run_command_streaming_with_timeout_for(
     app: &AppHandle,
+    profile_id: Option<&str>,
+    cmd: Command,
+    stdin_payload: Option<String>,
+    secrets: Vec<String>,
+    idle_timeout: Duration,
+    max_total_timeout: Duration,
+) -> Result<(Vec<String>, Option<BootstrapJsonLine>), String> {
+    let app_log = app.clone();
+    let pid_log = profile_id.map(str::to_string);
+    run_command_with_idle_timeout_internal(
+        cmd,
+        stdin_payload,
+        secrets,
+        idle_timeout,
+        max_total_timeout,
+        Arc::new(move |line, stream| {
+            emit_log_for(&app_log, pid_log.as_deref(), line, stream);
+        }),
+    )
+}
+
+fn run_command_with_idle_timeout_internal(
     mut cmd: Command,
     stdin_payload: Option<String>,
     secrets: Vec<String>,
-    timeout: Duration,
+    idle_timeout: Duration,
+    max_total_timeout: Duration,
+    on_log: Arc<dyn Fn(&str, &str) + Send + Sync>,
 ) -> Result<(Vec<String>, Option<BootstrapJsonLine>), String> {
     configure_hidden(&mut cmd);
     cmd.stdin(if stdin_payload.is_some() {
@@ -3013,6 +3295,9 @@ fn run_command_streaming_with_timeout(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("无法启动外部命令: {e}"))?;
+
+    let start = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
 
     let stdin_handle =
         if let (Some(mut stdin_pipe), Some(payload)) = (child.stdin.take(), stdin_payload) {
@@ -3028,16 +3313,18 @@ fn run_command_streaming_with_timeout(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let app_err = app.clone();
+    let log_err = Arc::clone(&on_log);
+    let act_err = Arc::clone(&last_activity_ms);
     let err_secrets = secrets.clone();
     let stderr_handle = std::thread::spawn(move || {
         let refs: Vec<&str> = err_secrets.iter().map(String::as_str).collect();
         let mut lines = Vec::new();
         if let Some(err_stream) = stderr {
             for line in BufReader::new(err_stream).lines().map_while(Result::ok) {
+                act_err.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
                 let clean = redact_secrets_in_text(line.trim_end(), &refs);
                 if !clean.is_empty() {
-                    emit_log(&app_err, &clean, "stderr");
+                    log_err(&clean, "stderr");
                     lines.push(clean);
                 }
             }
@@ -3045,7 +3332,8 @@ fn run_command_streaming_with_timeout(
         lines
     });
 
-    let app_out = app.clone();
+    let log_out = Arc::clone(&on_log);
+    let act_out = Arc::clone(&last_activity_ms);
     let out_secrets = secrets.clone();
     let stdout_handle = std::thread::spawn(move || {
         let refs: Vec<&str> = out_secrets.iter().map(String::as_str).collect();
@@ -3053,6 +3341,7 @@ fn run_command_streaming_with_timeout(
         let mut parsed_json: Option<BootstrapJsonLine> = None;
         if let Some(out_stream) = stdout {
             for line in BufReader::new(out_stream).lines().map_while(Result::ok) {
+                act_out.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
                 let clean = redact_secrets_in_text(line.trim_end(), &refs);
                 if clean.is_empty() {
                     continue;
@@ -3063,26 +3352,38 @@ fn run_command_streaming_with_timeout(
                         continue;
                     }
                 }
-                emit_log(&app_out, &clean, "stdout");
+                log_out(&clean, "stdout");
                 logs.push(clean);
             }
         }
         (logs, parsed_json)
     });
 
-    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let elapsed = start.elapsed();
+                let last_ms = last_activity_ms.load(Ordering::Relaxed);
+                let idle_elapsed = elapsed.saturating_sub(Duration::from_millis(last_ms));
+                if idle_elapsed >= idle_timeout {
                     let _ = child.kill();
                     let _ = child.wait();
                     let msg = format!(
-                        "部署/升级命令执行超时（超过 {} 秒），请检查网络连接或目标设备状态后重试",
-                        timeout.as_secs()
+                        "部署/升级命令连续 {} 秒无新输出（疑似卡死），请检查网络连接或目标设备状态后重试",
+                        idle_timeout.as_secs()
                     );
-                    emit_log(app, &msg, "stderr");
+                    on_log(&msg, "stderr");
+                    return Err(msg);
+                }
+                if elapsed >= max_total_timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let msg = format!(
+                        "部署/升级命令总耗时超过 {} 分钟上限，已中止",
+                        max_total_timeout.as_secs() / 60
+                    );
+                    on_log(&msg, "stderr");
                     return Err(msg);
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -3112,12 +3413,22 @@ fn run_command_streaming_with_timeout(
     Ok((logs, parsed_json))
 }
 
+fn run_command_streaming_for(
+    app: &AppHandle,
+    profile_id: Option<&str>,
+    cmd: Command,
+    stdin_payload: Option<String>,
+) -> Result<(Vec<String>, Option<BootstrapJsonLine>), String> {
+    run_command_streaming_with_redaction_for(app, profile_id, cmd, stdin_payload, Vec::new())
+}
+
+#[allow(dead_code)]
 fn run_command_streaming(
     app: &AppHandle,
     cmd: Command,
     stdin_payload: Option<String>,
 ) -> Result<(Vec<String>, Option<BootstrapJsonLine>), String> {
-    run_command_streaming_with_redaction(app, cmd, stdin_payload, Vec::new())
+    run_command_streaming_for(app, None, cmd, stdin_payload)
 }
 
 fn provision_result_from_bootstrap(
@@ -3166,15 +3477,284 @@ pub async fn wait_for_hub_probe_with_scope_local(
     last
 }
 
+/// Pure-Rust FIPS 180-4 SHA-256 helper (zero external crate dependencies, streaming 64 KiB chunks).
+struct Sha256State {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256State {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        self.h[0] = self.h[0].wrapping_add(a);
+        self.h[1] = self.h[1].wrapping_add(b);
+        self.h[2] = self.h[2].wrapping_add(c);
+        self.h[3] = self.h[3].wrapping_add(d);
+        self.h[4] = self.h[4].wrapping_add(e);
+        self.h[5] = self.h[5].wrapping_add(f);
+        self.h[6] = self.h[6].wrapping_add(g);
+        self.h[7] = self.h[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        if self.buf_len > 56 {
+            let pad = [0u8; 64];
+            let rem = 64 - self.buf_len;
+            self.update(&pad[..rem]);
+        }
+        if self.buf_len < 56 {
+            let pad = [0u8; 56];
+            let rem = 56 - self.buf_len;
+            self.update(&pad[..rem]);
+        }
+        self.update(&bit_len.to_be_bytes());
+        let mut out = String::with_capacity(64);
+        for word in self.h {
+            out.push_str(&format!("{word:08x}"));
+        }
+        out
+    }
+}
+
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut state = Sha256State::new();
+    state.update(bytes);
+    state.finalize_hex()
+}
+
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("打开文件计算 SHA-256 失败 ({}): {e}", path.display()))?;
+    let mut state = Sha256State::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| format!("读取文件计算 SHA-256 失败 ({}): {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        state.update(&chunk[..n]);
+    }
+    Ok(state.finalize_hex())
+}
+
+/// Extracts the validated 64-char lowercase hex SHA-256 for an artifact (e.g. `mgs-windows-x64.exe`
+/// or `mgs-linux-x64`) from a release `manifest.json`.
+pub fn extract_manifest_sha256(manifest: &serde_json::Value, artifact: &str) -> Option<String> {
+    let key = artifact.strip_prefix("mgs-").unwrap_or(artifact);
+    let binaries = manifest.get("binaries")?.as_object()?;
+    let entry = binaries.get(key).or_else(|| {
+        binaries
+            .values()
+            .find(|v| v.get("file").and_then(|f| f.as_str()) == Some(artifact))
+    })?;
+    let raw = entry.get("sha256")?.as_str()?.trim().to_ascii_lowercase();
+    if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+async fn verify_downloaded_binary_sha256(
+    manifest_url: &str,
+    artifact: &str,
+    file_path: &Path,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .user_agent(format!("MangosteenDesktop/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("初始化校验客户端失败: {e}"))?;
+    let resp = client
+        .get(manifest_url)
+        .send()
+        .await
+        .map_err(|e| format!("下载 release manifest.json 失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "下载 release manifest.json 失败 (HTTP {})",
+            resp.status().as_u16()
+        ));
+    }
+    let manifest: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 manifest.json 失败: {e}"))?;
+    let expected = extract_manifest_sha256(&manifest, artifact).ok_or_else(|| {
+        format!("manifest.json 缺少 {artifact} 的有效 SHA-256 校验值")
+    })?;
+    let p = file_path.to_path_buf();
+    let actual = tauri::async_runtime::spawn_blocking(move || sha256_file_hex(&p))
+        .await
+        .map_err(|e| format!("计算 SHA-256 任务异常: {e}"))??;
+    if actual != expected {
+        return Err(format!(
+            "{artifact} SHA-256 校验失败（期望 {expected}，实际 {actual}），已中止安装"
+        ));
+    }
+    Ok(())
+}
+
+/// Stages a downloaded binary onto the target directory's volume first, then swaps it into
+/// `target_path` atomically (using rename-aside for running Windows executables) and restores
+/// the original binary if the final swap fails.
+pub fn install_staged_binary_atomically(src_tmp: &Path, target_path: &Path) -> Result<(), String> {
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| "无法解析目标二进制所在目录".to_string())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("创建本机 Runtime 目录失败 ({}): {e}", parent.display()))?;
+
+    // 1. Stage on the SAME volume/directory before touching the installed executable.
+    let staged_name = format!(
+        ".{}.new-{}",
+        target_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mgs"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let staged_path = parent.join(staged_name);
+    if let Err(copy_err) = std::fs::copy(src_tmp, &staged_path) {
+        let _ = std::fs::remove_file(&staged_path);
+        return Err(format!("暂存新版本二进制到目标卷失败: {copy_err}"));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o755));
+    }
+
+    // 2. Rename existing executable aside on the same volume, swap staged file in, and roll back on failure.
+    let old_path = target_path.with_extension("exe.old");
+    let mut moved_old = false;
+    if target_path.is_file() {
+        let _ = std::fs::remove_file(&old_path);
+        if let Err(backup_err) = std::fs::rename(target_path, &old_path) {
+            let _ = std::fs::remove_file(&staged_path);
+            return Err(format!("备份现有本机 Runtime 失败: {backup_err}"));
+        }
+        moved_old = true;
+    }
+
+    if let Err(swap_err) = std::fs::rename(&staged_path, target_path) {
+        let _ = std::fs::remove_file(&staged_path);
+        if moved_old {
+            let _ = std::fs::rename(&old_path, target_path);
+        }
+        return Err(format!("替换本机 Runtime 失败（已回滚原版本）: {swap_err}"));
+    }
+
+    let _ = std::fs::remove_file(src_tmp);
+    Ok(())
+}
+
 /// Runs native Windows install, upgrade, or startup using the seeded or installed `mgs.exe`.
 async fn provision_or_upgrade_windows_local_runtime(
     app: &AppHandle,
+    profile_id: Option<&str>,
     options: &HubBootstrapOptions,
     allow_remote_download: bool,
 ) -> Result<ProvisionResult, String> {
     let mut logs: Vec<String> = Vec::new();
     let mut upgraded_binary = false;
-    let mut seeded_build_info: Option<MgsBinaryBuildInfo> = None;
+    let mut current_build_info: Option<MgsBinaryBuildInfo> = None;
 
     let app_for_seed = app.clone();
     match tauri::async_runtime::spawn_blocking(move || ensure_seeded_local_mgs_binary(&app_for_seed))
@@ -3182,76 +3762,155 @@ async fn provision_or_upgrade_windows_local_runtime(
         .map_err(|e| format!("释放内置 Windows Runtime 任务异常: {e}"))?
     {
         Ok(Some(outcome)) => {
+            current_build_info = outcome.build_info.clone();
             if outcome.seeded {
                 upgraded_binary = outcome.upgraded;
-                seeded_build_info = outcome.build_info.clone();
                 let msg = format!(
                     "已从桌面端离线释放本机 Runtime 至 {} ({})",
                     outcome.path.display(),
                     outcome.version.as_deref().unwrap_or("bundled")
                 );
-                emit_log(app, &msg, "stdout");
+                emit_log_for(app, profile_id, &msg, "stdout");
                 logs.push(msg);
             }
         }
         Ok(None) => {}
         Err(err) => {
-            emit_log(app, &format!("离线种子释放跳过：{err}"), "stderr");
-            logs.push(format!("离线种子释放跳过：{err}"));
+            let msg = format!("离线种子释放跳过：{err}");
+            emit_log_for(app, profile_id, &msg, "stderr");
+            logs.push(msg);
         }
     }
 
     let mut mgs_bin = find_local_mgs_binary();
-    let repo = release_repo();
-    let should_remote_windows_install = if !allow_remote_download {
-        false
-    } else if mgs_bin.is_none() {
-        true
-    } else if options.force_upgrade {
-        if !upgraded_binary {
-            true
-        } else {
-            matches!(
-                resolve_latest_hub_installer(&repo).await,
-                Ok(rel) if release_is_newer_than_build(&rel.tag_name, seeded_build_info.as_ref())
-            )
+    if current_build_info.is_none() {
+        if let Some(ref existing) = mgs_bin {
+            let p = existing.clone();
+            current_build_info = tauri::async_runtime::spawn_blocking(move || probe_mgs_binary_build_info(&p))
+                .await
+                .ok()
+                .flatten();
         }
-    } else {
-        false
-    };
-    if should_remote_windows_install {
-        let script_url = format!(
-            "https://raw.githubusercontent.com/{repo}/main/scripts/install.ps1"
-        );
-        emit_log(
-            app,
-            &format!("正在通过 PowerShell 安装/升级 Windows Runtime ({script_url})..."),
-            "stdout",
-        );
-        let ps_cmd = format!(
-            "$s = Invoke-RestMethod -Uri '{url}'; & ([ScriptBlock]::Create($s)) -Repo '{repo}' -NoService",
-            url = script_url.replace('\'', "''"),
-            repo = repo.replace('\'', "''"),
-        );
-        let app_clone = app.clone();
-        let (ps_logs, _) = tauri::async_runtime::spawn_blocking(move || {
-            let mut cmd = Command::new("powershell.exe");
-            configure_hidden(&mut cmd);
-            cmd.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &ps_cmd,
-            ]);
-            run_command_streaming(&app_clone, cmd, None)
-        })
-        .await
-        .map_err(|e| format!("PowerShell 安装 Windows Runtime 任务异常: {e}"))??;
-        logs.extend(ps_logs);
-        upgraded_binary = true;
-        mgs_bin = find_local_mgs_binary();
+    }
+
+    let repo = release_repo();
+    let check_remote = allow_remote_download && (mgs_bin.is_none() || options.force_upgrade);
+    if check_remote {
+        let msg = "正在检查已发布的独立 Hub 版本…".to_string();
+        emit_log_for(app, profile_id, &msg, "stdout");
+        logs.push(msg);
+
+        match resolve_latest_hub_installer(&repo).await {
+            Ok(rel) => {
+                let needs_remote = mgs_bin.is_none()
+                    || release_is_newer_than_build(&rel.tag_name, current_build_info.as_ref());
+                if !needs_remote {
+                    let cur_ver = current_build_info
+                        .as_ref()
+                        .map(|b| b.version.as_str())
+                        .unwrap_or("最新");
+                    let up_to_date_msg = format!(
+                        "本机 Windows Runtime 已是最新版本（v{cur_ver}，随桌面端同步；最新独立发布 {}），无需重新下载。",
+                        rel.tag_name
+                    );
+                    emit_log_for(app, profile_id, &up_to_date_msg, "stdout");
+                    logs.push(up_to_date_msg);
+                } else if let (Some(win_url), Some(manifest_url)) = (
+                    rel.windows_x64_url.as_deref(),
+                    rel.manifest_url.as_deref(),
+                ) {
+                    let tmp_bin = download_hub_binary_on_host(
+                        app,
+                        profile_id,
+                        win_url,
+                        "mgs-windows-x64.exe",
+                        &rel.tag_name,
+                    )
+                    .await?;
+                    emit_log_for(
+                        app,
+                        profile_id,
+                        "正在校验 mgs-windows-x64.exe 的 SHA-256 摘要…",
+                        "stdout",
+                    );
+                    if let Err(err) = verify_downloaded_binary_sha256(
+                        manifest_url,
+                        "mgs-windows-x64.exe",
+                        &tmp_bin,
+                    )
+                    .await
+                    {
+                        let _ = std::fs::remove_file(&tmp_bin);
+                        return Err(err);
+                    }
+                    let install_res = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
+                        let target_path = default_user_mgs_install_path()
+                            .ok_or_else(|| "无法解析本机 Windows Runtime 安装目录".to_string())?;
+                        install_staged_binary_atomically(&tmp_bin, &target_path)?;
+                        #[cfg(target_os = "windows")]
+                        if let Some(parent) = target_path.parent() {
+                            ensure_windows_user_path_entry(parent);
+                        }
+                        Ok(target_path)
+                    })
+                    .await
+                    .map_err(|e| format!("安装本机 Windows Runtime 任务异常: {e}"))??;
+                    let ok_msg = format!(
+                        "SHA-256 校验通过，已更新本机 Windows Runtime 至 {} ({})",
+                        install_res.display(),
+                        rel.tag_name
+                    );
+                    emit_log_for(app, profile_id, &ok_msg, "stdout");
+                    logs.push(ok_msg);
+                    upgraded_binary = true;
+                    mgs_bin = Some(install_res);
+                } else {
+                    let script_url = format!(
+                        "https://raw.githubusercontent.com/{repo}/main/scripts/install.ps1"
+                    );
+                    let ps_log = format!(
+                        "正在通过 PowerShell 安装/升级 Windows Runtime ({}, {})…",
+                        rel.tag_name, script_url
+                    );
+                    emit_log_for(app, profile_id, &ps_log, "stdout");
+                    logs.push(ps_log);
+                    let ps_cmd = format!(
+                        "$s = Invoke-RestMethod -Uri '{url}'; & ([ScriptBlock]::Create($s)) -Repo '{repo}' -Version '{ver}' -NoService",
+                        url = script_url.replace('\'', "''"),
+                        repo = repo.replace('\'', "''"),
+                        ver = rel.tag_name.replace('\'', "''"),
+                    );
+                    let app_clone = app.clone();
+                    let pid_owned = profile_id.map(str::to_string);
+                    let (ps_logs, _) = tauri::async_runtime::spawn_blocking(move || {
+                        let mut cmd = Command::new("powershell.exe");
+                        configure_hidden(&mut cmd);
+                        cmd.args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-Command",
+                            &ps_cmd,
+                        ]);
+                        run_command_streaming_for(&app_clone, pid_owned.as_deref(), cmd, None)
+                    })
+                    .await
+                    .map_err(|e| format!("PowerShell 安装 Windows Runtime 任务异常: {e}"))??;
+                    logs.extend(ps_logs);
+                    upgraded_binary = true;
+                    mgs_bin = find_local_mgs_binary();
+                }
+            }
+            Err(err) => {
+                if mgs_bin.is_none() {
+                    return Err(format!("无法获取最新 Hub 安装包：{err}；请检查网络或 GitHub 访问后重试"));
+                }
+                let warn_msg = format!("检查远端独立版本跳过（将保留当前本机 Runtime）：{err}");
+                emit_log_for(app, profile_id, &warn_msg, "stderr");
+                logs.push(warn_msg);
+            }
+        }
     }
 
     let Some(bin) = mgs_bin else {
@@ -3267,6 +3926,7 @@ async fn provision_or_upgrade_windows_local_runtime(
     let port_str = options.port.to_string();
     let force_restart = options.force_upgrade || upgraded_binary;
     let app_clone = app.clone();
+    let pid_owned = profile_id.map(str::to_string);
     let (start_logs, _) = tauri::async_runtime::spawn_blocking(move || {
         // Check if managed scheduled-task service is already installed; if so, restart/start via service manager
         // so Desktop and CLI never fight over `runtime.lock`.
@@ -3294,7 +3954,7 @@ async fn provision_or_upgrade_windows_local_runtime(
         } else {
             cmd.args(["start", "--host", &host_arg, "--port", &port_str]);
         }
-        run_command_streaming(&app_clone, cmd, None)
+        run_command_streaming_for(&app_clone, pid_owned.as_deref(), cmd, None)
     })
     .await
     .map_err(|e| format!("启动本机 Windows Runtime 任务异常: {e}"))??;
@@ -3361,27 +4021,34 @@ fn resolve_macos_login_shell_path() -> Option<String> {
 /// Always checks/seeds the Desktop-bundled runtime binary first for offline OOB support.
 pub async fn provision_or_upgrade_local_runtime(
     app: &AppHandle,
+    profile_id: Option<&str>,
     options: &HubBootstrapOptions,
     allow_remote_download: bool,
 ) -> Result<ProvisionResult, String> {
     if cfg!(target_os = "windows") {
-        return provision_or_upgrade_windows_local_runtime(app, options, allow_remote_download)
-            .await;
+        return provision_or_upgrade_windows_local_runtime(
+            app,
+            profile_id,
+            options,
+            allow_remote_download,
+        )
+        .await;
     }
 
     // Seed bundled macOS/Linux binary into `~/.local/bin/mgs` first so fresh Desktop installs work 100% offline.
     let app_for_seed = app.clone();
     let mut seed_upgraded = false;
-    let mut seeded_build_info: Option<MgsBinaryBuildInfo> = None;
+    let mut current_build_info: Option<MgsBinaryBuildInfo> = None;
     if let Ok(Ok(Some(outcome))) =
         tauri::async_runtime::spawn_blocking(move || ensure_seeded_local_mgs_binary(&app_for_seed))
             .await
     {
+        current_build_info = outcome.build_info.clone();
         if outcome.seeded {
             seed_upgraded = outcome.upgraded;
-            seeded_build_info = outcome.build_info.clone();
-            emit_log(
+            emit_log_for(
                 app,
+                profile_id,
                 &format!(
                     "已从桌面端离线释放本机 Runtime 至 {} ({})",
                     outcome.path.display(),
@@ -3389,6 +4056,16 @@ pub async fn provision_or_upgrade_local_runtime(
                 ),
                 "stdout",
             );
+        }
+    }
+    if current_build_info.is_none() {
+        if let Some(existing) = find_local_mgs_binary() {
+            current_build_info = tauri::async_runtime::spawn_blocking(move || {
+                probe_mgs_binary_build_info(&existing)
+            })
+            .await
+            .ok()
+            .flatten();
         }
     }
 
@@ -3402,12 +4079,28 @@ pub async fn provision_or_upgrade_local_runtime(
         options.force_upgrade,
         allow_remote_download,
     ) {
-        emit_log(app, "正在查询最新已发布的 Hub 独立安装包...", "stdout");
+        emit_log_for(app, profile_id, "正在查询最新已发布的 Hub 独立安装包…", "stdout");
         match resolve_latest_hub_installer(&repo).await {
-            Ok(rel) if !seed_upgraded || release_is_newer_than_build(&rel.tag_name, seeded_build_info.as_ref()) => {
+            Ok(rel)
+                if matches!(mgs_state, TargetMgsState::Missing | TargetMgsState::Outdated)
+                    || release_is_newer_than_build(&rel.tag_name, current_build_info.as_ref()) =>
+            {
                 Some(rel)
             }
-            Ok(_) => {
+            Ok(rel) => {
+                let cur_ver = current_build_info
+                    .as_ref()
+                    .map(|b| b.version.as_str())
+                    .unwrap_or("最新");
+                emit_log_for(
+                    app,
+                    profile_id,
+                    &format!(
+                        "本机 Runtime 已是最新版本（v{cur_ver}，最新独立发布 {}），无需重新下载。",
+                        rel.tag_name
+                    ),
+                    "stdout",
+                );
                 effective_force_upgrade = false;
                 None
             }
@@ -3415,7 +4108,9 @@ pub async fn provision_or_upgrade_local_runtime(
                 if seed_upgraded {
                     effective_force_upgrade = false;
                     None
-                } else if options.force_upgrade || matches!(mgs_state, TargetMgsState::Missing | TargetMgsState::Outdated) {
+                } else if options.force_upgrade
+                    || matches!(mgs_state, TargetMgsState::Missing | TargetMgsState::Outdated)
+                {
                     return Err(format!("无法获取最新 Hub 安装包：{err}；请检查网络或 GitHub 访问后重试"));
                 } else {
                     None
@@ -3431,8 +4126,17 @@ pub async fn provision_or_upgrade_local_runtime(
 
     let mut script_opts = options.clone();
     script_opts.force_upgrade = effective_force_upgrade;
-    let script = build_hub_bootstrap_script_inner(&script_opts, &repo, installer.as_ref(), seed_upgraded)?;
+    // Decide restart independently of download so local repair still reloads a stale in-memory daemon.
+    let force_restart_service = options.force_upgrade || seed_upgraded;
+    let script = build_hub_bootstrap_script_inner(
+        &script_opts,
+        &repo,
+        installer.as_ref(),
+        seed_upgraded,
+        force_restart_service,
+    )?;
     let app_clone = app.clone();
+    let pid_owned = profile_id.map(str::to_string);
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("sh");
         cmd.arg("-s");
@@ -3440,7 +4144,7 @@ pub async fn provision_or_upgrade_local_runtime(
         if let Some(login_path) = resolve_macos_login_shell_path() {
             cmd.env("PATH", login_path);
         }
-        run_command_streaming(&app_clone, cmd, Some(script))
+        run_command_streaming_for(&app_clone, pid_owned.as_deref(), cmd, Some(script))
     })
     .await
     .map_err(|e| format!("本机 Runtime 任务异常: {e}"))??;
@@ -3673,107 +4377,377 @@ echo "MGS_PUSH_STATUS=installed"
     )
 }
 
-async fn download_hub_binary_on_host(
-    app: &AppHandle,
+/// Per-chunk stall timeout: abort/retry only if ZERO bytes arrive for 60 seconds.
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Generous upper-bound total ceiling (45 minutes) so slow-but-active links are never killed at 5 minutes.
+const DOWNLOAD_MAX_TOTAL_DURATION: Duration = Duration::from_secs(45 * 60);
+const DOWNLOAD_MAX_RETRIES: usize = 3;
+
+/// Parses an HTTP `Content-Range: bytes start-end/total` header into `(start, end, Option<total>)`.
+pub fn parse_content_range(header_value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let body = header_value.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_str) = body.split_once('/')?;
+    let (start_str, end_str) = range_part.trim().split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = match total_str.trim() {
+        "*" => None,
+        s => Some(s.parse::<u64>().ok().filter(|n| *n > 0)?),
+    };
+    Some((start, end, total))
+}
+
+/// Parses total entity length from an HTTP `Content-Range: bytes start-end/total` header.
+pub fn parse_content_range_total(header_value: &str) -> Option<u64> {
+    parse_content_range(header_value).and_then(|(_, _, total)| total)
+}
+
+fn extract_entity_validator(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get(reqwest::header::ETAG)
+        .or_else(|| headers.get(reqwest::header::LAST_MODIFIED))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Formats instantaneous or average transfer speed in human-readable units.
+pub fn format_transfer_speed(bytes: u64, elapsed: Duration) -> String {
+    let secs = elapsed.as_secs_f64();
+    if secs <= 0.0 || bytes == 0 {
+        return "0 KB/s".to_string();
+    }
+    let bps = bytes as f64 / secs;
+    if bps >= 1_048_576.0 {
+        format!("{:.1} MB/s", bps / 1_048_576.0)
+    } else if bps >= 1024.0 {
+        format!("{:.0} KB/s", bps / 1024.0)
+    } else {
+        format!("{:.0} B/s", bps)
+    }
+}
+
+/// Streams a remote artifact to a temporary file using stall detection (no short 5-minute wall-clock
+/// kill), automatic HTTP `Range` resume on transient mid-stream drops, and real-time speed logging.
+async fn download_url_to_temp_file<F>(
     url: &str,
     artifact: &str,
     tag: &str,
-) -> Result<PathBuf, String> {
+    stall_timeout: Duration,
+    max_total_duration: Duration,
+    max_retries: usize,
+    on_log: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(&str, &str),
+{
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(20))
         .user_agent(format!("MangosteenDesktop/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
 
-    emit_log(
-        app,
-        &format!("正在通过本机网络下载 {artifact} ({tag})..."),
+    on_log(
+        &format!("正在通过本机网络下载 {artifact} ({tag})…"),
         "stdout",
     );
 
-    let mut resp = tokio::time::timeout(Duration::from_secs(30), client.get(url).send())
-        .await
-        .map_err(|_| format!("连接 GitHub 下载 {artifact} 超时（30 秒），请检查网络或代理设置"))?
-        .map_err(|e| format!("下载 {artifact} 失败: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!(
-            "下载 {artifact} 失败 (HTTP {})",
-            resp.status().as_u16()
-        ));
-    }
-
-    let total_bytes = resp.content_length();
     let tmp_path = std::env::temp_dir().join(format!(
         "mangosteen-{artifact}-{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
-    let mut file = std::fs::File::create(&tmp_path)
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_path)
         .map_err(|e| format!("创建临时下载文件失败: {e}"))?;
 
+    let started_at = Instant::now();
+    let overall_deadline = started_at + max_total_duration;
     let mut downloaded: u64 = 0;
-    let mut last_logged = Instant::now();
-    let mut last_pct: u64 = 0;
-    let overall_deadline = Instant::now() + Duration::from_secs(300);
+    let mut expected_total: Option<u64> = None;
+    let mut entity_validator: Option<String> = None;
+    let mut attempt: usize = 0;
 
     loop {
         if Instant::now() >= overall_deadline {
             drop(file);
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("下载 {artifact} 超过 5 分钟未完成，已中止"));
+            return Err(format!(
+                "下载 {artifact} 总耗时超过 {} 分钟上限，已中止",
+                max_total_duration.as_secs() / 60
+            ));
         }
-        let next_chunk = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
-            .await
-            .map_err(|_| {
-                let _ = std::fs::remove_file(&tmp_path);
-                format!("下载 {artifact} 连续 30 秒无数据传输（网络中断或被限速），请检查代理后重试")
-            })?
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
-                format!("读取 {artifact} 下载流失败: {e}")
-            })?;
 
-        let Some(chunk) = next_chunk else {
-            break;
-        };
-        if let Err(e) = file.write_all(&chunk) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("写入临时下载文件失败: {e}"));
-        }
-        downloaded += chunk.len() as u64;
-
-        let should_log = if let Some(total) = total_bytes.filter(|t| *t > 0) {
-            let pct = (downloaded * 100 / total).min(100);
-            pct >= last_pct + 10 || last_logged.elapsed() >= Duration::from_secs(2)
-        } else {
-            last_logged.elapsed() >= Duration::from_secs(2)
-        };
-        if should_log {
-            last_logged = Instant::now();
-            if let Some(total) = total_bytes.filter(|t| *t > 0) {
-                let pct = (downloaded * 100 / total).min(100);
-                last_pct = pct;
-                emit_log(
-                    app,
-                    &format!(
-                        "正在下载 {artifact} ({tag})：{pct}% ({:.1} / {:.1} MB)",
-                        downloaded as f64 / 1_048_576.0,
-                        total as f64 / 1_048_576.0
-                    ),
-                    "stdout",
-                );
-            } else {
-                emit_log(
-                    app,
-                    &format!(
-                        "正在下载 {artifact} ({tag})：已下载 {:.1} MB...",
-                        downloaded as f64 / 1_048_576.0
-                    ),
-                    "stdout",
-                );
+        let mut req = client.get(url);
+        if downloaded > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={downloaded}-"));
+            if let Some(ref validator) = entity_validator {
+                req = req.header(reqwest::header::IF_RANGE, validator);
             }
         }
+
+        let send_res = tokio::time::timeout(Duration::from_secs(30), req.send()).await;
+        let mut resp = match send_res {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                if attempt < max_retries {
+                    attempt += 1;
+                    on_log(
+                        &format!(
+                            "下载 {artifact} 连接波动（{e}），2 秒后尝试第 {attempt}/{max_retries} 次断点续传…"
+                        ),
+                        "stderr",
+                    );
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("下载 {artifact} 失败: {e}"));
+            }
+            Err(_) => {
+                if attempt < max_retries {
+                    attempt += 1;
+                    on_log(
+                        &format!(
+                            "连接下载服务器超时，2 秒后尝试第 {attempt}/{max_retries} 次重试…"
+                        ),
+                        "stderr",
+                    );
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "连接下载 {artifact} 超时（30 秒），请检查网络或代理设置"
+                ));
+            }
+        };
+
+        let status = resp.status();
+        let resp_validator = extract_entity_validator(resp.headers());
+        if downloaded > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            // If we already have all bytes, complete cleanly; otherwise restart from 0.
+            if expected_total.is_some_and(|t| downloaded >= t) {
+                break;
+            }
+            downloaded = 0;
+            expected_total = None;
+            entity_validator = None;
+            file.set_len(0)
+                .and_then(|_| file.seek(SeekFrom::Start(0)))
+                .map_err(|e| format!("重置临时下载文件失败: {e}"))?;
+            continue;
+        }
+        if !status.is_success() {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("下载 {artifact} 失败 (HTTP {})", status.as_u16()));
+        }
+
+        if downloaded > 0 && status == reqwest::StatusCode::OK {
+            // Origin ignored Range or If-Range detected a changed artifact; restart cleanly from 0.
+            downloaded = 0;
+            expected_total = resp.content_length().filter(|t| *t > 0);
+            entity_validator = resp_validator;
+            file.set_len(0)
+                .and_then(|_| file.seek(SeekFrom::Start(0)))
+                .map_err(|e| format!("重置临时下载文件失败: {e}"))?;
+        } else if downloaded > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+            // Strictly validate Content-Range start offset, total length, and entity validator
+            // so we NEVER concatenate bytes from two different artifacts or misaligned ranges.
+            let parsed_range = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range);
+            let range_matches = parsed_range.is_some_and(|(start, _end, total)| {
+                start == downloaded
+                    && match (expected_total, total) {
+                        (Some(exp), Some(got)) => exp == got,
+                        _ => true,
+                    }
+            });
+            let validator_matches = match (&entity_validator, &resp_validator) {
+                (Some(exp), Some(got)) => exp == got,
+                _ => true,
+            };
+            if !range_matches || !validator_matches {
+                downloaded = 0;
+                expected_total = None;
+                entity_validator = None;
+                file.set_len(0)
+                    .and_then(|_| file.seek(SeekFrom::Start(0)))
+                    .map_err(|e| format!("重置临时下载文件失败: {e}"))?;
+                if attempt < max_retries {
+                    attempt += 1;
+                    on_log(
+                        &format!(
+                            "续传响应的区间或文件标识与本地分片不一致，正在重新从头下载（第 {attempt}/{max_retries} 次）…"
+                        ),
+                        "stderr",
+                    );
+                    continue;
+                }
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "下载 {artifact} 续传校验失败（远端文件可能已变更），请重试"
+                ));
+            }
+            file.seek(SeekFrom::End(0))
+                .map_err(|e| format!("定位续传文件偏移失败: {e}"))?;
+            if expected_total.is_none() {
+                expected_total = parsed_range
+                    .and_then(|(_, _, total)| total)
+                    .or_else(|| resp.content_length().map(|rem| downloaded + rem));
+            }
+            if entity_validator.is_none() {
+                entity_validator = resp_validator;
+            }
+        } else if downloaded == 0 {
+            if expected_total.is_none() {
+                expected_total = resp.content_length().filter(|t| *t > 0);
+            }
+            if entity_validator.is_none() {
+                entity_validator = resp_validator;
+            }
+        }
+
+        let mut last_logged = Instant::now();
+        let mut last_pct: u64 = expected_total
+            .map(|t| (downloaded * 100 / t).min(100))
+            .unwrap_or(0);
+        let mut window_started = Instant::now();
+        let mut window_bytes: u64 = 0;
+        let mut need_retry_reason: Option<String> = None;
+
+        loop {
+            if Instant::now() >= overall_deadline {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "下载 {artifact} 总耗时超过 {} 分钟上限，已中止",
+                    max_total_duration.as_secs() / 60
+                ));
+            }
+
+            let next_chunk = match tokio::time::timeout(stall_timeout, resp.chunk()).await {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(e)) => {
+                    need_retry_reason = Some(format!("传输中断（{e}）"));
+                    break;
+                }
+                Err(_) => {
+                    need_retry_reason = Some(format!(
+                        "连续 {} 秒无数据传输",
+                        stall_timeout.as_secs()
+                    ));
+                    break;
+                }
+            };
+
+            let Some(chunk) = next_chunk else {
+                break;
+            };
+            if let Err(e) = file.write_all(&chunk) {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("写入临时下载文件失败: {e}"));
+            }
+            let chunk_len = chunk.len() as u64;
+            downloaded += chunk_len;
+            window_bytes += chunk_len;
+
+            let should_log = if let Some(total) = expected_total {
+                let pct = (downloaded * 100 / total).min(100);
+                pct >= last_pct + 10 || last_logged.elapsed() >= Duration::from_secs(2)
+            } else {
+                last_logged.elapsed() >= Duration::from_secs(2)
+            };
+            if should_log {
+                let speed = format_transfer_speed(window_bytes, window_started.elapsed());
+                last_logged = Instant::now();
+                if window_started.elapsed() >= Duration::from_secs(4) {
+                    window_started = Instant::now();
+                    window_bytes = 0;
+                }
+                if let Some(total) = expected_total {
+                    let pct = (downloaded * 100 / total).min(100);
+                    last_pct = pct;
+                    on_log(
+                        &format!(
+                            "正在下载 {artifact} ({tag})：{pct}% ({:.1} / {:.1} MB · {speed})",
+                            downloaded as f64 / 1_048_576.0,
+                            total as f64 / 1_048_576.0
+                        ),
+                        "stdout",
+                    );
+                } else {
+                    on_log(
+                        &format!(
+                            "正在下载 {artifact} ({tag})：已下载 {:.1} MB ({speed})…",
+                            downloaded as f64 / 1_048_576.0
+                        ),
+                        "stdout",
+                    );
+                }
+            }
+        }
+
+        if let Some(reason) = need_retry_reason {
+            let _ = file.flush();
+            if attempt < max_retries {
+                attempt += 1;
+                on_log(
+                    &format!(
+                        "下载 {artifact} {reason}，正在从 {:.1} MB 处第 {attempt}/{max_retries} 次断点续传…",
+                        downloaded as f64 / 1_048_576.0
+                    ),
+                    "stderr",
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "下载 {artifact} 失败（{reason}，已重试 {max_retries} 次），请检查网络或代理后重试"
+            ));
+        }
+
+        if let Some(total) = expected_total {
+            if downloaded < total {
+                let _ = file.flush();
+                if attempt < max_retries {
+                    attempt += 1;
+                    on_log(
+                        &format!(
+                            "下载 {artifact} 提前结束（已收 {:.1} / {:.1} MB），正在第 {attempt}/{max_retries} 次断点续传…",
+                            downloaded as f64 / 1_048_576.0,
+                            total as f64 / 1_048_576.0
+                        ),
+                        "stderr",
+                    );
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "下载 {artifact} 不完整（{downloaded}/{total} 字节），请重试"
+                ));
+            }
+        }
+
+        break;
     }
 
     if let Err(e) = file.flush() {
@@ -3786,10 +4760,10 @@ async fn download_hub_binary_on_host(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("下载 {artifact} 失败：文件为空"));
     }
-    emit_log(
-        app,
+    let avg_speed = format_transfer_speed(downloaded, started_at.elapsed());
+    on_log(
         &format!(
-            "下载完成：{artifact} ({:.1} MB)，正在推送至 WSL...",
+            "下载完成：{artifact} ({:.1} MB · 平均 {avg_speed})",
             downloaded as f64 / 1_048_576.0
         ),
         "stdout",
@@ -3797,8 +4771,28 @@ async fn download_hub_binary_on_host(
     Ok(tmp_path)
 }
 
+async fn download_hub_binary_on_host(
+    app: &AppHandle,
+    profile_id: Option<&str>,
+    url: &str,
+    artifact: &str,
+    tag: &str,
+) -> Result<PathBuf, String> {
+    download_url_to_temp_file(
+        url,
+        artifact,
+        tag,
+        DOWNLOAD_STALL_TIMEOUT,
+        DOWNLOAD_MAX_TOTAL_DURATION,
+        DOWNLOAD_MAX_RETRIES,
+        |line, stream| emit_log_for(app, profile_id, line, stream),
+    )
+    .await
+}
+
 fn push_binary_into_wsl(
     app: &AppHandle,
+    profile_id: Option<&str>,
     distro: &str,
     local_bin_path: &Path,
 ) -> Result<(Vec<String>, bool), String> {
@@ -3830,13 +4824,14 @@ fn push_binary_into_wsl(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let app_err = app.clone();
+    let pid_err = profile_id.map(str::to_string);
     let stderr_handle = std::thread::spawn(move || {
         let mut lines = Vec::new();
         if let Some(stream) = stderr {
             for line in BufReader::new(stream).lines().map_while(Result::ok) {
                 let clean = line.trim_end().to_string();
                 if !clean.is_empty() {
-                    emit_log(&app_err, &clean, "stderr");
+                    emit_log_for(&app_err, pid_err.as_deref(), &clean, "stderr");
                     lines.push(clean);
                 }
             }
@@ -3844,6 +4839,7 @@ fn push_binary_into_wsl(
         lines
     });
     let app_out = app.clone();
+    let pid_out = profile_id.map(str::to_string);
     let stdout_handle = std::thread::spawn(move || {
         let mut lines = Vec::new();
         let mut installed = false;
@@ -3860,14 +4856,14 @@ fn push_binary_into_wsl(
                 if clean == "MGS_PUSH_STATUS=source" {
                     continue;
                 }
-                emit_log(&app_out, &clean, "stdout");
+                emit_log_for(&app_out, pid_out.as_deref(), &clean, "stdout");
                 lines.push(clean);
             }
         }
         (lines, installed)
     });
 
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -3875,7 +4871,7 @@ fn push_binary_into_wsl(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("向 WSL 推送 mgs 二进制超时（60 秒）".to_string());
+                    return Err("向 WSL 推送 mgs 二进制超时（120 秒）".to_string());
                 }
                 std::thread::sleep(Duration::from_millis(80));
             }
@@ -3912,14 +4908,16 @@ fn push_binary_into_wsl(
 /// Windows system proxy + reporting live download progress) and pushes it directly into WSL.
 pub async fn provision_or_migrate_wsl_runtime(
     app: &AppHandle,
+    profile_id: Option<&str>,
     distro: &str,
     options: &HubBootstrapOptions,
     allow_remote_download: bool,
 ) -> Result<ProvisionResult, String> {
     let clean_distro = validate_wsl_distro_name(distro)?;
-    emit_log(
+    emit_log_for(
         app,
-        &format!("正在 WSL2 发行版「{clean_distro}」中检查 Mangosteen Runtime 环境..."),
+        profile_id,
+        &format!("正在 WSL2 发行版「{clean_distro}」中检查 Mangosteen Runtime 环境…"),
         "stdout",
     );
 
@@ -3934,7 +4932,12 @@ pub async fn provision_or_migrate_wsl_runtime(
         options.force_upgrade,
         allow_remote_download,
     ) {
-        emit_log(app, "检测到 mgs 缺失或需升级，正在查询最新 Hub 安装包...", "stdout");
+        emit_log_for(
+            app,
+            profile_id,
+            "检测到 mgs 缺失或需升级，正在查询最新 Hub 安装包…",
+            "stdout",
+        );
         match resolve_latest_hub_installer(&repo).await {
             Ok(rel) => Some(rel),
             Err(err) => {
@@ -3964,12 +4967,35 @@ pub async fn provision_or_migrate_wsl_runtime(
                 .as_deref()
                 .and_then(|arch| rel.linux_binary_url_for_arch(arch))
             {
-                let tmp_bin = download_hub_binary_on_host(app, bin_url, artifact, &rel.tag_name).await?;
+                let tmp_bin = download_hub_binary_on_host(
+                    app,
+                    profile_id,
+                    bin_url,
+                    artifact,
+                    &rel.tag_name,
+                )
+                .await?;
+                if let Some(manifest_url) = rel.manifest_url.as_deref() {
+                    emit_log_for(
+                        app,
+                        profile_id,
+                        &format!("正在校验 {artifact} 的 SHA-256 摘要…"),
+                        "stdout",
+                    );
+                    if let Err(err) =
+                        verify_downloaded_binary_sha256(manifest_url, artifact, &tmp_bin).await
+                    {
+                        let _ = std::fs::remove_file(&tmp_bin);
+                        return Err(err);
+                    }
+                }
+                emit_log_for(app, profile_id, "正在将二进制推送至 WSL2…", "stdout");
                 let app_push = app.clone();
+                let pid_push = profile_id.map(str::to_string);
                 let distro_push = clean_distro.clone();
                 let tmp_bin_for_push = tmp_bin.clone();
                 let push_res = tauri::async_runtime::spawn_blocking(move || {
-                    push_binary_into_wsl(&app_push, &distro_push, &tmp_bin_for_push)
+                    push_binary_into_wsl(&app_push, pid_push.as_deref(), &distro_push, &tmp_bin_for_push)
                 })
                 .await
                 .map_err(|e| format!("向 WSL 推送二进制任务异常: {e}"));
@@ -3989,13 +5015,15 @@ pub async fn provision_or_migrate_wsl_runtime(
         &repo,
         script_installer,
         pre_upgraded_binary,
+        false,
     )?;
     let app_clone = app.clone();
+    let pid_owned = profile_id.map(str::to_string);
     let distro_owned = clean_distro.clone();
     let (mut logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("wsl.exe");
         cmd.args(["-d", &distro_owned, "--", "sh", "-s"]);
-        run_command_streaming(&app_clone, cmd, Some(script))
+        run_command_streaming_for(&app_clone, pid_owned.as_deref(), cmd, Some(script))
     })
     .await
     .map_err(|e| format!("WSL2 Runtime 迁移/升级任务异常: {e}"))??;
@@ -4019,16 +5047,18 @@ pub async fn provision_or_migrate_wsl_runtime(
 /// Offline-safe when target `mgs` is already up-to-date and `force_upgrade` is false.
 pub async fn provision_or_migrate_ssh_runtime(
     app: &AppHandle,
+    profile_id: Option<&str>,
     ssh_target: &str,
     options: &HubBootstrapOptions,
     use_tunnel: bool,
     allow_remote_download: bool,
 ) -> Result<ProvisionResult, String> {
     let clean_target = validate_ssh_target(ssh_target)?;
-    emit_log(
+    emit_log_for(
         app,
+        profile_id,
         &format!(
-            "正在通过 SSH 连接 {clean_target} 检查并配置 Mangosteen Runtime（目标端口 {}）...",
+            "正在通过 SSH 连接 {clean_target} 检查并配置 Mangosteen Runtime（目标端口 {}）…",
             options.port
         ),
         "stdout",
@@ -4045,7 +5075,12 @@ pub async fn provision_or_migrate_ssh_runtime(
         options.force_upgrade,
         allow_remote_download,
     ) {
-        emit_log(app, "检测到远端 mgs 缺失或需升级，正在查询最新 Hub 安装包...", "stdout");
+        emit_log_for(
+            app,
+            profile_id,
+            "检测到远端 mgs 缺失或需升级，正在查询最新 Hub 安装包…",
+            "stdout",
+        );
         match resolve_latest_hub_installer(&repo).await {
             Ok(rel) => Some(rel),
             Err(err) => {
@@ -4061,6 +5096,7 @@ pub async fn provision_or_migrate_ssh_runtime(
 
     let script = build_hub_bootstrap_script(options, &repo, installer.as_ref())?;
     let app_clone = app.clone();
+    let pid_owned = profile_id.map(str::to_string);
     let target_owned = clean_target.clone();
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("ssh");
@@ -4075,7 +5111,7 @@ pub async fn provision_or_migrate_ssh_runtime(
             &target_owned,
             "sh -s",
         ]);
-        run_command_streaming(&app_clone, cmd, Some(script))
+        run_command_streaming_for(&app_clone, pid_owned.as_deref(), cmd, Some(script))
     })
     .await
     .map_err(|e| format!("SSH Runtime 迁移/升级任务异常: {e}"))??;
@@ -4100,6 +5136,7 @@ pub async fn provision_or_migrate_ssh_runtime(
 
 pub async fn run_mobile_export_on_wsl(
     app: &AppHandle,
+    profile_id: Option<&str>,
     distro: &str,
     options: &MobileExportScriptOptions,
 ) -> Result<(Vec<String>, Option<serde_json::Value>), String> {
@@ -4112,10 +5149,17 @@ pub async fn run_mobile_export_on_wsl(
         .cloned()
         .collect();
     let app_clone = app.clone();
+    let pid_owned = profile_id.map(str::to_string);
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("wsl.exe");
         cmd.args(["-d", &clean_distro, "--", "sh", "-s"]);
-        run_command_streaming_with_redaction(&app_clone, cmd, Some(script), secrets)
+        run_command_streaming_with_redaction_for(
+            &app_clone,
+            pid_owned.as_deref(),
+            cmd,
+            Some(script),
+            secrets,
+        )
     })
     .await
     .map_err(|e| format!("WSL 手机共享配置任务异常: {e}"))??;
@@ -4124,6 +5168,7 @@ pub async fn run_mobile_export_on_wsl(
 
 pub async fn run_mobile_export_on_ssh(
     app: &AppHandle,
+    profile_id: Option<&str>,
     ssh_target: &str,
     options: &MobileExportScriptOptions,
 ) -> Result<(Vec<String>, Option<serde_json::Value>), String> {
@@ -4136,6 +5181,7 @@ pub async fn run_mobile_export_on_ssh(
         .cloned()
         .collect();
     let app_clone = app.clone();
+    let pid_owned = profile_id.map(str::to_string);
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("ssh");
         cmd.args([
@@ -4149,7 +5195,13 @@ pub async fn run_mobile_export_on_ssh(
             &clean_target,
             "sh -s",
         ]);
-        run_command_streaming_with_redaction(&app_clone, cmd, Some(script), secrets)
+        run_command_streaming_with_redaction_for(
+            &app_clone,
+            pid_owned.as_deref(),
+            cmd,
+            Some(script),
+            secrets,
+        )
     })
     .await
     .map_err(|e| format!("SSH 手机共享配置任务异常: {e}"))??;
@@ -4158,6 +5210,7 @@ pub async fn run_mobile_export_on_ssh(
 
 pub async fn run_mobile_export_local(
     app: &AppHandle,
+    profile_id: Option<&str>,
     options: &MobileExportScriptOptions,
 ) -> Result<(Vec<String>, Option<serde_json::Value>), String> {
     if cfg!(target_os = "windows") {
@@ -4176,6 +5229,7 @@ pub async fn run_mobile_export_local(
         let token = options.token.clone();
         let allow_insecure_lan = options.allow_insecure_lan;
         let app_clone = app.clone();
+        let pid_owned = profile_id.map(str::to_string);
         let (logs, status_val) = tauri::async_runtime::spawn_blocking(move || {
             let mut all_logs = Vec::new();
             if enabled {
@@ -4192,8 +5246,13 @@ pub async fn run_mobile_export_local(
                         &tk,
                         "--save-only",
                     ]);
-                    let (l, _) =
-                        run_command_streaming_with_redaction(&app_clone, conn, None, secrets.clone())?;
+                    let (l, _) = run_command_streaming_with_redaction_for(
+                        &app_clone,
+                        pid_owned.as_deref(),
+                        conn,
+                        None,
+                        secrets.clone(),
+                    )?;
                     all_logs.extend(l);
                 }
                 let mut en = Command::new(&bin);
@@ -4202,15 +5261,25 @@ pub async fn run_mobile_export_local(
                 if allow_insecure_lan {
                     en.arg("--allow-insecure-lan");
                 }
-                let (l, _) =
-                    run_command_streaming_with_redaction(&app_clone, en, None, secrets.clone())?;
+                let (l, _) = run_command_streaming_with_redaction_for(
+                    &app_clone,
+                    pid_owned.as_deref(),
+                    en,
+                    None,
+                    secrets.clone(),
+                )?;
                 all_logs.extend(l);
             } else {
                 let mut dis = Command::new(&bin);
                 configure_hidden(&mut dis);
                 dis.args(["node", "export", "disable"]);
-                let (l, _) =
-                    run_command_streaming_with_redaction(&app_clone, dis, None, secrets.clone())?;
+                let (l, _) = run_command_streaming_with_redaction_for(
+                    &app_clone,
+                    pid_owned.as_deref(),
+                    dis,
+                    None,
+                    secrets.clone(),
+                )?;
                 all_logs.extend(l);
             }
             let mut st = Command::new(&bin);
@@ -4234,10 +5303,17 @@ pub async fn run_mobile_export_local(
         .cloned()
         .collect();
     let app_clone = app.clone();
+    let pid_owned = profile_id.map(str::to_string);
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("sh");
         cmd.arg("-s");
-        run_command_streaming_with_redaction(&app_clone, cmd, Some(script), secrets)
+        run_command_streaming_with_redaction_for(
+            &app_clone,
+            pid_owned.as_deref(),
+            cmd,
+            Some(script),
+            secrets,
+        )
     })
     .await
     .map_err(|e| format!("本机手机共享配置任务异常: {e}"))??;
@@ -4263,7 +5339,7 @@ pub async fn provision_local_mac_hub(app: &AppHandle, port: u16) -> Result<Provi
     }
 
     let opts = HubBootstrapOptions::simple("127.0.0.1", port);
-    let res = provision_or_upgrade_local_runtime(app, &opts, true).await?;
+    let res = provision_or_upgrade_local_runtime(app, None, &opts, true).await?;
     if res.version.is_none() {
         return Err(format!(
             "本机 Hub 启动后健康检查超时（{}/api/health 不可达），请检查部署日志或端口占用",
@@ -4306,7 +5382,7 @@ pub async fn provision_wsl_hub(
     }
 
     let opts = HubBootstrapOptions::simple("127.0.0.1", port);
-    let res = provision_or_migrate_wsl_runtime(app, &clean_distro, &opts, allow_remote_download)
+    let res = provision_or_migrate_wsl_runtime(app, None, &clean_distro, &opts, allow_remote_download)
         .await?;
     if res.version.is_none() {
         return Err(format!(
@@ -4325,7 +5401,7 @@ pub async fn provision_ssh_hub(
 ) -> Result<ProvisionResult, String> {
     let bind_host = if use_tunnel { "127.0.0.1" } else { "0.0.0.0" };
     let opts = HubBootstrapOptions::simple(bind_host, remote_port);
-    provision_or_migrate_ssh_runtime(app, ssh_target, &opts, use_tunnel, true).await
+    provision_or_migrate_ssh_runtime(app, None, ssh_target, &opts, use_tunnel, true).await
 }
 
 pub async fn provision_wsl_node(
@@ -5247,8 +6323,10 @@ Host dev_mac
             install_script_url:
                 "https://github.com/tsien-dev/mangosteen/releases/download/hub-v7.1.0/install.sh"
                     .into(),
+            manifest_url: None,
             linux_x64_url: None,
             linux_arm64_url: None,
+            windows_x64_url: None,
         };
         let hub_opts = HubBootstrapOptions::simple("127.0.0.1", 4318);
         let hub_script =
@@ -5256,7 +6334,9 @@ Host dev_mac
                 .unwrap();
         assert!(hub_script.contains("service install --host '127.0.0.1' --port 4318"));
         assert!(hub_script.contains("--version 'hub-v7.1.0'"));
-        assert!(hub_script.contains("--connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 240"));
+        assert!(hub_script.contains("--connect-timeout 15 --speed-limit 1024 --speed-time 60"));
+        assert!(hub_script.contains("--dns-timeout=15 --connect-timeout=15 --read-timeout=60 --tries=3"));
+        assert!(!hub_script.contains("--max-time 240"));
 
         let tricky_url = "http://192.168.1.116:4318/$(whoami)\"`id`";
         let node_script = build_node_bootstrap_script(
@@ -5670,8 +6750,10 @@ exit 0
         let installer = ResolvedHubReleaseInstaller {
             tag_name: "hub-v1.2.0".into(),
             install_script_url: "https://example.invalid/install.sh".into(),
+            manifest_url: None,
             linux_x64_url: None,
             linux_arm64_url: None,
+            windows_x64_url: None,
         };
         let force_mig_script = build_hub_bootstrap_script(
             &HubBootstrapOptions {
@@ -5817,8 +6899,10 @@ INST
         let installer = ResolvedHubReleaseInstaller {
             tag_name: "hub-v1.2.0".into(),
             install_script_url: "https://example.invalid/install.sh".into(),
+            manifest_url: None,
             linux_x64_url: None,
             linux_arm64_url: None,
+            windows_x64_url: None,
         };
         let opts = HubBootstrapOptions::simple("127.0.0.1", 19319);
         let script =
@@ -5980,8 +7064,10 @@ INST
         let installer = ResolvedHubReleaseInstaller {
             tag_name: "hub-v1.2.0".into(),
             install_script_url: "https://example.invalid/install.sh".into(),
+            manifest_url: None,
             linux_x64_url: None,
             linux_arm64_url: None,
+            windows_x64_url: None,
         };
         let force_opts = HubBootstrapOptions {
             force_upgrade: true,
@@ -6395,5 +7481,441 @@ exit 0
         assert!(std::fs::symlink_metadata(bin_dir.join("mgs")).unwrap().file_type().is_symlink());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builds_per_user_zero_uac_wsl_keepalive_task_xml_and_utf16le_bom() {
+        let xml = build_wsl_keepalive_task_xml(
+            "Ubuntu-22.04",
+            "/home/tsien/.local/bin/mgs",
+            Some("DESKTOP-PC\\tsien&dev"),
+        )
+        .unwrap();
+        assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
+        // Must scope LogonTrigger & Principal to the current user with LeastPrivilege (zero UAC).
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<UserId>DESKTOP-PC\\tsien&amp;dev</UserId>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(xml.contains("<Command>conhost.exe</Command>"));
+        assert!(xml.contains(
+            "<Arguments>--headless wsl.exe -d Ubuntu-22.04 --exec /home/tsien/.local/bin/mgs service hold</Arguments>"
+        ));
+        assert!(!xml.contains(".wslconfig"));
+
+        // Rejects relative/unsafe mgs paths and malicious distro names.
+        assert!(build_wsl_keepalive_task_xml("Ubuntu", "mgs", Some("PC\\u")).is_err());
+        assert!(build_wsl_keepalive_task_xml("Ubuntu;calc", "/usr/bin/mgs", Some("PC\\u")).is_err());
+
+        // UTF-16LE with BOM round-trip verification.
+        let encoded = encode_utf16le_with_bom(&xml);
+        assert_eq!(&encoded[..2], &[0xFF, 0xFE]);
+        let units: Vec<u16> = encoded[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), xml);
+
+        // XML schtasks create arguments use `/XML` instead of UAC-requiring `/SC ONLOGON`.
+        let xml_path = Path::new("C:\\Temp\\keepalive.xml");
+        let args = build_schtasks_create_xml_args("Ubuntu-22.04", xml_path).unwrap();
+        assert_eq!(args[0], "/Create");
+        assert!(args.contains(&"/XML".to_string()));
+        assert!(!args.contains(&"ONLOGON".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("C:\\Temp\\keepalive.xml"));
+
+        // UTF-8 decoding fast-path preserves localized text cleanly.
+        assert_eq!(
+            decode_windows_cli_output("错误: 拒绝访问。".as_bytes()),
+            "错误: 拒绝访问。"
+        );
+    }
+
+    #[test]
+    fn parses_content_range_and_formats_transfer_speed() {
+        assert_eq!(parse_content_range_total("bytes 100-199/200"), Some(200));
+        assert_eq!(parse_content_range_total("bytes 0-1023/*"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
+
+        assert_eq!(format_transfer_speed(0, Duration::from_secs(1)), "0 KB/s");
+        assert_eq!(format_transfer_speed(512, Duration::from_secs(1)), "512 B/s");
+        assert_eq!(
+            format_transfer_speed(256 * 1024, Duration::from_secs(1)),
+            "256 KB/s"
+        );
+        assert_eq!(
+            format_transfer_speed(2 * 1024 * 1024, Duration::from_secs(1)),
+            "2.0 MB/s"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_url_to_temp_file_resumes_mid_stream_drop_via_http_range() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let full_payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        let split_at = 48 * 1024usize;
+        let payload_server = full_payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut req_idx = 0usize;
+            while req_idx < 2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                req_idx += 1;
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+
+                let range_start = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split_once("bytes="))
+                    .and_then(|(_, rest)| rest.split('-').next())
+                    .and_then(|s| s.trim().parse::<usize>().ok());
+
+                if req_idx == 1 {
+                    // First attempt: advertise full length, stream first part in slow chunks, then drop connection early!
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        payload_server.len()
+                    );
+                    sock.write_all(header.as_bytes()).await.unwrap();
+                    for chunk in payload_server[..split_at].chunks(8192) {
+                        sock.write_all(chunk).await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    let _ = sock.shutdown().await;
+                } else {
+                    // Second attempt MUST send Range: bytes=<split_at>- and receive 206 Partial Content!
+                    assert_eq!(range_start, Some(split_at));
+                    let remaining = &payload_server[split_at..];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        split_at,
+                        payload_server.len() - 1,
+                        payload_server.len(),
+                        remaining.len()
+                    );
+                    sock.write_all(header.as_bytes()).await.unwrap();
+                    for chunk in remaining.chunks(8192) {
+                        sock.write_all(chunk).await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let logs_cb = Arc::clone(&logs);
+        let url = format!("http://127.0.0.1:{}/mgs-linux-x64", addr.port());
+        let path = download_url_to_temp_file(
+            &url,
+            "mgs-linux-x64",
+            "hub-v1.3.0",
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            3,
+            move |line, _| {
+                logs_cb.lock().unwrap().push(line.to_string());
+            },
+        )
+        .await
+        .expect("resumed download should succeed");
+
+        let downloaded = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        server.await.unwrap();
+
+        assert_eq!(downloaded, full_payload);
+        let captured = logs.lock().unwrap().join("\n");
+        assert!(
+            captured.contains("断点续传"),
+            "expected resume log line, got:\n{captured}"
+        );
+        assert!(
+            captured.contains("下载完成"),
+            "expected completion log line, got:\n{captured}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_command_uses_idle_timeout_so_slow_active_commands_complete_while_hung_commands_abort() {
+        // Case 1: Active command takes 600ms total (exceeding 350ms idle timeout) while emitting every 120ms -> MUST succeed!
+        let mut active_cmd = Command::new("sh");
+        active_cmd.args([
+            "-c",
+            "i=0; while [ $i -lt 5 ]; do echo tick-$i; sleep 0.12; i=$((i+1)); done",
+        ]);
+        let (logs, _) = run_command_with_idle_timeout_internal(
+            active_cmd,
+            None,
+            Vec::new(),
+            Duration::from_millis(350),
+            Duration::from_secs(5),
+            Arc::new(|_, _| {}),
+        )
+        .expect("actively logging command should survive past idle timeout");
+        assert_eq!(logs.len(), 5);
+
+        // Case 2: Completely silent command hanging for 5s -> MUST be aborted shortly after 300ms idle timeout!
+        let mut hung_cmd = Command::new("sh");
+        hung_cmd.args(["-c", "sleep 5"]);
+        let err = run_command_with_idle_timeout_internal(
+            hung_cmd,
+            None,
+            Vec::new(),
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+            Arc::new(|_, _| {}),
+        )
+        .expect_err("silent hung command should fail on idle timeout");
+        assert!(err.contains("无新输出"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn verifies_sha256_digest_manifest_lookup_and_prerelease_exclusion() {
+        // Standard NIST FIPS 180-4 SHA-256 test vectors.
+        assert_eq!(
+            sha256_bytes_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let tmp = std::env::temp_dir().join(format!(
+            "mgs-sha256-test-{}.bin",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp, b"abc").unwrap();
+        assert_eq!(
+            sha256_file_hex(&tmp).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_file(&tmp);
+
+        let manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "binaries": {
+                "windows-x64.exe": {
+                    "file": "mgs-windows-x64.exe",
+                    "sha256": "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+                },
+                "linux-x64": {
+                    "file": "mgs-linux-x64",
+                    "sha256": "not-a-valid-sha"
+                }
+            }
+        });
+        assert_eq!(
+            extract_manifest_sha256(&manifest, "mgs-windows-x64.exe").as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(extract_manifest_sha256(&manifest, "mgs-linux-x64"), None);
+
+        // Prereleases MUST be excluded when resolving latest stable Hub release.
+        let releases = vec![
+            serde_json::json!({
+                "draft": false,
+                "prerelease": true,
+                "tag_name": "hub-v9.0.0-rc.1",
+                "assets": [
+                    { "name": "install.sh", "browser_download_url": "https://example.com/rc/install.sh" },
+                    { "name": "manifest.json", "browser_download_url": "https://example.com/rc/manifest.json" }
+                ]
+            }),
+            serde_json::json!({
+                "draft": false,
+                "prerelease": false,
+                "tag_name": "hub-v8.0.0",
+                "assets": [
+                    { "name": "install.sh", "browser_download_url": "https://example.com/v8/install.sh" },
+                    { "name": "manifest.json", "browser_download_url": "https://example.com/v8/manifest.json" },
+                    { "name": "mgs-windows-x64.exe", "browser_download_url": "https://example.com/v8/mgs-windows-x64.exe" }
+                ]
+            }),
+        ];
+        let picked = select_latest_hub_release_installer(&releases).unwrap();
+        assert_eq!(picked.tag_name, "hub-v8.0.0");
+        assert_eq!(
+            picked.manifest_url.as_deref(),
+            Some("https://example.com/v8/manifest.json")
+        );
+        assert_eq!(
+            picked.windows_x64_url.as_deref(),
+            Some("https://example.com/v8/mgs-windows-x64.exe")
+        );
+    }
+
+    #[test]
+    fn install_staged_binary_atomically_preserves_existing_on_staging_failure_and_swaps_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "mgs-atomic-swap-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("mgs.exe");
+        std::fs::write(&target, b"working-v1-binary").unwrap();
+
+        // Failure while staging missing source MUST NOT touch the working executable.
+        let missing_src = dir.join("does-not-exist.tmp");
+        assert!(install_staged_binary_atomically(&missing_src, &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"working-v1-binary");
+
+        // Valid staged install replaces target cleanly and preserves previous executable in `.exe.old`.
+        let new_src = dir.join("downloaded.tmp");
+        std::fs::write(&new_src, b"verified-v2-binary").unwrap();
+        install_staged_binary_atomically(&new_src, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"verified-v2-binary");
+        assert_eq!(
+            std::fs::read(target.with_extension("exe.old")).unwrap(),
+            b"working-v1-binary"
+        );
+        assert!(!new_src.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_repair_restarts_managed_service_even_when_binary_is_already_current() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mgs-repair-restart-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = tmp.join("home");
+        let bin_dir = home.join(".local/bin");
+        let hub_dir = home.join(".mangosteen-hub");
+        let log_file = tmp.join("calls.log");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&hub_dir).unwrap();
+
+        write_executable(
+            &bin_dir.join("mgs"),
+            &format!(
+                r#"#!/bin/sh
+echo "$*" >> "{log}"
+case "$*" in
+  *"--help"*) echo "node export"; exit 0 ;;
+  "node export"*) exit 0 ;;
+  "service install"*) exit 0 ;;
+  "service restart"*) exit 0 ;;
+esac
+exit 0
+"#,
+                log = log_file.display()
+            ),
+        );
+
+        let opts = HubBootstrapOptions {
+            force_upgrade: false,
+            preserve_existing_bind: true,
+            ..HubBootstrapOptions::simple("127.0.0.1", 19331)
+        };
+        let script =
+            build_hub_bootstrap_script_inner(&opts, "Jackie733/mangosteen", None, false, true)
+                .unwrap();
+        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+        let (ok, stdout, stderr, parsed) = run_posix_script_in_env(
+            &script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env),
+            ],
+        );
+        assert!(ok, "stdout={stdout}\nstderr={stderr}");
+        assert!(!parsed.unwrap().upgraded_binary);
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            calls.contains("service restart"),
+            "expected managed service restart when force_restart_service=true, got:\n{calls}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn download_url_to_temp_file_restarts_from_zero_when_partial_content_validator_changes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let artifact_v1: Vec<u8> = vec![b'A'; 64 * 1024];
+        let artifact_v2: Vec<u8> = vec![b'B'; 64 * 1024];
+        let split_at = 24 * 1024usize;
+        let v1_srv = artifact_v1.clone();
+        let v2_srv = artifact_v2.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for req_idx in 1..=3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+
+                if req_idx == 1 {
+                    // Initial response: artifact_v1 with ETag "v1", drops mid-stream.
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        v1_srv.len()
+                    );
+                    sock.write_all(header.as_bytes()).await.unwrap();
+                    sock.write_all(&v1_srv[..split_at]).await.unwrap();
+                    let _ = sock.shutdown().await;
+                } else if req_idx == 2 {
+                    // Misbehaving server ignores If-Range and sends 206 with DIFFERENT ETag "v2"!
+                    assert!(req_str.to_ascii_lowercase().contains("if-range: \"v1\""));
+                    let rem = &v2_srv[split_at..];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: \"v2\"\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        split_at,
+                        v2_srv.len() - 1,
+                        v2_srv.len(),
+                        rem.len()
+                    );
+                    sock.write_all(header.as_bytes()).await.unwrap();
+                    sock.write_all(rem).await.unwrap();
+                    let _ = sock.shutdown().await;
+                } else {
+                    // Client MUST reject the mixed 206 and request the full file from byte 0 (no Range header)!
+                    assert!(!req_str.to_ascii_lowercase().contains("range:"));
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        v2_srv.len()
+                    );
+                    sock.write_all(header.as_bytes()).await.unwrap();
+                    sock.write_all(&v2_srv).await.unwrap();
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{}/mgs-linux-x64", addr.port());
+        let path = download_url_to_temp_file(
+            &url,
+            "mgs-linux-x64",
+            "hub-v1.3.0",
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            3,
+            |_, _| {},
+        )
+        .await
+        .expect("download should recover cleanly from validator mismatch");
+
+        let downloaded = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        server.await.unwrap();
+
+        // Must be pure artifact_v2 — NEVER a corrupted A+B concatenation!
+        assert_eq!(downloaded, artifact_v2);
     }
 }

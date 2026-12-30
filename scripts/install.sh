@@ -136,14 +136,43 @@ http_get() {
 download_file() {
   url="$1"
   dest="$2"
+  _progress_pid=""
+  (
+    _last_bytes=0
+    while true; do
+      sleep 15
+      if [ -f "$dest" ]; then
+        _cur_bytes="$(wc -c < "$dest" 2>/dev/null | tr -d '[:space:]' || echo 0)"
+        case "$_cur_bytes" in
+          ''|*[!0-9]*) _cur_bytes=0 ;;
+        esac
+        if [ "$_cur_bytes" -gt "$_last_bytes" ]; then
+          _last_bytes="$_cur_bytes"
+          _mb_x10=$(( _cur_bytes * 10 / 1048576 ))
+          printf '[mangosteen] downloading... (%d.%d MB)\n' $(( _mb_x10 / 10 )) $(( _mb_x10 % 10 ))
+        fi
+      fi
+    done
+  ) &
+  _progress_pid=$!
+
+  _dl_status=0
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 240 -o "$dest" "$url"
+    # Use stall detection (--speed-limit/--speed-time) + resume (-C -) instead of a short hard
+    # wall-clock --max-time so slow-but-active downloads do not abort prematurely.
+    curl -fsSL -C - --retry 3 --retry-delay 2 --connect-timeout 15 --speed-limit 1024 --speed-time 60 -o "$dest" "$url" || _dl_status=$?
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" --timeout=30 --tries=2 "$url"
+    wget -q -c -O "$dest" --dns-timeout=15 --connect-timeout=15 --read-timeout=60 --tries=3 "$url" || _dl_status=$?
   else
+    kill "$_progress_pid" 2>/dev/null || true
+    wait "$_progress_pid" 2>/dev/null || true
     echo "Neither curl nor wget is available." >&2
     exit 1
   fi
+
+  kill "$_progress_pid" 2>/dev/null || true
+  wait "$_progress_pid" 2>/dev/null || true
+  return "$_dl_status"
 }
 
 # Resolve the newest published Hub binary URL explicitly (skipping desktop-v* releases).

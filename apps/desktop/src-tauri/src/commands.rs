@@ -3338,7 +3338,7 @@ async fn bootstrap_local_oob_inner(app: AppHandle, force_manual: bool) {
                 bundled_seed_binary_path(&app).is_some() || find_local_mgs_binary().is_some();
             if has_seed_or_bin {
                 let opts = HubBootstrapOptions::simple("127.0.0.1", sync_port);
-                if let Ok(p) = provision_or_upgrade_local_runtime(&app, &opts, false).await {
+                if let Ok(p) = provision_or_upgrade_local_runtime(&app, None, &opts, false).await {
                     if p.ok && p.version.is_some() && local_prof.include_in_workspace {
                         spawn_profile_watcher(app.clone(), local_prof.id);
                     }
@@ -3398,7 +3398,7 @@ async fn bootstrap_local_oob_inner(app: AppHandle, force_manual: bool) {
     } else {
         // Offline-only OOB bootstrap: uses the bundled seed or local installed binary without
         // making unprompted GitHub network calls on startup.
-        match provision_or_upgrade_local_runtime(&app, &opts, false).await {
+        match provision_or_upgrade_local_runtime(&app, None, &opts, false).await {
             Ok(p) if p.ok && p.version.is_some() => p,
             Ok(_) => {
                 if show_foreground_status {
@@ -3675,6 +3675,7 @@ pub async fn desktop_migrate_device_runtime(
             });
             let prov = provision_or_migrate_wsl_runtime(
                 &app,
+                None,
                 distro,
                 &validated.bootstrap_options,
                 true,
@@ -3697,6 +3698,7 @@ pub async fn desktop_migrate_device_runtime(
             });
             let prov = provision_or_migrate_ssh_runtime(
                 &app,
+                None,
                 ssh_target,
                 &validated.bootstrap_options,
                 validated.use_tunnel,
@@ -3862,6 +3864,7 @@ pub async fn desktop_migrate_device_runtime(
                         crate::provisioner::ProvisionLogEvent {
                             line: format!("提示：开启 WSL 登录保活未成功（不影响 Runtime 运行）：{err}"),
                             stream: "stderr".to_string(),
+                            profile_id: None,
                         },
                     );
                     keepalive_error = Some(err);
@@ -3937,7 +3940,14 @@ pub async fn desktop_upgrade_device_runtime(
                 ssh_forward: None,
                 preserve_existing_bind: true,
             };
-            let prov = provision_or_migrate_wsl_runtime(&app, &distro, &opts, true).await?;
+            let prov = provision_or_migrate_wsl_runtime(
+                &app,
+                Some(profile.id.as_str()),
+                &distro,
+                &opts,
+                true,
+            )
+            .await?;
             let eff = prov.url.clone();
             (prov, eff)
         }
@@ -3967,6 +3977,7 @@ pub async fn desktop_upgrade_device_runtime(
             };
             let prov = provision_or_migrate_ssh_runtime(
                 &app,
+                Some(profile.id.as_str()),
                 &ssh_target,
                 &opts,
                 profile.use_ssh_tunnel,
@@ -3988,7 +3999,13 @@ pub async fn desktop_upgrade_device_runtime(
                 ssh_forward: None,
                 preserve_existing_bind: true,
             };
-            let prov = provision_or_upgrade_local_runtime(&app, &opts, true).await?;
+            let prov = provision_or_upgrade_local_runtime(
+                &app,
+                Some(profile.id.as_str()),
+                &opts,
+                true,
+            )
+            .await?;
             let eff = prov.url.clone();
             (prov, eff)
         }
@@ -4124,7 +4141,7 @@ pub async fn desktop_set_mobile_export(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "该 WSL2 配置缺少发行版名称".to_string())?;
-            run_mobile_export_on_wsl(&app, &distro, &opts).await?
+            run_mobile_export_on_wsl(&app, Some(profile.id.as_str()), &distro, &opts).await?
         }
         HubProfileKind::RemoteSsh => {
             let ssh_target = profile
@@ -4132,14 +4149,14 @@ pub async fn desktop_set_mobile_export(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "该 SSH 配置缺少 SSH 主机名".to_string())?;
-            run_mobile_export_on_ssh(&app, &ssh_target, &opts).await?
+            run_mobile_export_on_ssh(&app, Some(profile.id.as_str()), &ssh_target, &opts).await?
         }
         HubProfileKind::LocalMac | HubProfileKind::LocalWindows => {
-            run_mobile_export_local(&app, &opts).await?
+            run_mobile_export_local(&app, Some(profile.id.as_str()), &opts).await?
         }
         HubProfileKind::ManualUrl => {
             if is_loopback_hub_url(&profile.url) {
-                run_mobile_export_local(&app, &opts).await?
+                run_mobile_export_local(&app, Some(profile.id.as_str()), &opts).await?
             } else {
                 return Err(
                     "该手动 URL 配置未关联本机/WSL/SSH 执行通道，请在目标设备运行 mgs node export 命令"

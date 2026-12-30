@@ -971,6 +971,39 @@ async function injectMockTauri(
               }
               case "desktop_test_feishu":
                 return { ok: true };
+              case "desktop_upgrade_device_runtime": {
+                const pid = String(args?.profileId ?? "");
+                const pending = (
+                  window as unknown as {
+                    __PENDING_UPGRADES__?: Map<string, () => void>;
+                  }
+                ).__PENDING_UPGRADES__;
+                if (pending) {
+                  await new Promise<void>((resolve) => {
+                    pending.set(pid, resolve);
+                  });
+                }
+                const matched =
+                  fixturesData.profiles.find((p: { id: string }) => p.id === pid) ??
+                  fixturesData.profiles[0];
+                return {
+                  profile: matched,
+                  profiles: fixturesData.profiles,
+                  snapshot: fixturesData.snapshot,
+                  provision: {
+                    ok: true,
+                    url: matched?.url ?? "http://127.0.0.1:4318",
+                    version: "1.3.0",
+                    serviceMode: "systemd",
+                    logs: [`[${pid}] 升级完成`],
+                    mode: "hub",
+                    migratedLegacyNode: false,
+                    mobileExportEnabled: false,
+                    upgradedBinary: true,
+                    backupDir: null,
+                  },
+                };
+              }
               default:
                 return null;
             }
@@ -1065,6 +1098,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
   ) {
     expect(browser, "Chromium must be available to run browser E2E").not.toBeNull();
     const page = await browser!.newPage();
+    page.setDefaultTimeout(10_000);
     await page.setViewport(viewport);
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
@@ -1247,16 +1281,18 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await page.click('[data-testid="settings-nav-connections"]');
       await page.waitForSelector('[data-testid="settings-section-connections"]');
 
-      // Verify 4 independent statuses & switches right inside Settings -> 设备!
+      // Verify clean layered device details inside Settings -> 设备 (no 1-4 pseudo-numbering!)
       await page.waitForSelector('[data-testid="device-status-grid-wsl-ubuntu"]');
       const gridText = await page.$eval(
         '[data-testid="device-status-grid-wsl-ubuntu"]',
         (el) => el.textContent || "",
       );
-      expect(gridText).toContain("1. 本机服务");
-      expect(gridText).toContain("2. 桌面直连");
-      expect(gridText).toContain("3. 共享到手机入口");
-      expect(gridText).toContain("4. WSL 登录后保持在线");
+      expect(gridText).toContain("运行中");
+      expect(gridText).toContain("WSL 回环直连");
+      expect(gridText).toContain("共享到手机入口");
+      expect(gridText).toContain("WSL 登录后保持在线");
+      expect(gridText).not.toContain("1. 本机服务");
+      expect(gridText).not.toContain("4. WSL 登录后保持在线");
 
       // Toggle WSL keepalive switch inline inside Settings -> 设备 -> feedback uses coss UI toast
       await page.click('[data-testid="device-keepalive-switch-wsl-ubuntu"]');
@@ -1267,9 +1303,16 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       );
       expect(await page.$('[data-testid="settings-feedback-alert"]')).toBeNull();
 
-      // Expand Ubuntu 构建机 to access its MobileExportDialog & verify 127.evil.com security gate
+      // Expand Ubuntu 构建机 (SSH): MUST NOT show "WSL 登录后保持在线" or "不适用" filler!
       await page.click('[data-testid="profile-expand-ssh-ubuntu"]');
       await page.waitForSelector('[data-testid="device-export-config-btn-ssh-ubuntu"]');
+      const sshGridText = await page.$eval(
+        '[data-testid="device-status-grid-ssh-ubuntu"]',
+        (el) => el.textContent || "",
+      );
+      expect(sshGridText).not.toContain("WSL 登录后保持在线");
+      expect(sshGridText).not.toContain("不适用");
+      expect(await page.$('[data-testid="device-keepalive-switch-ssh-ubuntu"]')).toBeNull();
       await page.click('[data-testid="device-export-config-btn-ssh-ubuntu"]');
       await page.waitForSelector('[data-testid="mobile-export-dialog"]');
       await page.type('[data-testid="me-hub-url-input"]', "http://127.evil.com:4318");
@@ -1329,6 +1372,9 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await waitForTransitions(page);
 
       // 8. Verify Rebind AlertDialog opens on identity_mismatch profile
+      await page.$eval('[data-testid="profile-action-manual-mismatch"]', (el) => {
+        el.scrollIntoView({ block: "center" });
+      });
       await page.click('[data-testid="profile-action-manual-mismatch"]');
       await page.waitForSelector('[data-testid="rebind-confirm-dialog"]');
       await page.keyboard.press("Escape");
@@ -1340,19 +1386,19 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => !document.querySelector('[data-testid="add-device-dialog"]'));
 
-      // 10. Settings -> 通用与外观 & 关于与更新
+      // 10. Settings -> 通用（含外观、通知与版本更新）
       await page.click('[data-testid="settings-nav-general"]');
       await page.waitForSelector('[data-testid="settings-section-general"]');
-
-      await page.click('[data-testid="settings-nav-about"]');
-      await page.waitForSelector('[data-testid="settings-section-about"]');
       const aboutVer = await page.$eval('[data-testid="about-version"]', (el) => el.textContent);
       expect(aboutVer).toBe("v1.1.0");
 
       // Exercise Check Update + sidebar gear toggle-close behavior
+      await page.$eval('[data-testid="about-check-update-btn"]', (el) => {
+        el.scrollIntoView({ block: "center" });
+      });
       await page.click('[data-testid="about-check-update-btn"]');
       await page.waitForFunction(
-        () => (document.querySelector('[data-testid="settings-section-about"]')?.textContent || "").includes("已是最新版本"),
+        () => (document.querySelector('[data-testid="settings-section-general"]')?.textContent || "").includes("已是最新版本"),
       );
 
       // Clicking bottom-left Settings gear while on "about" should toggle Settings closed
@@ -1365,7 +1411,10 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await page.waitForSelector('[data-testid="settings-section-general"]');
       await page.click('[data-testid="settings-nav-connections"]');
       await page.waitForSelector('[data-testid="settings-section-connections"]');
-      await page.click('[data-testid="profile-more-manual-unjoined"]');
+      await page.$eval('[data-testid="profile-more-manual-unjoined"]', (el) => {
+        el.scrollIntoView({ block: "center" });
+        (el as HTMLElement).click();
+      });
       await page.waitForSelector('[data-slot="menu-popup"]');
       await page.evaluate(() => {
         const items = Array.from(document.querySelectorAll<HTMLElement>('[data-slot="menu-item"]'));
@@ -2050,23 +2099,22 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await page.waitForSelector('[data-testid="device-upgrade-hub-btn-wsl-ubuntu"]');
       await page.waitForSelector('[data-testid="device-restart-hub-btn-wsl-ubuntu"]');
 
-      // Verify all 7 top-level flat navigation items exist and legacy "设备节点" does not
+      // Verify all 6 top-level flat navigation items exist and legacy "设备节点" does not
       const navIds = await page.$$eval('[data-testid="settings-nav"] [data-testid^="settings-nav-"]', (els) =>
         els.map((el) => el.getAttribute("data-testid")),
       );
       expect(navIds).toEqual([
         "settings-nav-general",
-        "settings-nav-notifications",
+        "settings-nav-connections",
         "settings-nav-channels",
         "settings-nav-models",
         "settings-nav-mcp",
-        "settings-nav-connections",
-        "settings-nav-about",
+        "settings-nav-projects",
       ]);
 
-      // Verify 通知 (native notifications + app-level webhook)
-      await page.click('[data-testid="settings-nav-notifications"]');
-      await page.waitForSelector('[data-testid="settings-section-notifications"]');
+      // Verify 通用 (native notifications + app-level webhook merged into 通用)
+      await page.click('[data-testid="settings-nav-general"]');
+      await page.waitForSelector('[data-testid="settings-section-general"]');
       await page.waitForSelector('[data-testid="settings-notifications-switch"]');
       await page.waitForSelector('[data-testid="settings-webhook-switch"]');
 
@@ -2244,6 +2292,225 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await assertCleanLayout(errorCtx.page, errorCtx.consoleErrors, errorCtx.pageErrors);
     } finally {
       await errorCtx.page.close();
+    }
+  }, 45_000);
+
+  test("local Windows card hides redundant upgrade/WSL filler and isolates concurrent per-device upgrade logs", async () => {
+    const viewport = { width: 1440, height: 900 };
+    const fixtures = buildMockFixtures();
+    const now = Date.now();
+    const winProfile = {
+      ...fixtures.profiles[0],
+      id: "win-local",
+      name: "本机 Windows",
+      kind: "local_windows",
+      url: "http://127.0.0.1:4319",
+      wslDistro: null,
+      sshTarget: null,
+      sshRemotePort: null,
+      useSshTunnel: false,
+      hasPassword: false,
+      isActive: false,
+      runtimeId: "13b05714-aaaa-bbbb-cccc-000000000001",
+      observedRuntimeId: null,
+      includeInWorkspace: true,
+      wslKeepaliveEnabled: false,
+      bridgeHost: "win13b.localhost:4319",
+      connectionStatus: "online",
+      lastError: null,
+      lastSeenAt: now - 2_000,
+      createdAt: now - 86_400_000,
+      updatedAt: now - 2_000,
+    };
+    const winSource = {
+      ...fixtures.snapshot.sources[0],
+      profileId: "win-local",
+      name: "本机 Windows",
+      kind: "local_windows",
+      url: "http://127.0.0.1:4319",
+      wslDistro: null,
+      sshTarget: null,
+      useSshTunnel: false,
+      status: "online",
+      stale: false,
+      generation: 1,
+      runtimeId: "13b05714-aaaa-bbbb-cccc-000000000001",
+      observedRuntimeId: null,
+      hubVersion: "1.3.0",
+      capabilities: ["scope-local"],
+      bridgeUrl: "http://win13b.localhost:4319",
+      legacyAggregatedUrl: null,
+      localServiceStatus: {
+        state: "running",
+        version: "1.3.0",
+        pid: 38004,
+        detail: null,
+      },
+      directStatus: {
+        state: "online",
+        via: "loopback",
+        detail: null,
+      },
+      mobileExportStatus: {
+        state: "disabled",
+        enabled: false,
+        connected: false,
+        configured: false,
+        hubUrl: null,
+        nodeId: null,
+        error: null,
+      },
+      keepaliveStatus: {
+        supported: false,
+        enabled: false,
+        active: false,
+        taskName: null,
+        distro: null,
+        detail: null,
+      },
+      projects: [],
+      tasks: [],
+      elicitations: [],
+      inbox: {
+        attention: [],
+        running: [],
+        allActive: [],
+        attentionCount: 0,
+        runningCount: 0,
+      },
+      error: null,
+      lastSeenAt: now - 2_000,
+    };
+
+    fixtures.profiles = [
+      ...fixtures.profiles,
+      winProfile as unknown as (typeof fixtures.profiles)[number],
+    ];
+    fixtures.snapshot = {
+      ...fixtures.snapshot,
+      sources: [
+        ...fixtures.snapshot.sources,
+        winSource as unknown as (typeof fixtures.snapshot.sources)[number],
+      ],
+    };
+
+    const { page, consoleErrors, pageErrors } = await openPage("/", viewport, undefined, fixtures);
+    try {
+      // Enable controllable pending upgrade promises inside page
+      await page.evaluate(() => {
+        (window as unknown as { __PENDING_UPGRADES__?: Map<string, () => void> }).__PENDING_UPGRADES__ =
+          new Map();
+      });
+
+      await page.click('[data-testid="sidebar-settings-btn"]');
+      await page.waitForSelector('[data-testid="settings-canvas"]');
+      await page.click('[data-testid="settings-nav-connections"]');
+      await page.waitForSelector('[data-testid="profile-row-win-local"]');
+
+      // 1. Local Windows card shows bundled sync cue and does NOT render redundant upgrade button or WSL filler
+      const bundledText = await page.$eval(
+        '[data-testid="profile-bundled-badge-win-local"]',
+        (el) => el.textContent || "",
+      );
+      expect(bundledText).toContain("随桌面端同步");
+
+      await page.click('[data-testid="profile-expand-win-local"]');
+      await page.waitForSelector('[data-testid="device-status-grid-win-local"]');
+      const winGridText = await page.$eval(
+        '[data-testid="device-status-grid-win-local"]',
+        (el) => el.textContent || "",
+      );
+      expect(winGridText).not.toContain("WSL 登录后保持在线");
+      expect(winGridText).not.toContain("不适用");
+      expect(winGridText).toContain("随桌面端内置版本自动同步");
+      expect(await page.$('[data-testid="device-upgrade-hub-btn-win-local"]')).toBeNull();
+      await page.waitForSelector('[data-testid="device-restart-hub-btn-win-local"]');
+
+      // 2. Concurrent upgrades on WSL and SSH isolate their logs cleanly inside each card (ZERO cross-talk!)
+      await page.click('[data-testid="profile-expand-ssh-ubuntu"]');
+      await page.waitForSelector('[data-testid="device-upgrade-hub-btn-ssh-ubuntu"]');
+      await page.waitForSelector('[data-testid="device-upgrade-hub-btn-wsl-ubuntu"]');
+
+      await page.click('[data-testid="device-upgrade-hub-btn-wsl-ubuntu"]');
+      await page.waitForSelector('[data-testid="device-inline-op-wsl-ubuntu"]');
+
+      await page.$eval('[data-testid="device-upgrade-hub-btn-ssh-ubuntu"]', (el) => {
+        el.scrollIntoView({ block: "center" });
+        (el as HTMLButtonElement).click();
+      });
+      await page.waitForSelector('[data-testid="device-inline-op-ssh-ubuntu"]');
+      // Global manageLog panel stays hidden during per-device upgrades
+      expect(await page.$('[data-testid="settings-live-log-panel"]')).toBeNull();
+
+      await page.evaluate(() => {
+        const emit = (
+          window as unknown as {
+            __EMIT_TAURI_EVENT__: (name: string, payload: unknown) => void;
+          }
+        ).__EMIT_TAURI_EVENT__;
+        emit("desktop:provision-log", {
+          profileId: "wsl-ubuntu",
+          stream: "stdout",
+          line: "正在下载 mgs-linux-x64 (hub-v1.3.0)：42% (42.0 / 100.0 MB · 320 KB/s)",
+        });
+        emit("desktop:provision-log", {
+          profileId: "ssh-ubuntu",
+          stream: "stdout",
+          line: "正在通过 SSH 连接 ubuntu-build 检查服务…",
+        });
+        // Unscoped migration log MUST route to manageLog, NEVER into either concurrent upgrade card!
+        emit("desktop:provision-log", {
+          stream: "stdout",
+          line: "正在迁移新设备到工作空间…",
+        });
+      });
+
+      await page.waitForFunction(() => {
+        const wsl = document.querySelector('[data-testid="device-inline-op-wsl-ubuntu"]')?.textContent || "";
+        const ssh = document.querySelector('[data-testid="device-inline-op-ssh-ubuntu"]')?.textContent || "";
+        const globalLog = document.querySelector('[data-testid="settings-live-log-panel"]')?.textContent || "";
+        return (
+          wsl.includes("mgs-linux-x64") &&
+          ssh.includes("ubuntu-build") &&
+          globalLog.includes("正在迁移新设备到工作空间")
+        );
+      });
+
+      const wslOpText = await page.$eval(
+        '[data-testid="device-inline-op-wsl-ubuntu"]',
+        (el) => el.textContent || "",
+      );
+      const sshOpText = await page.$eval(
+        '[data-testid="device-inline-op-ssh-ubuntu"]',
+        (el) => el.textContent || "",
+      );
+      const globalLogText = await page.$eval(
+        '[data-testid="settings-live-log-panel"]',
+        (el) => el.textContent || "",
+      );
+      expect(wslOpText).toContain("mgs-linux-x64");
+      expect(wslOpText).not.toContain("ubuntu-build");
+      expect(wslOpText).not.toContain("正在迁移新设备到工作空间");
+      expect(sshOpText).toContain("ubuntu-build");
+      expect(sshOpText).not.toContain("mgs-linux-x64");
+      expect(sshOpText).not.toContain("正在迁移新设备到工作空间");
+      expect(globalLogText).toContain("正在迁移新设备到工作空间");
+      expect(globalLogText).not.toContain("mgs-linux-x64");
+
+      // Resolve both in-flight upgrades cleanly
+      await page.evaluate(() => {
+        const pending = (
+          window as unknown as {
+            __PENDING_UPGRADES__?: Map<string, () => void>;
+          }
+        ).__PENDING_UPGRADES__;
+        pending?.get("wsl-ubuntu")?.();
+        pending?.get("ssh-ubuntu")?.();
+      });
+
+      await assertCleanLayout(page, consoleErrors, pageErrors);
+    } finally {
+      await page.close();
     }
   }, 45_000);
 });
