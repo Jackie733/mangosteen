@@ -152,6 +152,54 @@ pub struct HubProfileView {
     pub updated_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OobStateSnapshot {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl Default for OobStateSnapshot {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_string(),
+            message: None,
+        }
+    }
+}
+
+impl OobStateSnapshot {
+    pub fn bootstrapping(message: impl Into<String>) -> Self {
+        Self {
+            state: "bootstrapping".to_string(),
+            message: Some(message.into()),
+        }
+    }
+
+    pub fn ready() -> Self {
+        Self {
+            state: "ready".to_string(),
+            message: None,
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            state: "error".to_string(),
+            message: Some(message.into()),
+        }
+    }
+}
+
+pub fn initial_oob_state_for_config(cfg: &DesktopConfig) -> OobStateSnapshot {
+    if cfg.profiles.is_empty() {
+        OobStateSnapshot::bootstrapping("正在启动本机 Mangosteen 服务…")
+    } else {
+        OobStateSnapshot::ready()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopInfo {
@@ -177,6 +225,7 @@ pub struct DesktopInfo {
     pub close_to_tray: bool,
     pub preferred_editor: Option<String>,
     pub quick_bar_shortcut: String,
+    pub oob_state: OobStateSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1361,6 +1410,8 @@ pub async fn desktop_get_info(
         has_joined
     };
 
+    let oob_state = state.oob_state.lock().unwrap().clone();
+
     Ok(DesktopInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
@@ -1387,6 +1438,7 @@ pub async fn desktop_get_info(
         close_to_tray: cfg.close_to_tray,
         preferred_editor: cfg.preferred_editor.clone(),
         quick_bar_shortcut: cfg.quick_bar_shortcut.clone(),
+        oob_state,
     })
 }
 
@@ -1496,6 +1548,9 @@ pub async fn desktop_save_profile(
         let _ = state.registry.trigger_refresh(&saved.id);
     }
 
+    if state.oob_state.lock().unwrap().state == "error" {
+        emit_oob_state(&app, "ready", None);
+    }
     let cfg_clone = state.config.lock().unwrap().clone();
     refresh_tray_menu(&app, &cfg_clone);
     emit_workspace_changed_and_badge(&app);
@@ -3197,13 +3252,14 @@ pub async fn desktop_provision_local_hub(
 }
 
 fn emit_oob_state(app: &AppHandle, status: &str, message: Option<String>) {
-    let _ = app.emit(
-        "desktop:oob-state",
-        serde_json::json!({
-            "state": status,
-            "message": message,
-        }),
-    );
+    let snapshot = OobStateSnapshot {
+        state: status.to_string(),
+        message,
+    };
+    if let Some(state) = app.try_state::<DesktopAppState>() {
+        *state.oob_state.lock().unwrap() = snapshot.clone();
+    }
+    let _ = app.emit("desktop:oob-state", &snapshot);
 }
 
 /// Out-of-the-box local Runtime bootstrap executed automatically on fresh Desktop launches
@@ -5123,6 +5179,7 @@ mod tests {
             pending_deeplink: Mutex::new(None),
             pending_navigation: Mutex::new(None),
             pending_overview_notice: Mutex::new(None),
+            oob_state: Mutex::new(OobStateSnapshot::ready()),
             main_ui_mounted: AtomicBool::new(false),
             main_fullscreen: AtomicBool::new(false),
         };
@@ -5377,5 +5434,30 @@ mod tests {
         assert_eq!(json["mergedTasks"][1]["projectId"], "__general__");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn initial_oob_state_tracks_empty_vs_configured_profiles() {
+        let empty_cfg = DesktopConfig::default();
+        let oob_empty = initial_oob_state_for_config(&empty_cfg);
+        assert_eq!(oob_empty.state, "bootstrapping");
+        assert!(oob_empty.message.is_some());
+
+        let mut cfg_with_unjoined = DesktopConfig::default();
+        upsert_profile_with_meta(
+            &mut cfg_with_unjoined,
+            Some("hub-legacy".into()),
+            "Legacy Server".into(),
+            "http://192.168.1.5:4318".into(),
+            false,
+            ProfileMetadataPatch {
+                include_in_workspace: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let oob_configured = initial_oob_state_for_config(&cfg_with_unjoined);
+        assert_eq!(oob_configured.state, "ready");
+        assert_eq!(oob_configured.message, None);
     }
 }

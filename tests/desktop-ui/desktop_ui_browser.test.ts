@@ -1061,6 +1061,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
     route: string,
     viewport: { width: number; height: number },
     options?: Parameters<typeof injectMockTauri>[2],
+    customFixtures?: ReturnType<typeof buildMockFixtures>,
   ) {
     expect(browser, "Chromium must be available to run browser E2E").not.toBeNull();
     const page = await browser!.newPage();
@@ -1071,7 +1072,7 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       if (msg.type() === "error") consoleErrors.push(msg.text());
     });
     page.on("pageerror", (err) => pageErrors.push(String(err)));
-    await injectMockTauri(page, buildMockFixtures(), options);
+    await injectMockTauri(page, customFixtures ?? buildMockFixtures(), options);
     await page.goto(`${baseUrl}${route}`, { waitUntil: "networkidle0" });
     return { page, consoleErrors, pageErrors };
   }
@@ -2121,6 +2122,110 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await page.close();
       devWsl.stop();
       devUbuntu116.stop();
+    }
+  }, 45_000);
+
+  test("Workspace fallback states: offline devices, unjoined legacy devices, and hydrated OOB error never spin forever", async () => {
+    const viewport = { width: 1280, height: 820 };
+
+    // 1. Offline state: only configured remote device is powered off while backend reports oobState="ready"
+    const offlineFixtures = buildMockFixtures();
+    const baseRemoteSource = offlineFixtures.snapshot.sources[1]!;
+    const offlineSource = {
+      ...baseRemoteSource,
+      status: "offline",
+      stale: true,
+      error: "目标服务器已关机或不可达",
+    } as (typeof offlineFixtures.snapshot.sources)[number];
+    offlineFixtures.desktopInfo = {
+      ...offlineFixtures.desktopInfo,
+      oobState: { state: "ready", message: null },
+    } as typeof offlineFixtures.desktopInfo & { oobState: { state: string; message: string | null } };
+    offlineFixtures.profiles = [
+      {
+        ...offlineFixtures.profiles[1]!,
+        includeInWorkspace: true,
+        connectionStatus: "offline",
+      },
+    ];
+    offlineFixtures.snapshot = {
+      ...offlineFixtures.snapshot,
+      sources: [offlineSource],
+      unjoinedProfiles: [],
+    };
+
+    const offlineCtx = await openPage("/", viewport, undefined, offlineFixtures);
+    try {
+      await offlineCtx.page.waitForSelector('[data-testid="desktop-oob-status"][data-workspace-state="offline"]');
+      const offlineText = await offlineCtx.page.evaluate(() => document.body.innerText);
+      expect(offlineText).toContain("工作空间设备当前离线");
+      expect(offlineText).toContain("Ubuntu 构建机");
+      expect(offlineText).toContain("目标服务器已关机或不可达");
+      expect(offlineText).not.toContain("正在准备本机工作区");
+      await assertCleanLayout(offlineCtx.page, offlineCtx.consoleErrors, offlineCtx.pageErrors);
+    } finally {
+      await offlineCtx.page.close();
+    }
+
+    // 2. Empty state with unjoined legacy device (includeInWorkspace: false)
+    const emptyUnjoinedFixtures = buildMockFixtures();
+    const legacyProfile = {
+      ...emptyUnjoinedFixtures.profiles[4]!,
+      id: "hub-legacy",
+      name: "历史远程设备",
+      includeInWorkspace: false,
+      connectionStatus: "idle",
+    };
+    emptyUnjoinedFixtures.desktopInfo = {
+      ...emptyUnjoinedFixtures.desktopInfo,
+      workspaceMode: false,
+      oobState: { state: "ready", message: null },
+    } as typeof emptyUnjoinedFixtures.desktopInfo & { oobState: { state: string; message: string | null } };
+    emptyUnjoinedFixtures.profiles = [legacyProfile];
+    emptyUnjoinedFixtures.snapshot = {
+      ...emptyUnjoinedFixtures.snapshot,
+      sources: [],
+      unjoinedProfiles: [legacyProfile],
+    };
+
+    const emptyCtx = await openPage("/", viewport, undefined, emptyUnjoinedFixtures);
+    try {
+      await emptyCtx.page.waitForSelector('[data-testid="desktop-oob-status"][data-workspace-state="empty"]');
+      await emptyCtx.page.waitForSelector('[data-testid="workspace-empty-unjoined-hub-legacy"]');
+      const emptyText = await emptyCtx.page.evaluate(() => document.body.innerText);
+      expect(emptyText).toContain("暂无已加入工作空间的设备");
+      expect(emptyText).toContain("历史远程设备");
+      expect(emptyText).toContain("加入工作空间");
+      expect(emptyText).not.toContain("正在准备本机工作区");
+      await assertCleanLayout(emptyCtx.page, emptyCtx.consoleErrors, emptyCtx.pageErrors);
+    } finally {
+      await emptyCtx.page.close();
+    }
+
+    // 3. Hydrated OOB error via desktop_get_info().oobState (even if live event fired before webview mounted)
+    const errorFixtures = buildMockFixtures();
+    errorFixtures.desktopInfo = {
+      ...errorFixtures.desktopInfo,
+      workspaceMode: false,
+      oobState: { state: "error", message: "默认端口 4318 已被占用" },
+    } as typeof errorFixtures.desktopInfo & { oobState: { state: string; message: string | null } };
+    errorFixtures.profiles = [];
+    errorFixtures.snapshot = {
+      ...errorFixtures.snapshot,
+      sources: [],
+      unjoinedProfiles: [],
+    };
+
+    const errorCtx = await openPage("/", viewport, undefined, errorFixtures);
+    try {
+      await errorCtx.page.waitForSelector('[data-testid="desktop-oob-status"][data-workspace-state="error"]');
+      const errorText = await errorCtx.page.evaluate(() => document.body.innerText);
+      expect(errorText).toContain("本机 Mangosteen 服务未能就绪");
+      expect(errorText).toContain("默认端口 4318 已被占用");
+      expect(errorText).toContain("重试启动本机服务");
+      await assertCleanLayout(errorCtx.page, errorCtx.consoleErrors, errorCtx.pageErrors);
+    } finally {
+      await errorCtx.page.close();
     }
   }, 45_000);
 });

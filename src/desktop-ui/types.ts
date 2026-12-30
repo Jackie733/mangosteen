@@ -34,6 +34,13 @@ export interface HubProfileView {
   updatedAt: number;
 }
 
+export type OobBootstrapState = "idle" | "bootstrapping" | "ready" | "error";
+
+export interface OobStateSnapshot {
+  state: OobBootstrapState;
+  message?: string | null;
+}
+
 export interface DesktopInfo {
   version: string;
   platform: string;
@@ -57,6 +64,7 @@ export interface DesktopInfo {
   closeToTray: boolean;
   preferredEditor?: string | null;
   quickBarShortcut: string;
+  oobState?: OobStateSnapshot | null;
 }
 
 export interface LocalServiceStatus {

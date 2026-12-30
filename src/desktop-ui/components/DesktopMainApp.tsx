@@ -36,7 +36,9 @@ import { useDesktopTheme } from "../hooks/useDesktopTheme.ts";
 import { desktopIpc, hasTauriIpc, isWindowFullscreen, listenTauri, windowControl } from "../ipc.ts";
 import {
   classifyMigrationError,
+  connectionStatusMeta,
   formatProvisionSummary,
+  getProfileSubtitle,
   isInsecurePlaintextLanUrl,
   isMobileExportConfigured,
   mergeOnlineWorkspaceInbox,
@@ -44,6 +46,7 @@ import {
   parseHashRoute,
   pickDefaultDeviceProjectId,
   resolveNavigatePayload,
+  resolveWorkspaceFallbackState,
   type MainView,
   type SettingsSection,
   type StatusTone,
@@ -60,6 +63,7 @@ import type {
   HubProfileView,
   MigrateDeviceRuntimeInput,
   NavigatePayload,
+  OobStateSnapshot,
   SetMobileExportInput,
   UpdateAppPreferencesInput,
   WorkspaceProjectSummary,
@@ -145,10 +149,9 @@ export function DesktopMainApp() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeSession, setActiveSession] = useState<ActiveDeviceSession | null>(null);
   const [bootstrapped, setBootstrapped] = useState(false);
-  const [oobState, setOobState] = useState<{
-    state: "idle" | "bootstrapping" | "ready" | "error";
-    message?: string | null;
-  }>({ state: "idle", message: null });
+  const [oobState, setOobState] = useState<OobStateSnapshot>({ state: "idle", message: null });
+  const [openingWorkspace, setOpeningWorkspace] = useState(false);
+  const [, setAutoOpenVersion] = useState(0);
 
   // Domain state from Tauri IPC
   const [desktopInfo, setDesktopInfo] = useState<DesktopInfo | null>(null);
@@ -394,6 +397,8 @@ export function DesktopMainApp() {
   const refreshWorkspace = useCallback(
     async (profileId?: string | null) => {
       if (!hasTauriIpc()) return;
+      autoOpenTriedRef.current.clear();
+      setAutoOpenVersion((v) => v + 1);
       setRefreshing(true);
       try {
         const next = await desktopIpc.refreshWorkspace(profileId ?? null);
@@ -466,6 +471,7 @@ export function DesktopMainApp() {
 
       const seq = ++openSeqRef.current;
       openingWorkspaceRef.current = true;
+      setOpeningWorkspace(true);
 
       let bridgeMeta: {
         profileId: string;
@@ -507,6 +513,8 @@ export function DesktopMainApp() {
       } finally {
         if (seq === openSeqRef.current) {
           openingWorkspaceRef.current = false;
+          setOpeningWorkspace(false);
+          setAutoOpenVersion((v) => v + 1);
         }
       }
 
@@ -605,6 +613,16 @@ export function DesktopMainApp() {
     [executeOpenDeviceWorkspace],
   );
 
+  // Clear auto-open retry suppression whenever a device transitions offline so it can auto-open once back online.
+  useEffect(() => {
+    for (const pid of Array.from(autoOpenTriedRef.current)) {
+      const src = sources.find((s) => s.profileId === pid);
+      if (!src || src.status !== "online" || src.stale) {
+        autoOpenTriedRef.current.delete(pid);
+      }
+    }
+  }, [sources]);
+
   // Automatically open the first online device workspace on startup or after leaving/deleting the active device.
   useEffect(() => {
     if (!bootstrapped || activeSession || settingsOpen || activeView !== "workspace" || openingWorkspaceRef.current) {
@@ -615,6 +633,7 @@ export function DesktopMainApp() {
     );
     if (!candidate) return;
     autoOpenTriedRef.current.add(candidate.profileId);
+    setAutoOpenVersion((v) => v + 1);
     void executeOpenDeviceWorkspace({
       profileId: candidate.profileId,
       mode: "local",
@@ -663,15 +682,20 @@ export function DesktopMainApp() {
       return;
     }
     if (allSources.length === 0) {
-      setOobState({ state: "bootstrapping", message: "正在启动本机 Mangosteen 服务…" });
-      void desktopIpc.bootstrapLocalOob().catch((err) => {
-        setOobState({ state: "error", message: String(err) });
-      });
+      if (profilesRef.current.length === 0) {
+        setOobState({ state: "bootstrapping", message: "正在启动本机 Mangosteen 服务…" });
+        void desktopIpc.bootstrapLocalOob().catch((err) => {
+          setOobState({ state: "error", message: String(err) });
+        });
+      } else {
+        openSettings("connections");
+        showDesktopToast("暂无已加入工作空间的设备，请先加入或添加设备。", "warn");
+      }
     } else {
       void refreshWorkspace(null);
-      showDesktopToast("正在连接本机服务，请稍候…", "info");
+      showDesktopToast("暂无在线设备，正在尝试重新连接…", "info");
     }
-  }, [openDeviceWorkspace, refreshWorkspace]);
+  }, [openDeviceWorkspace, openSettings, refreshWorkspace]);
 
   const handleNewGeneralChat = useCallback(() => {
     const cur = activeSessionRef.current;
@@ -834,16 +858,28 @@ export function DesktopMainApp() {
       }, 80);
     };
 
+    let receivedLiveOobEvent = false;
+    let oobEventSeq = 0;
+
     const unsubs = [
       listenTauri("desktop:workspace-changed", scheduleWorkspaceRefresh),
       listenTauri<{ state?: "bootstrapping" | "ready" | "error"; message?: string | null }>(
         "desktop:oob-state",
         (payload) => {
-          if (payload?.state) {
+          if (!payload?.state) return;
+          receivedLiveOobEvent = true;
+          const seq = ++oobEventSeq;
+          if (payload.state === "ready") {
+            void Promise.all([
+              loadSnapshotRef.current(),
+              refreshProfilesRef.current(),
+            ]).finally(() => {
+              if (seq === oobEventSeq) {
+                setOobState({ state: "ready", message: payload.message ?? null });
+              }
+            });
+          } else {
             setOobState({ state: payload.state, message: payload.message ?? null });
-            if (payload.state === "ready") {
-              scheduleWorkspaceRefresh();
-            }
           }
         },
       ),
@@ -948,6 +984,12 @@ export function DesktopMainApp() {
         if (info.quickBarShortcut) setQuickBarShortcut(info.quickBarShortcut);
         if (info.platform) {
           document.documentElement.dataset.desktopOs = info.platform;
+        }
+        if (info.oobState?.state && !receivedLiveOobEvent) {
+          setOobState({
+            state: info.oobState.state,
+            message: info.oobState.message ?? null,
+          });
         }
       }
       if (prefs) {
@@ -1731,6 +1773,38 @@ export function DesktopMainApp() {
     };
   }, [activeHub, activeSession?.deviceName, activeSession?.profileId, openDeviceWorkspace, sources]);
 
+  const openDefaultAddDevice = useCallback(() => {
+    setAddDialogState({
+      open: true,
+      tab:
+        envInfo?.platform === "windows"
+          ? profiles.some((p) => p.kind === "local_windows")
+            ? "wsl"
+            : "local"
+          : "ssh",
+    });
+  }, [envInfo?.platform, profiles]);
+
+  const handleTriggerLocalOob = useCallback((message = "正在启动本机 Mangosteen 服务…") => {
+    setOobState({ state: "bootstrapping", message });
+    void desktopIpc.bootstrapLocalOob().catch((err) => {
+      setOobState({ state: "error", message: String(err) });
+    });
+  }, []);
+
+  const hasUntriedOnlineSource = sources.some(
+    (s) => s.status === "online" && !s.stale && !autoOpenTriedRef.current.has(s.profileId),
+  );
+  const workspaceFallback = resolveWorkspaceFallbackState({
+    bootstrapped,
+    oobState,
+    profiles,
+    sources,
+    unjoinedProfiles,
+    openingWorkspace,
+    hasUntriedOnlineSource,
+  });
+
   const showEmbeddedWorkspace = !settingsOpen && activeView === "workspace" && Boolean(activeSession);
 
   return (
@@ -1915,28 +1989,161 @@ export function DesktopMainApp() {
             ) : (
               <div
                 data-testid="desktop-oob-status"
+                data-workspace-state={workspaceFallback.kind}
                 className="flex h-full w-full flex-col items-center justify-center gap-4 px-6 text-center"
               >
-                {oobState.state === "error" ? (
+                {workspaceFallback.kind === "error" ? (
                   <>
                     <div className="text-sm font-semibold text-foreground">
                       本机 Mangosteen 服务未能就绪
                     </div>
                     <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
-                      {oobState.message || "请检查默认本地端口是否被占用，然后点击重试。"}
+                      {workspaceFallback.message}
                     </p>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center justify-center gap-2">
                       <Button
                         size="sm"
                         variant="default"
-                        onClick={() => {
-                          setOobState({ state: "bootstrapping", message: "正在重新启动本机 Mangosteen 服务…" });
-                          void desktopIpc.bootstrapLocalOob().catch((err) => {
-                            setOobState({ state: "error", message: String(err) });
-                          });
-                        }}
+                        onClick={() => handleTriggerLocalOob("正在重新启动本机 Mangosteen 服务…")}
                       >
                         重试启动本机服务
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={openDefaultAddDevice}
+                      >
+                        添加设备
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => openSettings("connections")}
+                      >
+                        设备管理
+                      </Button>
+                    </div>
+                  </>
+                ) : workspaceFallback.kind === "bootstrapping" ? (
+                  <>
+                    <div className="size-6 animate-spin rounded-full border-2 border-border border-t-brand motion-reduce:animate-none" />
+                    <div className="text-sm font-medium text-foreground">
+                      {workspaceFallback.message}
+                    </div>
+                    {!workspaceFallback.isConnectingDevices && (
+                      <p className="max-w-sm text-xs text-muted-foreground">
+                        首次启动会自动启动本机服务并接入工作空间，无需手动配置。
+                      </p>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => openSettings("connections")}
+                    >
+                      设备管理
+                    </Button>
+                  </>
+                ) : workspaceFallback.kind === "offline" ? (
+                  <>
+                    <div className="space-y-1">
+                      <div className="text-sm font-semibold text-foreground">
+                        {workspaceFallback.hasOnlineOpenFailure
+                          ? "无法打开设备工作空间"
+                          : "工作空间设备当前离线"}
+                      </div>
+                      <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
+                        {workspaceFallback.hasOnlineOpenFailure
+                          ? "设备在线但未能建立本地工作区连接，请重试打开或检查设备配置。"
+                          : "已加入工作空间的设备均未在线，请确认目标设备已启动后重试连接。"}
+                      </p>
+                    </div>
+                    <div className="w-full max-w-md divide-y divide-border rounded-xl border border-border bg-card text-left">
+                      {workspaceFallback.sources.slice(0, 5).map((src) => {
+                        const statusMeta = connectionStatusMeta(src.status);
+                        const matchedProfile = profiles.find((p) => p.id === src.profileId) ?? null;
+                        const statusDotClass =
+                          statusMeta.tone === "ok"
+                            ? "bg-[var(--status-success-raw)]"
+                            : statusMeta.tone === "warn"
+                              ? "bg-[var(--status-warning-raw)]"
+                              : statusMeta.tone === "err"
+                                ? "bg-[var(--status-danger-raw)]"
+                                : "bg-muted-foreground/40";
+                        return (
+                          <div
+                            key={src.profileId}
+                            data-testid={`workspace-offline-device-${src.profileId}`}
+                            className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                <span className={`size-2 shrink-0 rounded-full ${statusDotClass}`} />
+                                <span className="truncate text-sm font-medium text-foreground">
+                                  {src.name}
+                                </span>
+                                <span className="shrink-0 text-xs text-muted-foreground">
+                                  {statusMeta.label}
+                                </span>
+                              </div>
+                              {src.error && (
+                                <p className="mt-0.5 truncate pl-4 text-xs text-muted-foreground" title={src.error}>
+                                  {src.error}
+                                </p>
+                              )}
+                            </div>
+                            {src.status === "online" && !src.stale ? (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                onClick={() => handleOpenWorkbench(src, "local")}
+                              >
+                                打开
+                              </Button>
+                            ) : src.status === "auth_required" && matchedProfile ? (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                onClick={() => setEditProfile(matchedProfile)}
+                              >
+                                更新密码
+                              </Button>
+                            ) : src.status === "identity_mismatch" ? (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                onClick={() => openSettings("connections")}
+                              >
+                                去处理
+                              </Button>
+                            ) : (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={refreshing}
+                                onClick={() => void refreshWorkspace(src.profileId)}
+                              >
+                                重连
+                              </Button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="default"
+                        disabled={refreshing}
+                        onClick={() => void refreshWorkspace(null)}
+                      >
+                        {refreshing ? "正在重连…" : "重新连接"}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={openDefaultAddDevice}
+                      >
+                        添加设备
                       </Button>
                       <Button
                         size="sm"
@@ -1949,13 +2156,71 @@ export function DesktopMainApp() {
                   </>
                 ) : (
                   <>
-                    <div className="size-6 animate-spin rounded-full border-2 border-border border-t-brand" />
-                    <div className="text-sm font-medium text-foreground">
-                      {oobState.message || "正在准备本机工作区…"}
+                    <div className="space-y-1">
+                      <div className="text-sm font-semibold text-foreground">
+                        {workspaceFallback.unjoinedProfiles.length > 0
+                          ? "暂无已加入工作空间的设备"
+                          : "工作空间暂无设备"}
+                      </div>
+                      <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
+                        {workspaceFallback.unjoinedProfiles.length > 0
+                          ? "选择下方已保存的设备加入工作空间，或添加一台新设备。"
+                          : "启动本机 Hub 服务或添加远程设备即可开始工作。"}
+                      </p>
                     </div>
-                    <p className="max-w-sm text-xs text-muted-foreground">
-                      首次启动会自动启动本机服务并接入工作空间，无需手动配置。
-                    </p>
+                    {workspaceFallback.unjoinedProfiles.length > 0 && (
+                      <div className="w-full max-w-md divide-y divide-border rounded-xl border border-border bg-card text-left">
+                        {workspaceFallback.unjoinedProfiles.slice(0, 5).map((prof) => (
+                          <div
+                            key={prof.id}
+                            data-testid={`workspace-empty-unjoined-${prof.id}`}
+                            className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-sm font-medium text-foreground">
+                                {prof.name}
+                              </div>
+                              <div className="truncate text-xs text-muted-foreground">
+                                {getProfileSubtitle(prof)}
+                              </div>
+                            </div>
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={busyProfileId === prof.id}
+                              onClick={() => void handleJoinProfile(prof.id)}
+                            >
+                              {busyProfileId === prof.id ? "加入中…" : "加入工作空间"}
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      {!workspaceFallback.hasProfiles && (
+                        <Button
+                          size="sm"
+                          variant="default"
+                          onClick={() => handleTriggerLocalOob()}
+                        >
+                          启动本机服务
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant={workspaceFallback.hasProfiles ? "default" : "outline"}
+                        onClick={openDefaultAddDevice}
+                      >
+                        添加设备
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => openSettings("connections")}
+                      >
+                        设备管理
+                      </Button>
+                    </div>
                   </>
                 )}
               </div>

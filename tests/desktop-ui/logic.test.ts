@@ -23,6 +23,7 @@ import {
   parseHashRoute,
   pickDefaultDeviceProjectId,
   resolveNavigatePayload,
+  resolveWorkspaceFallbackState,
 } from "../../src/desktop-ui/logic.ts";
 import type {
   DesktopEnvironmentInfo,
@@ -556,6 +557,152 @@ describe("desktop-ui logic", () => {
         ],
       }),
     ).toBe("workbench");
+  });
+
+  test("resolveWorkspaceFallbackState distinguishes bootstrapping, error, offline, and empty states without infinite loading", () => {
+    const offlineSource = makeSource({
+      profileId: "ssh-remote",
+      name: "远端服务器",
+      status: "offline",
+      stale: true,
+      error: "SSH 隧道连接超时",
+    });
+    const connectingSource = makeSource({
+      profileId: "wsl-1",
+      name: "本机 WSL",
+      status: "connecting",
+      stale: false,
+    });
+    const onlineSource = makeSource({
+      profileId: "mac-local",
+      name: "本机 macOS",
+      status: "online",
+      stale: false,
+    });
+    const unjoinedLegacy = makeProfile({
+      id: "hub-legacy",
+      name: "历史设备",
+      includeInWorkspace: false,
+      connectionStatus: "idle",
+    });
+
+    // 1. Pre-bootstrap always shows loading
+    expect(
+      resolveWorkspaceFallbackState({
+        bootstrapped: false,
+        oobState: { state: "idle", message: null },
+        profiles: [],
+        sources: [],
+        unjoinedProfiles: [],
+      }),
+    ).toEqual({
+      kind: "bootstrapping",
+      message: "正在加载工作空间…",
+      isConnectingDevices: false,
+    });
+
+    // 2. Fresh OOB bootstrapping
+    expect(
+      resolveWorkspaceFallbackState({
+        bootstrapped: true,
+        oobState: { state: "bootstrapping", message: "正在启动本机 Mangosteen 服务…" },
+        profiles: [],
+        sources: [],
+        unjoinedProfiles: [],
+      }),
+    ).toEqual({
+      kind: "bootstrapping",
+      message: "正在启动本机 Mangosteen 服务…",
+      isConnectingDevices: false,
+    });
+
+    // 3. Fresh OOB failure
+    expect(
+      resolveWorkspaceFallbackState({
+        bootstrapped: true,
+        oobState: { state: "error", message: "端口被占用" },
+        profiles: [],
+        sources: [],
+        unjoinedProfiles: [],
+      }),
+    ).toEqual({
+      kind: "error",
+      message: "端口被占用",
+    });
+
+    // 4. Only remote server powered off & backend emitted ready -> offline (never spins!)
+    const offlineRes = resolveWorkspaceFallbackState({
+      bootstrapped: true,
+      oobState: { state: "ready", message: null },
+      profiles: [makeProfile({ id: "ssh-remote", includeInWorkspace: true, connectionStatus: "offline" })],
+      sources: [offlineSource],
+      unjoinedProfiles: [],
+    });
+    expect(offlineRes.kind).toBe("offline");
+    if (offlineRes.kind === "offline") {
+      expect(offlineRes.sources.map((s) => s.profileId)).toEqual(["ssh-remote"]);
+      expect(offlineRes.hasOnlineOpenFailure).toBe(false);
+    }
+
+    // 5. Initial connecting source shows connecting progress
+    expect(
+      resolveWorkspaceFallbackState({
+        bootstrapped: true,
+        oobState: { state: "ready", message: null },
+        profiles: [makeProfile({ id: "wsl-1", includeInWorkspace: true, connectionStatus: "connecting" })],
+        sources: [connectingSource],
+        unjoinedProfiles: [],
+      }),
+    ).toEqual({
+      kind: "bootstrapping",
+      message: "正在连接工作空间设备…",
+      isConnectingDevices: true,
+    });
+
+    // 6. Online device whose auto-open failed does NOT spin forever
+    const openFailedRes = resolveWorkspaceFallbackState({
+      bootstrapped: true,
+      oobState: { state: "ready", message: null },
+      profiles: [makeProfile({ id: "mac-local", includeInWorkspace: true, connectionStatus: "online" })],
+      sources: [onlineSource],
+      unjoinedProfiles: [],
+      openingWorkspace: false,
+      hasUntriedOnlineSource: false,
+    });
+    expect(openFailedRes.kind).toBe("offline");
+    if (openFailedRes.kind === "offline") {
+      expect(openFailedRes.hasOnlineOpenFailure).toBe(true);
+    }
+
+    // 7. All saved profiles unjoined (e.g. legacy upgrade or user left last online device) -> empty with join CTA
+    expect(
+      resolveWorkspaceFallbackState({
+        bootstrapped: true,
+        oobState: { state: "ready", message: null },
+        profiles: [unjoinedLegacy],
+        sources: [],
+        unjoinedProfiles: [unjoinedLegacy],
+      }),
+    ).toEqual({
+      kind: "empty",
+      unjoinedProfiles: [unjoinedLegacy],
+      hasProfiles: true,
+    });
+
+    // 8. Zero profiles after deleting all devices -> empty with local OOB / add device CTA
+    expect(
+      resolveWorkspaceFallbackState({
+        bootstrapped: true,
+        oobState: { state: "ready", message: null },
+        profiles: [],
+        sources: [],
+        unjoinedProfiles: [],
+      }),
+    ).toEqual({
+      kind: "empty",
+      unjoinedProfiles: [],
+      hasProfiles: false,
+    });
   });
 
   test("static guard: src/desktop-ui never calls desktop_set_badge_count, never renders 返回工作空间, and has zero magic z-index >= 100", () => {

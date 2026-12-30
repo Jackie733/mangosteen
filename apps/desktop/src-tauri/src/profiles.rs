@@ -92,8 +92,9 @@ pub struct HubProfile {
     /// Bound Mangosteen Runtime UUID established on first verified connection (M2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_id: Option<String>,
-    /// Whether this profile participates in the multi-device workspace aggregation.
-    #[serde(default = "default_true")]
+    /// Whether this profile participates in the multi-device workspace aggregation (M2/M3).
+    /// Legacy profiles lacking this field default to `false` on upgrade so they are never auto-dialed unprompted.
+    #[serde(default)]
     pub include_in_workspace: bool,
     /// Opt-in Windows logon keepalive task toggle for WSL profiles (M1, default false).
     #[serde(default)]
@@ -598,26 +599,26 @@ mod tests {
         save_config(&dir, &cfg2).unwrap();
         assert!(load_config(&dir).profiles.is_empty());
 
-        // Profile JSON without explicit `includeInWorkspace` joins the workspace by default.
-        let minimal_json = r#"{
-          "schemaVersion": 2,
+        // Legacy JSON without runtimeId / includeInWorkspace loads cleanly with includeInWorkspace=false (no auto-dial).
+        let legacy_json = r#"{
+          "schemaVersion": 1,
           "closeToTray": true,
-          "activeProfileId": "hub-default",
+          "activeProfileId": "hub-legacy",
           "profiles": [{
-            "id": "hub-default",
-            "name": "Default",
+            "id": "hub-legacy",
+            "name": "Legacy",
             "url": "http://192.168.1.5:4318",
             "createdAt": 1,
             "updatedAt": 2
           }]
         }"#;
-        fs::write(profiles_file_path(&dir), minimal_json).unwrap();
-        let loaded = load_config(&dir);
-        assert_eq!(loaded.profiles[0].kind, HubProfileKind::ManualUrl);
-        assert!(!loaded.profiles[0].use_ssh_tunnel);
-        assert_eq!(loaded.profiles[0].runtime_id, None);
-        assert!(loaded.profiles[0].include_in_workspace);
-        assert!(!loaded.profiles[0].wsl_keepalive_enabled);
+        fs::write(profiles_file_path(&dir), legacy_json).unwrap();
+        let legacy_loaded = load_config(&dir);
+        assert_eq!(legacy_loaded.profiles[0].kind, HubProfileKind::ManualUrl);
+        assert!(!legacy_loaded.profiles[0].use_ssh_tunnel);
+        assert_eq!(legacy_loaded.profiles[0].runtime_id, None);
+        assert!(!legacy_loaded.profiles[0].include_in_workspace);
+        assert!(!legacy_loaded.profiles[0].wsl_keepalive_enabled);
 
         let _ = fs::remove_dir_all(&dir);
     }

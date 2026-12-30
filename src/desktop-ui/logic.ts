@@ -9,6 +9,7 @@ import type {
   LocalServiceStatus,
   MobileExportStatus,
   NavigatePayload,
+  OobStateSnapshot,
   SshForwardInput,
   WorkspaceElicitationItem,
   WorkspaceInboxTaskItem,
@@ -1196,4 +1197,96 @@ export function resolveNavigatePayload(
     };
   }
   return null;
+}
+
+export type WorkspaceFallbackState =
+  | {
+      kind: "bootstrapping";
+      message: string;
+      isConnectingDevices: boolean;
+    }
+  | {
+      kind: "error";
+      message: string;
+    }
+  | {
+      kind: "offline";
+      sources: WorkspaceSourceSnapshot[];
+      hasOnlineOpenFailure: boolean;
+    }
+  | {
+      kind: "empty";
+      unjoinedProfiles: HubProfileView[];
+      hasProfiles: boolean;
+    };
+
+export function resolveWorkspaceFallbackState(input: {
+  bootstrapped: boolean;
+  oobState: OobStateSnapshot;
+  profiles: readonly HubProfileView[];
+  sources: readonly WorkspaceSourceSnapshot[];
+  unjoinedProfiles: readonly HubProfileView[];
+  openingWorkspace?: boolean;
+  hasUntriedOnlineSource?: boolean;
+}): WorkspaceFallbackState {
+  const {
+    bootstrapped,
+    oobState,
+    profiles,
+    sources,
+    unjoinedProfiles,
+    openingWorkspace = false,
+    hasUntriedOnlineSource = false,
+  } = input;
+
+  if (!bootstrapped) {
+    return {
+      kind: "bootstrapping",
+      message: oobState.message || "正在加载工作空间…",
+      isConnectingDevices: false,
+    };
+  }
+
+  if (oobState.state === "bootstrapping" && sources.length === 0) {
+    return {
+      kind: "bootstrapping",
+      message: oobState.message || "正在启动本机 Mangosteen 服务…",
+      isConnectingDevices: false,
+    };
+  }
+
+  if (oobState.state === "error" && sources.length === 0 && profiles.length === 0) {
+    return {
+      kind: "error",
+      message: oobState.message || "请检查默认本地端口是否被占用，然后点击重试。",
+    };
+  }
+
+  if (sources.length > 0) {
+    if (openingWorkspace || hasUntriedOnlineSource) {
+      return {
+        kind: "bootstrapping",
+        message: "正在打开设备工作空间…",
+        isConnectingDevices: true,
+      };
+    }
+    if (sources.some((s) => s.status === "connecting")) {
+      return {
+        kind: "bootstrapping",
+        message: "正在连接工作空间设备…",
+        isConnectingDevices: true,
+      };
+    }
+    return {
+      kind: "offline",
+      sources: [...sources],
+      hasOnlineOpenFailure: sources.some((s) => s.status === "online" && !s.stale),
+    };
+  }
+
+  return {
+    kind: "empty",
+    unjoinedProfiles: [...unjoinedProfiles],
+    hasProfiles: profiles.length > 0,
+  };
 }

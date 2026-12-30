@@ -46,6 +46,7 @@ pub struct DesktopAppState {
     pub pending_deeplink: Mutex<Option<DeepLinkTarget>>,
     pub pending_navigation: Mutex<Option<NavigatePayload>>,
     pub pending_overview_notice: Mutex<Option<DeeplinkNotice>>,
+    pub oob_state: Mutex<commands::OobStateSnapshot>,
     pub main_ui_mounted: AtomicBool,
     pub main_fullscreen: AtomicBool,
 }
@@ -177,6 +178,8 @@ pub fn run() {
         let _ = save_config(&config_dir, &cfg);
     }
 
+    let initial_oob_state = commands::initial_oob_state_for_config(&cfg);
+
     let app_state = DesktopAppState {
         config_dir,
         config: Mutex::new(cfg.clone()),
@@ -188,6 +191,7 @@ pub fn run() {
         pending_deeplink: Mutex::new(None),
         pending_navigation: Mutex::new(None),
         pending_overview_notice: Mutex::new(None),
+        oob_state: Mutex::new(initial_oob_state),
         main_ui_mounted: AtomicBool::new(false),
         main_fullscreen: AtomicBool::new(false),
     };
