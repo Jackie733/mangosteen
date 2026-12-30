@@ -12,9 +12,9 @@ import { readNodeClientConfig } from "../hub/nodes/node_registry.ts";
 import { resolveHubDir } from "../hub/registry.ts";
 import { ensureUserLinger, probeUserLinger, type LingerResult, type LingerStatus } from "./linger.ts";
 import {
-  collectProxyEnv,
   escapeSystemdValue,
   escapeXml,
+  resolveServiceProxyEnv,
   validateProxyEnvRecord,
   validateServiceText,
   type ServiceManagerKind as Manager,
@@ -50,6 +50,7 @@ export interface NodeServiceStatus {
 
 export interface NodeServiceControlOptions {
   noLinger?: boolean;
+  clearProxy?: boolean;
 }
 
 export interface NodeServiceCommandResult {
@@ -300,7 +301,8 @@ export function createNodeServiceManager(options: NodeServiceOptions = {}) {
           path.dirname(bunPath),
         ]),
       ].join(path.delimiter);
-      const proxyEnv = collectProxyEnv(env);
+      const existing = readInstallation();
+      const proxyEnv = resolveServiceProxyEnv(env, existing?.proxyEnv, controlOptions.clearProxy);
       const next: NodeServiceInstallation = {
         schemaVersion: 1,
         manager: kind,

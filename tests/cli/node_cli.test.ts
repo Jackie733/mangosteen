@@ -258,12 +258,30 @@ describe("Node CLI args, enrollment warnings, and node user-service lifecycle", 
       expect(fs.statSync(installed.definitionPath).mode & 0o777).toBe(0o600);
 
       if (platform === "linux") {
+        // Reinstalling from a non-interactive shell without proxy env preserves existing proxyEnv.
+        delete env.http_proxy;
+        delete env.HTTPS_PROXY;
+        delete env.all_proxy;
+        delete env.NO_PROXY;
+        await mgr.control("install");
+        expect(mgr.readInstallation()!.proxyEnv).toEqual({
+          HTTPS_PROXY: "http://user:pass@127.0.0.1:2334",
+          NO_PROXY: "localhost,127.0.0.1",
+          http_proxy: "http://127.0.0.1:2334",
+          all_proxy: "socks5h://127.0.0.1:2334",
+        });
+
         // Reinstalling while active must restart systemd so new Environment= lines take effect.
         calls.length = 0;
         env.http_proxy = "http://127.0.0.1:7890";
         await mgr.control("install");
         expect(calls.some((c) => c[0] === "systemctl" && c[2] === "restart")).toBe(true);
         expect(fs.readFileSync(installed.definitionPath, "utf8")).toContain('Environment="http_proxy=http://127.0.0.1:7890"');
+
+        // Explicit clearProxy drops saved proxyEnv and restores 0644 permissions.
+        await mgr.control("install", { clearProxy: true });
+        expect(mgr.readInstallation()!.proxyEnv).toBeUndefined();
+        expect(fs.statSync(installed.definitionPath).mode & 0o777).toBe(0o644);
       }
     }
   });

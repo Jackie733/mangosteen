@@ -86,6 +86,15 @@ export const PROXY_ENV_KEYS = [
   "no_proxy",
 ] as const;
 
+const PROXY_ENDPOINT_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+] as const;
+
 export function validateServiceText(
   value: string,
   errorMessage = "服务路径和环境值不能包含控制字符或换行符（NUL、CR 或 LF）",
@@ -104,6 +113,28 @@ export function collectProxyEnv(env: NodeJS.ProcessEnv): Record<string, string> 
   }
   // Omit when empty so old and new installations serialize identically.
   return Object.keys(proxyEnv).length > 0 ? proxyEnv : undefined;
+}
+
+/**
+ * Resolves proxy variables for a managed service install/reinstall.
+ * Non-interactive shells (e.g. Desktop SSH upgrades) often omit proxy exports from `~/.zshrc`,
+ * so reinstalls preserve any previously persisted `proxyEnv` unless the caller explicitly passes
+ * `clearProxy` or provides active proxy endpoints in `env`.
+ */
+export function resolveServiceProxyEnv(
+  env: NodeJS.ProcessEnv,
+  existingProxyEnv?: Record<string, string>,
+  clearProxy?: boolean,
+): Record<string, string> | undefined {
+  if (clearProxy) return undefined;
+  const collected = collectProxyEnv(env);
+  if (collected && PROXY_ENDPOINT_KEYS.some((key) => key in collected)) {
+    return collected;
+  }
+  if (existingProxyEnv && Object.keys(existingProxyEnv).length > 0) {
+    return { ...existingProxyEnv };
+  }
+  return collected;
 }
 
 export function validateProxyEnvRecord(proxyEnv: unknown, labelPrefix: string): void {

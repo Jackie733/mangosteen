@@ -646,6 +646,60 @@ describe("native user service ownership and lifecycle", () => {
       }
     }
   });
+
+  test("reinstalling from a shell without proxy endpoints preserves existing proxyEnv unless clearProxy is set", async () => {
+    const f = fixture("linux");
+    f.setFailure(null);
+    const port = await unusedPort();
+    Object.assign(f.env, {
+      http_proxy: "http://127.0.0.1:2334",
+      https_proxy: "http://127.0.0.1:2334",
+      all_proxy: "socks5h://127.0.0.1:2334",
+      no_proxy: "localhost,127.0.0.1",
+    });
+    const first = await f.manager.installUserService({ port });
+    expect(first.healthy).toBe(true);
+    const saved = {
+      http_proxy: "http://127.0.0.1:2334",
+      https_proxy: "http://127.0.0.1:2334",
+      all_proxy: "socks5h://127.0.0.1:2334",
+      no_proxy: "localhost,127.0.0.1",
+    };
+    expect(f.manager.readServiceInstallation()!.proxyEnv).toEqual(saved);
+
+    // Non-interactive SSH shell (no proxy env at all) must keep existing proxyEnv untouched.
+    delete f.env.http_proxy;
+    delete f.env.https_proxy;
+    delete f.env.all_proxy;
+    delete f.env.no_proxy;
+    const beforeEmpty = f.calls.length;
+    const keptEmpty = await f.manager.installUserService({ port });
+    expect(keptEmpty.healthy).toBe(true);
+    expect(f.manager.readServiceInstallation()!.proxyEnv).toEqual(saved);
+    expect(f.calls.slice(beforeEmpty).some((c) => c.args[1] === "stop")).toBe(false);
+
+    // Shell with only no_proxy (e.g. inherited from a systemd drop-in) must also keep existing proxyEnv.
+    f.env.no_proxy = "localhost,127.0.0.1,100.64.0.0/10";
+    const keptNoProxyOnly = await f.manager.installUserService({ port });
+    expect(keptNoProxyOnly.healthy).toBe(true);
+    expect(f.manager.readServiceInstallation()!.proxyEnv).toEqual(saved);
+    expect(fs.readFileSync(first.definitionPath!, "utf8")).toContain('Environment="https_proxy=http://127.0.0.1:2334"');
+
+    // Providing an active proxy endpoint replaces proxyEnv.
+    f.env.https_proxy = "http://127.0.0.1:7890";
+    const updated = await f.manager.installUserService({ port });
+    expect(updated.healthy).toBe(true);
+    expect(f.manager.readServiceInstallation()!.proxyEnv).toEqual({
+      https_proxy: "http://127.0.0.1:7890",
+      no_proxy: "localhost,127.0.0.1,100.64.0.0/10",
+    });
+
+    // Explicit clearProxy removes proxyEnv even if the shell has proxy variables set.
+    const cleared = await f.manager.installUserService({ port, clearProxy: true });
+    expect(cleared.healthy).toBe(true);
+    expect(f.manager.readServiceInstallation()!.proxyEnv).toBeUndefined();
+    expect(fs.readFileSync(first.definitionPath!, "utf8")).not.toContain("https_proxy");
+  });
 });
 
 describe("service-aware CLI routing in isolated child environments", () => {

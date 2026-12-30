@@ -831,7 +831,7 @@ describe("Server Auth, Routing, Hub/Project API & CLI Property Tests (Historical
       expect(inst.proxyEnv).toEqual({ HTTPS_PROXY: "http://127.0.0.1:7890" });
       expect(fs.statSync(inst.definitionPath).mode & 0o777).toBe(0o600);
 
-      // Without proxyEnv, file mode is 0644
+      // Reinstalling without proxy env preserves existing proxyEnv & 0600 mode
       const mgrNoProxy = createNodeServiceManager({
         platform: "linux",
         home,
@@ -840,6 +840,12 @@ describe("Server Auth, Routing, Hub/Project API & CLI Property Tests (Historical
         runCommand: async () => ({ exitCode: 0, stdout: "active\nenabled\n", stderr: "" }),
       });
       await mgrNoProxy.control("install", { noLinger: true });
+      const instPreserved = mgrNoProxy.readInstallation()!;
+      expect(instPreserved.proxyEnv).toEqual({ HTTPS_PROXY: "http://127.0.0.1:7890" });
+      expect(fs.statSync(instPreserved.definitionPath).mode & 0o777).toBe(0o600);
+
+      // Explicit clearProxy clears proxyEnv and restores file mode to 0644
+      await mgrNoProxy.control("install", { noLinger: true, clearProxy: true });
       const instNoProxy = mgrNoProxy.readInstallation()!;
       expect(instNoProxy.proxyEnv).toBeUndefined();
       expect(fs.statSync(instNoProxy.definitionPath).mode & 0o777).toBe(0o644);

@@ -24,9 +24,9 @@ import { ensureUserLinger, probeUserLinger, type LingerResult, type LingerStatus
 import {
   PROXY_ENV_KEYS,
   buildWindowsTaskXml,
-  collectProxyEnv,
   escapeSystemdValue as unit,
   escapeXml as xml,
+  resolveServiceProxyEnv,
   validateProxyEnvRecord,
   validateServiceText as validateText,
   type ServiceManagerKind as Manager,
@@ -63,7 +63,7 @@ export interface ServiceStatus {
 export interface ServiceCommandResult { exitCode: number; stdout: string; stderr: string }
 export interface UserServiceManager {
   readServiceInstallation(): ServiceInstallation | null;
-  installUserService(options?: { port?: number; host?: string; noLinger?: boolean }): Promise<ServiceStatus>;
+  installUserService(options?: { port?: number; host?: string; noLinger?: boolean; clearProxy?: boolean }): Promise<ServiceStatus>;
   controlUserService(action: Action): Promise<ServiceStatus>;
 }
 export interface UserServiceOptions {
@@ -365,7 +365,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       await delay(100);
     }
   }
-  async function installUserService(installOptions: { port?: number; host?: string; noLinger?: boolean } = {}): Promise<ServiceStatus> {
+  async function installUserService(installOptions: { port?: number; host?: string; noLinger?: boolean; clearProxy?: boolean } = {}): Promise<ServiceStatus> {
     const kind = manager();
     const finalizeInstall = async (base: ServiceStatus, generatedPassword?: string): Promise<ServiceStatus> => {
       const enriched =
@@ -407,7 +407,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     await ensureManager(kind);
     const rawPath = env.PATH ?? env.Path ?? "";
     const searchPath = [...new Set([...rawPath.split(pathSepForPlatform).filter((part) => part && isAbsForPlatform(part)), path.dirname(bunPath)])].join(pathSepForPlatform);
-    const proxyEnv = collectProxyEnv(env);
+    const proxyEnv = resolveServiceProxyEnv(env, existing?.proxyEnv, installOptions.clearProxy);
     const next: ServiceInstallation = { schemaVersion: 1, manager: kind, ...id, bunPath, cliPath, workingDirectory: home, hubDir, port, ...(host ? { host } : {}), path: validateText(searchPath), ...(proxyEnv ? { proxyEnv } : {}) };
     // Render before stopping anything so invalid manager syntax cannot interrupt a working Hub.
     const contents = definition(next);

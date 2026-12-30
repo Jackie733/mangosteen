@@ -236,13 +236,13 @@ export async function executeCliCommand(
     case "service": {
       const action = positionals[0];
       if (!action || !["install", "uninstall", "start", "stop", "restart", "status", "password", "hold"].includes(action) || positionals.length !== 1) {
-        throw new MangosteenError("invalid_input", "用法: mgs service install [--port <1..65535>] [--host <addr>] [--no-linger] | start | stop | restart | status | password | hold [--interval <ms>] | uninstall");
+        throw new MangosteenError("invalid_input", "用法: mgs service install [--port <1..65535>] [--host <addr>] [--no-linger] [--clear-proxy] | start | stop | restart | status | password | hold [--interval <ms>] | uninstall");
       }
       for (const flag of flags.keys()) {
         const allowed =
           flag === "json" ||
           flag === "root" ||
-          (action === "install" && (flag === "port" || flag === "host" || flag === "no-linger")) ||
+          (action === "install" && (flag === "port" || flag === "host" || flag === "no-linger" || flag === "clear-proxy")) ||
           (action === "hold" && flag === "interval");
         if (!allowed) {
           throw new MangosteenError("invalid_input", `未知服务参数: --${flag}`);
@@ -292,11 +292,16 @@ export async function executeCliCommand(
       if (noLingerFlag !== undefined && noLingerFlag !== true) {
         throw new MangosteenError("invalid_input", "--no-linger 不接受参数值");
       }
+      const clearProxyFlag = flags.get("clear-proxy");
+      if (clearProxyFlag !== undefined && clearProxyFlag !== true) {
+        throw new MangosteenError("invalid_input", "--clear-proxy 不接受参数值");
+      }
       const result = action === "install"
         ? await services.installUserService({
             ...(typeof portFlag === "string" ? { port: Number(portFlag) } : {}),
             ...(typeof hostFlag === "string" ? { host: hostFlag.trim() } : {}),
             ...(noLingerFlag === true ? { noLinger: true } : {}),
+            ...(clearProxyFlag === true ? { clearProxy: true } : {}),
           })
         : await services.controlUserService(action as "start" | "stop" | "restart" | "status" | "uninstall");
       if (asJson) printJson(result);
@@ -1234,7 +1239,7 @@ export async function executeCliCommand(
           throw new MangosteenError("invalid_input", nodeUsage);
         }
         for (const flag of flags.keys()) {
-          if (flag !== "json" && flag !== "root" && !(action === "install" && flag === "no-linger")) {
+          if (flag !== "json" && flag !== "root" && !(action === "install" && (flag === "no-linger" || flag === "clear-proxy"))) {
             throw new MangosteenError("invalid_input", `未知节点服务参数: --${flag}`);
           }
         }
@@ -1242,10 +1247,19 @@ export async function executeCliCommand(
         if (noLingerFlag !== undefined && noLingerFlag !== true) {
           throw new MangosteenError("invalid_input", "--no-linger 不接受参数值");
         }
+        const clearProxyFlag = flags.get("clear-proxy");
+        if (clearProxyFlag !== undefined && clearProxyFlag !== true) {
+          throw new MangosteenError("invalid_input", "--clear-proxy 不接受参数值");
+        }
         const nodeSvc = services.nodeService ?? createNodeServiceManager();
         const res = await nodeSvc.control(
           action as NodeServiceAction,
-          action === "install" && noLingerFlag === true ? { noLinger: true } : undefined,
+          action === "install" && (noLingerFlag === true || clearProxyFlag === true)
+            ? {
+                ...(noLingerFlag === true ? { noLinger: true } : {}),
+                ...(clearProxyFlag === true ? { clearProxy: true } : {}),
+              }
+            : undefined,
         );
         if (asJson) {
           printJson(res);
