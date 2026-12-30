@@ -16,6 +16,7 @@ members = [
   "crates/mgs-server",
   "crates/mgs-cli",
   "crates/mgs-client",
+  "apps/desktop-gpui",
 ]
 
 # CRITICAL: Keep the existing Tauri desktop app 100% isolated with its own

@@ -1,0 +1,972 @@
+//! GPUI 120Hz GPU Terminal View (`GpuTerminalView`).
+//!
+//! Renders a `TerminalTabManager` onto a custom GPUI `canvas` with:
+//! - Background quads, search-match highlights, selection highlights, coalesced `TextRun`s
+//!   preserving color, bold, italic, underline, and strikethrough, plus block cursor
+//! - Mouse drag selection + Cmd/Ctrl+C copy + Cmd/Ctrl+V paste (with bracketed paste support)
+//! - Mouse wheel & Shift+PageUp/PageDown scrollback navigation
+//! - Inline search bar (Cmd/Ctrl+F, incremental match highlighting, Prev/Next)
+//! - Tab strip (`+`, close, clear, restart) capped at `MAX_TERMINALS_PER_TASK = 4`
+//! - Zero-leak teardown on `Drop`
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use mgs_hub::terminal::{CreateTerminalOptions, TerminalManager};
+
+use super::session::{MAX_TERMINALS_PER_TASK, TerminalTabManager, TerminalTabStatus};
+use super::vt::{
+    DEFAULT_BG, DEFAULT_COLS, DEFAULT_CURSOR, DEFAULT_ROWS, GridPoint, Rgb8, SearchMatch,
+    SelectionRange, TerminalSnapshot, TerminalVt, encode_key_input, encode_paste,
+};
+
+const CELL_WIDTH_PX: f32 = 8.4;
+const CELL_HEIGHT_PX: f32 = 18.0;
+const FONT_SIZE_PX: f32 = 13.0;
+const PADDING_PX: f32 = 10.0;
+
+#[derive(Clone)]
+struct HubSpawnContext {
+    manager: Arc<TerminalManager>,
+    project_root: PathBuf,
+    task_id: String,
+    cwd: PathBuf,
+    shell: Option<String>,
+}
+
+struct TerminalPaintData {
+    snapshot: TerminalSnapshot,
+    selection: Option<SelectionRange>,
+    search_matches: Vec<SearchMatch>,
+    active_match_index: Option<usize>,
+}
+
+pub struct GpuTerminalView {
+    tabs: Arc<Mutex<TerminalTabManager>>,
+    hub_ctx: Option<HubSpawnContext>,
+    fallback_cwd: Option<PathBuf>,
+    focus_handle: FocusHandle,
+    canvas_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    selection: Option<SelectionRange>,
+    dragging_selection: bool,
+    search_open: bool,
+    search_query: String,
+    search_matches: Vec<SearchMatch>,
+    active_match_index: Option<usize>,
+    status_notice: Option<String>,
+    _wakeup_task: Task<()>,
+}
+
+impl Drop for GpuTerminalView {
+    fn drop(&mut self) {
+        if let Ok(mut mgr) = self.tabs.lock() {
+            mgr.close_all();
+        }
+    }
+}
+
+impl GpuTerminalView {
+    /// Creates a standalone GPU terminal view backed by local `portable-pty` shells
+    /// (falling back to an in-memory virtual VT if PTY creation is unavailable).
+    pub fn new(cwd: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let (wake_tx, wake_rx) = smol::channel::bounded::<()>(1);
+        let notifier: super::session::DirtyNotifier = Arc::new(move || {
+            let _ = wake_tx.try_send(());
+        });
+        let mut manager = TerminalTabManager::with_dirty_notifier(notifier);
+        let status_notice =
+            match manager.spawn_local_pty(cwd.clone(), None, DEFAULT_COLS, DEFAULT_ROWS) {
+                Ok(_) => None,
+                Err(err) => {
+                    let _ = manager.create_virtual_tab(
+                        "Terminal 1".to_string(),
+                        DEFAULT_COLS,
+                        DEFAULT_ROWS,
+                    );
+                    if let Some(id) = manager.active_tab_id().map(str::to_string) {
+                        manager.feed_bytes(
+                            &id,
+                            format!(
+                                "\x1b[1;33m[Fallback VT]\x1b[0m Local PTY unavailable: {err}\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    Some(format!("Fallback VT ({err})"))
+                }
+            };
+
+        Self::build_internal(manager, wake_rx, None, cwd, status_notice, cx)
+    }
+
+    /// Creates a GPU terminal view bound directly (zero-hop) to an in-process
+    /// `mgs_hub::terminal::TerminalManager` for a specific project task.
+    pub fn with_hub_manager(
+        hub_manager: Arc<TerminalManager>,
+        project_root: PathBuf,
+        task_id: String,
+        cwd: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (wake_tx, wake_rx) = smol::channel::bounded::<()>(1);
+        let notifier: super::session::DirtyNotifier = Arc::new(move || {
+            let _ = wake_tx.try_send(());
+        });
+        let mut manager = TerminalTabManager::with_dirty_notifier(notifier);
+
+        let hub_ctx = HubSpawnContext {
+            manager: Arc::clone(&hub_manager),
+            project_root: project_root.clone(),
+            task_id: task_id.clone(),
+            cwd: cwd.clone(),
+            shell: None,
+        };
+
+        let status_notice = match manager.attach_hub_session(
+            hub_manager,
+            CreateTerminalOptions {
+                project_root,
+                task_id,
+                cwd: cwd.clone(),
+                cols: Some(DEFAULT_COLS as i64),
+                rows: Some(DEFAULT_ROWS as i64),
+                reuse_existing: true,
+                shell: None,
+            },
+        ) {
+            Ok(_) => None,
+            Err(err) => Some(format!("Failed to attach Hub terminal: {err}")),
+        };
+
+        Self::build_internal(
+            manager,
+            wake_rx,
+            Some(hub_ctx),
+            Some(cwd),
+            status_notice,
+            cx,
+        )
+    }
+
+    /// Wraps a caller-configured `TerminalTabManager` (e.g., remote WS sessions) with a
+    /// dirty-notification receiver.
+    pub fn with_tab_manager(
+        manager: TerminalTabManager,
+        wake_rx: smol::channel::Receiver<()>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build_internal(manager, wake_rx, None, None, None, cx)
+    }
+
+    fn build_internal(
+        manager: TerminalTabManager,
+        wake_rx: smol::channel::Receiver<()>,
+        hub_ctx: Option<HubSpawnContext>,
+        fallback_cwd: Option<PathBuf>,
+        status_notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let wakeup_task = cx.spawn(async move |this, cx| {
+            while wake_rx.recv().await.is_ok() {
+                let alive = this
+                    .update(cx, |_this, cx| {
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            tabs: Arc::new(Mutex::new(manager)),
+            hub_ctx,
+            fallback_cwd,
+            focus_handle: cx.focus_handle(),
+            canvas_bounds: Arc::new(Mutex::new(None)),
+            selection: None,
+            dragging_selection: false,
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            active_match_index: None,
+            status_notice,
+            _wakeup_task: wakeup_task,
+        }
+    }
+
+    pub fn tab_manager(&self) -> Arc<Mutex<TerminalTabManager>> {
+        Arc::clone(&self.tabs)
+    }
+
+    pub fn open_new_tab(&mut self, cx: &mut Context<Self>) {
+        let (cols, rows) = self.current_grid_dims();
+        let res = if let Ok(mut mgr) = self.tabs.lock() {
+            if mgr.is_full() {
+                Err(format!(
+                    "Maximum {MAX_TERMINALS_PER_TASK} terminals per task reached"
+                ))
+            } else if let Some(ctx) = &self.hub_ctx {
+                mgr.attach_hub_session(
+                    Arc::clone(&ctx.manager),
+                    CreateTerminalOptions {
+                        project_root: ctx.project_root.clone(),
+                        task_id: ctx.task_id.clone(),
+                        cwd: ctx.cwd.clone(),
+                        cols: Some(cols as i64),
+                        rows: Some(rows as i64),
+                        reuse_existing: false,
+                        shell: ctx.shell.clone(),
+                    },
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            } else {
+                mgr.spawn_local_pty(self.fallback_cwd.clone(), None, cols, rows)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+        } else {
+            Err("terminal manager lock unavailable".to_string())
+        };
+
+        self.status_notice = res.err();
+        self.selection = None;
+        self.refresh_search();
+        cx.notify();
+    }
+
+    pub fn close_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Ok(mut mgr) = self.tabs.lock() {
+            mgr.close_tab(tab_id);
+        }
+        self.selection = None;
+        self.refresh_search();
+        cx.notify();
+    }
+
+    pub fn select_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Ok(mut mgr) = self.tabs.lock() {
+            mgr.set_active_tab(tab_id);
+        }
+        self.selection = None;
+        self.refresh_search();
+        cx.notify();
+    }
+
+    pub fn clear_active(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mgr) = self.tabs.lock() {
+            mgr.clear_active();
+        }
+        self.selection = None;
+        self.refresh_search();
+        cx.notify();
+    }
+
+    pub fn restart_active(&mut self, cx: &mut Context<Self>) {
+        let active_id = self
+            .tabs
+            .lock()
+            .ok()
+            .and_then(|mgr| mgr.active_tab_id().map(str::to_string));
+        if let Some(tab_id) = active_id {
+            if let Ok(mut mgr) = self.tabs.lock() {
+                if let Err(err) = mgr.restart_tab(&tab_id) {
+                    self.status_notice = Some(format!("Restart failed: {err}"));
+                } else {
+                    self.status_notice = None;
+                }
+            }
+            self.selection = None;
+            self.refresh_search();
+            cx.notify();
+        }
+    }
+
+    fn current_grid_dims(&self) -> (usize, usize) {
+        self.tabs
+            .lock()
+            .ok()
+            .and_then(|mgr| mgr.active_tab_info().map(|info| (info.cols, info.rows)))
+            .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS))
+    }
+
+    fn pixel_to_grid(&self, pos: Point<Pixels>) -> Option<GridPoint> {
+        let bounds = self.canvas_bounds.lock().ok().and_then(|b| *b)?;
+        let (cols, rows) = self.current_grid_dims();
+        let rel_x = (f32::from(pos.x) - f32::from(bounds.origin.x) - PADDING_PX).max(0.0);
+        let rel_y = (f32::from(pos.y) - f32::from(bounds.origin.y) - PADDING_PX).max(0.0);
+        let col = ((rel_x / CELL_WIDTH_PX).floor() as usize).min(cols.saturating_sub(1));
+        let row = ((rel_y / CELL_HEIGHT_PX).floor() as usize).min(rows.saturating_sub(1));
+        Some(GridPoint::new(row, col))
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        let extracted = self
+            .tabs
+            .lock()
+            .ok()
+            .and_then(|mgr| mgr.extract_active_selection(sel))
+            .unwrap_or_default();
+        if extracted.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(extracted));
+        self.selection = None;
+        cx.notify();
+        true
+    }
+
+    fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let Some(text) = item.text() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        if let Ok(mgr) = self.tabs.lock() {
+            let bracketed = mgr.is_active_bracketed_paste();
+            let bytes = encode_paste(&text, bracketed);
+            let _ = mgr.write_active(&bytes);
+        }
+        self.selection = None;
+        cx.notify();
+    }
+
+    fn refresh_search(&mut self) {
+        if !self.search_open || self.search_query.is_empty() {
+            self.search_matches.clear();
+            self.active_match_index = None;
+            return;
+        }
+        let matches = self
+            .tabs
+            .lock()
+            .ok()
+            .map(|mgr| mgr.search_active(&self.search_query, false))
+            .unwrap_or_default();
+        self.active_match_index = if matches.is_empty() {
+            None
+        } else {
+            Some(matches.len() - 1)
+        };
+        self.search_matches = matches;
+        self.scroll_to_active_match();
+    }
+
+    fn step_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len();
+        let next = match self.active_match_index {
+            Some(idx) if forward => (idx + 1) % len,
+            Some(idx) => (idx + len - 1) % len,
+            None => 0,
+        };
+        self.active_match_index = Some(next);
+        self.scroll_to_active_match();
+        cx.notify();
+    }
+
+    fn scroll_to_active_match(&self) {
+        let Some(idx) = self.active_match_index else {
+            return;
+        };
+        let Some(target) = self.search_matches.get(idx) else {
+            return;
+        };
+        if let Ok(mgr) = self.tabs.lock()
+            && let Some(tab_id) = mgr.active_tab_id().map(str::to_string)
+        {
+            mgr.scroll_to_match(&tab_id, target);
+        }
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let cmd_or_ctrl = ks.modifiers.platform || ks.modifiers.control;
+        let lower_key = ks.key.to_ascii_lowercase();
+
+        // Toggle search bar (Cmd/Ctrl+F)
+        if cmd_or_ctrl && lower_key == "f" {
+            self.search_open = !self.search_open;
+            if self.search_open {
+                self.refresh_search();
+            } else {
+                self.search_matches.clear();
+                self.active_match_index = None;
+            }
+            cx.notify();
+            return;
+        }
+
+        // Route typing to inline search bar when open
+        if self.search_open {
+            if lower_key == "escape" {
+                self.search_open = false;
+                self.search_matches.clear();
+                self.active_match_index = None;
+                cx.notify();
+                return;
+            }
+            if lower_key == "enter" {
+                self.step_search(!ks.modifiers.shift, cx);
+                return;
+            }
+            if lower_key == "backspace" {
+                self.search_query.pop();
+                self.refresh_search();
+                cx.notify();
+                return;
+            }
+            if !cmd_or_ctrl
+                && let Some(ch) = ks.key_char.as_deref()
+                && !ch.is_empty()
+            {
+                self.search_query.push_str(ch);
+                self.refresh_search();
+                cx.notify();
+                return;
+            }
+        }
+
+        // Clipboard Copy: Cmd+C, Ctrl+Shift+C, or Ctrl+C when selection is active
+        let is_copy_shortcut = (ks.modifiers.platform && lower_key == "c")
+            || (ks.modifiers.control && ks.modifiers.shift && lower_key == "c")
+            || (ks.modifiers.control && lower_key == "c" && self.selection.is_some());
+        if is_copy_shortcut && self.copy_selection(cx) {
+            return;
+        }
+
+        // Clipboard Paste: Cmd+V, Ctrl+V, or Ctrl+Shift+V
+        let is_paste_shortcut = (ks.modifiers.platform && lower_key == "v")
+            || (ks.modifiers.control && lower_key == "v");
+        if is_paste_shortcut {
+            self.paste_from_clipboard(cx);
+            return;
+        }
+
+        // Shift+PageUp / Shift+PageDown scrollback
+        if ks.modifiers.shift && lower_key == "pageup" {
+            if let Ok(mgr) = self.tabs.lock() {
+                let (_, rows) = self.current_grid_dims();
+                mgr.scroll_active_lines(rows.max(1) as i32);
+            }
+            cx.notify();
+            return;
+        }
+        if ks.modifiers.shift && lower_key == "pagedown" {
+            if let Ok(mgr) = self.tabs.lock() {
+                let (_, rows) = self.current_grid_dims();
+                mgr.scroll_active_lines(-(rows.max(1) as i32));
+            }
+            cx.notify();
+            return;
+        }
+
+        // Normal VT key encoding
+        if let Some(bytes) = encode_key_input(
+            &lower_key,
+            ks.modifiers.control,
+            ks.modifiers.alt,
+            ks.modifiers.shift,
+            ks.key_char.as_deref(),
+        ) {
+            if let Ok(mgr) = self.tabs.lock() {
+                let _ = mgr.write_active(&bytes);
+            }
+            self.selection = None;
+            cx.notify();
+        }
+    }
+}
+
+fn rgb_to_hsla(c: Rgb8) -> Hsla {
+    rgb(c.to_hex_u32()).into()
+}
+
+fn paint_terminal(
+    bounds: Bounds<Pixels>,
+    data: &TerminalPaintData,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let snapshot = &data.snapshot;
+    let base_bg = rgb_to_hsla(DEFAULT_BG);
+    window.paint_quad(fill(bounds, base_bg));
+
+    let origin_x = f32::from(bounds.origin.x) + PADDING_PX;
+    let origin_y = f32::from(bounds.origin.y) + PADDING_PX;
+    let max_y = f32::from(bounds.origin.y) + f32::from(bounds.size.height);
+
+    let mono_regular = font("monospace");
+    let font_size = px(FONT_SIZE_PX);
+    let line_height = px(CELL_HEIGHT_PX);
+
+    let selection_bg = hsla(0.57, 0.85, 0.56, 0.32);
+    let match_bg = hsla(0.13, 0.90, 0.55, 0.28);
+    let active_match_bg = hsla(0.08, 0.95, 0.55, 0.55);
+
+    for (row_idx, row) in snapshot.grid.iter().enumerate() {
+        let y = origin_y + (row_idx as f32) * CELL_HEIGHT_PX;
+        if y + CELL_HEIGHT_PX > max_y {
+            break;
+        }
+
+        // 1. Paint non-default cell backgrounds & selection highlights
+        for (col_idx, cell) in row.iter().enumerate() {
+            let x = origin_x + (col_idx as f32) * CELL_WIDTH_PX;
+            let cell_rect = Bounds::new(point(px(x), px(y)), size(px(CELL_WIDTH_PX), line_height));
+
+            if cell.bg != DEFAULT_BG {
+                window.paint_quad(fill(cell_rect, rgb_to_hsla(cell.bg)));
+            }
+            if data
+                .selection
+                .is_some_and(|sel| sel.contains(row_idx, col_idx))
+            {
+                window.paint_quad(fill(cell_rect, selection_bg));
+            }
+        }
+
+        // 2. Paint search match highlights visible on this row
+        for (idx, m) in data.search_matches.iter().enumerate() {
+            if m.viewport_row(snapshot.display_offset, snapshot.rows) == Some(row_idx) {
+                let start_col = m.start_col.min(snapshot.cols);
+                let end_col = m.end_col.min(snapshot.cols);
+                if end_col > start_col {
+                    let x = origin_x + (start_col as f32) * CELL_WIDTH_PX;
+                    let w = ((end_col - start_col) as f32) * CELL_WIDTH_PX;
+                    let rect = Bounds::new(point(px(x), px(y)), size(px(w), line_height));
+                    let fill_color = if data.active_match_index == Some(idx) {
+                        active_match_bg
+                    } else {
+                        match_bg
+                    };
+                    window.paint_quad(fill(rect, fill_color));
+                }
+            }
+        }
+
+        // 3. Build coalesced TextRuns preserving color, bold, italic, underline, AND strikethrough
+        let mut row_text = String::with_capacity(row.len());
+        let mut runs: Vec<TextRun> = Vec::new();
+
+        for cell in row {
+            let start_len = row_text.len();
+            row_text.push(cell.c);
+            let char_bytes = row_text.len() - start_len;
+            let color = rgb_to_hsla(cell.fg);
+            let want_weight = if cell.bold {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            let want_style = if cell.italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            };
+
+            if let Some(last) = runs.last_mut()
+                && last.color == color
+                && last.font.weight == want_weight
+                && last.font.style == want_style
+                && last.underline.is_some() == cell.underline
+                && last.strikethrough.is_some() == cell.strikethrough
+            {
+                last.len += char_bytes;
+                continue;
+            }
+
+            let mut run_font = mono_regular.clone();
+            run_font.weight = want_weight;
+            run_font.style = want_style;
+
+            runs.push(TextRun {
+                len: char_bytes,
+                font: run_font,
+                color,
+                background_color: None,
+                underline: if cell.underline {
+                    Some(UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(color),
+                        wavy: false,
+                    })
+                } else {
+                    None
+                },
+                strikethrough: if cell.strikethrough {
+                    Some(StrikethroughStyle {
+                        thickness: px(1.0),
+                        color: Some(color),
+                    })
+                } else {
+                    None
+                },
+            });
+        }
+
+        if row_text.bytes().any(|b| b != b' ') {
+            let shaped = window.text_system().shape_line(
+                SharedString::from(row_text),
+                font_size,
+                &runs,
+                Some(px(CELL_WIDTH_PX)),
+            );
+            let _ = shaped.paint(
+                point(px(origin_x), px(y)),
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+
+    // 4. Paint block cursor
+    if snapshot.cursor_visible {
+        let cx_px = origin_x + (snapshot.cursor_col as f32) * CELL_WIDTH_PX;
+        let cy_px = origin_y + (snapshot.cursor_row as f32) * CELL_HEIGHT_PX;
+        let cursor_rect = Bounds::new(
+            point(px(cx_px), px(cy_px)),
+            size(px(CELL_WIDTH_PX), line_height),
+        );
+        let mut cursor_color = rgb_to_hsla(DEFAULT_CURSOR);
+        cursor_color.a = 0.65;
+        window.paint_quad(fill(cursor_rect, cursor_color));
+    }
+}
+
+impl Focusable for GpuTerminalView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for GpuTerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let bar_bg = theme.secondary;
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let green = theme.green;
+        let is_focused = self.focus_handle.is_focused(window);
+
+        let (tabs, active_id, is_full) = self
+            .tabs
+            .lock()
+            .map(|mgr| {
+                (
+                    mgr.tabs(),
+                    mgr.active_tab_id().map(str::to_string),
+                    mgr.is_full(),
+                )
+            })
+            .unwrap_or_else(|_| (Vec::new(), None, false));
+
+        let tabs_for_canvas = Arc::clone(&self.tabs);
+        let bounds_for_canvas = Arc::clone(&self.canvas_bounds);
+        let selection_for_canvas = self.selection;
+        let matches_for_canvas = self.search_matches.clone();
+        let active_match_for_canvas = self.active_match_index;
+
+        v_flex()
+            .size_full()
+            .rounded_md()
+            .border_1()
+            .border_color(if is_focused { primary } else { border })
+            .overflow_hidden()
+            // Tab strip & controls
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .bg(bar_bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .children(tabs.iter().map(|tab| {
+                                let is_active = active_id.as_deref() == Some(tab.id.as_str());
+                                let tab_id_select = tab.id.clone();
+                                let tab_id_close = tab.id.clone();
+                                let dot_color = match tab.status {
+                                    TerminalTabStatus::Running => green,
+                                    TerminalTabStatus::Exited(_) | TerminalTabStatus::Detached => {
+                                        muted
+                                    }
+                                };
+
+                                h_flex()
+                                    .id(SharedString::from(format!("mgs-term-tab-{}", tab.id)))
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(if is_active { primary } else { border })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_tab(&tab_id_select, cx);
+                                        window.focus(&this.focus_handle, cx);
+                                    }))
+                                    .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                                    .child(div().text_xs().child(tab.title.clone()))
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "mgs-term-close-{}",
+                                            tab.id
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("×")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.close_tab(&tab_id_close, cx);
+                                            }),
+                                        ),
+                                    )
+                            }))
+                            .when(!is_full, |row| {
+                                row.child(
+                                    Button::new("mgs-term-new-tab")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("+")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_new_tab(cx);
+                                            window.focus(&this.focus_handle, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .when_some(self.status_notice.clone(), |row, msg| {
+                                row.child(div().text_xs().text_color(muted).child(msg))
+                            })
+                            .child(
+                                Button::new("mgs-term-search-toggle")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Find")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.search_open = !this.search_open;
+                                        if this.search_open {
+                                            this.refresh_search();
+                                        }
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("mgs-term-clear")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_active(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("mgs-term-restart")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Restart")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restart_active(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Optional incremental search bar
+            .when(self.search_open, |col| {
+                let match_summary = if self.search_matches.is_empty() {
+                    "0 matches".to_string()
+                } else {
+                    format!(
+                        "{}/{}",
+                        self.active_match_index.map(|i| i + 1).unwrap_or(0),
+                        self.search_matches.len()
+                    )
+                };
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .bg(bar_bg)
+                        .border_b_1()
+                        .border_color(border)
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().child(format!(
+                            "Search: {} ({match_summary})",
+                            if self.search_query.is_empty() {
+                                "type to filter…"
+                            } else {
+                                self.search_query.as_str()
+                            }
+                        )))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("mgs-term-search-prev")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Prev")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_search(false, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mgs-term-search-next")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Next")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_search(true, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mgs-term-search-close")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("×")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.search_open = false;
+                                            this.search_matches.clear();
+                                            this.active_match_index = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // GPU Terminal Canvas
+            .child(
+                div()
+                    .id("mgs-gpu-terminal-canvas")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .track_focus(&self.focus_handle)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            if let Some(pt) = this.pixel_to_grid(ev.position) {
+                                this.selection = Some(SelectionRange::new(pt, pt));
+                                this.dragging_selection = true;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                        if !this.dragging_selection {
+                            return;
+                        }
+                        if let Some(pt) = this.pixel_to_grid(ev.position) {
+                            if let Some(sel) = &mut this.selection {
+                                sel.head = pt;
+                            } else {
+                                this.selection = Some(SelectionRange::new(pt, pt));
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                            if this.dragging_selection {
+                                this.dragging_selection = false;
+                                // Clear zero-cell click selection so cursor typing stays clean.
+                                if let Some(sel) = this.selection
+                                    && sel.anchor == sel.head
+                                {
+                                    this.selection = None;
+                                }
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
+                        let delta_y = f32::from(ev.delta.pixel_delta(px(CELL_HEIGHT_PX)).y);
+                        let lines = (delta_y / CELL_HEIGHT_PX).round() as i32;
+                        if lines != 0
+                            && let Ok(mgr) = this.tabs.lock()
+                        {
+                            mgr.scroll_active_lines(lines);
+                            cx.notify();
+                        }
+                    }))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                        this.handle_key_down(ev, cx);
+                    }))
+                    .child(
+                        canvas(
+                            move |bounds, _window, _cx| {
+                                if let Ok(mut slot) = bounds_for_canvas.lock() {
+                                    *slot = Some(bounds);
+                                }
+                                let usable_w = (f32::from(bounds.size.width) - PADDING_PX * 2.0)
+                                    .max(CELL_WIDTH_PX * 10.0);
+                                let usable_h = (f32::from(bounds.size.height) - PADDING_PX * 2.0)
+                                    .max(CELL_HEIGHT_PX * 4.0);
+                                let target_cols = (usable_w / CELL_WIDTH_PX).floor() as usize;
+                                let target_rows = (usable_h / CELL_HEIGHT_PX).floor() as usize;
+
+                                let snapshot = if let Ok(mgr) = tabs_for_canvas.lock() {
+                                    let _ = mgr.resize_active(target_cols, target_rows);
+                                    mgr.active_snapshot().unwrap_or_else(|| {
+                                        TerminalVt::new(target_cols, target_rows).snapshot()
+                                    })
+                                } else {
+                                    TerminalVt::new(DEFAULT_COLS, DEFAULT_ROWS).snapshot()
+                                };
+
+                                TerminalPaintData {
+                                    snapshot,
+                                    selection: selection_for_canvas,
+                                    search_matches: matches_for_canvas.clone(),
+                                    active_match_index: active_match_for_canvas,
+                                }
+                            },
+                            move |bounds, paint_data, window, cx| {
+                                paint_terminal(bounds, &paint_data, window, cx);
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+    }
+}
