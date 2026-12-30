@@ -95,12 +95,12 @@ impl WebAssetsService {
         }
 
         let Some(dir) = &self.dist_dir else {
-            return html_response(method, FALLBACK_HTML);
+            return html_response(method, FALLBACK_HTML, true);
         };
 
         let index_path = dir.join("index.html");
         if !index_path.is_file() {
-            return html_response(method, FALLBACK_HTML);
+            return html_response(method, FALLBACK_HTML, true);
         }
 
         match pathname {
@@ -193,24 +193,26 @@ impl WebAssetsService {
             _ => {
                 let html =
                     fs::read_to_string(&index_path).unwrap_or_else(|_| FALLBACK_HTML.to_string());
-                html_response(method, &html)
+                html_response(method, &html, false)
             }
         }
     }
 }
 
-fn html_response(method: &Method, html: &str) -> Response {
+fn html_response(method: &Method, html: &str, headless_fallback: bool) -> Response {
     let body = if *method == Method::HEAD {
         Body::empty()
     } else {
         Body::from(html.to_string())
     };
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(CACHE_CONTROL, "no-store")
-        .body(body)
-        .expect("valid html")
+        .header(CACHE_CONTROL, "no-store");
+    if headless_fallback {
+        builder = builder.header("X-Mangosteen-Web-Assets", "none");
+    }
+    builder.body(body).expect("valid html")
 }
 
 fn serve_dist_file(

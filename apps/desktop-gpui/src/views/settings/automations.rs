@@ -25,6 +25,7 @@ pub struct AutomationView {
     interval_input: Entity<InputState>,
     cron_input: Entity<InputState>,
     repos_input: Entity<InputState>,
+    gitee_token_input: Entity<InputState>,
     ask_project_input: Entity<InputState>,
     ask_task_input: Entity<InputState>,
     ask_prompt_input: Entity<TextareaState>,
@@ -57,6 +58,10 @@ impl AutomationView {
         let repos_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Gitee 仓库列表，如 org/repo1, org/repo2")
         });
+        let gitee_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Gitee Access Token（可选，私有仓库填写，只写不回显）")
+        });
         let ask_project_input = cx.new(|cx| InputState::new(window, cx).placeholder("目标项目 ID"));
         let ask_task_input = cx.new(|cx| InputState::new(window, cx).placeholder("目标任务 ID"));
         let ask_prompt_input = cx.new(|cx| {
@@ -73,6 +78,7 @@ impl AutomationView {
             interval_input,
             cron_input,
             repos_input,
+            gitee_token_input,
             ask_project_input,
             ask_task_input,
             ask_prompt_input,
@@ -113,6 +119,7 @@ impl AutomationView {
         self.state.form.interval_hours = self.interval_input.read(cx).value().to_string();
         self.state.form.cron_expr = self.cron_input.read(cx).value().to_string();
         self.state.form.gitee_repos = self.repos_input.read(cx).value().to_string();
+        self.state.form.gitee_token = self.gitee_token_input.read(cx).value().to_string();
         self.state.form.ask_project_id = self.ask_project_input.read(cx).value().to_string();
         self.state.form.ask_task_id = self.ask_task_input.read(cx).value().to_string();
         self.state.form.ask_prompt = self.ask_prompt_input.read(cx).value().to_string();
@@ -180,7 +187,9 @@ impl AutomationView {
                 match res {
                     Ok(val) => {
                         let summary = val
-                            .get("summary")
+                            .get("report")
+                            .and_then(|r| r.get("summary"))
+                            .or_else(|| val.get("summary"))
                             .and_then(|v| v.as_str())
                             .map(ToString::to_string)
                             .unwrap_or_else(|| val.to_string());
@@ -268,15 +277,23 @@ impl AutomationView {
     }
 
     fn toggle_rule_enabled(&mut self, rule_id: String, next_enabled: bool, cx: &mut Context<Self>) {
+        let Some(rule) = self.state.rules.iter().find(|r| r.id == rule_id).cloned() else {
+            self.feedback = Some((format!("未找到自动化规则：{rule_id}"), true));
+            cx.notify();
+            return;
+        };
+        let payload = json!({
+            "name": rule.name,
+            "enabled": next_enabled,
+            "notify": rule.notify,
+            "schedule": rule.schedule_raw,
+            "action": rule.action_raw,
+        });
         let controller = Arc::clone(&self.controller);
         let profile_id = self.state.selected_profile_id.clone();
         cx.spawn(async move |this, cx| {
             let res = controller
-                .update_automation(
-                    profile_id.as_deref(),
-                    &rule_id,
-                    json!({ "enabled": next_enabled }),
-                )
+                .update_automation(profile_id.as_deref(), &rule_id, payload)
                 .await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(_) => this.refresh_rules(cx),
@@ -460,6 +477,7 @@ impl Render for AutomationView {
                         })
                         .when(action != AutomationActionKind::Ask, |f| {
                             f.child(Input::new(&self.repos_input).small())
+                                .child(Input::new(&self.gitee_token_input).small())
                         })
                         .when(action == AutomationActionKind::Ask, |f| {
                             f.child(Input::new(&self.ask_project_input).small())

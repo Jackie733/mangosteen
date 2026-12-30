@@ -302,6 +302,7 @@ pub struct CreateTaskRequest {
     pub skill_name: Option<String>,
     pub attachments: Option<Vec<Value>>,
     pub mentions: Option<Vec<Value>>,
+    pub paste_block_hints: Option<Vec<Value>>,
 }
 
 /// Input for sending, steering, or queueing a conversation turn.
@@ -316,8 +317,19 @@ pub struct SendTurnRequest {
     pub skill_name: Option<String>,
     pub attachments: Option<Vec<Value>>,
     pub mentions: Option<Vec<Value>>,
+    pub paste_block_hints: Option<Vec<Value>>,
     pub plan_quotes: Option<Vec<PlanQuoteDraft>>,
     pub diff_comments: Option<Vec<DiffReviewComment>>,
+}
+
+/// Input for `/ask` cross-model read-only consultation (`POST /api/tasks/:id/consult`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsultTaskRequest {
+    pub question: String,
+    pub target: Option<Value>,
+    pub attachments: Option<Vec<Value>>,
+    pub mentions: Option<Vec<Value>>,
 }
 
 /// Input for answering a pending elicitation / approval prompt.

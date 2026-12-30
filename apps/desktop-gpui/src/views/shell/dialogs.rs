@@ -929,7 +929,9 @@ impl MobileExportDialog {
                 match res {
                     Ok(v) => {
                         if let Some(uri) = v
-                            .get("pairingUri")
+                            .get("invite")
+                            .and_then(|i| i.get("uri"))
+                            .or_else(|| v.get("pairingUri"))
                             .or_else(|| v.get("uri"))
                             .and_then(|x| x.as_str())
                         {

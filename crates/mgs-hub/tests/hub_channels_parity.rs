@@ -42,11 +42,13 @@ use mgs_hub::channels::controller::{
     ChannelAttentionEvent, ChannelCardActionContext, ChannelController, ChannelControllerDeps,
     ChannelTransport, InboundMessage, InboundResource,
 };
+#[cfg(unix)]
+use mgs_hub::channels::feishu::feishu_secret_path_in_hub;
 use mgs_hub::channels::feishu::{
     FeishuClientOptions, FeishuConfig, FeishuConnectionCallbacks, FeishuEnvConfig,
     FeishuOpenApiClient, FeishuSendError, StartFeishuChannelDeps, extract_card_action_context,
-    extract_card_action_value, feishu_secret_path_in_hub, read_feishu_secret_in_hub,
-    start_feishu_channel_with_options, to_inbound_message, to_menu_inbound_message,
+    extract_card_action_value, read_feishu_secret_in_hub, start_feishu_channel_with_options,
+    to_inbound_message, to_menu_inbound_message,
 };
 use mgs_hub::channels::feishu_cards::{build_card_action_http_response, render_feishu_card};
 use mgs_hub::channels::feishu_manager::{

@@ -71,10 +71,11 @@ use crate::theme::{LayoutMetrics, MangosteenThemeMode, MotionPreference};
 
 use super::local_hub::{LocalHubOptions, LocalHubStack};
 use super::types::{
-    ActiveView, AnswerElicitationRequest, ComposerDraft, CreateTaskRequest, DesktopUiChange,
-    DesktopUiSnapshot, DiffReviewComment, HubProfileView, LastBranchChoice, LastModelChoice,
-    NavigationState, RewindExecuteRequest, RightPanelTab, SaveProfileInput, SearchResultItem,
-    SendTurnRequest, SettingsSection, TaskFilter, UpdateTaskMetaRequest,
+    ActiveView, AnswerElicitationRequest, ComposerDraft, ConsultTaskRequest, CreateTaskRequest,
+    DesktopUiChange, DesktopUiSnapshot, DiffReviewComment, HubProfileView, LastBranchChoice,
+    LastModelChoice, NavigationState, PlanQuoteDraft, RewindExecuteRequest, RightPanelTab,
+    SaveProfileInput, SearchResultItem, SendTurnRequest, SettingsSection, TaskFilter,
+    UpdateTaskMetaRequest,
 };
 
 fn now_ms_i64() -> i64 {
@@ -2054,7 +2055,7 @@ impl DesktopAppController {
             body.insert("title".into(), Value::String(title));
         }
         if let Some(prompt) = req.prompt.filter(|s| !s.trim().is_empty()) {
-            body.insert("prompt".into(), Value::String(prompt));
+            body.insert("initialPrompt".into(), Value::String(prompt));
         }
         if let Some(uw) = req.use_worktree {
             body.insert("useWorktree".into(), Value::Bool(uw));
@@ -2072,16 +2073,24 @@ impl DesktopAppController {
             body.insert("mode".into(), Value::String(m));
         }
         if let Some(t) = req.target {
-            body.insert("target".into(), t);
+            body.insert("runnerOverride".into(), t);
         }
         if let Some(sk) = req.skill_name {
             body.insert("skillName".into(), Value::String(sk));
         }
         if let Some(att) = req.attachments {
-            body.insert("attachments".into(), Value::Array(att));
+            let staged_ids = extract_staged_attachment_ids(&att);
+            if !staged_ids.is_empty() {
+                body.insert("stagedAttachmentIds".into(), json!(staged_ids));
+            }
         }
         if let Some(mns) = req.mentions {
             body.insert("mentions".into(), Value::Array(mns));
+        }
+        if let Some(hints) = req.paste_block_hints
+            && !hints.is_empty()
+        {
+            body.insert("pasteBlockHints".into(), Value::Array(hints));
         }
 
         let pid = self.effective_profile_id(profile_id);
@@ -2173,7 +2182,7 @@ impl DesktopAppController {
         profile_id: Option<&str>,
         project_id: &str,
         task_id: &str,
-        cleanup_worktree: bool,
+        discard_worktree: bool,
     ) -> Result<Value, String> {
         let path = with_project_query(
             &format!("/api/tasks/{}/close", encode_segment(task_id)),
@@ -2184,7 +2193,7 @@ impl DesktopAppController {
                 profile_id,
                 "POST",
                 &path,
-                Some(json!({ "cleanupWorktree": cleanup_worktree })),
+                Some(json!({ "discardWorktree": discard_worktree })),
             )
             .await?;
         let pid = self.effective_profile_id(profile_id);
@@ -2259,8 +2268,13 @@ impl DesktopAppController {
         task_id: &str,
         req: SendTurnRequest,
     ) -> Result<Value, String> {
+        let assembled_text = compose_turn_text_with_context(
+            &req.text,
+            req.plan_quotes.as_deref(),
+            req.diff_comments.as_deref(),
+        );
         let mut body = serde_json::Map::new();
-        body.insert("text".into(), Value::String(req.text));
+        body.insert("text".into(), Value::String(assembled_text));
         if let Some(mode) = req.mode {
             body.insert("mode".into(), Value::String(mode));
         }
@@ -2274,22 +2288,18 @@ impl DesktopAppController {
             body.insert("skillName".into(), Value::String(skill));
         }
         if let Some(att) = req.attachments {
-            body.insert("attachments".into(), Value::Array(att));
+            let staged_ids = extract_staged_attachment_ids(&att);
+            if !staged_ids.is_empty() {
+                body.insert("stagedAttachmentIds".into(), json!(staged_ids));
+            }
         }
         if let Some(mns) = req.mentions {
             body.insert("mentions".into(), Value::Array(mns));
         }
-        if let Some(quotes) = req.plan_quotes
-            && !quotes.is_empty()
-            && let Ok(v) = serde_json::to_value(quotes)
+        if let Some(hints) = req.paste_block_hints
+            && !hints.is_empty()
         {
-            body.insert("planQuotes".into(), v);
-        }
-        if let Some(comments) = req.diff_comments
-            && !comments.is_empty()
-            && let Ok(v) = serde_json::to_value(comments)
-        {
-            body.insert("diffComments".into(), v);
+            body.insert("pasteBlockHints".into(), Value::Array(hints));
         }
 
         let pid = self.effective_profile_id(profile_id);
@@ -2303,6 +2313,35 @@ impl DesktopAppController {
             .run_on_hub(async move { transport.send_turn(&proj, &tid, payload).await })
             .await?;
         res.map_err(|e| e.to_string())
+    }
+
+    pub async fn consult_task(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+        req: ConsultTaskRequest,
+    ) -> Result<Value, String> {
+        let mut body = serde_json::Map::new();
+        body.insert("question".into(), Value::String(req.question));
+        if let Some(target) = req.target {
+            body.insert("target".into(), target);
+        }
+        if let Some(att) = req.attachments {
+            let staged_ids = extract_staged_attachment_ids(&att);
+            if !staged_ids.is_empty() {
+                body.insert("stagedAttachmentIds".into(), json!(staged_ids));
+            }
+        }
+        if let Some(mns) = req.mentions {
+            body.insert("mentions".into(), Value::Array(mns));
+        }
+        let path = with_project_query(
+            &format!("/api/tasks/{}/consult", encode_segment(task_id)),
+            project_id,
+        );
+        self.request_json(profile_id, "POST", &path, Some(Value::Object(body)))
+            .await
     }
 
     pub async fn steer_turn(
@@ -2627,13 +2666,19 @@ impl DesktopAppController {
         profile_id: Option<&str>,
         project_id: &str,
         task_id: &str,
+        commit_hash: &str,
     ) -> Result<Value, String> {
         let path = with_project_query(
             &format!("/api/tasks/{}/worktree/rollback", encode_segment(task_id)),
             project_id,
         );
-        self.request_json(profile_id, "POST", &path, Some(json!({})))
-            .await
+        self.request_json(
+            profile_id,
+            "POST",
+            &path,
+            Some(json!({ "commitHash": commit_hash })),
+        )
+        .await
     }
 
     pub async fn cleanup_worktree(
@@ -2691,13 +2736,19 @@ impl DesktopAppController {
         profile_id: Option<&str>,
         project_id: &str,
         task_id: &str,
+        backup_id: &str,
     ) -> Result<Value, String> {
         let path = with_project_query(
             &format!("/api/tasks/{}/rewind/undo", encode_segment(task_id)),
             project_id,
         );
-        self.request_json(profile_id, "POST", &path, Some(json!({})))
-            .await
+        self.request_json(
+            profile_id,
+            "POST",
+            &path,
+            Some(json!({ "backupId": backup_id })),
+        )
+        .await
     }
 
     pub async fn preview_handoff(
@@ -2773,7 +2824,7 @@ impl DesktopAppController {
             profile_id,
             "PUT",
             &path,
-            Some(json!({ "content": markdown })),
+            Some(json!({ "markdown": markdown })),
         )
         .await
     }
@@ -2923,7 +2974,7 @@ impl DesktopAppController {
         if !server.headers.is_empty() {
             body.insert("headers".into(), json!(server.headers));
         }
-        let path = format!("/api/hub/mcp/{}", encode_segment(&server.id));
+        let path = "/api/hub/mcp".to_string();
         let transport = self.inner.local_hub.transport().clone();
         let payload = Value::Object(body);
         match self
@@ -3638,4 +3689,62 @@ fn translate_hub_event_to_stream(event_type: &str, payload: &Value) -> Option<St
         }
         _ => None,
     }
+}
+
+fn extract_staged_attachment_ids(attachments: &[Value]) -> Vec<String> {
+    attachments
+        .iter()
+        .filter_map(|item| {
+            item.as_str()
+                .or_else(|| item.get("id").and_then(Value::as_str))
+                .or_else(|| item.get("stagedId").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .collect()
+}
+
+fn compose_turn_text_with_context(
+    base_text: &str,
+    plan_quotes: Option<&[PlanQuoteDraft]>,
+    diff_comments: Option<&[DiffReviewComment]>,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(quotes) = plan_quotes
+        && !quotes.is_empty()
+    {
+        let mut buf = String::from("关于方案中的以下片段：\n");
+        for q in quotes {
+            let excerpt = q.text.trim();
+            if excerpt.is_empty() {
+                continue;
+            }
+            for line in excerpt.lines() {
+                buf.push_str("> ");
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        }
+        sections.push(buf.trim_end().to_string());
+    }
+    if let Some(comments) = diff_comments
+        && !comments.is_empty()
+    {
+        let mut buf = String::from("代码 Diff 审查批注：\n");
+        for c in comments {
+            let range = if c.line > 0 {
+                format!(":L{}", c.line)
+            } else {
+                String::new()
+            };
+            buf.push_str(&format!("- `{}{range}`: {}\n", c.file_path, c.body.trim()));
+        }
+        sections.push(buf.trim_end().to_string());
+    }
+    let trimmed = base_text.trim();
+    if !trimmed.is_empty() {
+        sections.push(trimmed.to_string());
+    }
+    sections.join("\n\n")
 }

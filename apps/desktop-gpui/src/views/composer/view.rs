@@ -19,8 +19,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_protocol::project::GENERAL_WORKSPACE_ID;
 use mgs_protocol::task::{DiscoveredSkill, TaskBranchMode, TaskInteractionMode};
+use serde_json::Value;
 
-use crate::state::{CreateTaskRequest, DesktopAppController, DesktopUiSnapshot, SendTurnRequest};
+use crate::state::{
+    ConsultTaskRequest, CreateTaskRequest, DesktopAppController, DesktopUiSnapshot, SendTurnRequest,
+};
 use crate::theme::{MangosteenThemeGlobal, MangosteenThemeTokens};
 
 use super::branch_picker::{BranchSelectOutcome, BranchWorkspacePickerModel};
@@ -452,10 +455,16 @@ impl ComposerDockView {
             return;
         };
         let profile_id = self.snapshot.navigation.selected_profile_id.clone();
-        let (assembled_text, _paste_blocks) = self.model.assemble_submission_text();
+        let (assembled_text, paste_blocks) = self.model.assemble_submission_text();
         if assembled_text.trim().is_empty() && self.model.attachments.is_empty() {
             return;
         }
+        let paste_block_hints: Option<Vec<Value>> = (!paste_blocks.is_empty()).then(|| {
+            paste_blocks
+                .iter()
+                .filter_map(|b| serde_json::to_value(b).ok())
+                .collect()
+        });
 
         // Handle local `/clear` and skill parsing
         let parsed =
@@ -484,28 +493,55 @@ impl ComposerDockView {
         let (tx, rx) = smol::channel::bounded(1);
 
         if let Some(task_id) = self.snapshot.navigation.selected_task_id.clone() {
-            let dispatch_mode = match dispatch {
-                ComposerDispatchMode::Normal => None,
-                ComposerDispatchMode::Steer => Some("steer".to_string()),
-                ComposerDispatchMode::Queue => Some("queue".to_string()),
-            };
-            let req = SendTurnRequest {
-                text: assembled_text,
-                mode: mode_str,
-                dispatch_mode,
-                target,
-                skill_name: effective_skill,
-                attachments,
-                mentions,
-                plan_quotes,
-                diff_comments,
-            };
-            self.controller.local_hub().spawn_on_hub(async move {
-                let res = controller
-                    .send_turn(profile_id.as_deref(), &project_id, &task_id, req)
-                    .await;
-                let _ = tx.send(res).await;
-            });
+            if let ParsedSlashInvocation::Core {
+                command: mgs_protocol::task::SlashCommandKind::Ask,
+                remainder,
+            } = &parsed
+            {
+                let question = remainder.trim().to_string();
+                if question.is_empty() {
+                    self.submitting = false;
+                    self.notice = Some("请输入 /ask 跨模型会诊的问题内容".to_string());
+                    cx.notify();
+                    return;
+                }
+                let req = ConsultTaskRequest {
+                    question,
+                    target,
+                    attachments,
+                    mentions,
+                };
+                self.controller.local_hub().spawn_on_hub(async move {
+                    let res = controller
+                        .consult_task(profile_id.as_deref(), &project_id, &task_id, req)
+                        .await;
+                    let _ = tx.send(res).await;
+                });
+            } else {
+                let dispatch_mode = match dispatch {
+                    ComposerDispatchMode::Normal => None,
+                    ComposerDispatchMode::Steer => Some("steer".to_string()),
+                    ComposerDispatchMode::Queue => Some("queue".to_string()),
+                };
+                let req = SendTurnRequest {
+                    text: assembled_text,
+                    mode: mode_str,
+                    dispatch_mode,
+                    target,
+                    skill_name: effective_skill,
+                    attachments,
+                    mentions,
+                    paste_block_hints,
+                    plan_quotes,
+                    diff_comments,
+                };
+                self.controller.local_hub().spawn_on_hub(async move {
+                    let res = controller
+                        .send_turn(profile_id.as_deref(), &project_id, &task_id, req)
+                        .await;
+                    let _ = tx.send(res).await;
+                });
+            }
         } else {
             let sel = self.branch_picker.selection.clone();
             let req = CreateTaskRequest {
@@ -520,6 +556,7 @@ impl ComposerDockView {
                 skill_name: effective_skill,
                 attachments,
                 mentions,
+                paste_block_hints,
             };
             self.controller.local_hub().spawn_on_hub(async move {
                 let res = controller

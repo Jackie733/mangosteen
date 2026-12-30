@@ -802,6 +802,16 @@ impl TaskRewindDialog {
     }
 
     fn undo_backup(&mut self, cx: &mut Context<Self>) {
+        let Some(backup_id) = self
+            .form
+            .last_backup_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            self.form.error = Some("当前没有可撤销的回退备份 ID".to_string());
+            cx.notify();
+            return;
+        };
         let controller = Arc::clone(&self.controller);
         let pid = self.profile_id.clone();
         let proj = self.project_id.clone();
@@ -814,7 +824,10 @@ impl TaskRewindDialog {
             let ctrl = Arc::clone(&controller);
             let res = controller
                 .local_hub()
-                .run_on_hub(async move { ctrl.undo_rewind(pid.as_deref(), &proj, &tid).await })
+                .run_on_hub(async move {
+                    ctrl.undo_rewind(pid.as_deref(), &proj, &tid, &backup_id)
+                        .await
+                })
                 .await
                 .and_then(|inner| inner);
 

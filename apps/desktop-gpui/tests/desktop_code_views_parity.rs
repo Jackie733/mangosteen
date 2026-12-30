@@ -469,12 +469,12 @@ fn delivery_dialog_form_validation_ai_suggest_and_cascade_results() {
     assert!(form.validate().is_err());
     form.target_worktree_dirty = false;
 
-    // Merge payload respects strategy & pushAfterMerge
+    // Merge payload respects strategy & push
     form.strategy = DeliveryMergeStrategy::Squash;
     form.push_after_merge = true;
     let payload = form.build_payload();
     assert_eq!(payload["strategy"], "squash");
-    assert_eq!(payload["pushAfterMerge"], true);
+    assert_eq!(payload["push"], true);
     assert!(
         payload["commitMessage"]
             .as_str()
@@ -493,14 +493,14 @@ fn delivery_dialog_form_validation_ai_suggest_and_cascade_results() {
     assert_eq!(form.cascade_results[0].status, CascadeSyncStatus::Synced);
     assert_eq!(form.cascade_results[1].status, CascadeSyncStatus::Conflict);
 
-    // Commit payload preserves commitMessage, pushAfterCommit, and releaseWorktree
+    // Commit payload preserves commitMessage, push, and releaseLocalWorktree
     form.mode = DeliveryActionMode::Commit;
     form.push_after_merge = true;
     form.release_after_commit = false;
     assert!(form.validate().is_ok());
     let commit_payload = form.build_payload();
-    assert_eq!(commit_payload["pushAfterCommit"], true);
-    assert_eq!(commit_payload["releaseWorktree"], false);
+    assert_eq!(commit_payload["push"], true);
+    assert_eq!(commit_payload["releaseLocalWorktree"], false);
     assert!(
         commit_payload["commitMessage"]
             .as_str()

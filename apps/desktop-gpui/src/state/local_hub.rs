@@ -15,6 +15,7 @@ use mgs_core::fs::canonical_root;
 use mgs_core::general_workspace::{
     ensure_general_workspace_initialized_sync_in_hub, is_general_workspace_path_in_hub,
 };
+use mgs_core::node_export::read_node_export_config;
 use mgs_core::runtime_lease::{
     RuntimeCapabilitiesOptions, build_runtime_capabilities, ensure_runtime_id,
     read_runtime_lock_record,
@@ -31,7 +32,8 @@ use mgs_hub::channels::{
 };
 use mgs_hub::executor::types::HubPreferences;
 use mgs_hub::executor::{HubExecutor, HubExecutorOptions};
-use mgs_hub::nodes::LOCAL_NODE_ID;
+use mgs_hub::nodes::{LOCAL_NODE_ID, NodeExportStatus};
+use mgs_hub::pr_watcher::{PrWatcher, PrWatcherOptions};
 use mgs_hub::preview::{PreviewManager, PreviewManagerOptions};
 use mgs_hub::project_watchers::{ProjectWatchersController, create_project_watchers};
 use mgs_hub::registry::{
@@ -46,6 +48,7 @@ use mgs_server::feishu_channel::{
     FeishuManagerServiceAdapter, HubChannelWorkspaceBackend, HubChannelWorkspaceBackendDeps,
 };
 use mgs_server::hub_api::{FeishuChannelService, HubApiDeps, HubApiHandler, RuntimeRole};
+use mgs_server::mobile::{MobileSubsystem, MobileSubsystemDeps};
 use mgs_server::project_api::{ProjectApiContext, ProjectApiDeps};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -98,6 +101,7 @@ struct LocalHubInner {
     transport: LocalInProcessTransport,
     feishu: FeishuChannelManager,
     automations: AutomationService,
+    pr_watcher: Option<PrWatcher>,
     preview_manager: Arc<PreviewManager>,
     terminal_manager: Arc<TerminalManager>,
     watchers: Arc<ProjectWatchersController>,
@@ -130,6 +134,9 @@ impl LocalHubInner {
         }
         self.feishu.stop();
         self.automations.stop();
+        if let Some(pr) = &self.pr_watcher {
+            pr.stop();
+        }
         self.preview_manager.stop_all();
         self.terminal_manager.close_all();
         self.watchers.close_all();
@@ -419,21 +426,59 @@ impl LocalHubStack {
 
         let pm_stop = Arc::clone(&preview_manager);
         let tm_stop = Arc::clone(&terminal_manager);
+        let hub_dir_export = hub_dir.clone();
+        let get_node_export_status: Arc<dyn Fn() -> NodeExportStatus + Send + Sync> = Arc::new(
+            move || match read_node_export_config(Some(&hub_dir_export)) {
+                Ok(Some(cfg)) => NodeExportStatus {
+                    enabled: true,
+                    connected: false,
+                    node_id: Some(cfg.node_id),
+                    hub_url: Some(cfg.hub_url),
+                    error: None,
+                },
+                Ok(None) => NodeExportStatus {
+                    enabled: false,
+                    connected: false,
+                    node_id: None,
+                    hub_url: None,
+                    error: None,
+                },
+                Err(err) => NodeExportStatus {
+                    enabled: false,
+                    connected: false,
+                    node_id: None,
+                    hub_url: None,
+                    error: Some(err.message),
+                },
+            },
+        );
+        let reload_status_fn = Arc::clone(&get_node_export_status);
+        let reload_node_export: Arc<
+            dyn Fn()
+                    -> std::pin::Pin<Box<dyn std::future::Future<Output = NodeExportStatus> + Send>>
+                + Send
+                + Sync,
+        > = Arc::new(move || {
+            let status = reload_status_fn();
+            Box::pin(async move { status })
+        });
+
+        let broadcast_mobile = Arc::clone(&broadcast_ui);
         let hub_api = HubApiHandler::new(HubApiDeps {
-            default_root,
+            default_root: default_root.clone(),
             hub_dir: hub_dir.clone(),
             hub_mode: true,
             runtime_role: RuntimeRole::Hub,
             attached_mode: true,
-            runtime_id: Some(runtime_id),
-            instance_nonce: Some(instance_nonce),
+            runtime_id: Some(runtime_id.clone()),
+            instance_nonce: Some(instance_nonce.clone()),
             capabilities: Some(capabilities),
             automations: Some(automations.clone()),
             feishu: Some(feishu_service),
             node_tunnel: None,
             remote_preview_proxy: None,
-            get_node_export_status: None,
-            reload_node_export: None,
+            get_node_export_status: Some(get_node_export_status),
+            reload_node_export: Some(reload_node_export),
             get_bind_target: None,
             shutdown_self: None,
             executor: executor.clone(),
@@ -448,6 +493,62 @@ impl LocalHubStack {
             on_disable_remote_terminal: None,
         })
         .map_err(|e| TransportError::Internal(format!("初始化本地 HubApiHandler 失败: {e}")))?;
+
+        let mobile = {
+            let _enter = hub_rt.enter();
+            MobileSubsystem::new(MobileSubsystemDeps {
+                runtime_id,
+                instance_nonce,
+                hub_dir: hub_dir.clone(),
+                hub_mode: true,
+                default_root,
+                executor: executor.clone(),
+                event_bus: event_bus.clone(),
+                hub_api: hub_api.clone(),
+                get_lan_address_hint: Arc::new(|| None),
+                broadcast_ui: broadcast_mobile,
+                bark_fetch_impl: None,
+            })
+            .ok()
+        };
+
+        let pr_watcher = if options.start_automations {
+            let _enter = hub_rt.enter();
+            let hub_dir_pr = hub_dir.clone();
+            let exec_pr_busy = executor.clone();
+            let bus_pr = event_bus.clone();
+            let watcher = PrWatcher::new(PrWatcherOptions {
+                get_roots: Arc::new(move || {
+                    read_hub_config_in_hub(&hub_dir_pr)
+                        .projects
+                        .into_iter()
+                        .map(|p| PathBuf::from(p.root))
+                        .collect()
+                }),
+                interval_ms: None,
+                github_deps: None,
+                is_task_busy: Some(Arc::new(move |root, tid, ignore_excl| {
+                    exec_pr_busy.is_task_busy(Path::new(root), tid, ignore_excl)
+                })),
+                with_exclusive_task_lock: None,
+                on_task_updated: Some(Arc::new(move |root, tid| {
+                    bus_pr.publish(
+                        json!({
+                            "type": "task.updated",
+                            "root": root,
+                            "taskId": tid,
+                        }),
+                        RuntimeEventSource::Local,
+                    );
+                })),
+                on_worktree_cleaned: None,
+                on_attention: None,
+            });
+            watcher.start();
+            Some(watcher)
+        } else {
+            None
+        };
 
         let bus_exec = event_bus.clone();
         let unsub_executor = executor.subscribe(Arc::new(move |ev| {
@@ -466,7 +567,8 @@ impl LocalHubStack {
             bus_exec.publish(enriched, RuntimeEventSource::Local);
         }));
 
-        let transport = LocalInProcessTransport::from_parts(hub_api, event_bus, executor);
+        let transport =
+            LocalInProcessTransport::from_parts_with_mobile(hub_api, event_bus, executor, mobile);
 
         Ok(Self {
             inner: Arc::new(LocalHubInner {
@@ -474,6 +576,7 @@ impl LocalHubStack {
                 transport,
                 feishu,
                 automations,
+                pr_watcher,
                 preview_manager,
                 terminal_manager,
                 watchers,

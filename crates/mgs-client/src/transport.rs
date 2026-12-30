@@ -405,6 +405,8 @@ fn normalize_deliver_action(action: &str) -> TransportResult<&str> {
 
 #[cfg(feature = "local-hub")]
 mod local_in_process {
+    use mgs_server::mobile::{MobileSubsystem, MobileSubsystemDeps};
+
     use super::*;
 
     #[derive(Clone)]
@@ -432,6 +434,7 @@ mod local_in_process {
 
     struct LocalInProcessInner {
         hub_api: HubApiHandler,
+        mobile: Option<MobileSubsystem>,
         event_bus: RuntimeEventBus,
         executor: HubExecutor,
         preview_manager: Option<Arc<PreviewManager>>,
@@ -459,6 +462,9 @@ mod local_in_process {
                 .take()
             {
                 unsub();
+            }
+            if let Some(m) = &self.mobile {
+                m.stop();
             }
             if let Some(pm) = &self.preview_manager {
                 pm.stop_all();
@@ -607,8 +613,8 @@ mod local_in_process {
             let pm_stop = Arc::clone(&preview_manager);
             let tm_stop = Arc::clone(&terminal_manager);
             let hub_api = HubApiHandler::new(HubApiDeps {
-                default_root,
-                hub_dir,
+                default_root: default_root.clone(),
+                hub_dir: hub_dir.clone(),
                 hub_mode,
                 runtime_role: RuntimeRole::Hub,
                 attached_mode: true,
@@ -653,9 +659,28 @@ mod local_in_process {
                 bus_exec.publish(enriched, RuntimeEventSource::Local);
             }));
 
+            let mobile = MobileSubsystem::new(MobileSubsystemDeps {
+                runtime_id: hub_api.runtime_id().to_string(),
+                instance_nonce: hub_api.instance_nonce().to_string(),
+                hub_dir: hub_dir.clone(),
+                hub_mode,
+                default_root: default_root.clone(),
+                executor: executor.clone(),
+                event_bus: event_bus.clone(),
+                hub_api: hub_api.clone(),
+                get_lan_address_hint: Arc::new(|| None),
+                broadcast_ui: Arc::new({
+                    let bus = event_bus.clone();
+                    move |ev| bus.publish(ev, RuntimeEventSource::Local)
+                }),
+                bark_fetch_impl: None,
+            })
+            .ok();
+
             Ok(Self {
                 inner: Arc::new(LocalInProcessInner {
                     hub_api,
+                    mobile,
                     event_bus,
                     executor,
                     preview_manager: Some(preview_manager),
@@ -674,9 +699,21 @@ mod local_in_process {
             event_bus: RuntimeEventBus,
             executor: HubExecutor,
         ) -> Self {
+            Self::from_parts_with_mobile(hub_api, event_bus, executor, None)
+        }
+
+        /// Wraps an already-constructed in-process [`HubApiHandler`], [`RuntimeEventBus`],
+        /// [`HubExecutor`], and optional [`MobileSubsystem`] directly with zero HTTP hop.
+        pub fn from_parts_with_mobile(
+            hub_api: HubApiHandler,
+            event_bus: RuntimeEventBus,
+            executor: HubExecutor,
+            mobile: Option<MobileSubsystem>,
+        ) -> Self {
             Self {
                 inner: Arc::new(LocalInProcessInner {
                     hub_api,
+                    mobile,
                     event_bus,
                     executor,
                     preview_manager: None,
@@ -747,22 +784,33 @@ mod local_in_process {
                 Vec::new()
             };
 
-            let response = self
-                .inner
-                .hub_api
-                .handle(
-                    &method,
-                    &url,
-                    &headers,
-                    &raw_body,
-                    ProjectApiRequestContext { is_local: true },
-                )
-                .await
-                .map_err(|err| TransportError::RemoteError {
-                    status: err.http_status(),
-                    code: Some(err.code.as_str().to_string()),
-                    message: err.message,
-                })?;
+            let response = if let Some(mobile) = &self.inner.mobile
+                && let Some(resp) = mobile
+                    .handle_admin_api(&method, &url, &raw_body, true)
+                    .await
+                    .map_err(|err| TransportError::RemoteError {
+                        status: err.http_status(),
+                        code: Some(err.code.as_str().to_string()),
+                        message: err.message,
+                    })? {
+                resp
+            } else {
+                self.inner
+                    .hub_api
+                    .handle(
+                        &method,
+                        &url,
+                        &headers,
+                        &raw_body,
+                        ProjectApiRequestContext { is_local: true },
+                    )
+                    .await
+                    .map_err(|err| TransportError::RemoteError {
+                        status: err.http_status(),
+                        code: Some(err.code.as_str().to_string()),
+                        message: err.message,
+                    })?
+            };
 
             let status = response.status().as_u16();
             let mut bytes = Vec::new();

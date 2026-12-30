@@ -7,10 +7,11 @@ pub mod types;
 pub use controller::{DesktopAppController, DesktopControllerOptions};
 pub use local_hub::{LocalHubOptions, LocalHubStack};
 pub use types::{
-    ActiveView, AnswerElicitationRequest, ComposerDraft, CreateTaskRequest, DesktopUiChange,
-    DesktopUiSnapshot, DiffReviewComment, HubProfileView, LastBranchChoice, LastModelChoice,
-    NavigationState, PlanQuoteDraft, RewindExecuteRequest, RightPanelTab, SaveProfileInput,
-    SearchResultItem, SendTurnRequest, SettingsSection, TaskFilter, UpdateTaskMetaRequest,
+    ActiveView, AnswerElicitationRequest, ComposerDraft, ConsultTaskRequest, CreateTaskRequest,
+    DesktopUiChange, DesktopUiSnapshot, DiffReviewComment, HubProfileView, LastBranchChoice,
+    LastModelChoice, NavigationState, PlanQuoteDraft, RewindExecuteRequest, RightPanelTab,
+    SaveProfileInput, SearchResultItem, SendTurnRequest, SettingsSection, TaskFilter,
+    UpdateTaskMetaRequest,
 };
 
 /// GPUI `Global` holding the shared [`DesktopAppController`] for Wave 5B desktop views.

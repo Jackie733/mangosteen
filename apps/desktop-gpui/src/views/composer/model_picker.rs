@@ -45,15 +45,39 @@ impl ModelEffortPickerState {
 
     /// Loads available models from `DesktopAppController::list_models` JSON response.
     pub fn load_from_json(&mut self, payload: &Value, remembered: Option<&LastModelChoice>) {
+        let visibility_harnesses = payload
+            .get("modelVisibility")
+            .and_then(|v| v.get("harnesses"))
+            .and_then(Value::as_object);
+
         let mut parsed = Vec::new();
         if let Some(harnesses) = payload.get("harnesses").and_then(Value::as_array) {
             for h in harnesses {
                 let Some(hid) = h.get("id").and_then(Value::as_str) else {
                     continue;
                 };
-                if h.get("available").and_then(Value::as_bool) == Some(false) {
+                let is_available = h
+                    .get("installed")
+                    .or_else(|| h.get("available"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if !is_available {
                     continue;
                 }
+                let vis_rule = visibility_harnesses.and_then(|m| m.get(hid));
+                if vis_rule
+                    .and_then(|r| r.get("disabled"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    continue;
+                }
+                let allowlist: Option<Vec<&str>> = vis_rule
+                    .filter(|r| r.get("mode").and_then(Value::as_str) == Some("allowlist"))
+                    .and_then(|r| r.get("allowedModels"))
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+
                 let models = h
                     .get("models")
                     .and_then(Value::as_array)
@@ -61,6 +85,11 @@ impl ModelEffortPickerState {
                     .unwrap_or_default();
                 for m in models {
                     if let Some(id) = m.as_str() {
+                        if let Some(ref allowed) = allowlist
+                            && !allowed.contains(&id)
+                        {
+                            continue;
+                        }
                         parsed.push(ModelPickerOption {
                             harness: hid.to_string(),
                             model: id.to_string(),
@@ -71,6 +100,11 @@ impl ModelEffortPickerState {
                     } else if let Some(obj) = m.as_object()
                         && let Some(id) = obj.get("id").and_then(Value::as_str)
                     {
+                        if let Some(ref allowed) = allowlist
+                            && !allowed.contains(&id)
+                        {
+                            continue;
+                        }
                         let display = obj
                             .get("label")
                             .or_else(|| obj.get("name"))

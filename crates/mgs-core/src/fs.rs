@@ -1054,24 +1054,23 @@ fn try_break_stale_lock(lock_path: &Path, stale_ms: u64) -> bool {
 }
 
 fn is_hardlink_unsupported(err: &std::io::Error) -> bool {
-    if matches!(
+    let kind_unsupported = matches!(
         err.kind(),
         ErrorKind::PermissionDenied | ErrorKind::Unsupported | ErrorKind::CrossesDevices
-    ) {
-        return true;
-    }
+    );
     #[cfg(unix)]
     {
-        err.raw_os_error().is_some_and(|code| {
-            code == libc::EPERM
-                || code == libc::EXDEV
-                || code == libc::ENOTSUP
-                || code == libc::EOPNOTSUPP
-        })
+        kind_unsupported
+            || err.raw_os_error().is_some_and(|code| {
+                code == libc::EPERM
+                    || code == libc::EXDEV
+                    || code == libc::ENOTSUP
+                    || code == libc::EOPNOTSUPP
+            })
     }
     #[cfg(not(unix))]
     {
-        false
+        kind_unsupported
     }
 }
 

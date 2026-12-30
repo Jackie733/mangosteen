@@ -93,7 +93,11 @@ pub fn normalize_check_url(raw: &str, map_wildcard: bool) -> MangosteenResult<St
     Ok(url.origin().ascii_serialization())
 }
 
-async fn fetch_text(base: &str, resource: &str, content_types: &[&str]) -> Result<String, String> {
+async fn fetch_text_with_headers(
+    base: &str,
+    resource: &str,
+    content_types: &[&str],
+) -> Result<(String, reqwest::header::HeaderMap), String> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(RedirectPolicy::none())
@@ -109,8 +113,8 @@ async fn fetch_text(base: &str, resource: &str, content_types: &[&str]) -> Resul
     if status != 200 {
         return Err(format!("GET {resource}: expected 200, received {status}."));
     }
-    let raw_ct = resp
-        .headers()
+    let headers = resp.headers().clone();
+    let raw_ct = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
@@ -133,7 +137,13 @@ async fn fetch_text(base: &str, resource: &str, content_types: &[&str]) -> Resul
     if text.trim().is_empty() {
         return Err(format!("GET {resource}: empty response."));
     }
-    Ok(text)
+    Ok((text, headers))
+}
+
+async fn fetch_text(base: &str, resource: &str, content_types: &[&str]) -> Result<String, String> {
+    fetch_text_with_headers(base, resource, content_types)
+        .await
+        .map(|(text, _)| text)
 }
 
 async fn check_websocket(base: &str) -> Result<(), String> {
@@ -269,8 +279,17 @@ pub async fn run_deployment_check(
         Ok::<(), String>(())
     });
 
+    let mut headless_web_assets = false;
     run_step!("HTTP / (real Web app)", async {
-        let html = fetch_text(&base, "/", &["text/html"]).await?;
+        let (html, headers) = fetch_text_with_headers(&base, "/", &["text/html"]).await?;
+        let is_headless = headers
+            .get("x-mangosteen-web-assets")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("none"));
+        if is_headless {
+            headless_web_assets = true;
+            return Ok::<(), String>(());
+        }
         let has_mount = APP_MOUNT_RE.is_match(&html);
         let has_script = SCRIPT_TAG_RE.find_iter(&html).any(|m| {
             let tag = m.as_str();
@@ -286,21 +305,23 @@ pub async fn run_deployment_check(
         Ok::<(), String>(())
     });
 
-    run_step!("HTTP /app.js", async {
-        fetch_text(
-            &base,
-            "/app.js",
-            &["application/javascript", "text/javascript"],
-        )
-        .await
-        .map(|_| ())
-    });
-
-    run_step!("HTTP /styles.css", async {
-        fetch_text(&base, "/styles.css", &["text/css"])
+    if !headless_web_assets {
+        run_step!("HTTP /app.js", async {
+            fetch_text(
+                &base,
+                "/app.js",
+                &["application/javascript", "text/javascript"],
+            )
             .await
             .map(|_| ())
-    });
+        });
+
+        run_step!("HTTP /styles.css", async {
+            fetch_text(&base, "/styles.css", &["text/css"])
+                .await
+                .map(|_| ())
+        });
+    }
 
     run_step!("WS /ws handshake", check_websocket(&base));
 

@@ -248,8 +248,9 @@ pub struct ModelsSettingsState {
 
 impl ModelsSettingsState {
     pub fn hydrate_from_json(&mut self, value: &Value) {
-        let visibility_map = value
+        let visibility_harnesses = value
             .get("modelVisibility")
+            .and_then(|v| v.get("harnesses").or(Some(v)))
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
@@ -270,7 +271,11 @@ impl ModelsSettingsState {
                     .and_then(Value::as_str)
                     .unwrap_or(harness_id)
                     .to_string();
-                let available = h.get("available").and_then(Value::as_bool).unwrap_or(true);
+                let available = h
+                    .get("installed")
+                    .or_else(|| h.get("available"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let version = h
                     .get("version")
                     .and_then(Value::as_str)
@@ -280,9 +285,22 @@ impl ModelsSettingsState {
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
 
-                let hidden_for_harness: Vec<String> = visibility_map
-                    .get(harness_id)
-                    .and_then(|v| v.get("hidden").or_else(|| v.get("disabled")))
+                let vis_entry = visibility_harnesses.get(harness_id);
+                let harness_disabled = vis_entry
+                    .and_then(|v| v.get("disabled"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let allowlist: Option<Vec<String>> = vis_entry
+                    .filter(|v| v.get("mode").and_then(Value::as_str) == Some("allowlist"))
+                    .and_then(|v| v.get("allowedModels"))
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(ToString::to_string))
+                            .collect()
+                    });
+                let legacy_hidden: Vec<String> = vis_entry
+                    .and_then(|v| v.get("hidden"))
                     .and_then(Value::as_array)
                     .map(|a| {
                         a.iter()
@@ -321,7 +339,13 @@ impl ModelsSettingsState {
                         } else {
                             continue;
                         };
-                        let visible = !hidden_for_harness.iter().any(|x| x == &mid);
+                        let visible = if harness_disabled {
+                            false
+                        } else if let Some(ref allowed) = allowlist {
+                            allowed.iter().any(|x| x == &mid)
+                        } else {
+                            !legacy_hidden.iter().any(|x| x == &mid)
+                        };
                         models.push(ModelItemView {
                             id: mid,
                             label: mlabel,
@@ -380,22 +404,31 @@ impl ModelsSettingsState {
 
     #[must_use]
     pub fn build_visibility_payload(&self) -> Value {
-        let mut map = serde_json::Map::new();
+        let mut harnesses = serde_json::Map::new();
         for h in &self.harnesses {
-            let hidden: Vec<String> = h
+            let total = h.models.len();
+            let visible_models: Vec<String> = h
                 .models
                 .iter()
-                .filter(|m| !m.visible)
+                .filter(|m| m.visible)
                 .map(|m| m.id.clone())
                 .collect();
             let mut entry = serde_json::Map::new();
-            entry.insert("hidden".into(), json!(hidden));
-            if let Some(ref def) = h.default_model {
-                entry.insert("defaultModel".into(), Value::String(def.clone()));
+            if total > 0 && visible_models.is_empty() {
+                entry.insert("disabled".into(), Value::Bool(true));
+                entry.insert("mode".into(), Value::String("allowlist".to_string()));
+                entry.insert("allowedModels".into(), json!([]));
+            } else if visible_models.len() < total {
+                entry.insert("disabled".into(), Value::Bool(false));
+                entry.insert("mode".into(), Value::String("allowlist".to_string()));
+                entry.insert("allowedModels".into(), json!(visible_models));
+            } else {
+                entry.insert("disabled".into(), Value::Bool(false));
+                entry.insert("mode".into(), Value::String("all".to_string()));
             }
-            map.insert(h.harness_id.clone(), Value::Object(entry));
+            harnesses.insert(h.harness_id.clone(), Value::Object(entry));
         }
-        Value::Object(map)
+        json!({ "harnesses": Value::Object(harnesses) })
     }
 }
 
@@ -909,13 +942,7 @@ pub enum AutomationScheduleKind {
 }
 
 impl AutomationScheduleKind {
-    pub const ALL: &'static [Self] = &[
-        Self::Manual,
-        Self::Daily,
-        Self::Weekdays,
-        Self::Interval,
-        Self::Cron,
-    ];
+    pub const ALL: &'static [Self] = &[Self::Manual, Self::Daily, Self::Weekdays, Self::Interval];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -970,6 +997,8 @@ pub struct AutomationRuleSummary {
     pub action_kind: AutomationActionKind,
     pub schedule_kind: AutomationScheduleKind,
     pub schedule_summary: String,
+    pub schedule_raw: Value,
+    pub action_raw: Value,
     pub repos: Vec<String>,
     pub ask_project_id: Option<String>,
     pub ask_task_id: Option<String>,
@@ -996,6 +1025,8 @@ pub struct AutomationFormState {
     pub cron_expr: String,
     /// Comma/newline separated `owner/repo` list for Gitee `Digest` / `Changes`.
     pub gitee_repos: String,
+    /// Optional write-only Gitee API personal access token for private repos / higher rate limits.
+    pub gitee_token: String,
     /// Target project/task/prompt for `Ask` automations.
     pub ask_project_id: String,
     pub ask_task_id: String,
@@ -1016,6 +1047,7 @@ impl Default for AutomationFormState {
             interval_hours: "4".to_string(),
             cron_expr: "0 9 * * 1-5".to_string(),
             gitee_repos: String::new(),
+            gitee_token: String::new(),
             ask_project_id: String::new(),
             ask_task_id: String::new(),
             ask_prompt: String::new(),
@@ -1070,44 +1102,43 @@ impl AutomationFormState {
                 json!({ "kind": "interval", "hours": hours })
             }
             AutomationScheduleKind::Cron => {
-                let expr = self.cron_expr.trim();
-                let fields: Vec<&str> = expr.split_whitespace().collect();
-                if fields.len() != 5 {
-                    return Err("Cron 表达式必须包含 5 个字段（分 时 日 月 周）".to_string());
-                }
-                let tz = self.time_zone.trim();
-                let tz = if tz.is_empty() { "Asia/Shanghai" } else { tz };
-                json!({
-                    "kind": "cron",
-                    "expression": expr,
-                    "timeZone": tz,
-                })
+                return Err(
+                    "当前后端不支持自定义 Cron 表达式，请选择仅手动、每天、工作日或每隔 N 小时"
+                        .to_string(),
+                );
             }
         };
 
         let action_json = match self.action_kind {
             AutomationActionKind::Digest | AutomationActionKind::Changes => {
                 let repos = parse_gitee_repos(&self.gitee_repos)?;
-                json!({
-                    "kind": self.action_kind.as_str(),
-                    "repos": repos,
-                })
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "kind".into(),
+                    Value::String(self.action_kind.as_str().to_string()),
+                );
+                obj.insert("repos".into(), json!(repos));
+                let tok = self.gitee_token.trim();
+                if !tok.is_empty() {
+                    obj.insert("token".into(), Value::String(tok.to_string()));
+                }
+                Value::Object(obj)
             }
             AutomationActionKind::Ask => {
                 let project_id = self.ask_project_id.trim();
                 let task_id = self.ask_task_id.trim();
-                let prompt = self.ask_prompt.trim();
+                let question = self.ask_prompt.trim();
                 if project_id.is_empty() || task_id.is_empty() {
                     return Err("/ask 自动化需要指定目标项目 ID 和任务 ID".to_string());
                 }
-                if prompt.is_empty() {
+                if question.is_empty() {
                     return Err("/ask 自动化提问内容不能为空".to_string());
                 }
                 json!({
                     "kind": "ask",
                     "projectId": project_id,
                     "taskId": task_id,
-                    "prompt": prompt,
+                    "question": question,
                 })
             }
         };
@@ -1209,7 +1240,7 @@ pub fn parse_automations_json(value: &Value) -> Vec<AutomationRuleSummary> {
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             let ask_prompt = action_obj
-                .and_then(|a| a.get("prompt"))
+                .and_then(|a| a.get("question").or_else(|| a.get("prompt")))
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
 
@@ -1220,6 +1251,10 @@ pub fn parse_automations_json(value: &Value) -> Vec<AutomationRuleSummary> {
                 .map(AutomationScheduleKind::parse)
                 .unwrap_or(AutomationScheduleKind::Manual);
             let schedule_summary = format_schedule_json(schedule_kind, sched_obj);
+            let schedule_raw = sched_obj
+                .cloned()
+                .unwrap_or_else(|| json!({ "kind": "manual" }));
+            let action_raw = action_obj.cloned().unwrap_or_else(|| json!({}));
 
             let last_run = item.get("lastRun").map(|r| AutomationRunRecord {
                 at: r.get("at").and_then(Value::as_i64).unwrap_or(0),
@@ -1253,6 +1288,8 @@ pub fn parse_automations_json(value: &Value) -> Vec<AutomationRuleSummary> {
                 action_kind,
                 schedule_kind,
                 schedule_summary,
+                schedule_raw,
+                action_raw,
                 repos,
                 ask_project_id,
                 ask_task_id,

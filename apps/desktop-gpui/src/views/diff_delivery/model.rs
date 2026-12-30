@@ -1473,23 +1473,23 @@ impl DeliveryDialogForm {
             DeliveryActionMode::Merge => json!({
                 "strategy": self.strategy.as_wire_str(),
                 "commitMessage": commit_message,
-                "pushAfterMerge": self.has_origin_remote && self.push_after_merge,
+                "push": self.has_origin_remote && self.push_after_merge,
             }),
             DeliveryActionMode::Commit => json!({
                 "commitMessage": commit_message,
-                "pushAfterCommit": self.has_origin_remote && self.push_after_merge,
-                "releaseWorktree": self.release_after_commit,
+                "push": self.has_origin_remote && self.push_after_merge,
+                "releaseLocalWorktree": self.release_after_commit,
             }),
             DeliveryActionMode::Pr => json!({
-                "title": self.subject.trim(),
-                "body": if self.pr_body.trim().is_empty() { self.body.trim() } else { self.pr_body.trim() },
+                "prTitle": self.subject.trim(),
+                "prBody": if self.pr_body.trim().is_empty() { self.body.trim() } else { self.pr_body.trim() },
                 "commitMessage": commit_message,
                 "baseBranch": if self.pr_base_branch.trim().is_empty() {
                     self.target_branch.as_deref().unwrap_or("main")
                 } else {
                     self.pr_base_branch.trim()
                 },
-                "releaseWorktree": self.release_after_pr,
+                "releaseLocalWorktree": self.release_after_pr,
             }),
             DeliveryActionMode::Push | DeliveryActionMode::SyncPr => json!({}),
         }

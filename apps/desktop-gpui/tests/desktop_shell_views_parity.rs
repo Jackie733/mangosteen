@@ -682,7 +682,18 @@ fn settings_tabs_and_all_section_forms_validation() {
     assert!(models.toggle_model_visibility("codex", "gpt-5-mini"));
     assert!(models.dirty);
     let payload = models.build_visibility_payload();
-    assert_eq!(payload["codex"]["hidden"], json!([]));
+    assert_eq!(payload["harnesses"]["codex"]["mode"], json!("all"));
+    assert_eq!(payload["harnesses"]["codex"]["disabled"], json!(false));
+    assert!(!models.toggle_model_visibility("codex", "gpt-5-mini"));
+    let allowlist_payload = models.build_visibility_payload();
+    assert_eq!(
+        allowlist_payload["harnesses"]["codex"]["mode"],
+        json!("allowlist")
+    );
+    assert_eq!(
+        allowlist_payload["harnesses"]["codex"]["allowedModels"],
+        json!(["gpt-5"])
+    );
 
     // MCP form validation (stdio & http)
     let mut mcp_form = McpServerFormState {
@@ -771,12 +782,9 @@ fn automation_form_validation_and_parsing() {
     assert_eq!(digest_payload["schedule"]["kind"], "weekdays");
     assert_eq!(digest_payload["action"]["repos"], json!(["org/repo1"]));
 
-    // Cron validation (must be 5 fields)
+    // Cron is rejected cleanly since backend supports manual/daily/weekdays/interval
     form.schedule_kind = AutomationScheduleKind::Cron;
-    form.cron_expr = "0 9 *".to_string();
     assert!(form.validate_and_build_payload().is_err());
-    form.cron_expr = "0 9 * * 1-5".to_string();
-    assert!(form.validate_and_build_payload().is_ok());
 
     // Interval validation (1..=168)
     form.schedule_kind = AutomationScheduleKind::Interval;
@@ -794,6 +802,7 @@ fn automation_form_validation_and_parsing() {
     form.ask_task_id = "task-1".to_string();
     let ask_payload = form.validate_and_build_payload().expect("valid ask");
     assert_eq!(ask_payload["action"]["kind"], "ask");
+    assert_eq!(ask_payload["action"]["question"], "检查构建状态");
 
     // JSON parsing
     let rules = parse_automations_json(&json!({
