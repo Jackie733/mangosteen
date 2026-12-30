@@ -2554,6 +2554,15 @@ async fn test_live_bun_ts_vs_rust_worktree_checkpoint_and_rewind_interop() {
         .parent()
         .unwrap()
         .to_path_buf();
+    if !repo_root.join("src/core/engine.ts").exists() {
+        return;
+    }
+    let Ok(bun_ver) = Command::new("bun").arg("--version").output() else {
+        return;
+    };
+    if !bun_ver.status.success() {
+        return;
+    }
 
     let tr = TestRepo::new();
     init_project(&tr.repo, InitProjectInput::default())

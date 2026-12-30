@@ -189,6 +189,16 @@ fn workbench_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn bun_available() -> bool {
+    if !workbench_root().join("src/core/engine.ts").exists() {
+        return false;
+    }
+    Command::new("bun")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 fn run_bun_script(script: &str, envs: &[(&str, &str)]) -> Value {
     let mut cmd = Command::new("bun");
     cmd.arg("-e").arg(script).current_dir(workbench_root());
@@ -2418,6 +2428,9 @@ proptest! {
 
 #[test]
 fn test_diff_ts_vs_rust_glob_and_pr_body_composers() {
+    if !bun_available() {
+        return;
+    }
     let cases = vec![
         (vec!["src/web/app.tsx"], vec!["src/web/**"]),
         (vec!["src/web/components/A.tsx"], vec!["src/web/"]),
@@ -2558,6 +2571,9 @@ fn test_diff_ts_vs_rust_glob_and_pr_body_composers() {
 
 #[tokio::test]
 async fn test_diff_ts_vs_rust_live_checks_diff_preview_and_merge_interop() {
+    if !bun_available() {
+        return;
+    }
     let tr = TestRepo::new();
     init_project(&tr.repo, InitProjectInput::default())
         .await

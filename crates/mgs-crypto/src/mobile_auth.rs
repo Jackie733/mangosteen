@@ -449,6 +449,8 @@ fn atomic_write_json<T: Serialize>(file_path: &Path, value: &T, mode: u32) -> Cr
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(mode);
         }
+        #[cfg(not(unix))]
+        let _ = mode;
         let mut f = opts.open(&tmp_path).map_err(|e| {
             CryptoError::ExecutionFailed(format!(
                 "failed to create temp file {}: {e}",

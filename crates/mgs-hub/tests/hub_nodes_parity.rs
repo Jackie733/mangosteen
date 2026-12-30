@@ -392,7 +392,7 @@ async fn full_tunnel_multiplexing_streaming_events_terminal_promote_and_rotation
     let (hub_url, server_handle) = spawn_axum_tunnel_hub(Arc::clone(&tunnel_server)).await;
 
     // 1. Invalid token on /ws/node MUST return 401
-    let http_client = reqwest::Client::new();
+    let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
     let bad_res = http_client
         .get(format!("{hub_url}/ws/node"))
         .header("Authorization", "Bearer invalid-token")
@@ -1437,7 +1437,7 @@ async fn remote_preview_proxy_http_cookies_auth_cors_and_ws_hmr_parity() {
         .unwrap();
     assert_ne!(binding.port, 5173);
 
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. Cross-origin rejected BEFORE auth (403)
     let cors_res = http
@@ -1929,7 +1929,7 @@ async fn preview_proxy_mock_backend_isolated_auth_gate() {
         })
         .unwrap();
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let r1 = client
         .get(format!("{}/", binding.url))
         .send()

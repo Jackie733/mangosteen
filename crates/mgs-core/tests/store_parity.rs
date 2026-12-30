@@ -45,10 +45,11 @@ use mgs_core::runtime_lease::{
     RUNTIME_CAPABILITIES_M0, RUNTIME_CAPABILITIES_M2, RUNTIME_CONFLICT_EXIT_CODE,
     RuntimeCapabilitiesOptions, RuntimeHealthProbeMode, RuntimeHealthProbeResult,
     RuntimeLeaseOptions, RuntimeLockRecord, acquire_runtime_lease, build_runtime_capabilities,
-    ensure_runtime_id, parse_linux_proc_stat_start_ticks, parse_macos_boot_time,
-    read_process_start_ticks, read_runtime_id, read_runtime_lock_record, read_system_boot_id,
-    runtime_id_path, runtime_lock_path,
+    ensure_runtime_id, parse_linux_proc_stat_start_ticks, parse_macos_boot_time, read_runtime_id,
+    read_runtime_lock_record, runtime_id_path, runtime_lock_path,
 };
+#[cfg(target_os = "linux")]
+use mgs_core::runtime_lease::{read_process_start_ticks, read_system_boot_id};
 use mgs_core::task_store::{
     ObservedTaskContext, PlanMarkdownPatch, TaskMutationOutput, UpdateIndexDiffStatsOptions,
     compute_effective_task_signals, compute_task_plan_sha256, create_task_record,

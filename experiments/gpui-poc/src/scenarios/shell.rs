@@ -48,7 +48,7 @@ pub fn init_desktop_shell() -> (DesktopShellHandles, smol::channel::Receiver<She
 
     // 2. Initialize global hotkey (Cmd+Shift+M on macOS, Ctrl+Shift+M on Windows/Linux)
     #[cfg(target_os = "macos")]
-    let (modifiers, shortcut_label) = (Modifiers::SUPER | Modifiers::SHIFT, "Cmd+Shift+M");
+    let (modifiers, shortcut_label) = (Modifiers::META | Modifiers::SHIFT, "Cmd+Shift+M");
     #[cfg(not(target_os = "macos"))]
     let (modifiers, shortcut_label) = (Modifiers::CONTROL | Modifiers::SHIFT, "Ctrl+Shift+M");
 
