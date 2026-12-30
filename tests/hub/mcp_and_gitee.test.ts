@@ -183,6 +183,68 @@ describe("MCP config store, resolution, and protocol wire formatting", () => {
     expect(changedCmd.servers[0]?.env).toBeUndefined();
   });
 
+  test("accepts null or whitespace-only cwd in stdio MCP upsert payloads", () => {
+    const hubDir = makeTempDir("mgs-hub-");
+
+    const created = createGlobalMcpServer(
+      {
+        id: "gitee-ent",
+        name: "Gitee MCP",
+        transport: "stdio",
+        command: "npx",
+        args: ["-y", "@gitee/mcp-gitee-ent@latest"],
+        cwd: null,
+      },
+      hubDir,
+    );
+    expect(created.servers[0]?.cwd).toBeUndefined();
+
+    const withCwd = upsertGlobalMcpServer(
+      {
+        id: "gitee-ent",
+        name: "Gitee MCP",
+        transport: "stdio",
+        command: "npx",
+        args: ["-y", "@gitee/mcp-gitee-ent@latest"],
+        cwd: " /tmp/work ",
+      },
+      hubDir,
+    );
+    expect(withCwd.servers[0]?.cwd).toBe("/tmp/work");
+
+    const cleared = upsertGlobalMcpServer(
+      {
+        id: "gitee-ent",
+        name: "Gitee MCP",
+        transport: "stdio",
+        command: "npx",
+        args: ["-y", "@gitee/mcp-gitee-ent@latest"],
+        cwd: "   ",
+      },
+      hubDir,
+    );
+    expect(cleared.servers[0]?.cwd).toBeUndefined();
+
+    const storedDir = makeTempDir("mgs-mcp-null-enabled-");
+    fs.writeFileSync(
+      globalMcpConfigPath(storedDir),
+      JSON.stringify({
+        schemaVersion: 1,
+        servers: [
+          {
+            id: "disabled-null",
+            name: "Disabled Null",
+            transport: "stdio",
+            command: "npx",
+            enabled: null,
+          },
+        ],
+      }),
+      "utf8",
+    );
+    expect(readGlobalMcpConfig(storedDir).servers[0]?.enabled).toBe(false);
+  });
+
   test("tolerates legacy secretRefs in saved MCP config files on disk", () => {
     const hubDir = makeTempDir("mgs-hub-");
     const projectRoot = makeTempDir("mgs-proj-");

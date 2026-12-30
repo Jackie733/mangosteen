@@ -644,6 +644,29 @@ fn with_auth(
     }
 }
 
+async fn format_hub_http_error(prefix: &str, resp: reqwest::Response) -> String {
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    let detail = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| {
+                    e.as_str()
+                        .or_else(|| e.get("message").and_then(|m| m.as_str()))
+                })
+                .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| body.trim().to_string());
+    let snippet: String = detail.trim().chars().take(160).collect();
+    if snippet.is_empty() {
+        format!("{prefix}返回 HTTP {status}")
+    } else {
+        format!("{prefix}返回 HTTP {status}: {snippet}")
+    }
+}
+
 #[derive(Default)]
 struct RemoteMcpMeta {
     env_keys: Vec<String>,
@@ -692,7 +715,7 @@ pub async fn sync_app_settings_to_profile(
         .await
         .map_err(|e| format!("同步应用偏好失败: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("同步应用偏好返回 HTTP {}", resp.status().as_u16()));
+            return Err(format_hub_http_error("同步应用偏好", resp).await);
         }
     }
 
@@ -712,10 +735,7 @@ pub async fn sync_app_settings_to_profile(
     .map_err(|e| format!("读取设备 MCP 列表失败: {e}"))?;
 
     if !list_resp.status().is_success() {
-        return Err(format!(
-            "读取设备 MCP 列表返回 HTTP {}",
-            list_resp.status().as_u16()
-        ));
+        return Err(format_hub_http_error("读取设备 MCP 列表", list_resp).await);
     }
 
     let list_val = list_resp.json::<Value>().await.unwrap_or(Value::Null);
@@ -780,17 +800,25 @@ pub async fn sync_app_settings_to_profile(
                         .collect()
                 })
                 .unwrap_or_default();
-            json!({
+            let mut body = json!({
                 "id": server.id,
                 "name": server.name,
                 "transport": "stdio",
                 "enabled": server.enabled,
                 "command": server.command,
                 "args": server.args,
-                "cwd": server.cwd,
                 "env": server.env,
                 "removeEnvKeys": remove_env_keys,
-            })
+            });
+            if let Some(cwd) = server
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body["cwd"] = json!(cwd);
+            }
+            body
         } else {
             let remove_header_keys: Vec<String> = existing_remote
                 .map(|r| {
@@ -827,11 +855,7 @@ pub async fn sync_app_settings_to_profile(
         .await
         .map_err(|e| format!("同步 MCP {} 失败: {e}", server.id))?;
         if !resp.status().is_success() {
-            return Err(format!(
-                "同步 MCP {} 返回 HTTP {}",
-                server.id,
-                resp.status().as_u16()
-            ));
+            return Err(format_hub_http_error(&format!("同步 MCP {}", server.id), resp).await);
         }
         next_owned.insert(server.id.clone());
     }
@@ -855,10 +879,7 @@ pub async fn sync_app_settings_to_profile(
         .await
         .map_err(|e| format!("删除设备 MCP {owned_id} 失败: {e}"))?;
         if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
-            return Err(format!(
-                "删除设备 MCP {owned_id} 返回 HTTP {}",
-                resp.status().as_u16()
-            ));
+            return Err(format_hub_http_error(&format!("删除设备 MCP {owned_id}"), resp).await);
         }
         next_owned.remove(&owned_id);
     }
@@ -1170,6 +1191,8 @@ mod tests {
         assert_eq!(log[0].0, "PUT");
         assert_eq!(log[0].1, "/api/hub/mcp");
         assert_eq!(log[0].2["removeEnvKeys"], json!(["OLD_SECRET"]));
+        // Empty/None cwd must be omitted (never serialized as `"cwd": null`, which older Hubs reject with HTTP 400).
+        assert!(log[0].2.get("cwd").is_none());
         // Must NOT have deleted `hub-only-same-id` on prof-b because prof-b never owned it!
         assert!(!log.iter().any(|(m, _, _)| m == "DELETE"));
 
@@ -1190,5 +1213,64 @@ mod tests {
         assert!(owned2.is_empty());
         let log2 = recorded.lock().unwrap();
         assert!(log2.iter().any(|(m, p, _)| m == "DELETE" && p == "/api/hub/mcp/shared-mcp"));
+    }
+
+    #[tokio::test]
+    async fn mcp_sync_surfaces_hub_error_detail_on_http_400() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+
+        let app = Router::new().route(
+            "/api/hub/mcp",
+            get(|| async { Json(json!({ "ok": true, "servers": [] })) }).post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "invalid_input", "message": "mcpServer.cwd 格式不合法" } })),
+                )
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mcp_file = DesktopMcpConfigFile {
+            schema_version: 1,
+            managed: true,
+            managed_by_profile: BTreeMap::new(),
+            servers: vec![DesktopMcpServerConfig {
+                id: "gitee-ent".into(),
+                name: "Gitee MCP".into(),
+                transport: "stdio".into(),
+                enabled: true,
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "@gitee/mcp-gitee-ent@latest".into()],
+                cwd: None,
+                env: BTreeMap::new(),
+                url: None,
+                headers: BTreeMap::new(),
+                scope: "all".into(),
+                target_profile_ids: vec![],
+            }],
+        };
+
+        let client = reqwest::Client::new();
+        let cfg = DesktopConfig::default();
+        let err = sync_app_settings_to_profile(
+            &client,
+            &format!("http://{addr}"),
+            None,
+            "prof-a",
+            &cfg,
+            &mcp_file,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("HTTP 400"), "unexpected error: {err}");
+        assert!(
+            err.contains("mcpServer.cwd 格式不合法"),
+            "missing hub error detail: {err}"
+        );
     }
 }

@@ -58,7 +58,7 @@ function validateKvMap(
   keyRe: RegExp,
   label: string,
 ): Record<string, string> | undefined {
-  if (raw === undefined) return undefined;
+  if (raw === undefined || raw === null) return undefined;
   if (!isRecord(raw)) {
     throw new MangosteenError("corrupt_record", `${label} 必须是键值对象`);
   }
@@ -100,7 +100,7 @@ export function validateMcpServerConfig(raw: unknown, label = "mcpServer"): McpS
       throw new MangosteenError("invalid_input", `${label}.command 不能为空或包含控制字符`);
     }
     let args: string[] | undefined;
-    if (raw.args !== undefined) {
+    if (raw.args !== undefined && raw.args !== null) {
       if (!Array.isArray(raw.args) || raw.args.length > MAX_MCP_ARGS) {
         throw new MangosteenError("invalid_input", `${label}.args 必须是最多 ${MAX_MCP_ARGS} 项的字符串数组`);
       }
@@ -113,11 +113,17 @@ export function validateMcpServerConfig(raw: unknown, label = "mcpServer"): McpS
       }
     }
     let cwd: string | undefined;
-    if (raw.cwd !== undefined && raw.cwd !== "") {
-      if (typeof raw.cwd !== "string" || !isSafeText(raw.cwd.trim(), 512) || /[\r\n\0]/.test(raw.cwd)) {
+    if (raw.cwd !== undefined && raw.cwd !== null) {
+      if (typeof raw.cwd !== "string" || /[\r\n\0]/.test(raw.cwd)) {
         throw new MangosteenError("invalid_input", `${label}.cwd 格式不合法`);
       }
-      cwd = raw.cwd.trim();
+      const trimmedCwd = raw.cwd.trim();
+      if (trimmedCwd) {
+        if (!isSafeText(trimmedCwd, 512)) {
+          throw new MangosteenError("invalid_input", `${label}.cwd 格式不合法`);
+        }
+        cwd = trimmedCwd;
+      }
     }
     const env = validateKvMap(raw.env, MCP_ENV_KEY_RE, `${label}.env`);
     return {

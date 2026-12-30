@@ -67,7 +67,7 @@ export interface McpServerUpsertInput {
   enabled?: boolean;
   command?: string;
   args?: string[];
-  cwd?: string;
+  cwd?: string | null;
   env?: Record<string, string>;
   removeEnvKeys?: string[];
   url?: string;
