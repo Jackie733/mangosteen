@@ -9,7 +9,7 @@ import type {
   AutomationSchedule,
   AutomationSeed,
 } from "../../hub/automation_types.ts";
-import { Alert, AlertTitle } from "../../web/components/ui/alert.tsx";
+import { Alert, AlertDescription, AlertTitle } from "../../web/components/ui/alert.tsx";
 import {
   AlertDialog, AlertDialogClose, AlertDialogDescription, AlertDialogFooter,
   AlertDialogHeader, AlertDialogPopup, AlertDialogTitle, AlertDialogTrigger,
@@ -31,6 +31,7 @@ import { createDeviceApi, DeviceApiError, resolveDeviceApiBaseUrl, type Automati
 import { desktopIpc, listenTauri } from "../ipc.ts";
 import { isLoopbackHostname } from "../logic.ts";
 import type { WorkspaceSourceSnapshot } from "../types.ts";
+import type { DeviceOpProgress } from "./SettingsCanvas.tsx";
 
 type Editor = { seed?: AutomationSeed; rule?: AutomationRule };
 const statusText = { success: "成功", failed: "失败", skipped: "已跳过" };
@@ -437,6 +438,7 @@ export function AutomationView({
   onChanged,
   onUpgradeDevice,
   upgradingProfileIds,
+  deviceOps,
   onRefreshDevice,
 }: {
   sources: WorkspaceSourceSnapshot[];
@@ -445,6 +447,7 @@ export function AutomationView({
   onChanged: () => void;
   onUpgradeDevice?: (profileId: string) => void;
   upgradingProfileIds?: ReadonlySet<string>;
+  deviceOps?: ReadonlyMap<string, DeviceOpProgress>;
   onRefreshDevice?: (profileId: string) => void;
 }) {
   const online = sources.filter((item) => item.status === "online" && !item.stale);
@@ -464,6 +467,16 @@ export function AutomationView({
   const [revision, refresh] = useReducer((value) => value + 1, 0);
   const current = endpoint && loaded?.endpoint === endpoint ? loaded : null;
   const isUpgrading = Boolean(source && upgradingProfileIds?.has(source.profileId));
+  const rawDeviceOp = source ? deviceOps?.get(source.profileId) : undefined;
+  const upgradeOp = rawDeviceOp?.kind === "upgrade" ? rawDeviceOp : undefined;
+  const prevUpgradingRef = useRef(isUpgrading);
+
+  useEffect(() => {
+    if (prevUpgradingRef.current && !isUpgrading && source) {
+      refresh();
+    }
+    prevUpgradingRef.current = isUpgrading;
+  }, [isUpgrading, source?.profileId]);
 
   useEffect(() => listenTauri<{ profileId: string }>("desktop:automation-updated", (event) => {
     if (event.profileId === profileId) refresh();
@@ -619,6 +632,42 @@ export function AutomationView({
                     重启服务
                   </Button>
                 </EmptyContent>
+                {upgradeOp && (
+                  <div
+                    data-testid="automation-upgrade-progress"
+                    className="mx-auto mt-5 w-full max-w-xl space-y-2 text-left"
+                  >
+                    {upgradeOp.status === "err" && upgradeOp.error && (
+                      <Alert variant="error">
+                        <AlertTitle className="text-xs">{upgradeOp.error.headline}</AlertTitle>
+                        <AlertDescription className="text-xs">{upgradeOp.error.hint}</AlertDescription>
+                      </Alert>
+                    )}
+                    {upgradeOp.status === "ok" && !isUpgrading && (
+                      <Alert variant="warning">
+                        <AlertTitle className="text-xs">
+                          {upgradeOp.summary?.title || upgradeOp.title}，但该设备仍未返回自动化接口
+                        </AlertTitle>
+                        <AlertDescription className="text-xs">
+                          若当前已发布的 Hub Release 尚未包含自动化功能，或该设备为源码仓库安装模式，请发布/编译包含自动化功能的新版 Hub 后重启服务。
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                    {(upgradeOp.status === "running" || upgradeOp.logs.length > 0) && (
+                      <div className="overflow-hidden rounded-lg border border-border bg-[var(--surface-sunken)]">
+                        <div className="flex items-center justify-between border-b border-border/70 px-3 py-1.5 text-xs text-muted-foreground">
+                          <span className="font-medium text-foreground/90">
+                            {upgradeOp.status === "running" ? upgradeOp.title : "升级日志"}
+                          </span>
+                          <span className="tabular-nums opacity-70">{upgradeOp.logs.length} 行</span>
+                        </div>
+                        <pre className="max-h-44 overflow-auto px-3 py-2 font-mono text-[11px] leading-relaxed text-foreground/85 whitespace-pre-wrap break-words">
+                          {upgradeOp.logs.length > 0 ? upgradeOp.logs.join("\n") : "正在准备升级，等待实时日志…"}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                )}
               </Empty>
             </div>
           ) : (

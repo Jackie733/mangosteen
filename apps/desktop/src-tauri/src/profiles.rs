@@ -62,6 +62,20 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+pub fn should_bootstrap_default_local_profile(
+    cfg: &DesktopConfig,
+    local_kind: &HubProfileKind,
+) -> bool {
+    if cfg.local_oob_dismissed {
+        return false;
+    }
+    !cfg.profiles.iter().any(|p| p.kind == *local_kind)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HubProfileKind {
@@ -166,6 +180,9 @@ pub struct DesktopConfig {
     /// App-level desktop-hosted Feishu channel config (secret stored in OS keychain).
     #[serde(default)]
     pub feishu: DesktopFeishuConfig,
+    /// Set to `true` when the user explicitly removes the host's default local device so startup OOB does not re-create it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_oob_dismissed: bool,
 }
 
 fn now_ms() -> u64 {
@@ -303,6 +320,7 @@ impl Default for DesktopConfig {
             output_language: None,
             webhook: None,
             feishu: DesktopFeishuConfig::default(),
+            local_oob_dismissed: false,
         }
     }
 }
@@ -449,6 +467,9 @@ pub fn upsert_profile_with_meta(
         created
     };
 
+    if saved.kind == default_local_profile_kind() {
+        cfg.local_oob_dismissed = false;
+    }
     if activate || cfg.active_profile_id.is_none() {
         cfg.active_profile_id = Some(saved.id.clone());
     }
@@ -473,10 +494,19 @@ pub fn upsert_profile(
 }
 
 pub fn delete_profile(cfg: &mut DesktopConfig, id: &str) -> Result<(), String> {
+    let default_kind = default_local_profile_kind();
+    let removed_default_local = cfg
+        .profiles
+        .iter()
+        .find(|p| p.id == id)
+        .is_some_and(|p| p.kind == default_kind);
     let before = cfg.profiles.len();
     cfg.profiles.retain(|p| p.id != id);
     if cfg.profiles.len() == before {
         return Err("未找到目标 Hub 配置".to_string());
+    }
+    if removed_default_local && !cfg.profiles.iter().any(|p| p.kind == default_kind) {
+        cfg.local_oob_dismissed = true;
     }
     if cfg.active_profile_id.as_deref() == Some(id) {
         cfg.active_profile_id = cfg.profiles.first().map(|p| p.id.clone());
@@ -665,5 +695,66 @@ mod tests {
         assert_eq!(profile_url_port(&reloaded.profiles[0].url), DEFAULT_WINDOWS_LOCAL_HUB_PORT);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_local_profile_bootstrap_runs_even_when_wsl_or_ssh_exists_until_dismissed() {
+        let default_kind = default_local_profile_kind();
+        let mut cfg = DesktopConfig::default();
+        assert!(should_bootstrap_default_local_profile(&cfg, &default_kind));
+
+        // Existing WSL / SSH devices must NOT suppress bootstrapping the host's default Windows/macOS device.
+        upsert_profile_with_meta(
+            &mut cfg,
+            None,
+            "WSL".into(),
+            "http://127.0.0.1:4318".into(),
+            true,
+            ProfileMetadataPatch {
+                kind: Some(HubProfileKind::LocalWsl),
+                wsl_distro: Some(Some("Ubuntu".into())),
+                include_in_workspace: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(should_bootstrap_default_local_profile(&cfg, &default_kind));
+
+        let local = upsert_profile_with_meta(
+            &mut cfg,
+            None,
+            default_local_profile_name().into(),
+            format!("http://127.0.0.1:{}", default_local_hub_port()),
+            false,
+            ProfileMetadataPatch {
+                kind: Some(default_kind.clone()),
+                include_in_workspace: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!should_bootstrap_default_local_profile(&cfg, &default_kind));
+        assert!(!cfg.local_oob_dismissed);
+
+        // Explicitly deleting the host's default local device records dismissal so startup respects user intent.
+        delete_profile(&mut cfg, &local.id).unwrap();
+        assert!(cfg.local_oob_dismissed);
+        assert!(!should_bootstrap_default_local_profile(&cfg, &default_kind));
+
+        // Re-adding it clears the dismissal flag.
+        upsert_profile_with_meta(
+            &mut cfg,
+            None,
+            default_local_profile_name().into(),
+            format!("http://127.0.0.1:{}", default_local_hub_port()),
+            true,
+            ProfileMetadataPatch {
+                kind: Some(default_kind.clone()),
+                include_in_workspace: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!cfg.local_oob_dismissed);
     }
 }

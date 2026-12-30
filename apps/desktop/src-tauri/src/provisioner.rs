@@ -198,6 +198,24 @@ pub enum TargetMgsState {
 pub struct ResolvedHubReleaseInstaller {
     pub tag_name: String,
     pub install_script_url: String,
+    pub linux_x64_url: Option<String>,
+    pub linux_arm64_url: Option<String>,
+}
+
+impl ResolvedHubReleaseInstaller {
+    pub fn linux_binary_url_for_arch(&self, arch: &str) -> Option<(&'static str, &str)> {
+        match arch.trim().to_ascii_lowercase().as_str() {
+            "x86_64" | "amd64" | "x64" => self
+                .linux_x64_url
+                .as_deref()
+                .map(|url| ("mgs-linux-x64", url)),
+            "aarch64" | "arm64" => self
+                .linux_arm64_url
+                .as_deref()
+                .map(|url| ("mgs-linux-arm64", url)),
+            _ => None,
+        }
+    }
 }
 
 /// Pure policy check (M1): remote GitHub release lookup must ONLY run when the user
@@ -1492,12 +1510,11 @@ pub fn select_latest_hub_release_installer(
         if tag.is_empty() || tag.starts_with("desktop-v") {
             continue;
         }
-        let install_url = rel
-            .get("assets")
-            .and_then(|v| v.as_array())
-            .and_then(|assets| {
-                assets.iter().find_map(|a| {
-                    if a.get("name").and_then(|v| v.as_str()) == Some("install.sh") {
+        let assets = rel.get("assets").and_then(|v| v.as_array());
+        let find_asset = |asset_name: &str| {
+            assets.and_then(|list| {
+                list.iter().find_map(|a| {
+                    if a.get("name").and_then(|v| v.as_str()) == Some(asset_name) {
                         a.get("browser_download_url")
                             .and_then(|v| v.as_str())
                             .map(str::to_string)
@@ -1505,11 +1522,14 @@ pub fn select_latest_hub_release_installer(
                         None
                     }
                 })
-            });
-        if let Some(url) = install_url {
+            })
+        };
+        if let Some(url) = find_asset("install.sh") {
             return Some(ResolvedHubReleaseInstaller {
                 tag_name: tag.to_string(),
                 install_script_url: url,
+                linux_x64_url: find_asset("mgs-linux-x64"),
+                linux_arm64_url: find_asset("mgs-linux-arm64"),
             });
         }
     }
@@ -1914,6 +1934,7 @@ export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$P
 HUB_DIR="${MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}"
 BIN="$(command -v mgs 2>/dev/null || true)"
 if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ] && [ -L "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
 if [ -z "$BIN" ]; then echo "MGS_STATE=missing"; exit 0; fi
 if [ "${MANGOSTEEN_INSTALL_MODE:-}" = "source" ]; then echo "MGS_STATE=source"; exit 0; fi
 if [ -L "$BIN" ]; then
@@ -2174,10 +2195,18 @@ fn render_install_binary_block(
     fi
   fi
   mkdir -p "$INSTALL_DIR"
+  if [ -z "${{HTTP_PROXY:-}}${{HTTPS_PROXY:-}}${{http_proxy:-}}${{https_proxy:-}}${{ALL_PROXY:-}}${{all_proxy:-}}" ] && [ -f "$HUB_DIR/service.json" ]; then
+    for _pk in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
+      _pv="$(sed -nE "s/.*\"${{_pk}}\"[[:space:]]*:[[:space:]]*\"([^\"]+)\".*/\\1/p" "$HUB_DIR/service.json" | head -n 1 || true)"
+      if [ -n "$_pv" ]; then
+        export "$_pk=$_pv"
+      fi
+    done
+  fi
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --install-dir "$INSTALL_DIR"
+    curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 240 {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --install-dir "$INSTALL_DIR"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO- {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --install-dir "$INSTALL_DIR"
+    wget -qO- --timeout=30 --tries=2 {q_install_url} | MANGOSTEEN_REPO={q_repo} sh -s -- --version {q_tag} --install-dir "$INSTALL_DIR"
   else
     echo "缺少 curl/wget，无法自动下载 mgs" >&2
     exit 1
@@ -2516,6 +2545,7 @@ detect_legacy_node_service() {{
 
 BIN="$(command -v mgs 2>/dev/null || true)"
 if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ] && [ -L "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
 
 if [ "$MIGRATE_LEGACY_NODE" -eq 1 ]; then
   detect_legacy_node_service
@@ -2668,6 +2698,7 @@ UPGRADED_BINARY="false"
 {POSIX_MGS_DETECTION_HELPERS}
 BIN="$(command -v mgs 2>/dev/null || true)"
 if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ] && [ -L "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
 if [ -z "$BIN" ]; then
   echo "未检测到 mgs，正在自动下载安装独立版本..."
 {install_missing_block}
@@ -2750,6 +2781,7 @@ HUB_DIR="${{MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}}"
 {POSIX_MGS_DETECTION_HELPERS}
 BIN="$(command -v mgs 2>/dev/null || true)"
 if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ] && [ -L "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
 if [ -z "$BIN" ]; then
   echo "未在目标设备找到 mgs 可执行文件" >&2
   exit 1
@@ -2871,6 +2903,7 @@ HUB_DIR="${{MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}}"
 {POSIX_MGS_DETECTION_HELPERS}
 BIN="$(command -v mgs 2>/dev/null || true)"
 if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ] && [ -L "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
 if [ -z "$BIN" ]; then
   echo "未在目标设备找到 mgs 可执行文件" >&2
   exit 1
@@ -2944,11 +2977,29 @@ fn emit_log(app: &AppHandle, line: &str, stream: &str) {
     );
 }
 
+const DEFAULT_STREAMING_COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
+
 fn run_command_streaming_with_redaction(
+    app: &AppHandle,
+    cmd: Command,
+    stdin_payload: Option<String>,
+    secrets: Vec<String>,
+) -> Result<(Vec<String>, Option<BootstrapJsonLine>), String> {
+    run_command_streaming_with_timeout(
+        app,
+        cmd,
+        stdin_payload,
+        secrets,
+        DEFAULT_STREAMING_COMMAND_TIMEOUT,
+    )
+}
+
+fn run_command_streaming_with_timeout(
     app: &AppHandle,
     mut cmd: Command,
     stdin_payload: Option<String>,
     secrets: Vec<String>,
+    timeout: Duration,
 ) -> Result<(Vec<String>, Option<BootstrapJsonLine>), String> {
     configure_hidden(&mut cmd);
     cmd.stdin(if stdin_payload.is_some() {
@@ -2994,36 +3045,61 @@ fn run_command_streaming_with_redaction(
         lines
     });
 
-    let out_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    let mut logs = Vec::new();
-    let mut parsed_json: Option<BootstrapJsonLine> = None;
-    if let Some(out_stream) = stdout {
-        for line in BufReader::new(out_stream).lines().map_while(Result::ok) {
-            let clean = redact_secrets_in_text(line.trim_end(), &out_refs);
-            if clean.is_empty() {
-                continue;
-            }
-            if clean.starts_with('{') && clean.ends_with('}') {
-                if let Ok(parsed) = serde_json::from_str::<BootstrapJsonLine>(&clean) {
-                    parsed_json = Some(parsed);
+    let app_out = app.clone();
+    let out_secrets = secrets.clone();
+    let stdout_handle = std::thread::spawn(move || {
+        let refs: Vec<&str> = out_secrets.iter().map(String::as_str).collect();
+        let mut logs = Vec::new();
+        let mut parsed_json: Option<BootstrapJsonLine> = None;
+        if let Some(out_stream) = stdout {
+            for line in BufReader::new(out_stream).lines().map_while(Result::ok) {
+                let clean = redact_secrets_in_text(line.trim_end(), &refs);
+                if clean.is_empty() {
                     continue;
                 }
+                if clean.starts_with('{') && clean.ends_with('}') {
+                    if let Ok(parsed) = serde_json::from_str::<BootstrapJsonLine>(&clean) {
+                        parsed_json = Some(parsed);
+                        continue;
+                    }
+                }
+                emit_log(&app_out, &clean, "stdout");
+                logs.push(clean);
             }
-            emit_log(app, &clean, "stdout");
-            logs.push(clean);
         }
-    }
+        (logs, parsed_json)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let msg = format!(
+                        "部署/升级命令执行超时（超过 {} 秒），请检查网络连接或目标设备状态后重试",
+                        timeout.as_secs()
+                    );
+                    emit_log(app, &msg, "stderr");
+                    return Err(msg);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("等待部署命令结束失败: {e}")),
+        }
+    };
 
     if let Some(h) = stdin_handle {
         let _ = h.join();
     }
+    let (mut logs, parsed_json) = stdout_handle.join().unwrap_or_default();
     let stderr_lines = stderr_handle.join().unwrap_or_default();
-    let status = child
-        .wait()
-        .map_err(|e| format!("等待部署命令结束失败: {e}"))?;
 
     logs.extend(stderr_lines.iter().cloned());
 
+    let out_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     if !status.success() {
         let tail = stderr_lines
             .last()
@@ -3538,8 +3614,302 @@ pub async fn sync_local_bundled_seed_on_startup(
     restarted
 }
 
+fn probe_wsl_arch(distro: &str) -> Result<String, String> {
+    let clean_distro = validate_wsl_distro_name(distro)?;
+    let mut cmd = Command::new("wsl.exe");
+    configure_hidden(&mut cmd);
+    cmd.args(["-d", &clean_distro, "--", "uname", "-m"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = cmd
+        .output()
+        .map_err(|e| format!("探测 WSL「{clean_distro}」CPU 架构失败: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "探测 WSL「{clean_distro}」CPU 架构失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn build_wsl_stdin_binary_install_script() -> String {
+    format!(
+        r#"set -eu
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+HUB_DIR="${{MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}}"
+{POSIX_MGS_DETECTION_HELPERS}
+BIN="$(command -v mgs 2>/dev/null || true)"
+if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ] && [ -L "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -n "$BIN" ] && is_source_install "$BIN"; then
+  cat >/dev/null
+  echo "检测到源码仓库安装模式 (${{BIN}}，installMode=source)，已跳过覆盖二进制文件；请在源码仓库执行 git pull && bun install 更新。"
+  echo "MGS_PUSH_STATUS=source"
+  exit 0
+fi
+INSTALL_DIR="$HOME/.local/bin"
+if [ -n "$BIN" ]; then
+  _bin_dir="$(dirname "$BIN")"
+  if [ -w "$_bin_dir" ]; then
+    INSTALL_DIR="$_bin_dir"
+  fi
+fi
+mkdir -p "$INSTALL_DIR"
+TMP_BIN="$INSTALL_DIR/.mgs.tmp.$$"
+trap 'rm -f "$TMP_BIN"' EXIT INT TERM
+cat > "$TMP_BIN"
+if [ ! -s "$TMP_BIN" ]; then
+  echo "写入 WSL 二进制失败：接收到空文件" >&2
+  exit 1
+fi
+chmod 755 "$TMP_BIN"
+mv -f "$TMP_BIN" "$INSTALL_DIR/mgs"
+trap - EXIT INT TERM
+echo "已推送并更新 mgs 二进制 -> $INSTALL_DIR/mgs"
+echo "MGS_PUSH_STATUS=installed"
+"#
+    )
+}
+
+async fn download_hub_binary_on_host(
+    app: &AppHandle,
+    url: &str,
+    artifact: &str,
+    tag: &str,
+) -> Result<PathBuf, String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .user_agent(format!("MangosteenDesktop/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+
+    emit_log(
+        app,
+        &format!("正在通过本机网络下载 {artifact} ({tag})..."),
+        "stdout",
+    );
+
+    let mut resp = tokio::time::timeout(Duration::from_secs(30), client.get(url).send())
+        .await
+        .map_err(|_| format!("连接 GitHub 下载 {artifact} 超时（30 秒），请检查网络或代理设置"))?
+        .map_err(|e| format!("下载 {artifact} 失败: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "下载 {artifact} 失败 (HTTP {})",
+            resp.status().as_u16()
+        ));
+    }
+
+    let total_bytes = resp.content_length();
+    let tmp_path = std::env::temp_dir().join(format!(
+        "mangosteen-{artifact}-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut file = std::fs::File::create(&tmp_path)
+        .map_err(|e| format!("创建临时下载文件失败: {e}"))?;
+
+    let mut downloaded: u64 = 0;
+    let mut last_logged = Instant::now();
+    let mut last_pct: u64 = 0;
+    let overall_deadline = Instant::now() + Duration::from_secs(300);
+
+    loop {
+        if Instant::now() >= overall_deadline {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("下载 {artifact} 超过 5 分钟未完成，已中止"));
+        }
+        let next_chunk = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
+            .await
+            .map_err(|_| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("下载 {artifact} 连续 30 秒无数据传输（网络中断或被限速），请检查代理后重试")
+            })?
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("读取 {artifact} 下载流失败: {e}")
+            })?;
+
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        if let Err(e) = file.write_all(&chunk) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("写入临时下载文件失败: {e}"));
+        }
+        downloaded += chunk.len() as u64;
+
+        let should_log = if let Some(total) = total_bytes.filter(|t| *t > 0) {
+            let pct = (downloaded * 100 / total).min(100);
+            pct >= last_pct + 10 || last_logged.elapsed() >= Duration::from_secs(2)
+        } else {
+            last_logged.elapsed() >= Duration::from_secs(2)
+        };
+        if should_log {
+            last_logged = Instant::now();
+            if let Some(total) = total_bytes.filter(|t| *t > 0) {
+                let pct = (downloaded * 100 / total).min(100);
+                last_pct = pct;
+                emit_log(
+                    app,
+                    &format!(
+                        "正在下载 {artifact} ({tag})：{pct}% ({:.1} / {:.1} MB)",
+                        downloaded as f64 / 1_048_576.0,
+                        total as f64 / 1_048_576.0
+                    ),
+                    "stdout",
+                );
+            } else {
+                emit_log(
+                    app,
+                    &format!(
+                        "正在下载 {artifact} ({tag})：已下载 {:.1} MB...",
+                        downloaded as f64 / 1_048_576.0
+                    ),
+                    "stdout",
+                );
+            }
+        }
+    }
+
+    if let Err(e) = file.flush() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("落盘临时下载文件失败: {e}"));
+    }
+    if downloaded == 0 {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("下载 {artifact} 失败：文件为空"));
+    }
+    emit_log(
+        app,
+        &format!(
+            "下载完成：{artifact} ({:.1} MB)，正在推送至 WSL...",
+            downloaded as f64 / 1_048_576.0
+        ),
+        "stdout",
+    );
+    Ok(tmp_path)
+}
+
+fn push_binary_into_wsl(
+    app: &AppHandle,
+    distro: &str,
+    local_bin_path: &Path,
+) -> Result<(Vec<String>, bool), String> {
+    let clean_distro = validate_wsl_distro_name(distro)?;
+    let script = build_wsl_stdin_binary_install_script();
+    let mut cmd = Command::new("wsl.exe");
+    configure_hidden(&mut cmd);
+    cmd.args(["-d", &clean_distro, "--", "sh", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动 wsl.exe 推送二进制: {e}"))?;
+
+    let src_path = local_bin_path.to_path_buf();
+    let stdin_handle = child.stdin.take().map(|mut stdin_pipe| {
+        std::thread::spawn(move || -> Result<(), String> {
+            let mut f = std::fs::File::open(&src_path)
+                .map_err(|e| format!("打开已下载二进制失败: {e}"))?;
+            std::io::copy(&mut f, &mut stdin_pipe)
+                .map_err(|e| format!("向 WSL 传输二进制失败: {e}"))?;
+            let _ = stdin_pipe.flush();
+            Ok(())
+        })
+    });
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let app_err = app.clone();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        if let Some(stream) = stderr {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let clean = line.trim_end().to_string();
+                if !clean.is_empty() {
+                    emit_log(&app_err, &clean, "stderr");
+                    lines.push(clean);
+                }
+            }
+        }
+        lines
+    });
+    let app_out = app.clone();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        let mut installed = false;
+        if let Some(stream) = stdout {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let clean = line.trim_end().to_string();
+                if clean.is_empty() {
+                    continue;
+                }
+                if clean == "MGS_PUSH_STATUS=installed" {
+                    installed = true;
+                    continue;
+                }
+                if clean == "MGS_PUSH_STATUS=source" {
+                    continue;
+                }
+                emit_log(&app_out, &clean, "stdout");
+                lines.push(clean);
+            }
+        }
+        (lines, installed)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("向 WSL 推送 mgs 二进制超时（60 秒）".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => return Err(format!("等待 WSL 写入进程失败: {e}")),
+        }
+    };
+
+    if let Some(h) = stdin_handle {
+        if let Ok(Err(io_err)) = h.join() {
+            if !status.success() {
+                return Err(io_err);
+            }
+        }
+    }
+    let (mut logs, installed) = stdout_handle.join().unwrap_or_default();
+    let stderr_lines = stderr_handle.join().unwrap_or_default();
+    logs.extend(stderr_lines.iter().cloned());
+
+    if !status.success() {
+        let tail = stderr_lines
+            .last()
+            .or_else(|| logs.last())
+            .cloned()
+            .unwrap_or_else(|| format!("WSL 写入退出码 {:?}", status.code()));
+        return Err(tail);
+    }
+
+    Ok((logs, installed))
+}
+
 /// Runs install, legacy-node migration, or upgrade inside a WSL2 distro.
 /// Offline-safe when target `mgs` is already up-to-date and `force_upgrade` is false.
+/// When downloading a new binary is needed, downloads it on the Windows host (inheriting
+/// Windows system proxy + reporting live download progress) and pushes it directly into WSL.
 pub async fn provision_or_migrate_wsl_runtime(
     app: &AppHandle,
     distro: &str,
@@ -3578,16 +3948,58 @@ pub async fn provision_or_migrate_wsl_runtime(
         None
     };
 
-    let script = build_hub_bootstrap_script(options, &repo, installer.as_ref())?;
+    let mut pre_logs: Vec<String> = Vec::new();
+    let mut pre_upgraded_binary = false;
+    let mut effective_options = options.clone();
+    let mut script_installer = installer.as_ref();
+
+    if let Some(rel) = installer.as_ref() {
+        if mgs_state != TargetMgsState::SourceInstall {
+            let d_arch = clean_distro.clone();
+            let arch_res = tauri::async_runtime::spawn_blocking(move || probe_wsl_arch(&d_arch))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            if let Some((artifact, bin_url)) = arch_res
+                .as_deref()
+                .and_then(|arch| rel.linux_binary_url_for_arch(arch))
+            {
+                let tmp_bin = download_hub_binary_on_host(app, bin_url, artifact, &rel.tag_name).await?;
+                let app_push = app.clone();
+                let distro_push = clean_distro.clone();
+                let tmp_bin_for_push = tmp_bin.clone();
+                let push_res = tauri::async_runtime::spawn_blocking(move || {
+                    push_binary_into_wsl(&app_push, &distro_push, &tmp_bin_for_push)
+                })
+                .await
+                .map_err(|e| format!("向 WSL 推送二进制任务异常: {e}"));
+                let _ = std::fs::remove_file(&tmp_bin);
+
+                let (push_logs, installed) = push_res??;
+                pre_logs.extend(push_logs);
+                pre_upgraded_binary = installed;
+                effective_options.force_upgrade = false;
+                script_installer = None;
+            }
+        }
+    }
+
+    let script = build_hub_bootstrap_script_inner(
+        &effective_options,
+        &repo,
+        script_installer,
+        pre_upgraded_binary,
+    )?;
     let app_clone = app.clone();
     let distro_owned = clean_distro.clone();
-    let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
+    let (mut logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("wsl.exe");
         cmd.args(["-d", &distro_owned, "--", "sh", "-s"]);
         run_command_streaming(&app_clone, cmd, Some(script))
     })
     .await
     .map_err(|e| format!("WSL2 Runtime 迁移/升级任务异常: {e}"))??;
+    pre_logs.append(&mut logs);
 
     let fallback_url = format!("http://127.0.0.1:{}", options.port);
     let resolved_url = parsed
@@ -3598,7 +4010,7 @@ pub async fn provision_or_migrate_wsl_runtime(
     Ok(provision_result_from_bootstrap(
         resolved_url,
         version,
-        logs,
+        pre_logs,
         parsed,
     ))
 }
@@ -4794,7 +5206,11 @@ Host dev_mac
             serde_json::json!({
                 "draft": false,
                 "tag_name": "hub-v7.1.0",
-                "assets": [{ "name": "install.sh", "browser_download_url": "https://example.com/hub-v7.1.0/install.sh" }]
+                "assets": [
+                    { "name": "install.sh", "browser_download_url": "https://example.com/hub-v7.1.0/install.sh" },
+                    { "name": "mgs-linux-x64", "browser_download_url": "https://example.com/hub-v7.1.0/mgs-linux-x64" },
+                    { "name": "mgs-linux-arm64", "browser_download_url": "https://example.com/hub-v7.1.0/mgs-linux-arm64" }
+                ]
             }),
         ];
         let picked = select_latest_hub_release_installer(&releases).unwrap();
@@ -4803,6 +5219,15 @@ Host dev_mac
             picked.install_script_url,
             "https://example.com/hub-v7.1.0/install.sh"
         );
+        assert_eq!(
+            picked.linux_binary_url_for_arch("x86_64"),
+            Some(("mgs-linux-x64", "https://example.com/hub-v7.1.0/mgs-linux-x64"))
+        );
+        assert_eq!(
+            picked.linux_binary_url_for_arch("aarch64"),
+            Some(("mgs-linux-arm64", "https://example.com/hub-v7.1.0/mgs-linux-arm64"))
+        );
+        assert_eq!(picked.linux_binary_url_for_arch("riscv64"), None);
     }
 
     #[test]
@@ -4822,6 +5247,8 @@ Host dev_mac
             install_script_url:
                 "https://github.com/tsien-dev/mangosteen/releases/download/hub-v7.1.0/install.sh"
                     .into(),
+            linux_x64_url: None,
+            linux_arm64_url: None,
         };
         let hub_opts = HubBootstrapOptions::simple("127.0.0.1", 4318);
         let hub_script =
@@ -4829,6 +5256,7 @@ Host dev_mac
                 .unwrap();
         assert!(hub_script.contains("service install --host '127.0.0.1' --port 4318"));
         assert!(hub_script.contains("--version 'hub-v7.1.0'"));
+        assert!(hub_script.contains("--connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 240"));
 
         let tricky_url = "http://192.168.1.116:4318/$(whoami)\"`id`";
         let node_script = build_node_bootstrap_script(
@@ -5242,6 +5670,8 @@ exit 0
         let installer = ResolvedHubReleaseInstaller {
             tag_name: "hub-v1.2.0".into(),
             install_script_url: "https://example.invalid/install.sh".into(),
+            linux_x64_url: None,
+            linux_arm64_url: None,
         };
         let force_mig_script = build_hub_bootstrap_script(
             &HubBootstrapOptions {
@@ -5387,6 +5817,8 @@ INST
         let installer = ResolvedHubReleaseInstaller {
             tag_name: "hub-v1.2.0".into(),
             install_script_url: "https://example.invalid/install.sh".into(),
+            linux_x64_url: None,
+            linux_arm64_url: None,
         };
         let opts = HubBootstrapOptions::simple("127.0.0.1", 19319);
         let script =
@@ -5548,6 +5980,8 @@ INST
         let installer = ResolvedHubReleaseInstaller {
             tag_name: "hub-v1.2.0".into(),
             install_script_url: "https://example.invalid/install.sh".into(),
+            linux_x64_url: None,
+            linux_arm64_url: None,
         };
         let force_opts = HubBootstrapOptions {
             force_upgrade: true,
@@ -5903,5 +6337,63 @@ exit 0
         assert!(!is_hub_state_explicitly_idle(&serde_json::json!({
             "activeRuns": [{ "id": "r1", "status": "running" }]
         })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wsl_stdin_binary_install_script_atomically_installs_and_protects_source_symlinks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mgs-wsl-push-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = tmp.join("home");
+        let bin_dir = home.join(".local/bin");
+        let hub_dir = home.join(".mangosteen-hub");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&hub_dir).unwrap();
+
+        // Case 1: standalone binary gets atomically replaced from stdin payload.
+        let script = build_wsl_stdin_binary_install_script();
+        let payload = b"#!/bin/sh\necho new-binary-v2\n";
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script])
+            .env("HOME", &home)
+            .env("MANGOSTEEN_HUB_DIR", &hub_dir)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("MGS_PUSH_STATUS=installed"));
+        assert_eq!(std::fs::read(bin_dir.join("mgs")).unwrap(), payload);
+
+        // Case 2: source-repo symlink is never overwritten.
+        std::fs::remove_file(bin_dir.join("mgs")).unwrap();
+        let src_entry = tmp.join("repo/src/cli/index.ts");
+        std::fs::create_dir_all(src_entry.parent().unwrap()).unwrap();
+        write_executable(&src_entry, "#!/usr/bin/env bun\nconsole.log('source');\n");
+        std::os::unix::fs::symlink(&src_entry, bin_dir.join("mgs")).unwrap();
+
+        let mut cmd2 = Command::new("sh");
+        cmd2.args(["-c", &script])
+            .env("HOME", &home)
+            .env("MANGOSTEEN_HUB_DIR", &hub_dir)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child2 = cmd2.spawn().unwrap();
+        child2.stdin.take().unwrap().write_all(b"should-not-overwrite").unwrap();
+        let out2 = child2.wait_with_output().unwrap();
+        assert!(out2.status.success(), "stderr: {}", String::from_utf8_lossy(&out2.stderr));
+        let stdout2 = String::from_utf8_lossy(&out2.stdout);
+        assert!(stdout2.contains("MGS_PUSH_STATUS=source"));
+        assert!(std::fs::symlink_metadata(bin_dir.join("mgs")).unwrap().file_type().is_symlink());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

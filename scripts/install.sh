@@ -124,9 +124,9 @@ detect_target() {
 http_get() {
   url="$1"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --connect-timeout 15 -H "Accept: application/vnd.github+json" "$url"
+    curl -fsSL --retry 3 --connect-timeout 15 --max-time 30 -H "Accept: application/vnd.github+json" "$url"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO- --header="Accept: application/vnd.github+json" "$url"
+    wget -qO- --timeout=30 --tries=2 --header="Accept: application/vnd.github+json" "$url"
   else
     echo "Neither curl nor wget is available." >&2
     exit 1
@@ -137,9 +137,9 @@ download_file() {
   url="$1"
   dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --connect-timeout 15 -o "$dest" "$url"
+    curl -fsSL --retry 3 --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 240 -o "$dest" "$url"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" "$url"
+    wget -qO "$dest" --timeout=30 --tries=2 "$url"
   else
     echo "Neither curl nor wget is available." >&2
     exit 1

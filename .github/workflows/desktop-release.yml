@@ -38,7 +38,7 @@ jobs:
   build-windows:
     name: Build Windows (x64 NSIS / MSI)
     timeout-minutes: 45
-    if: github.event_name == 'push' || inputs.platforms == 'both' || inputs.platforms == 'windows'
+    if: (github.event_name == 'push' && !endsWith(github.ref_name, '-macos') && !endsWith(github.ref_name, '-mac')) || inputs.platforms == 'both' || inputs.platforms == 'windows'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -92,7 +92,7 @@ jobs:
   build-macos:
     name: Build macOS (Apple Silicon DMG)
     timeout-minutes: 45
-    if: github.event_name == 'push' || inputs.platforms == 'both' || inputs.platforms == 'macos'
+    if: (github.event_name == 'push' && !endsWith(github.ref_name, '-windows') && !endsWith(github.ref_name, '-win')) || inputs.platforms == 'both' || inputs.platforms == 'macos'
     # Pin to macos-15 by default to avoid macos-latest (macos-26) capacity queue timeouts;
     # overridable via workflow_dispatch macos_runner input if a specific pool is congested.
     runs-on: ${{ inputs.macos_runner || 'macos-15' }}

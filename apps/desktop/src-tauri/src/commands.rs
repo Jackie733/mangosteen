@@ -9,8 +9,9 @@ use crate::keychain::{delete_hub_password, has_hub_password, load_hub_password, 
 use crate::profiles::{
     default_local_hub_port, default_local_profile_kind, default_local_profile_name, delete_profile,
     find_profile_by_runtime_id, matches_ssh_profile,
-    matches_wsl_profile, normalize_hub_url, profile_url_port, save_config, upsert_profile_with_meta,
-    DesktopConfig, HubProfile, HubProfileKind, ProfileMetadataPatch,
+    matches_wsl_profile, normalize_hub_url, profile_url_port, save_config,
+    should_bootstrap_default_local_profile, upsert_profile_with_meta, DesktopConfig, HubProfile,
+    HubProfileKind, ProfileMetadataPatch,
 };
 use crate::provisioner::{
     bundled_seed_binary_path, check_desktop_update, cross_check_runtime_identity,
@@ -3149,8 +3150,33 @@ async fn finish_provision_hub(
     provision: ProvisionResult,
     profile_id: Option<String>,
     name: String,
+    patch: ProfileMetadataPatch,
+    join_workspace: bool,
+    save_err: &str,
+) -> Result<ProvisionHubResponse, String> {
+    finish_provision_hub_with_activate(
+        app,
+        state,
+        provision,
+        profile_id,
+        name,
+        patch,
+        join_workspace,
+        true,
+        save_err,
+    )
+    .await
+}
+
+async fn finish_provision_hub_with_activate(
+    app: &AppHandle,
+    state: &DesktopAppState,
+    provision: ProvisionResult,
+    profile_id: Option<String>,
+    name: String,
     mut patch: ProfileMetadataPatch,
     join_workspace: bool,
+    activate: bool,
     save_err: &str,
 ) -> Result<ProvisionHubResponse, String> {
     let saved = {
@@ -3161,7 +3187,7 @@ async fn finish_provision_hub(
             profile_id,
             name,
             provision.url.clone(),
-            true,
+            activate,
             patch,
         )?;
         save_config(&state.config_dir, &cfg)?;
@@ -3263,19 +3289,31 @@ fn emit_oob_state(app: &AppHandle, status: &str, message: Option<String>) {
     let _ = app.emit("desktop:oob-state", &snapshot);
 }
 
-/// Out-of-the-box local Runtime bootstrap executed automatically on fresh Desktop launches
-/// (both macOS and Windows) or on-demand retry: adopts a running modern local Runtime or
-/// offline-seeds & starts the bundled `mgs-seed` binary so the user lands directly in a ready workspace.
+/// Out-of-the-box local Runtime bootstrap executed automatically on Desktop launches
+/// (both macOS and Windows) or on-demand retry: ensures the current host's default local device
+/// (`LocalWindows` on Windows, `LocalMac` on macOS) is seeded, running, and joined to the workspace
+/// even when other devices (such as WSL or SSH) are already configured—unless explicitly deleted.
 pub async fn bootstrap_local_oob_on_startup(app: AppHandle) {
+    bootstrap_local_oob_inner(app, false).await;
+}
+
+async fn bootstrap_local_oob_inner(app: AppHandle, force_manual: bool) {
     let state = app.state::<DesktopAppState>();
-    let (should_run, existing_local_profile) = {
-        let cfg = state.config.lock().unwrap();
+    let local_kind = default_local_profile_kind();
+    let (had_any_profiles, existing_local_profile, should_create_local) = {
+        let mut cfg = state.config.lock().unwrap();
+        if force_manual && cfg.local_oob_dismissed {
+            cfg.local_oob_dismissed = false;
+            let _ = save_config(&state.config_dir, &cfg);
+        }
         let local_prof = cfg
             .profiles
             .iter()
-            .find(|p| matches!(p.kind, HubProfileKind::LocalMac | HubProfileKind::LocalWindows))
+            .find(|p| p.kind == local_kind)
             .cloned();
-        (cfg.profiles.is_empty(), local_prof)
+        let should_create =
+            force_manual || should_bootstrap_default_local_profile(&cfg, &local_kind);
+        (!cfg.profiles.is_empty(), local_prof, should_create)
     };
 
     let sync_port = existing_local_profile
@@ -3288,17 +3326,42 @@ pub async fn bootstrap_local_oob_on_startup(app: AppHandle) {
     let restarted_local =
         sync_local_bundled_seed_on_startup(&app, sync_port, sync_bearer.as_deref()).await;
 
-    if !should_run {
+    if let Some(local_prof) = existing_local_profile {
         if restarted_local {
-            if let Some(local_prof) = existing_local_profile.filter(|p| p.include_in_workspace) {
+            if local_prof.include_in_workspace {
                 spawn_profile_watcher(app.clone(), local_prof.id);
+            }
+        } else if (local_prof.include_in_workspace || force_manual)
+            && probe_hub_health(&local_prof.url).await.is_none()
+        {
+            let has_seed_or_bin =
+                bundled_seed_binary_path(&app).is_some() || find_local_mgs_binary().is_some();
+            if has_seed_or_bin {
+                let opts = HubBootstrapOptions::simple("127.0.0.1", sync_port);
+                if let Ok(p) = provision_or_upgrade_local_runtime(&app, &opts, false).await {
+                    if p.ok && p.version.is_some() && local_prof.include_in_workspace {
+                        spawn_profile_watcher(app.clone(), local_prof.id);
+                    }
+                }
             }
         }
         emit_oob_state(&app, "ready", None);
         return;
     }
 
-    emit_oob_state(&app, "bootstrapping", Some("正在启动本机 Mangosteen 服务…".to_string()));
+    if !should_create_local {
+        emit_oob_state(&app, "ready", None);
+        return;
+    }
+
+    let show_foreground_status = !had_any_profiles || force_manual;
+    if show_foreground_status {
+        emit_oob_state(
+            &app,
+            "bootstrapping",
+            Some("正在启动本机 Mangosteen 服务…".to_string()),
+        );
+    }
 
     let port = default_local_hub_port();
     let target_url = format!("http://127.0.0.1:{port}");
@@ -3307,11 +3370,15 @@ pub async fn bootstrap_local_oob_on_startup(app: AppHandle) {
         bundled_seed_binary_path(&app).is_some() || find_local_mgs_binary().is_some();
 
     if !already_running && !has_seed_or_bin {
-        emit_oob_state(
-            &app,
-            "error",
-            Some("未找到内置或本机已安装的 mgs 服务二进制，请重新安装桌面端安装包。".to_string()),
-        );
+        if show_foreground_status {
+            emit_oob_state(
+                &app,
+                "error",
+                Some("未找到内置或本机已安装的 mgs 服务二进制，请重新安装桌面端安装包。".to_string()),
+            );
+        } else {
+            emit_oob_state(&app, "ready", None);
+        }
         return;
     }
 
@@ -3320,7 +3387,11 @@ pub async fn bootstrap_local_oob_on_startup(app: AppHandle) {
         match provision_local_mac_hub(&app, port).await {
             Ok(p) => p,
             Err(err) => {
-                emit_oob_state(&app, "error", Some(err));
+                if show_foreground_status {
+                    emit_oob_state(&app, "error", Some(err));
+                } else {
+                    emit_oob_state(&app, "ready", None);
+                }
                 return;
             }
         }
@@ -3330,35 +3401,46 @@ pub async fn bootstrap_local_oob_on_startup(app: AppHandle) {
         match provision_or_upgrade_local_runtime(&app, &opts, false).await {
             Ok(p) if p.ok && p.version.is_some() => p,
             Ok(_) => {
-                emit_oob_state(
-                    &app,
-                    "error",
-                    Some(format!(
-                        "本机服务未能通过健康检查（127.0.0.1:{port}），请检查端口占用后重试。"
-                    )),
-                );
+                if show_foreground_status {
+                    emit_oob_state(
+                        &app,
+                        "error",
+                        Some(format!(
+                            "本机服务未能通过健康检查（127.0.0.1:{port}），请检查端口占用后重试。"
+                        )),
+                    );
+                } else {
+                    emit_oob_state(&app, "ready", None);
+                }
                 return;
             }
             Err(err) => {
-                emit_oob_state(&app, "error", Some(err));
+                if show_foreground_status {
+                    emit_oob_state(&app, "error", Some(err));
+                } else {
+                    emit_oob_state(&app, "ready", None);
+                }
                 return;
             }
         }
     };
 
-    // Re-check that the user didn't add a profile while seeding was in progress.
-    let still_empty = {
+    // Re-check that the user didn't add or dismiss the host's local profile while seeding was in progress.
+    let still_needed = {
         let cfg = state.config.lock().unwrap();
-        cfg.profiles.is_empty()
+        if force_manual {
+            !cfg.profiles.iter().any(|p| p.kind == local_kind)
+        } else {
+            should_bootstrap_default_local_profile(&cfg, &local_kind)
+        }
     };
-    if !still_empty {
+    if !still_needed {
         emit_oob_state(&app, "ready", None);
         return;
     }
 
-    let local_kind = default_local_profile_kind();
     let local_name = default_local_profile_name().to_string();
-    match finish_provision_hub(
+    match finish_provision_hub_with_activate(
         &app,
         &state,
         provision,
@@ -3373,12 +3455,19 @@ pub async fn bootstrap_local_oob_on_startup(app: AppHandle) {
             ..Default::default()
         },
         true,
+        !had_any_profiles,
         "自动接入本机 Hub 失败",
     )
     .await
     {
         Ok(_) => emit_oob_state(&app, "ready", None),
-        Err(err) => emit_oob_state(&app, "error", Some(err)),
+        Err(err) => {
+            if show_foreground_status {
+                emit_oob_state(&app, "error", Some(err));
+            } else {
+                emit_oob_state(&app, "ready", None);
+            }
+        }
     }
 }
 
@@ -3388,7 +3477,7 @@ pub async fn desktop_bootstrap_local_oob(
     window: WebviewWindow,
 ) -> Result<(), String> {
     require_bundled_origin(&window)?;
-    bootstrap_local_oob_on_startup(app).await;
+    bootstrap_local_oob_inner(app, true).await;
     Ok(())
 }
 

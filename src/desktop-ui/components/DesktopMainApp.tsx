@@ -1989,6 +1989,7 @@ export function DesktopMainApp() {
                 onChanged={() => setAutomationSeed(null)}
                 onUpgradeDevice={(id) => void handleUpgradeDevice(id, false)}
                 upgradingProfileIds={inFlightUpgrades}
+                deviceOps={deviceOps}
                 onRefreshDevice={(id) => void refreshWorkspace(id)}
               />
             ) : (
