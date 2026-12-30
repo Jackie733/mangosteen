@@ -503,11 +503,13 @@ pub fn atomic_write_buffer(
     let temp_path = PathBuf::from(tmp_os);
     let mut guard = TempFileGuard::new(temp_path.clone());
 
-    let mode = options.mode.unwrap_or(0o644);
     let mut open_opts = OpenOptions::new();
     open_opts.write(true).create_new(true);
     #[cfg(unix)]
-    open_opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+    {
+        let mode = options.mode.unwrap_or(0o644);
+        open_opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+    }
 
     {
         let mut file = open_opts.open(&temp_path).map_err(|err| {

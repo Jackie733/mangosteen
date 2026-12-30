@@ -2707,7 +2707,6 @@ async fn feishu_channel_manager_lifecycle_secrets_hot_update_and_env_precedence(
     assert_eq!(view.state, FeishuConnectionState::Connecting);
     assert_eq!(start_calls.load(Ordering::SeqCst), 1);
 
-    let secret_file = feishu_secret_path_in_hub(hub_dir.path());
     assert_eq!(
         read_feishu_secret_in_hub(hub_dir.path()).as_deref(),
         Some("supersecret")
@@ -2715,6 +2714,7 @@ async fn feishu_channel_manager_lifecycle_secrets_hot_update_and_env_precedence(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let secret_file = feishu_secret_path_in_hub(hub_dir.path());
         let mode = std::fs::metadata(&secret_file)
             .unwrap()
             .permissions()

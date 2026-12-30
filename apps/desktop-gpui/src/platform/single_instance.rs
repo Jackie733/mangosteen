@@ -18,7 +18,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const ENDPOINT_FILE_NAME: &str = "single-instance.json";
+#[cfg(unix)]
 const UNIX_SOCKET_NAME: &str = "single-instance.sock";
+#[cfg(unix)]
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 96;
 const ACK_LINE: &str = "OK";
 

@@ -4463,7 +4463,7 @@ impl SshTunnelManager {
     }
 
     /// Test helper: injects a child handle to verify per-profile concurrency and isolation.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn insert_test_tunnel(
         &self,
         profile_id: &str,
@@ -4638,13 +4638,12 @@ pub async fn check_desktop_update() -> DesktopUpdateCheckResult {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     #[test]
     fn per_profile_ssh_tunnel_manager_isolates_concurrent_profiles() {
-        #[cfg(unix)]
         {
             let mgr = SshTunnelManager::default();
             let c1 = Command::new("sleep").arg("30").spawn().unwrap();

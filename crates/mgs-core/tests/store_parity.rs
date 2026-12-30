@@ -18,11 +18,13 @@ use mgs_core::attachments::{
     remove_attachment, serve_worktree_image, stage_upload_in_hub, store_direct_attachment,
     sweep_staged_uploads_in_hub, validate_staged_attachment_ids_in_hub,
 };
+#[cfg(unix)]
+use mgs_core::fs::list_dir_safe;
 use mgs_core::fs::{
     AtomicWriteOptions, NamedAdvisoryLockOptions, atomic_write_buffer, atomic_write_file,
-    atomic_write_json, canonical_root, is_process_alive, list_dir_safe,
-    normalize_platform_path_for, read_bounded_text, read_json_strict, read_jsonl_trace_incremental,
-    resolve_safe_path, tasklist_csv_contains_pid, with_file_lock_sync, with_named_advisory_lock,
+    atomic_write_json, canonical_root, is_process_alive, normalize_platform_path_for,
+    read_bounded_text, read_json_strict, read_jsonl_trace_incremental, resolve_safe_path,
+    tasklist_csv_contains_pid, with_file_lock_sync, with_named_advisory_lock,
     with_project_write_lock,
 };
 use mgs_core::general_workspace::{

@@ -8,6 +8,7 @@
 //!    config parsing, script safety, and live watcher sync).
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -23,8 +24,10 @@ use mgs_client::hub_watcher::{
 use mgs_client::profiles::{
     DesktopConfig, HubProfileKind, ProfileMetadataPatch, upsert_profile_with_meta,
 };
+#[cfg(unix)]
+use mgs_client::provisioner::BootstrapJsonLine;
 use mgs_client::provisioner::{
-    BootstrapJsonLine, CREATE_NO_WINDOW, HttpHubProbe, HubBootstrapOptions, MgsBinaryBuildInfo,
+    CREATE_NO_WINDOW, HttpHubProbe, HubBootstrapOptions, MgsBinaryBuildInfo,
     MobileExportScriptOptions, ResolvedHubReleaseInstaller, SshTunnelManager, TargetMgsState,
     WslKeepaliveStatus, build_hub_bootstrap_script, build_mobile_export_script,
     build_node_bootstrap_script, build_schtasks_create_args, build_schtasks_delete_args,
@@ -1464,6 +1467,9 @@ Host dev_mac
         ssh_forward: Some(sf),
     })
     .unwrap();
+
+    #[cfg(not(unix))]
+    let _ = (&hub_script, &node_script, &fwd_script, &export_script);
 
     #[cfg(unix)]
     {

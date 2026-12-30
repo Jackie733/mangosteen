@@ -62,12 +62,14 @@ use mgs_hub::harness_slash_commands::{
     RawHarnessSlashCommand, agy_builtin_slash_commands, filter_harness_slash_commands,
     match_native_harness_slash_command,
 };
+#[cfg(unix)]
+use mgs_hub::mcp_config::global_mcp_config_path;
 use mgs_hub::mcp_config::{
     McpScope, McpServerConfig, McpServerUpsertInput, McpTransportType, TestMcpServerOptions,
     create_project_mcp_server, delete_global_mcp_server, delete_project_mcp_server,
-    global_mcp_config_path, project_mcp_config_path, read_global_mcp_config,
-    read_project_mcp_config, resolve_effective_mcp_servers, sanitize_mcp_server,
-    test_mcp_server_config, upsert_global_mcp_server, upsert_project_mcp_server,
+    project_mcp_config_path, read_global_mcp_config, read_project_mcp_config,
+    resolve_effective_mcp_servers, sanitize_mcp_server, test_mcp_server_config,
+    upsert_global_mcp_server, upsert_project_mcp_server,
 };
 use mgs_hub::media_ingest::{
     CapturedGeneratedMedia, CapturedMediaOrigin, IngestRunMediaInput, TrustedMediaPathOverrides,

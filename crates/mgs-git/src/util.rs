@@ -46,7 +46,7 @@ pub fn normalize_platform_path(path: PathBuf) -> PathBuf {
             normalized.push_str(&stripped[1..]);
             return PathBuf::from(normalized);
         }
-        return PathBuf::from(stripped);
+        PathBuf::from(stripped)
     }
     #[cfg(not(windows))]
     {

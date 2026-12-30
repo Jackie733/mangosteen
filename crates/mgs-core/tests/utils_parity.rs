@@ -26,12 +26,13 @@ use mgs_core::inbox_triage::{
     InboxSourceStateInput, InboxTaskItem, attention_priority, collect_inbox_tasks,
     compare_inbox_task_items, is_attention_status,
 };
+#[cfg(unix)]
+use mgs_core::process_tree::KillProcessTreeOptions;
 use mgs_core::process_tree::{
-    KillProcessTreeOptions, WindowsExecDeps, WindowsListeningSocket,
-    parse_windows_boot_time_output, parse_windows_netstat_listening_ports,
-    parse_windows_process_parent_map, read_windows_process_start_ticks,
-    read_windows_system_boot_id, resolve_windows_owned_loopback_hosts,
-    terminate_windows_process_tree,
+    WindowsExecDeps, WindowsListeningSocket, parse_windows_boot_time_output,
+    parse_windows_netstat_listening_ports, parse_windows_process_parent_map,
+    read_windows_process_start_ticks, read_windows_system_boot_id,
+    resolve_windows_owned_loopback_hosts, terminate_windows_process_tree,
 };
 use mgs_core::prompts::{
     CHECK_FIX_GUIDANCE, REVIEW_FIX_GUIDANCE, format_check_fix_prompt,
