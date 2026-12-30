@@ -169,6 +169,14 @@ impl DesktopControllerOptions {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DeviceOpState {
+    pub busy: bool,
+    pub status: Option<String>,
+    pub error: Option<String>,
+    pub logs: Vec<String>,
+}
+
 #[derive(Default)]
 struct DesktopUiStateInner {
     navigation: NavigationState,
@@ -180,6 +188,7 @@ struct DesktopUiStateInner {
     last_model_by_project: HashMap<(String, String), LastModelChoice>,
     last_branch_by_project: HashMap<(String, String), LastBranchChoice>,
     diff_comments_by_task: HashMap<(String, String, String), Vec<DiffReviewComment>>,
+    device_ops: HashMap<String, DeviceOpState>,
     last_stream_flush_ms: i64,
 }
 
@@ -3455,6 +3464,179 @@ impl DesktopAppController {
             .clear_focus(expected_task_id)
             .map_err(|e| e.message)?;
         self.notify_ui_changed("feishu_focus_cleared");
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Per-Device Operational Controls & Scoped Provision/Upgrade Logs
+    // -------------------------------------------------------------------------
+
+    #[must_use]
+    pub fn device_op_state(&self, profile_id: &str) -> DeviceOpState {
+        self.inner
+            .ui_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .device_ops
+            .get(profile_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn append_device_op_log(&self, profile_id: &str, line: String, stream: &str) {
+        {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = ui.device_ops.entry(profile_id.to_string()).or_default();
+            let formatted = if stream == "stderr" {
+                format!("[err] {line}")
+            } else {
+                line
+            };
+            entry.logs.push(formatted);
+            if entry.logs.len() > 200 {
+                let drop_n = entry.logs.len() - 200;
+                entry.logs.drain(0..drop_n);
+            }
+        }
+        self.notify_ui_changed("device_op_log");
+    }
+
+    fn set_device_op_status(
+        &self,
+        profile_id: &str,
+        busy: bool,
+        status: Option<String>,
+        error: Option<String>,
+        clear_logs: bool,
+    ) {
+        {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = ui.device_ops.entry(profile_id.to_string()).or_default();
+            entry.busy = busy;
+            entry.status = status;
+            entry.error = error;
+            if clear_logs {
+                entry.logs.clear();
+            }
+        }
+        self.notify_ui_changed("device_op_status");
+    }
+
+    pub async fn restart_hub(&self, profile_id: &str) -> Result<Value, String> {
+        self.set_device_op_status(
+            profile_id,
+            true,
+            Some("正在重启 Hub 服务…".to_string()),
+            None,
+            false,
+        );
+        self.append_device_op_log(profile_id, "POST /api/hub/restart".to_string(), "stdout");
+        let res = if self.is_local_profile(profile_id) {
+            self.refresh_local_snapshot()
+                .await
+                .map(|()| json!({ "ok": true, "mode": "in_process_refreshed" }))
+        } else {
+            self.request_json(
+                Some(profile_id),
+                "POST",
+                "/api/hub/restart",
+                Some(json!({})),
+            )
+            .await
+        };
+        match &res {
+            Ok(_) => {
+                self.append_device_op_log(profile_id, "重启指令已发送完成。".to_string(), "stdout");
+                self.set_device_op_status(
+                    profile_id,
+                    false,
+                    Some("重启完成".to_string()),
+                    None,
+                    false,
+                );
+            }
+            Err(err) => {
+                self.append_device_op_log(profile_id, err.clone(), "stderr");
+                self.set_device_op_status(profile_id, false, None, Some(err.clone()), false);
+            }
+        }
+        res
+    }
+
+    pub async fn upgrade_device_runtime(&self, profile_id: &str) -> Result<Value, String> {
+        if self.is_local_profile(profile_id) {
+            return Err("本机内嵌服务随桌面端同步，无需单独升级".to_string());
+        }
+        self.set_device_op_status(
+            profile_id,
+            true,
+            Some("正在升级远端 Hub 服务…".to_string()),
+            None,
+            true,
+        );
+        self.append_device_op_log(profile_id, "POST /api/hub/upgrade".to_string(), "stdout");
+        let res = self
+            .request_json(
+                Some(profile_id),
+                "POST",
+                "/api/hub/upgrade",
+                Some(json!({})),
+            )
+            .await;
+        match &res {
+            Ok(val) => {
+                if let Some(msg) = val.get("message").and_then(Value::as_str) {
+                    self.append_device_op_log(profile_id, msg.to_string(), "stdout");
+                }
+                self.set_device_op_status(
+                    profile_id,
+                    false,
+                    Some("升级完成，正在等待服务恢复".to_string()),
+                    None,
+                    false,
+                );
+                let _ = self.refresh_workspace().await;
+            }
+            Err(err) => {
+                self.append_device_op_log(profile_id, err.clone(), "stderr");
+                self.set_device_op_status(profile_id, false, None, Some(err.clone()), false);
+            }
+        }
+        res
+    }
+
+    pub async fn set_remote_terminal_allowed(
+        &self,
+        profile_id: &str,
+        allow_remote: bool,
+    ) -> Result<Value, String> {
+        self.request_json(
+            Some(profile_id),
+            "PUT",
+            "/api/hub/preferences",
+            Some(json!({ "terminal": { "allowRemote": allow_remote } })),
+        )
+        .await
+    }
+
+    pub fn set_wsl_keepalive_enabled(&self, profile_id: &str, enabled: bool) -> Result<(), String> {
+        {
+            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(prof) = cfg.profiles.iter_mut().find(|p| p.id == profile_id) else {
+                return Err(format!("未找到设备配置: {profile_id}"));
+            };
+            prof.wsl_keepalive_enabled = enabled;
+            save_config(&self.inner.config_dir, &cfg)?;
+        }
+        self.notify_ui_changed("wsl_keepalive_updated");
         Ok(())
     }
 

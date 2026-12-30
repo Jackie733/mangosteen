@@ -2,6 +2,7 @@
 //! Plum Light/Dark/System theme, reduced motion, global shortcut), Connections, Models,
 //! MCP CRUD + live probe, Nodes, native Rust in-process Feishu, Mobile Export, and About.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -63,6 +64,9 @@ pub struct SettingsCanvas {
     // Mobile export Bark & invite label inputs
     mobile_bark_input: Entity<InputState>,
     mobile_invite_label_input: Entity<InputState>,
+
+    // Expanded device operational drawers (by profile_id)
+    expanded_devices: HashSet<String>,
 
     busy: bool,
 }
@@ -190,6 +194,7 @@ impl SettingsCanvas {
             feishu_secret_input,
             mobile_bark_input,
             mobile_invite_label_input,
+            expanded_devices: HashSet::new(),
             busy: false,
         };
         this.refresh_async_tabs(cx);
@@ -1023,120 +1028,410 @@ impl SettingsCanvas {
                 let pid_mobile = p.id.clone();
                 let pid_join = p.id.clone();
                 let pid_del = p.id.clone();
+                let pid_expand = p.id.clone();
+                let pid_restart = p.id.clone();
+                let pid_upgrade = p.id.clone();
+                let pid_term_on = p.id.clone();
+                let pid_term_off = p.id.clone();
+                let pid_keepalive = p.id.clone();
                 let is_local = p.is_in_process_local;
+                let is_wsl = matches!(p.kind, mgs_client::profiles::HubProfileKind::LocalWsl)
+                    || p.wsl_distro.is_some();
+                let keepalive_on = p.wsl_keepalive_enabled;
                 let joined = p.include_in_workspace;
                 let online = p.connection_status == ConnectionStatus::Online;
+                let expanded = self.expanded_devices.contains(&p.id);
+                let op_state = self.controller.device_op_state(&p.id);
+                let runtime_short = p
+                    .runtime_id
+                    .as_deref()
+                    .or(p.observed_runtime_id.as_deref())
+                    .map(|rid| rid.chars().take(8).collect::<String>())
+                    .unwrap_or_else(|| "未识别".to_string());
 
-                h_flex()
+                v_flex()
                     .p_3()
                     .rounded_lg()
                     .bg(card_bg)
                     .border_1()
                     .border_color(border)
-                    .justify_between()
-                    .items_center()
                     .gap_2()
                     .child(
-                        v_flex()
-                            .gap_0p5()
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(p.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(if online {
+                                                        theme.success
+                                                    } else {
+                                                        muted
+                                                    })
+                                                    .child(if online {
+                                                        "在线"
+                                                    } else {
+                                                        "离线"
+                                                    }),
+                                            )
+                                            .when(is_local, |r| {
+                                                r.child(div().text_xs().text_color(muted).child(
+                                                    format!(
+                                                        "v{} · 随桌面端同步",
+                                                        env!("CARGO_PKG_VERSION")
+                                                    ),
+                                                ))
+                                            })
+                                            .when(is_wsl && keepalive_on, |r| {
+                                                r.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.success)
+                                                        .child("保活已开"),
+                                                )
+                                            }),
+                                    )
+                                    .child(div().text_xs().text_color(muted).child(p.url.clone())),
+                            )
                             .child(
                                 h_flex()
-                                    .gap_2()
-                                    .items_center()
+                                    .gap_1()
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(p.name.clone()),
+                                        Button::new(SharedString::from(format!(
+                                            "conn-expand-{}",
+                                            p.id
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if expanded {
+                                            "收起详情"
+                                        } else {
+                                            "详情/运维"
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if !this.expanded_devices.remove(&pid_expand) {
+                                                    this.expanded_devices
+                                                        .insert(pid_expand.clone());
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(if online { theme.success } else { muted })
-                                            .child(if online { "在线" } else { "离线" }),
-                                    ),
-                            )
-                            .child(div().text_xs().text_color(muted).child(p.url.clone())),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(SharedString::from(format!("conn-edit-{}", p.id)))
-                                    .xsmall()
-                                    .outline()
-                                    .label("编辑")
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.emit_shell(SettingsShellRequest::OpenEditDevice(
-                                            pid_edit.clone(),
-                                        ));
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("conn-mobile-{}", p.id)))
-                                    .xsmall()
-                                    .outline()
-                                    .label("手机共享")
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.emit_shell(SettingsShellRequest::OpenMobileExport(
-                                            pid_mobile.clone(),
-                                        ));
-                                    })),
-                            )
-                            .when(!is_local, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!("conn-join-{}", p.id)))
+                                        Button::new(SharedString::from(format!(
+                                            "conn-edit-{}",
+                                            p.id
+                                        )))
                                         .xsmall()
-                                        .ghost()
-                                        .label(if joined {
-                                            "退出空间"
-                                        } else {
-                                            "加入空间"
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let ctrl = Arc::clone(&this.controller);
-                                            let pid = pid_join.clone();
-                                            cx.spawn(async move |this, cx| {
-                                                let res = if joined {
-                                                    ctrl.leave_workspace(&pid).await
-                                                } else {
-                                                    ctrl.join_workspace(&pid).await
-                                                };
-                                                let _ = this.update(cx, |this, cx| {
-                                                    if let Err(err) = res {
-                                                        this.set_feedback(err, true, cx);
-                                                    } else {
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            })
-                                            .detach();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("conn-del-{}", p.id)))
-                                        .xsmall()
-                                        .ghost()
-                                        .label("删除")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let ctrl = Arc::clone(&this.controller);
-                                            let pid = pid_del.clone();
-                                            cx.spawn(async move |this, cx| {
-                                                let res = ctrl.delete_profile(&pid).await;
-                                                let _ = this.update(cx, |this, cx| match res {
-                                                    Ok(_) => this.set_feedback(
-                                                        "已删除设备配置",
-                                                        false,
-                                                        cx,
+                                        .outline()
+                                        .label("编辑")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, _| {
+                                                this.emit_shell(
+                                                    SettingsShellRequest::OpenEditDevice(
+                                                        pid_edit.clone(),
                                                     ),
-                                                    Err(err) => this.set_feedback(err, true, cx),
-                                                });
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "conn-mobile-{}",
+                                            p.id
+                                        )))
+                                        .xsmall()
+                                        .outline()
+                                        .label("手机共享")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, _| {
+                                                this.emit_shell(
+                                                    SettingsShellRequest::OpenMobileExport(
+                                                        pid_mobile.clone(),
+                                                    ),
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .when(!is_local, |row| {
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "conn-join-{}",
+                                                p.id
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if joined {
+                                                "退出空间"
+                                            } else {
+                                                "加入空间"
                                             })
-                                            .detach();
-                                        })),
-                                )
-                            }),
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let ctrl = Arc::clone(&this.controller);
+                                                let pid = pid_join.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    let res = if joined {
+                                                        ctrl.leave_workspace(&pid).await
+                                                    } else {
+                                                        ctrl.join_workspace(&pid).await
+                                                    };
+                                                    let _ = this.update(cx, |this, cx| {
+                                                        if let Err(err) = res {
+                                                            this.set_feedback(err, true, cx);
+                                                        } else {
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "conn-del-{}",
+                                                p.id
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("删除")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let ctrl = Arc::clone(&this.controller);
+                                                let pid = pid_del.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    let res = ctrl.delete_profile(&pid).await;
+                                                    let _ = this.update(cx, |this, cx| match res {
+                                                        Ok(_) => this.set_feedback(
+                                                            "已删除设备配置",
+                                                            false,
+                                                            cx,
+                                                        ),
+                                                        Err(err) => {
+                                                            this.set_feedback(err, true, cx)
+                                                        }
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                        )
+                                    }),
+                            ),
                     )
+                    .when(expanded, |card| {
+                        card.child(
+                            v_flex()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(border)
+                                .gap_2()
+                                .child(div().text_xs().text_color(muted).child(format!(
+                                    "Runtime ID: {} · 类型: {:?}",
+                                    runtime_short, p.kind
+                                )))
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .flex_wrap()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "conn-restart-{}",
+                                                p.id
+                                            )))
+                                            .xsmall()
+                                            .outline()
+                                            .disabled(op_state.busy)
+                                            .label(if is_local {
+                                                "刷新本机服务"
+                                            } else {
+                                                "重启服务"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let ctrl = Arc::clone(&this.controller);
+                                                let pid = pid_restart.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    let res = ctrl.restart_hub(&pid).await;
+                                                    let _ = this.update(cx, |this, cx| match res {
+                                                        Ok(_) => this.set_feedback(
+                                                            "服务重启/刷新完成",
+                                                            false,
+                                                            cx,
+                                                        ),
+                                                        Err(err) => {
+                                                            this.set_feedback(err, true, cx)
+                                                        }
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                        )
+                                        .when(!is_local, |bar| {
+                                            bar.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "conn-upgrade-{}",
+                                                    p.id
+                                                )))
+                                                .xsmall()
+                                                .primary()
+                                                .disabled(op_state.busy)
+                                                .label("升级服务")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let ctrl = Arc::clone(&this.controller);
+                                                    let pid = pid_upgrade.clone();
+                                                    cx.spawn(async move |this, cx| {
+                                                        let res =
+                                                            ctrl.upgrade_device_runtime(&pid).await;
+                                                        let _ =
+                                                            this.update(cx, |this, cx| match res {
+                                                                Ok(_) => this.set_feedback(
+                                                                    "远端服务升级完成",
+                                                                    false,
+                                                                    cx,
+                                                                ),
+                                                                Err(err) => {
+                                                                    this.set_feedback(err, true, cx)
+                                                                }
+                                                            });
+                                                    })
+                                                    .detach();
+                                                })),
+                                            )
+                                        })
+                                        .when(is_wsl, |bar| {
+                                            bar.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "conn-keepalive-{}",
+                                                    p.id
+                                                )))
+                                                .xsmall()
+                                                .outline()
+                                                .label(if keepalive_on {
+                                                    "关闭 WSL 保活"
+                                                } else {
+                                                    "开启 WSL 保活"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    match this.controller.set_wsl_keepalive_enabled(
+                                                        &pid_keepalive,
+                                                        !keepalive_on,
+                                                    ) {
+                                                        Ok(()) => this.set_feedback(
+                                                            "WSL 保活偏好已更新",
+                                                            false,
+                                                            cx,
+                                                        ),
+                                                        Err(err) => {
+                                                            this.set_feedback(err, true, cx)
+                                                        }
+                                                    }
+                                                })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "conn-rterm-on-{}",
+                                                p.id
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("允许远程终端")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let ctrl = Arc::clone(&this.controller);
+                                                let pid = pid_term_on.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    let res = ctrl
+                                                        .set_remote_terminal_allowed(&pid, true)
+                                                        .await;
+                                                    let _ = this.update(cx, |this, cx| match res {
+                                                        Ok(_) => this.set_feedback(
+                                                            "已允许局域网远程终端访问",
+                                                            false,
+                                                            cx,
+                                                        ),
+                                                        Err(err) => {
+                                                            this.set_feedback(err, true, cx)
+                                                        }
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "conn-rterm-off-{}",
+                                                p.id
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("关闭远程终端")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let ctrl = Arc::clone(&this.controller);
+                                                let pid = pid_term_off.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    let res = ctrl
+                                                        .set_remote_terminal_allowed(&pid, false)
+                                                        .await;
+                                                    let _ = this.update(cx, |this, cx| match res {
+                                                        Ok(_) => this.set_feedback(
+                                                            "已关闭局域网远程终端访问",
+                                                            false,
+                                                            cx,
+                                                        ),
+                                                        Err(err) => {
+                                                            this.set_feedback(err, true, cx)
+                                                        }
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                        ),
+                                )
+                                .when_some(op_state.status.clone(), |d, st| {
+                                    d.child(div().text_xs().text_color(theme.success).child(st))
+                                })
+                                .when_some(op_state.error.clone(), |d, err| {
+                                    d.child(div().text_xs().text_color(theme.danger).child(err))
+                                })
+                                .when(!op_state.logs.is_empty(), |d| {
+                                    let tail = op_state
+                                        .logs
+                                        .iter()
+                                        .rev()
+                                        .take(12)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .into_iter()
+                                        .rev()
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    d.child(
+                                        div()
+                                            .p_2()
+                                            .rounded_md()
+                                            .bg(theme.background)
+                                            .border_1()
+                                            .border_color(border)
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(tail),
+                                    )
+                                }),
+                        )
+                    })
             }))
     }
 

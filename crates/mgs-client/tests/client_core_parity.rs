@@ -184,6 +184,7 @@ async fn event_bus_broadcast_callback_and_wire_serialization() {
     assert_eq!(
         e1,
         ClientEvent::ProvisionLog(ProvisionLogEvent {
+            profile_id: None,
             line: "installing mgs...".into(),
             stream: "stdout".into(),
         })

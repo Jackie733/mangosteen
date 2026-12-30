@@ -178,7 +178,13 @@ impl MangosteenDesktopApp {
                     Ok(ClientEvent::ProvisionLog(ev)) => {
                         let alive = this
                             .update(cx, |this, cx| {
-                                if let Some(dlg) = &this.add_device_dialog {
+                                if let Some(ref pid) = ev.profile_id {
+                                    this.controller.append_device_op_log(
+                                        pid,
+                                        ev.line.clone(),
+                                        &ev.stream,
+                                    );
+                                } else if let Some(dlg) = &this.add_device_dialog {
                                     dlg.update(cx, |d, cx| d.push_provision_log(ev, cx));
                                 }
                             })

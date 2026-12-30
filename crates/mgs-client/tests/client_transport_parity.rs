@@ -1441,6 +1441,7 @@ Host dev_mac
     let installer = ResolvedHubReleaseInstaller {
         tag_name: "hub-v1.5.0".into(),
         install_script_url: "https://example.invalid/install.sh".into(),
+        ..Default::default()
     };
     let hub_script = build_hub_bootstrap_script(
         &HubBootstrapOptions::simple("127.0.0.1", 4318),

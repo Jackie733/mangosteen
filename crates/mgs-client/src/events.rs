@@ -15,6 +15,8 @@ pub const DEFAULT_EVENT_BUS_CAPACITY: usize = 1024;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvisionLogEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     pub line: String,
     pub stream: String,
 }
@@ -135,7 +137,12 @@ pub trait ClientEventSink: Send + Sync {
     fn emit(&self, event: ClientEvent);
 
     fn emit_provision_log(&self, line: &str, stream: &str) {
+        self.emit_provision_log_for(None, line, stream);
+    }
+
+    fn emit_provision_log_for(&self, profile_id: Option<&str>, line: &str, stream: &str) {
         self.emit(ClientEvent::ProvisionLog(ProvisionLogEvent {
+            profile_id: profile_id.map(ToString::to_string),
             line: line.to_string(),
             stream: stream.to_string(),
         }));

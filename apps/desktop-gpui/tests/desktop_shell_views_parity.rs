@@ -577,6 +577,7 @@ fn add_edit_device_and_mobile_export_validation_and_provision_logs() {
     log_buf.start("provisioning");
     for i in 0..(MAX_PROVISION_LOG_LINES + 25) {
         log_buf.push(ProvisionLogEvent {
+            profile_id: None,
             line: format!("line-{i}"),
             stream: "stdout".to_string(),
         });

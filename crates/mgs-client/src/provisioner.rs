@@ -199,10 +199,63 @@ pub enum TargetMgsState {
     SourceInstall,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolvedHubReleaseInstaller {
     pub tag_name: String,
     pub install_script_url: String,
+    pub manifest_url: Option<String>,
+    pub linux_x64_url: Option<String>,
+    pub linux_arm64_url: Option<String>,
+    pub windows_x64_url: Option<String>,
+}
+
+impl ResolvedHubReleaseInstaller {
+    #[must_use]
+    pub fn linux_binary_url_for_arch(&self, arch: &str) -> Option<&str> {
+        match arch.trim().to_ascii_lowercase().as_str() {
+            "x86_64" | "amd64" => self.linux_x64_url.as_deref(),
+            "aarch64" | "arm64" => self.linux_arm64_url.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Builds `wsl.exe` arguments that bypass the outer login shell (`--exec`) so `$HOME` / `$INSTALL_DIR`
+/// are expanded strictly by the target `sh` script and not mangled by the user's login shell.
+#[must_use]
+pub fn build_wsl_push_binary_args(distro: &str, script: &str) -> Vec<String> {
+    vec![
+        "-d".to_string(),
+        distro.to_string(),
+        "--exec".to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        script.to_string(),
+    ]
+}
+
+/// Resolves the outcome of streaming a binary into `wsl.exe --exec sh -c ...`:
+/// prefers WSL's stderr over secondary Windows broken-pipe (`os error 232`) write errors,
+/// and rejects truncated writes even when the child process reports success.
+pub fn resolve_wsl_push_outcome(
+    stdin_write_err: Option<&str>,
+    child_success: bool,
+    child_stderr: &str,
+) -> Result<(), String> {
+    let trimmed_err = child_stderr.trim();
+    if !child_success {
+        if !trimmed_err.is_empty() {
+            return Err(trimmed_err.to_string());
+        }
+        if let Some(we) = stdin_write_err {
+            return Err(format!("写入 WSL 二进制流失败: {we}"));
+        }
+        return Err("WSL 二进制推送命令执行失败".to_string());
+    }
+    if let Some(we) = stdin_write_err {
+        return Err(format!("WSL 二进制流写入不完整: {we}"));
+    }
+    Ok(())
 }
 
 /// Pure policy check: remote GitHub release lookup must ONLY run when the user
@@ -445,7 +498,7 @@ pub fn default_user_mgs_install_path() -> Option<PathBuf> {
                 );
             }
         }
-        return dirs::home_dir().map(|h| h.join(".local").join("bin").join("mgs.exe"));
+        dirs::home_dir().map(|h| h.join(".local").join("bin").join("mgs.exe"))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -488,7 +541,7 @@ pub fn find_local_mgs_binary() -> Option<PathBuf> {
                 }
             }
         }
-        return None;
+        None
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1089,7 +1142,7 @@ pub fn probe_wsl_mgs_binary(distro: &str) -> Result<Option<String>, String> {
     cmd.args([
         "-d",
         &clean_distro,
-        "--",
+        "--exec",
         "sh",
         "-lc",
         r#"export PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"; command -v mgs 2>/dev/null || { [ -x "$HOME/.local/bin/mgs" ] && echo "$HOME/.local/bin/mgs"; }"#,
@@ -1515,12 +1568,12 @@ pub fn select_latest_hub_release_installer(
         if tag.is_empty() || tag.starts_with("desktop-v") {
             continue;
         }
-        let install_url = rel
-            .get("assets")
-            .and_then(|v| v.as_array())
-            .and_then(|assets| {
-                assets.iter().find_map(|a| {
-                    if a.get("name").and_then(|v| v.as_str()) == Some("install.sh") {
+        let assets = rel.get("assets").and_then(|v| v.as_array());
+        let find_asset = |pred: &dyn Fn(&str) -> bool| -> Option<String> {
+            assets.and_then(|arr| {
+                arr.iter().find_map(|a| {
+                    let name = a.get("name")?.as_str()?;
+                    if pred(name) {
                         a.get("browser_download_url")
                             .and_then(|v| v.as_str())
                             .map(str::to_string)
@@ -1528,11 +1581,21 @@ pub fn select_latest_hub_release_installer(
                         None
                     }
                 })
-            });
+            })
+        };
+        let install_url = find_asset(&|n| n == "install.sh");
         if let Some(url) = install_url {
             return Some(ResolvedHubReleaseInstaller {
                 tag_name: tag.to_string(),
                 install_script_url: url,
+                manifest_url: find_asset(&|n| n == "manifest.json"),
+                linux_x64_url: find_asset(&|n| n == "mgs-linux-x64" || n == "mgs-linux-amd64"),
+                linux_arm64_url: find_asset(&|n| {
+                    n == "mgs-linux-arm64" || n == "mgs-linux-aarch64"
+                }),
+                windows_x64_url: find_asset(&|n| {
+                    n == "mgs-windows-x64.exe" || n == "mgs-win32-x64.exe"
+                }),
             });
         }
     }
@@ -1935,7 +1998,7 @@ const POSIX_TARGET_MGS_STATE_PROBE: &str = r##"set -u
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 HUB_DIR="${MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}"
 BIN="$(command -v mgs 2>/dev/null || true)"
-if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" -o -L "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
 if [ -z "$BIN" ]; then echo "MGS_STATE=missing"; exit 0; fi
 if [ "${MANGOSTEEN_INSTALL_MODE:-}" = "source" ]; then echo "MGS_STATE=source"; exit 0; fi
 if [ -L "$BIN" ]; then
@@ -1966,7 +2029,7 @@ pub fn probe_wsl_mgs_state(distro: &str) -> Result<TargetMgsState, String> {
     let clean_distro = validate_wsl_distro_name(distro)?;
     let mut cmd = Command::new("wsl.exe");
     configure_hidden(&mut cmd);
-    cmd.args(["-d", &clean_distro, "--", "sh", "-s"])
+    cmd.args(["-d", &clean_distro, "--exec", "sh", "-s"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2553,7 +2616,7 @@ detect_legacy_node_service() {{
 }}
 
 BIN="$(command -v mgs 2>/dev/null || true)"
-if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" -o -L "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
 
 if [ "$MIGRATE_LEGACY_NODE" -eq 1 ]; then
   detect_legacy_node_service
@@ -2704,7 +2767,7 @@ UPGRADED_BINARY="false"
 
 {POSIX_MGS_DETECTION_HELPERS}
 BIN="$(command -v mgs 2>/dev/null || true)"
-if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" -o -L "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
 if [ -z "$BIN" ]; then
   echo "未检测到 mgs，正在自动下载安装独立版本..."
 {install_missing_block}
@@ -2786,7 +2849,7 @@ export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$P
 HUB_DIR="${{MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}}"
 {POSIX_MGS_DETECTION_HELPERS}
 BIN="$(command -v mgs 2>/dev/null || true)"
-if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" -o -L "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
 if [ -z "$BIN" ]; then
   echo "未在目标设备找到 mgs 可执行文件" >&2
   exit 1
@@ -2910,7 +2973,7 @@ export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$P
 HUB_DIR="${{MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}}"
 {POSIX_MGS_DETECTION_HELPERS}
 BIN="$(command -v mgs 2>/dev/null || true)"
-if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" -o -L "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
 if [ -z "$BIN" ]; then
   echo "未在目标设备找到 mgs 可执行文件" >&2
   exit 1
@@ -2986,8 +3049,25 @@ fn emit_log(sink: &dyn ClientEventSink, line: &str, stream: &str) {
     sink.emit_provision_log(line, stream);
 }
 
+fn emit_log_for(sink: &dyn ClientEventSink, profile_id: Option<&str>, line: &str, stream: &str) {
+    sink.emit_provision_log_for(profile_id, line, stream);
+}
+
+const STREAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const STREAMING_MAX_TIMEOUT: Duration = Duration::from_secs(900);
+
 fn run_command_streaming_with_redaction(
     sink: &SharedEventSink,
+    cmd: Command,
+    stdin_payload: Option<String>,
+    secrets: Vec<String>,
+) -> Result<(Vec<String>, Option<BootstrapJsonLine>), String> {
+    run_command_streaming_with_redaction_for(sink, None, cmd, stdin_payload, secrets)
+}
+
+fn run_command_streaming_with_redaction_for(
+    sink: &SharedEventSink,
+    profile_id: Option<&str>,
     mut cmd: Command,
     stdin_payload: Option<String>,
     secrets: Vec<String>,
@@ -3001,32 +3081,82 @@ fn run_command_streaming_with_redaction(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| format!("无法启动外部命令: {e}"))?;
+    let child = cmd.spawn().map_err(|e| format!("无法启动外部命令: {e}"))?;
+    let child_arc = Arc::new(Mutex::new(child));
+    let started_at = std::time::Instant::now();
+    let last_activity_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let timed_out_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    let stdin_handle =
-        if let (Some(mut stdin_pipe), Some(payload)) = (child.stdin.take(), stdin_payload) {
-            Some(std::thread::spawn(move || {
-                let _ = stdin_pipe.write_all(payload.as_bytes());
-                let _ = stdin_pipe.flush();
-                drop(stdin_pipe);
-            }))
-        } else {
-            None
-        };
+    let (stdin_opt, stdout, stderr) = {
+        let mut guard = child_arc.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.stdin.take(), guard.stdout.take(), guard.stderr.take())
+    };
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let watchdog_child = Arc::clone(&child_arc);
+    let watchdog_activity = Arc::clone(&last_activity_ms);
+    let watchdog_done = Arc::clone(&done_flag);
+    let watchdog_reason = Arc::clone(&timed_out_reason);
+    let watchdog_handle = std::thread::spawn(move || {
+        while !watchdog_done.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(500));
+            if watchdog_done.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let elapsed = started_at.elapsed();
+            let last_ms = watchdog_activity.load(std::sync::atomic::Ordering::SeqCst);
+            let idle = elapsed.saturating_sub(Duration::from_millis(last_ms));
+            let reason = if elapsed >= STREAMING_MAX_TIMEOUT {
+                Some(format!(
+                    "命令执行超过总超时限制（{}s），已中止",
+                    STREAMING_MAX_TIMEOUT.as_secs()
+                ))
+            } else if idle >= STREAMING_IDLE_TIMEOUT {
+                Some(format!(
+                    "命令超过 {}s 无输出（空闲超时），已中止",
+                    STREAMING_IDLE_TIMEOUT.as_secs()
+                ))
+            } else {
+                None
+            };
+            if let Some(msg) = reason {
+                if let Ok(mut g) = watchdog_reason.lock() {
+                    *g = Some(msg);
+                }
+                if let Ok(mut ch) = watchdog_child.lock() {
+                    let _ = ch.kill();
+                }
+                break;
+            }
+        }
+    });
+
+    let stdin_handle = if let (Some(mut stdin_pipe), Some(payload)) = (stdin_opt, stdin_payload) {
+        Some(std::thread::spawn(move || {
+            let _ = stdin_pipe.write_all(payload.as_bytes());
+            let _ = stdin_pipe.flush();
+            drop(stdin_pipe);
+        }))
+    } else {
+        None
+    };
 
     let sink_err = Arc::clone(sink);
     let err_secrets = secrets.clone();
+    let err_pid = profile_id.map(ToString::to_string);
+    let err_activity = Arc::clone(&last_activity_ms);
     let stderr_handle = std::thread::spawn(move || {
         let refs: Vec<&str> = err_secrets.iter().map(String::as_str).collect();
         let mut lines = Vec::new();
         if let Some(err_stream) = stderr {
             for line in BufReader::new(err_stream).lines().map_while(Result::ok) {
+                err_activity.store(
+                    started_at.elapsed().as_millis() as u64,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
                 let clean = redact_secrets_in_text(line.trim_end(), &refs);
                 if !clean.is_empty() {
-                    emit_log(sink_err.as_ref(), &clean, "stderr");
+                    emit_log_for(sink_err.as_ref(), err_pid.as_deref(), &clean, "stderr");
                     lines.push(clean);
                 }
             }
@@ -3039,6 +3169,10 @@ fn run_command_streaming_with_redaction(
     let mut parsed_json: Option<BootstrapJsonLine> = None;
     if let Some(out_stream) = stdout {
         for line in BufReader::new(out_stream).lines().map_while(Result::ok) {
+            last_activity_ms.store(
+                started_at.elapsed().as_millis() as u64,
+                std::sync::atomic::Ordering::SeqCst,
+            );
             let clean = redact_secrets_in_text(line.trim_end(), &out_refs);
             if clean.is_empty() {
                 continue;
@@ -3050,7 +3184,7 @@ fn run_command_streaming_with_redaction(
                 parsed_json = Some(parsed);
                 continue;
             }
-            emit_log(sink.as_ref(), &clean, "stdout");
+            emit_log_for(sink.as_ref(), profile_id, &clean, "stdout");
             logs.push(clean);
         }
     }
@@ -3059,11 +3193,19 @@ fn run_command_streaming_with_redaction(
         let _ = h.join();
     }
     let stderr_lines = stderr_handle.join().unwrap_or_default();
-    let status = child
+    let status = child_arc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .wait()
         .map_err(|e| format!("等待部署命令结束失败: {e}"))?;
+    done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = watchdog_handle.join();
 
     logs.extend(stderr_lines.iter().cloned());
+
+    if let Some(timeout_msg) = timed_out_reason.lock().ok().and_then(|mut g| g.take()) {
+        return Err(timeout_msg);
+    }
 
     if !status.success() {
         let tail = stderr_lines
@@ -3648,7 +3790,7 @@ pub async fn provision_or_migrate_wsl_runtime(
     let distro_owned = clean_distro.clone();
     let (logs, parsed) = tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new("wsl.exe");
-        cmd.args(["-d", &distro_owned, "--", "sh", "-s"]);
+        cmd.args(["-d", &distro_owned, "--exec", "sh", "-s"]);
         run_command_streaming(&sink_clone, cmd, Some(script))
     })
     .await
@@ -3778,7 +3920,7 @@ pub async fn run_mobile_export_on_wsl(
     let sink_clone = Arc::clone(sink);
     let (logs, parsed) = tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new("wsl.exe");
-        cmd.args(["-d", &clean_distro, "--", "sh", "-s"]);
+        cmd.args(["-d", &clean_distro, "--exec", "sh", "-s"]);
         run_command_streaming_with_redaction(&sink_clone, cmd, Some(script), secrets)
     })
     .await
@@ -4047,7 +4189,7 @@ pub async fn provision_wsl_node(
     let secrets = vec![clean_token];
     let (logs, parsed) = tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new("wsl.exe");
-        cmd.args(["-d", &distro_owned, "--", "sh", "-s"]);
+        cmd.args(["-d", &distro_owned, "--exec", "sh", "-s"]);
         run_command_streaming_with_redaction(&sink_clone, cmd, Some(script), secrets)
     })
     .await
