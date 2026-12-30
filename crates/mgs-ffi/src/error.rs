@@ -1,5 +1,7 @@
 //! UniFFI error types and Mangosteen machine-readable error code helpers.
 
+use mgs_client::store::StoreError;
+use mgs_client::transport::TransportError;
 use mgs_crypto::CryptoError;
 use mgs_protocol::{MangosteenError, MangosteenErrorCode};
 use thiserror::Error;
@@ -145,6 +147,34 @@ pub enum FfiError {
 
     #[error("{message}")]
     ProtocolError { code: FfiErrorCode, message: String },
+
+    #[error("{message}")]
+    NotConnected { message: String },
+
+    #[error("{message}")]
+    NoAvailableRoute { message: String },
+
+    #[error("{message}")]
+    PubkeyMismatch { message: String },
+
+    #[error("{message}")]
+    ServerRejected { code: String, message: String },
+
+    #[error("{message}")]
+    RemoteError {
+        status: u16,
+        code: Option<String>,
+        message: String,
+    },
+
+    #[error("{message}")]
+    Network { message: String },
+
+    #[error("{message}")]
+    Cancelled { message: String },
+
+    #[error("{message}")]
+    Storage { message: String },
 }
 
 impl FfiError {
@@ -165,6 +195,79 @@ impl FfiError {
             Self::InvalidPath { .. } => FfiErrorCode::InvalidPath,
             Self::ExecutionFailed { .. } => FfiErrorCode::ExecutionFailed,
             Self::ProtocolError { code, .. } => *code,
+            Self::NotConnected { .. } => FfiErrorCode::NodeOffline,
+            Self::NoAvailableRoute { .. } | Self::Network { .. } => FfiErrorCode::NodeUnreachable,
+            Self::PubkeyMismatch { .. } => FfiErrorCode::Forbidden,
+            Self::ServerRejected { code, .. } => {
+                if code == "client_revoked" || code == "pair_rejected" {
+                    FfiErrorCode::Forbidden
+                } else {
+                    error_code_from_wire_string(code.clone())
+                        .unwrap_or(FfiErrorCode::ExecutionFailed)
+                }
+            }
+            Self::RemoteError { code, .. } => code
+                .as_deref()
+                .and_then(|c| error_code_from_wire_string(c.to_owned()))
+                .unwrap_or(FfiErrorCode::ExecutionFailed),
+            Self::Cancelled { .. } | Self::Storage { .. } => FfiErrorCode::ExecutionFailed,
+        }
+    }
+}
+
+impl From<StoreError> for FfiError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::Io(io_err) => Self::Storage {
+                message: io_err.to_string(),
+            },
+            StoreError::Sqlite(sql_err) => Self::Storage {
+                message: sql_err.to_string(),
+            },
+            StoreError::Serde(serde_err) => Self::CorruptRecord {
+                message: serde_err.to_string(),
+            },
+            StoreError::LockPoisoned => Self::ExecutionFailed {
+                message: "client cache store lock poisoned".to_owned(),
+            },
+        }
+    }
+}
+
+impl From<TransportError> for FfiError {
+    fn from(err: TransportError) -> Self {
+        match err {
+            TransportError::NotConnected => Self::NotConnected {
+                message: err.to_string(),
+            },
+            TransportError::ServerRejected { code, message } => {
+                Self::ServerRejected { code, message }
+            }
+            TransportError::RemoteError {
+                status,
+                code,
+                message,
+            } => Self::RemoteError {
+                status,
+                code,
+                message,
+            },
+            TransportError::PubkeyMismatch => Self::PubkeyMismatch {
+                message: err.to_string(),
+            },
+            TransportError::NoAvailableRoute => Self::NoAvailableRoute {
+                message: err.to_string(),
+            },
+            TransportError::AuthRequired(message) | TransportError::Crypto(message) => {
+                Self::Forbidden { message }
+            }
+            TransportError::InvalidInput(message) => Self::InvalidInput { message },
+            TransportError::Network(message) => Self::Network { message },
+            TransportError::Serialization(message) => Self::CorruptRecord { message },
+            TransportError::Cancelled => Self::Cancelled {
+                message: err.to_string(),
+            },
+            TransportError::Internal(message) => Self::ExecutionFailed { message },
         }
     }
 }

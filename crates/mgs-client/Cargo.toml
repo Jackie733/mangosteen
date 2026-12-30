@@ -1,0 +1,37 @@
+[package]
+name = "mgs-client"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+default = ["local-hub"]
+local-hub = ["dep:mgs-core", "dep:mgs-hub", "dep:mgs-server"]
+
+[dependencies]
+base64.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+mgs-core = { workspace = true, optional = true }
+mgs-crypto.workspace = true
+mgs-hub = { workspace = true, optional = true }
+mgs-protocol.workspace = true
+mgs-server = { workspace = true, optional = true }
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+mgs-relay.workspace = true
+tempfile.workspace = true
+
+[[test]]
+name = "client_transport_parity"
+required-features = ["local-hub"]

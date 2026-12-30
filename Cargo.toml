@@ -15,6 +15,7 @@ members = [
   "crates/mgs-hub",
   "crates/mgs-server",
   "crates/mgs-cli",
+  "crates/mgs-client",
 ]
 
 # CRITICAL: Keep the existing Tauri desktop app 100% isolated with its own
@@ -36,6 +37,8 @@ mgs-git = { path = "crates/mgs-git" }
 mgs-core = { path = "crates/mgs-core" }
 mgs-hub = { path = "crates/mgs-hub" }
 mgs-server = { path = "crates/mgs-server" }
+mgs-relay = { path = "crates/mgs-relay" }
+mgs-client = { path = "crates/mgs-client" }
 
 # Shared foundation dependencies
 anyhow = "1"
@@ -54,6 +57,7 @@ prost = "0.13"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

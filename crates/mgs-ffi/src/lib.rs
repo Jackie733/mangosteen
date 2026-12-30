@@ -1,5 +1,6 @@
-//! UniFFI bindings layer exposing Mangosteen Rust core crates (`mgs-crypto` & `mgs-protocol`)
-//! exclusively to iOS Swift (Swift 6 strict concurrency ready).
+//! UniFFI bindings layer exposing Mangosteen Rust core & client crates (`mgs-crypto`,
+//! `mgs-protocol`, and `mgs-client` with `--no-default-features`) exclusively to iOS Swift
+//! (Swift 6 strict concurrency ready).
 
 uniffi::setup_scaffolding!();
 
@@ -7,6 +8,9 @@ pub mod auth;
 pub mod error;
 pub mod noise;
 pub mod protocol;
+pub mod store;
+pub mod stream;
+pub mod transport;
 
 pub use auth::{
     FfiParsedPairingUri, build_pairing_uri, compute_relay_mailbox_id, encode_scrypt_secret,
@@ -31,4 +35,16 @@ pub use protocol::{
     mobile_protocol_version, mobile_wire_tag_from_byte, mobile_wire_tag_to_byte,
     parse_mobile_deep_link, protocol_constants, task_derived_status_attention_priority,
     task_derived_status_requires_attention,
+};
+pub use store::{
+    FfiCachedDeviceRecord, FfiCachedMessageRecord, FfiCachedProjectRecord, FfiCachedTaskRecord,
+    FfiClientCacheStore, FfiLocalDraftRecord, FfiPendingWriteOperation, FfiPendingWriteState,
+    FfiSyncCursorRecord,
+};
+pub use stream::{FfiStreamApplyOutcome, FfiStreamReducer};
+pub use transport::{
+    FfiMobileClientPolicy, FfiMobileConnectionState, FfiMobileEventListener, FfiMobileProjectScope,
+    FfiMobileRouteKind, FfiMobileRpcResponse, FfiMobileSessionAck, FfiNoiseMobileTransport,
+    FfiNoisePairingClient, FfiPairedRuntimeEndpoint, FfiPairingCallback, FfiPairingOutcome,
+    FfiRoutePreference,
 };

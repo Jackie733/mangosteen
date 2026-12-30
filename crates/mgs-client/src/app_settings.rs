@@ -1,0 +1,944 @@
+//! Client application settings, preferences, MCP server configuration, and cross-node sync.
+//!
+//! 100% wire- and on-disk-compatible port of `apps/desktop/src-tauri/src/app_settings.rs`
+//! with zero Tauri dependencies.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use url::Url;
+use uuid::Uuid;
+
+use crate::profiles::DesktopConfig;
+
+const MAX_MCP_SERVERS: usize = 32;
+const MAX_MCP_ARGS: usize = 64;
+const MAX_MCP_KV_ENTRIES: usize = 64;
+const WEBHOOK_TIMEOUT_SECS: u64 = 6;
+const SYNC_TIMEOUT_SECS: u64 = 8;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_mcp_scope() -> String {
+    "all".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopAppPreferencesView {
+    pub notifications_enabled: bool,
+    pub output_language: String,
+    pub output_language_configured: bool,
+    pub webhook_enabled: bool,
+    pub webhook_url: String,
+    pub public_base_url: String,
+    pub webhook_configured: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAppPreferencesInput {
+    pub notifications_enabled: Option<bool>,
+    pub output_language: Option<String>,
+    pub webhook_enabled: Option<bool>,
+    pub webhook_url: Option<String>,
+    pub public_base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSyncReport {
+    pub synced_count: usize,
+    pub failed_profiles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAppPreferencesResponse {
+    pub preferences: DesktopAppPreferencesView,
+    pub sync: AppSyncReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookTestResult {
+    pub ok: bool,
+    pub status: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopMcpServerConfig {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// `"all"` syncs to every online device; `"selected"` restricts sync strictly to `target_profile_ids`.
+    #[serde(default = "default_mcp_scope")]
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_profile_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopMcpConfigFile {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub managed: bool,
+    /// Tracks MCP server IDs that Desktop has actually written to each profile, so deletion
+    /// only removes Desktop-owned entries on that profile and never touches unrelated Hub servers.
+    #[serde(default)]
+    pub managed_by_profile: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub servers: Vec<DesktopMcpServerConfig>,
+}
+
+impl Default for DesktopMcpConfigFile {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            managed: false,
+            managed_by_profile: BTreeMap::new(),
+            servers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedDesktopMcpServer {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub env_keys: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub header_keys: Vec<String>,
+    pub scope: String,
+    pub target_profile_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopMcpListResponse {
+    pub managed: bool,
+    pub servers: Vec<SanitizedDesktopMcpServer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<AppSyncReport>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertDesktopMcpServerInput {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub remove_env_keys: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub remove_header_keys: Vec<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub target_profile_ids: Vec<String>,
+}
+
+/// Target endpoint descriptor for batch cross-profile settings sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncProfileTarget {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub base_url: String,
+    pub bearer_token: Option<String>,
+}
+
+pub fn build_app_preferences_view(cfg: &DesktopConfig) -> DesktopAppPreferencesView {
+    let wh = cfg.webhook.clone().unwrap_or_default();
+    DesktopAppPreferencesView {
+        notifications_enabled: cfg.desktop_notifications_enabled,
+        output_language: cfg
+            .output_language
+            .clone()
+            .unwrap_or_else(|| "auto".to_string()),
+        output_language_configured: cfg.output_language.is_some(),
+        webhook_enabled: wh.enabled,
+        webhook_url: wh.webhook_url,
+        public_base_url: wh.public_base_url,
+        webhook_configured: cfg.webhook.is_some(),
+    }
+}
+
+pub fn normalize_output_language(raw: &str) -> Result<String, String> {
+    match raw.trim() {
+        "auto" => Ok("auto".to_string()),
+        "zh-CN" => Ok("zh-CN".to_string()),
+        "en" => Ok("en".to_string()),
+        other => Err(format!("不支持的输出语言: {other}")),
+    }
+}
+
+pub fn validate_http_url(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|_| format!("{label} 不是有效的 URL"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(format!("{label} 仅支持 http:// 或 https:// 协议"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn extract_url_origin(raw: Option<&str>) -> Option<String> {
+    let parsed = Url::parse(raw?.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default()?;
+    Some(format!(
+        "{}://{}:{}",
+        parsed.scheme(),
+        host.to_ascii_lowercase(),
+        port
+    ))
+}
+
+pub fn validate_public_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/').to_string();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parsed = Url::parse(&trimmed).map_err(|_| "外部访问地址格式不正确".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" && scheme != "mangosteen" {
+        return Err("外部访问地址仅支持 http://、https:// 或 mangosteen://".to_string());
+    }
+    Ok(trimmed)
+}
+
+/// Validates and commits preference updates atomically so a rejected save never leaves partial mutations.
+pub fn apply_preferences_update(
+    cfg: &mut DesktopConfig,
+    input: UpdateAppPreferencesInput,
+) -> Result<(), String> {
+    let mut next = cfg.clone();
+    if let Some(enabled) = input.notifications_enabled {
+        next.desktop_notifications_enabled = enabled;
+    }
+    if let Some(lang) = input.output_language {
+        next.output_language = Some(normalize_output_language(&lang)?);
+    }
+    if input.webhook_enabled.is_some()
+        || input.webhook_url.is_some()
+        || input.public_base_url.is_some()
+    {
+        let mut wh = next.webhook.clone().unwrap_or_default();
+        if let Some(enabled) = input.webhook_enabled {
+            wh.enabled = enabled;
+        }
+        if let Some(url) = input.webhook_url {
+            let trimmed = url.trim().to_string();
+            if !trimmed.is_empty() {
+                validate_http_url(&trimmed, "Webhook URL")?;
+            }
+            wh.webhook_url = trimmed;
+        }
+        if let Some(pub_url) = input.public_base_url {
+            wh.public_base_url = validate_public_base_url(&pub_url)?;
+        }
+        if wh.enabled && wh.webhook_url.is_empty() {
+            return Err("启用 Webhook 推送前请填写 Webhook URL".to_string());
+        }
+        next.webhook = Some(wh);
+    }
+    *cfg = next;
+    Ok(())
+}
+
+pub fn format_webhook_test_payload(webhook_url: &str, public_base_url: &str) -> Value {
+    let host = Url::parse(webhook_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_lowercase()))
+        .unwrap_or_default();
+    let deep_link = if public_base_url.trim().is_empty() {
+        None
+    } else {
+        let base = public_base_url.trim().trim_end_matches('/');
+        Some(if base == "mangosteen:" || base == "mangosteen://" {
+            "mangosteen://open".to_string()
+        } else {
+            base.to_string()
+        })
+    };
+    let mut lines = vec![
+        "Mangosteen · 测试通知".to_string(),
+        "任务：通知链路连通性测试".to_string(),
+        "这是一条来自 Mangosteen Desktop 的测试推送，配置已生效。".to_string(),
+    ];
+    if let Some(ref link) = deep_link {
+        lines.push(format!("直达链接：{link}"));
+    }
+    let text = lines.join("\n");
+
+    if host.contains("feishu.cn") || host.contains("larksuite.com") {
+        json!({ "msg_type": "text", "content": { "text": text } })
+    } else if host.contains("dingtalk.com") || host.contains("qyapi.weixin.qq.com") {
+        json!({ "msgtype": "text", "text": { "content": text } })
+    } else {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        json!({
+            "text": text,
+            "content": text,
+            "event": {
+                "kind": "attention",
+                "title": "Mangosteen · 测试通知",
+                "body": "这是一条来自 Mangosteen Desktop 的测试推送，配置已生效。",
+                "url": deep_link,
+                "at": now,
+            }
+        })
+    }
+}
+
+pub async fn send_test_webhook(
+    client: &reqwest::Client,
+    webhook_url: &str,
+    public_base_url: &str,
+) -> Result<WebhookTestResult, String> {
+    let url = validate_http_url(webhook_url, "Webhook URL")?;
+    let pub_url = validate_public_base_url(public_base_url)?;
+    let payload = format_webhook_test_payload(&url, &pub_url);
+    let resp = client
+        .post(&url)
+        .timeout(Duration::from_secs(WEBHOOK_TIMEOUT_SECS))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Webhook 请求失败: {e}"))?;
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.trim().chars().take(160).collect();
+        return Err(if snippet.is_empty() {
+            format!("Webhook 返回 HTTP {status}")
+        } else {
+            format!("Webhook 返回 HTTP {status}: {snippet}")
+        });
+    }
+    Ok(WebhookTestResult {
+        ok: true,
+        status: Some(status),
+    })
+}
+
+pub fn mcp_file_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("mcp.json")
+}
+
+pub fn load_desktop_mcp(config_dir: &Path) -> DesktopMcpConfigFile {
+    let path = mcp_file_path(config_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return DesktopMcpConfigFile::default();
+    };
+    let mut file = serde_json::from_str::<DesktopMcpConfigFile>(&raw).unwrap_or_default();
+    for s in &mut file.servers {
+        if s.scope != "selected" && !s.target_profile_ids.is_empty() {
+            s.scope = "selected".to_string();
+        }
+    }
+    file
+}
+
+pub fn save_desktop_mcp(config_dir: &Path, file: &DesktopMcpConfigFile) -> Result<(), String> {
+    fs::create_dir_all(config_dir).map_err(|e| format!("创建桌面配置目录失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700));
+    }
+    let target = mcp_file_path(config_dir);
+    let tmp = config_dir.join(format!("mcp.json.tmp-{}", Uuid::new_v4()));
+    let json =
+        serde_json::to_string_pretty(file).map_err(|e| format!("序列化 MCP 配置失败: {e}"))?;
+    fs::write(&tmp, format!("{json}\n")).map_err(|e| format!("写入 MCP 临时配置失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("保存 MCP 配置失败: {e}")
+    })
+}
+
+pub fn sanitize_mcp_server(server: &DesktopMcpServerConfig) -> SanitizedDesktopMcpServer {
+    SanitizedDesktopMcpServer {
+        id: server.id.clone(),
+        name: server.name.clone(),
+        transport: server.transport.clone(),
+        enabled: server.enabled,
+        command: server.command.clone(),
+        args: server.args.clone(),
+        cwd: server.cwd.clone(),
+        env_keys: server.env.keys().cloned().collect(),
+        url: server.url.clone(),
+        header_keys: server.headers.keys().cloned().collect(),
+        scope: server.scope.clone(),
+        target_profile_ids: server.target_profile_ids.clone(),
+    }
+}
+
+fn is_valid_mcp_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 48 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_valid_header_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let first = bytes[0];
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn upsert_desktop_mcp(
+    file: &mut DesktopMcpConfigFile,
+    input: UpsertDesktopMcpServerInput,
+) -> Result<DesktopMcpServerConfig, String> {
+    let id = input.id.trim().to_string();
+    if !is_valid_mcp_id(&id) {
+        return Err("MCP ID 仅允许 1-48 位小写字母、数字、连字符或下划线".to_string());
+    }
+    let name = input.name.trim().to_string();
+    if name.is_empty() || name.len() > 80 {
+        return Err("MCP 名称不能为空且不超过 80 字".to_string());
+    }
+    let transport = input.transport.trim().to_string();
+    if transport != "stdio" && transport != "http" {
+        return Err("MCP 传输方式仅支持 stdio 或 http".to_string());
+    }
+
+    let existing = file.servers.iter().find(|s| s.id == id).cloned();
+    if existing.is_none() && file.servers.len() >= MAX_MCP_SERVERS {
+        return Err(format!("最多支持配置 {MAX_MCP_SERVERS} 个全局 MCP Server"));
+    }
+
+    let target_profile_ids: Vec<String> = input
+        .target_profile_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let scope = match input.scope.as_deref().map(str::trim) {
+        Some("selected") => "selected".to_string(),
+        Some("all") => "all".to_string(),
+        Some(other) => return Err(format!("不支持的生效范围: {other}")),
+        None => {
+            if target_profile_ids.is_empty() {
+                "all".to_string()
+            } else {
+                "selected".to_string()
+            }
+        }
+    };
+    if scope == "selected" && target_profile_ids.is_empty() {
+        return Err("选择「仅指定设备」时请至少勾选一台设备".to_string());
+    }
+    let effective_targets = if scope == "all" {
+        Vec::new()
+    } else {
+        target_profile_ids
+    };
+
+    let server = if transport == "stdio" {
+        let cmd = input
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "stdio 类型必须填写启动命令".to_string())?
+            .to_string();
+        if cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
+            return Err("启动命令包含非法控制字符".to_string());
+        }
+        if input.args.len() > MAX_MCP_ARGS {
+            return Err(format!("命令参数最多 {MAX_MCP_ARGS} 项"));
+        }
+        let cwd = input
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // Never carry old credentials across a transport switch or command change (matches Hub mcp_config.ts).
+        let keep_existing_env = existing.as_ref().is_some_and(|e| {
+            e.transport == "stdio" && e.command.as_deref().map(str::trim) == Some(cmd.as_str())
+        });
+        let mut merged_env = if keep_existing_env {
+            existing.as_ref().map(|e| e.env.clone()).unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        for rm in &input.remove_env_keys {
+            merged_env.remove(rm);
+        }
+        for (k, v) in input.env {
+            let kt = k.trim().to_string();
+            if !is_valid_env_key(&kt) {
+                return Err(format!("环境变量名不合法: {kt}"));
+            }
+            merged_env.insert(kt, v);
+        }
+        if merged_env.len() > MAX_MCP_KV_ENTRIES {
+            return Err(format!("环境变量最多 {MAX_MCP_KV_ENTRIES} 项"));
+        }
+        DesktopMcpServerConfig {
+            id: id.clone(),
+            name,
+            transport,
+            enabled: input.enabled,
+            command: Some(cmd),
+            args: input.args,
+            cwd,
+            env: merged_env,
+            url: None,
+            headers: BTreeMap::new(),
+            scope,
+            target_profile_ids: effective_targets,
+        }
+    } else {
+        let raw_url = input
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "http 类型必须填写服务 URL".to_string())?;
+        let url = validate_http_url(raw_url, "MCP URL")?;
+
+        // Never carry old headers across a transport switch or HTTP origin change (matches Hub mcp_config.ts).
+        let keep_existing_headers = existing.as_ref().is_some_and(|e| {
+            e.transport == "http"
+                && extract_url_origin(e.url.as_deref()) == extract_url_origin(Some(&url))
+        });
+        let mut merged_headers = if keep_existing_headers {
+            existing
+                .as_ref()
+                .map(|e| e.headers.clone())
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        for rm in &input.remove_header_keys {
+            merged_headers.remove(rm);
+        }
+        for (k, v) in input.headers {
+            let kt = k.trim().to_string();
+            if !is_valid_header_key(&kt) {
+                return Err(format!("请求头名称不合法: {kt}"));
+            }
+            merged_headers.insert(kt, v);
+        }
+        if merged_headers.len() > MAX_MCP_KV_ENTRIES {
+            return Err(format!("请求头最多 {MAX_MCP_KV_ENTRIES} 项"));
+        }
+        DesktopMcpServerConfig {
+            id: id.clone(),
+            name,
+            transport,
+            enabled: input.enabled,
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            url: Some(url),
+            headers: merged_headers,
+            scope,
+            target_profile_ids: effective_targets,
+        }
+    };
+
+    if let Some(slot) = file.servers.iter_mut().find(|s| s.id == id) {
+        *slot = server.clone();
+    } else {
+        file.servers.push(server.clone());
+    }
+    file.managed = true;
+    Ok(server)
+}
+
+pub fn delete_desktop_mcp(file: &mut DesktopMcpConfigFile, id: &str) -> bool {
+    let before = file.servers.len();
+    file.servers.retain(|s| s.id != id);
+    file.managed = true;
+    file.servers.len() != before
+}
+
+pub fn mcp_applies_to_profile(server: &DesktopMcpServerConfig, profile_id: &str) -> bool {
+    if server.scope == "selected" {
+        server.target_profile_ids.iter().any(|id| id == profile_id)
+    } else {
+        true
+    }
+}
+
+fn with_auth(req: reqwest::RequestBuilder, bearer_token: Option<&str>) -> reqwest::RequestBuilder {
+    if let Some(tok) = bearer_token.filter(|t| !t.trim().is_empty()) {
+        req.header("Authorization", format!("Bearer {}", tok.trim()))
+    } else {
+        req
+    }
+}
+
+async fn format_hub_http_error(prefix: &str, resp: reqwest::Response) -> String {
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    let detail = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| {
+                    e.as_str()
+                        .or_else(|| e.get("message").and_then(|m| m.as_str()))
+                })
+                .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| body.trim().to_string());
+    let snippet: String = detail.trim().chars().take(160).collect();
+    if snippet.is_empty() {
+        format!("{prefix}返回 HTTP {status}")
+    } else {
+        format!("{prefix}返回 HTTP {status}: {snippet}")
+    }
+}
+
+#[derive(Default)]
+struct RemoteMcpMeta {
+    env_keys: Vec<String>,
+    header_keys: Vec<String>,
+}
+
+/// Pushes configured Desktop app-level preferences (outputLanguage, webhook) and managed MCP servers
+/// to a single online Hub profile.
+/// Returns `Ok(Some(owned_ids))` with the updated set of Desktop-managed MCP IDs on `profile_id`
+/// whenever `mcp_file.managed == true`.
+pub async fn sync_app_settings_to_profile(
+    client: &reqwest::Client,
+    base_url: &str,
+    bearer_token: Option<&str>,
+    profile_id: &str,
+    cfg: &DesktopConfig,
+    mcp_file: &DesktopMcpConfigFile,
+) -> Result<Option<Vec<String>>, String> {
+    let base = base_url.trim_end_matches('/');
+
+    // 1. Sync outputLanguage & webhook notifications if configured in Desktop.
+    if cfg.output_language.is_some() || cfg.webhook.is_some() {
+        let mut body = serde_json::Map::new();
+        if let Some(ref lang) = cfg.output_language {
+            body.insert("outputLanguage".to_string(), json!(lang));
+        }
+        if let Some(ref wh) = cfg.webhook {
+            let mut notif = serde_json::Map::new();
+            notif.insert("webhookEnabled".to_string(), json!(wh.enabled));
+            if !wh.webhook_url.is_empty() {
+                notif.insert("webhookUrl".to_string(), json!(wh.webhook_url));
+            }
+            if !wh.public_base_url.is_empty() {
+                notif.insert("publicBaseUrl".to_string(), json!(wh.public_base_url));
+            }
+            body.insert("notifications".to_string(), Value::Object(notif));
+        }
+        let resp = with_auth(
+            client
+                .put(format!("{base}/api/hub/preferences"))
+                .timeout(Duration::from_secs(SYNC_TIMEOUT_SECS))
+                .json(&Value::Object(body)),
+            bearer_token,
+        )
+        .send()
+        .await
+        .map_err(|e| format!("同步应用偏好失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format_hub_http_error("同步应用偏好", resp).await);
+        }
+    }
+
+    // 2. Reconcile desktop-managed MCP servers on this profile.
+    if !mcp_file.managed {
+        return Ok(None);
+    }
+
+    let list_resp = with_auth(
+        client
+            .get(format!("{base}/api/hub/mcp"))
+            .timeout(Duration::from_secs(SYNC_TIMEOUT_SECS)),
+        bearer_token,
+    )
+    .send()
+    .await
+    .map_err(|e| format!("读取设备 MCP 列表失败: {e}"))?;
+
+    if !list_resp.status().is_success() {
+        return Err(format_hub_http_error("读取设备 MCP 列表", list_resp).await);
+    }
+
+    let list_val = list_resp.json::<Value>().await.unwrap_or(Value::Null);
+    let mut remote_servers: BTreeMap<String, RemoteMcpMeta> = BTreeMap::new();
+    if let Some(arr) = list_val.get("servers").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let env_keys = item
+                .get("envKeys")
+                .and_then(|v| v.as_array())
+                .map(|ks| {
+                    ks.iter()
+                        .filter_map(|k| k.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let header_keys = item
+                .get("headerKeys")
+                .and_then(|v| v.as_array())
+                .map(|ks| {
+                    ks.iter()
+                        .filter_map(|k| k.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            remote_servers.insert(
+                id.to_string(),
+                RemoteMcpMeta {
+                    env_keys,
+                    header_keys,
+                },
+            );
+        }
+    }
+
+    let prev_owned: BTreeSet<String> = mcp_file
+        .managed_by_profile
+        .get(profile_id)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let mut next_owned = prev_owned.clone();
+    let mut desired_ids = BTreeSet::new();
+
+    for server in &mcp_file.servers {
+        if !mcp_applies_to_profile(server, profile_id) {
+            continue;
+        }
+        desired_ids.insert(server.id.clone());
+
+        let existing_remote = remote_servers.get(&server.id);
+        let payload = if server.transport == "stdio" {
+            let remove_env_keys: Vec<String> = existing_remote
+                .map(|r| {
+                    r.env_keys
+                        .iter()
+                        .filter(|k| !server.env.contains_key(*k))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut body = json!({
+                "id": server.id,
+                "name": server.name,
+                "transport": "stdio",
+                "enabled": server.enabled,
+                "command": server.command,
+                "args": server.args,
+                "env": server.env,
+                "removeEnvKeys": remove_env_keys,
+            });
+            if let Some(cwd) = server
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body["cwd"] = json!(cwd);
+            }
+            body
+        } else {
+            let remove_header_keys: Vec<String> = existing_remote
+                .map(|r| {
+                    r.header_keys
+                        .iter()
+                        .filter(|k| !server.headers.contains_key(*k))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({
+                "id": server.id,
+                "name": server.name,
+                "transport": "http",
+                "enabled": server.enabled,
+                "url": server.url,
+                "headers": server.headers,
+                "removeHeaderKeys": remove_header_keys,
+            })
+        };
+
+        // Hub registers both create (POST) and update (PUT) at `/api/hub/mcp`.
+        let req = if existing_remote.is_some() {
+            client.put(format!("{base}/api/hub/mcp"))
+        } else {
+            client.post(format!("{base}/api/hub/mcp"))
+        };
+        let resp = with_auth(
+            req.timeout(Duration::from_secs(SYNC_TIMEOUT_SECS))
+                .json(&payload),
+            bearer_token,
+        )
+        .send()
+        .await
+        .map_err(|e| format!("同步 MCP {} 失败: {e}", server.id))?;
+        if !resp.status().is_success() {
+            return Err(format_hub_http_error(&format!("同步 MCP {}", server.id), resp).await);
+        }
+        next_owned.insert(server.id.clone());
+    }
+
+    // Only delete IDs that Desktop actually owns on THIS specific profile.
+    for owned_id in prev_owned {
+        if desired_ids.contains(&owned_id) {
+            continue;
+        }
+        if !remote_servers.contains_key(&owned_id) {
+            next_owned.remove(&owned_id);
+            continue;
+        }
+        let resp = with_auth(
+            client
+                .delete(format!("{base}/api/hub/mcp/{owned_id}"))
+                .timeout(Duration::from_secs(SYNC_TIMEOUT_SECS)),
+            bearer_token,
+        )
+        .send()
+        .await
+        .map_err(|e| format!("删除设备 MCP {owned_id} 失败: {e}"))?;
+        if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
+            return Err(format_hub_http_error(&format!("删除设备 MCP {owned_id}"), resp).await);
+        }
+        next_owned.remove(&owned_id);
+    }
+
+    Ok(Some(next_owned.into_iter().collect()))
+}
+
+/// Syncs app preferences and managed MCP servers across a slice of online profile targets,
+/// updating `mcp_file.managed_by_profile` for each target that succeeds.
+pub async fn sync_app_settings_to_profiles(
+    client: &reqwest::Client,
+    targets: &[SyncProfileTarget],
+    cfg: &DesktopConfig,
+    mcp_file: &mut DesktopMcpConfigFile,
+) -> AppSyncReport {
+    let mut report = AppSyncReport::default();
+    for target in targets {
+        match sync_app_settings_to_profile(
+            client,
+            &target.base_url,
+            target.bearer_token.as_deref(),
+            &target.profile_id,
+            cfg,
+            mcp_file,
+        )
+        .await
+        {
+            Ok(Some(owned)) => {
+                mcp_file
+                    .managed_by_profile
+                    .insert(target.profile_id.clone(), owned);
+                report.synced_count += 1;
+            }
+            Ok(None) => {
+                report.synced_count += 1;
+            }
+            Err(err) => {
+                report
+                    .failed_profiles
+                    .push(format!("{}: {err}", target.profile_name));
+            }
+        }
+    }
+    report
+}
