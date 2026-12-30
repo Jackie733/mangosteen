@@ -1026,17 +1026,22 @@ async fn live_mgs_serve_health_conflict_and_sigterm_shutdown() {
     .unwrap();
 
     #[cfg(unix)]
-    assert_eq!(
-        exit_status.code(),
-        Some(0),
-        "expected clean exit 0 on SIGTERM"
-    );
+    {
+        assert_eq!(
+            exit_status.code(),
+            Some(0),
+            "expected clean exit 0 on SIGTERM"
+        );
+        assert!(
+            !lock_file.exists(),
+            "runtime.lock should be released after clean SIGTERM shutdown"
+        );
+    }
     #[cfg(not(unix))]
-    let _ = exit_status;
-    assert!(
-        !lock_file.exists(),
-        "runtime.lock should be released after clean SIGTERM shutdown"
-    );
+    {
+        // `child.kill()` uses TerminateProcess on Windows and does not run graceful shutdown hooks.
+        let _ = (exit_status, lock_file);
+    }
 }
 
 #[test]
