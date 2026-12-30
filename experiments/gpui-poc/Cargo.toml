@@ -27,7 +27,7 @@ path = "src/main.rs"
 required-features = ["gui"]
 
 [dependencies]
-anyhow = "1"
+anyhow = { workspace = true }
 smol = "2"
 
 # Single GPUI facade using GPUI Fast (no gpui-pre double build)

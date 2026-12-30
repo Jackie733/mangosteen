@@ -1,0 +1,21 @@
+[package]
+name = "mgs-git"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+mgs-protocol = { workspace = true }
+gix = { version = "0.91", default-features = false, features = ["revision", "sha1", "sha256"] }
+hex = { workspace = true }
+regex = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

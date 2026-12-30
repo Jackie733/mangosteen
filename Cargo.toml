@@ -1,9 +1,16 @@
 [workspace]
 resolver = "2"
-# Members are added incrementally starting with Phase 0 (`experiments/gpui-poc`),
-# followed by `crates/*` and `apps/desktop-gpui`.
+# Members are added incrementally by migration phase:
+# - Phase 0: experiments/gpui-poc
+# - Phase 1: crates/mgs-{protocol,crypto,git,relay,ffi}
+# - Later phases: crates/mgs-{core,hub,server,client,cli}, apps/desktop-gpui
 members = [
   "experiments/gpui-poc",
+  "crates/mgs-protocol",
+  "crates/mgs-crypto",
+  "crates/mgs-git",
+  "crates/mgs-relay",
+  "crates/mgs-ffi",
 ]
 
 # CRITICAL: Keep the existing Tauri desktop app 100% isolated with its own
@@ -16,3 +23,29 @@ exclude = [
 edition = "2024"
 authors = ["Mangosteen"]
 publish = false
+
+[workspace.dependencies]
+# Internal workspace crates
+mgs-protocol = { path = "crates/mgs-protocol" }
+mgs-crypto = { path = "crates/mgs-crypto" }
+mgs-git = { path = "crates/mgs-git" }
+
+# Shared foundation dependencies
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = "1"
+tokio-tungstenite = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }

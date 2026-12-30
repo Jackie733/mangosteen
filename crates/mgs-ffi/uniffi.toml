@@ -1,0 +1,7 @@
+[bindings.swift]
+cdylib_name = "mgs_ffi"
+module_name = "MangosteenCoreFFI"
+ffi_module_name = "mgs_ffiFFI"
+ffi_module_filename = "mgs_ffiFFI"
+generate_immutable_records = true
+omit_argument_labels = false
