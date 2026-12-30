@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+# Members are added incrementally starting with Phase 0 (`experiments/gpui-poc`),
+# followed by `crates/*` and `apps/desktop-gpui`.
+members = [
+  "experiments/gpui-poc",
+]
+
+# CRITICAL: Keep the existing Tauri desktop app 100% isolated with its own
+# Cargo.toml and Cargo.lock until Phase 5 cutover.
+exclude = [
+  "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+edition = "2024"
+authors = ["Mangosteen"]
+publish = false
