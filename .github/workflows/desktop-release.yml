@@ -76,9 +76,51 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: cargo test
 
+      - name: Cache Tauri Windows bundler tools (NSIS & WiX)
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\tauri
+          key: ${{ runner.os }}-tauri-bundler-tools-v1-${{ hashFiles('apps/desktop/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-tauri-bundler-tools-v1-
+
+      - name: Pre-fetch WiX 3.14 binaries with retries
+        shell: pwsh
+        run: |
+          $wixDir = Join-Path $env:LOCALAPPDATA "tauri\WixTools314"
+          if (Test-Path (Join-Path $wixDir "candle.exe")) {
+            Write-Host "WiX 3.14 already present in $wixDir"
+            exit 0
+          }
+          $wixZip = Join-Path $env:TEMP "wix314-binaries.zip"
+          $wixUrl = "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip"
+          Write-Host "Pre-fetching WiX 3.14 into $wixDir ..."
+          & curl.exe -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o $wixZip $wixUrl
+          if ($LASTEXITCODE -eq 0 -and (Test-Path $wixZip)) {
+            New-Item -ItemType Directory -Force -Path $wixDir | Out-Null
+            Expand-Archive -Path $wixZip -DestinationPath $wixDir -Force
+            Remove-Item -Force $wixZip -ErrorAction SilentlyContinue
+            Write-Host "WiX 3.14 extracted successfully."
+          } else {
+            Write-Warning "WiX 3.14 pre-fetch failed (exit $LASTEXITCODE); falling back to tauri bundler."
+          }
+
       - name: Build Windows installers (NSIS & MSI)
         working-directory: apps/desktop
-        run: bunx tauri build --bundles nsis,msi
+        shell: pwsh
+        run: |
+          $maxAttempts = 3
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            bunx tauri build --bundles nsis,msi
+            if ($LASTEXITCODE -eq 0) {
+              exit 0
+            }
+            if ($attempt -lt $maxAttempts) {
+              Write-Warning "tauri build failed (exit $LASTEXITCODE); retrying ($attempt/$maxAttempts) in 10s..."
+              Start-Sleep -Seconds 10
+            }
+          }
+          exit $LASTEXITCODE
 
       - name: Upload Windows installers
         uses: actions/upload-artifact@v4

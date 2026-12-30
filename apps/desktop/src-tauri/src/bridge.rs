@@ -13,7 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    net::{SocketAddr, ToSocketAddrs},
+    net::SocketAddr,
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -166,6 +166,7 @@ pub fn detect_bridge_routing_strategy() -> BridgeRoutingStrategy {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        use std::net::ToSocketAddrs;
         let resolves_loopback = ("p-probe.localhost", 80u16)
             .to_socket_addrs()
             .map(|mut addrs| addrs.any(|addr| addr.ip().is_loopback()))

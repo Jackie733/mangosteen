@@ -1091,7 +1091,7 @@ pub fn probe_wsl_mgs_binary(distro: &str) -> Result<Option<String>, String> {
     cmd.args([
         "-d",
         &clean_distro,
-        "--",
+        "--exec",
         "sh",
         "-lc",
         r#"export PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"; command -v mgs 2>/dev/null || { [ -x "$HOME/.local/bin/mgs" ] && echo "$HOME/.local/bin/mgs"; }"#,
@@ -2199,7 +2199,7 @@ pub fn probe_wsl_mgs_state(distro: &str) -> Result<TargetMgsState, String> {
     let clean_distro = validate_wsl_distro_name(distro)?;
     let mut cmd = Command::new("wsl.exe");
     configure_hidden(&mut cmd);
-    cmd.args(["-d", &clean_distro, "--", "sh", "-s"])
+    cmd.args(["-d", &clean_distro, "--exec", "sh", "-s"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -4322,7 +4322,7 @@ fn probe_wsl_arch(distro: &str) -> Result<String, String> {
     let clean_distro = validate_wsl_distro_name(distro)?;
     let mut cmd = Command::new("wsl.exe");
     configure_hidden(&mut cmd);
-    cmd.args(["-d", &clean_distro, "--", "uname", "-m"])
+    cmd.args(["-d", &clean_distro, "--exec", "uname", "-m"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -4341,6 +4341,20 @@ fn probe_wsl_arch(distro: &str) -> Result<String, String> {
 fn build_wsl_stdin_binary_install_script() -> String {
     format!(
         r#"set -eu
+if [ -z "${{HOME:-}}" ]; then
+  _uid="$(id -u 2>/dev/null || true)"
+  if [ -n "$_uid" ] && command -v getent >/dev/null 2>&1; then
+    HOME="$(getent passwd "$_uid" 2>/dev/null | cut -d: -f6 || true)"
+  fi
+  if [ -z "${{HOME:-}}" ] && [ -n "$_uid" ] && [ -r /etc/passwd ]; then
+    HOME="$(awk -F: -v uid="$_uid" '$3 == uid {{ print $6; exit }}' /etc/passwd 2>/dev/null || true)"
+  fi
+  export HOME
+fi
+if [ -z "${{HOME:-}}" ]; then
+  echo "写入 WSL 二进制失败：无法解析 WSL 用户主目录 (HOME)" >&2
+  exit 1
+fi
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 HUB_DIR="${{MANGOSTEEN_HUB_DIR:-$HOME/.mangosteen-hub}}"
 {POSIX_MGS_DETECTION_HELPERS}
@@ -4356,9 +4370,14 @@ fi
 INSTALL_DIR="$HOME/.local/bin"
 if [ -n "$BIN" ]; then
   _bin_dir="$(dirname "$BIN")"
-  if [ -w "$_bin_dir" ]; then
-    INSTALL_DIR="$_bin_dir"
-  fi
+  case "$_bin_dir" in
+    /mnt/*) ;;
+    *)
+      if [ -w "$_bin_dir" ]; then
+        INSTALL_DIR="$_bin_dir"
+      fi
+      ;;
+  esac
 fi
 mkdir -p "$INSTALL_DIR"
 TMP_BIN="$INSTALL_DIR/.mgs.tmp.$$"
@@ -4375,6 +4394,43 @@ echo "已推送并更新 mgs 二进制 -> $INSTALL_DIR/mgs"
 echo "MGS_PUSH_STATUS=installed"
 "#
     )
+}
+
+/// Builds `wsl.exe` arguments for streaming a binary into WSL via `sh -c`.
+/// Uses `--exec` (bypassing `$SHELL -c`) so Windows-to-WSL quoting never double-expands
+/// shell variables like `$INSTALL_DIR` inside the script argument.
+fn build_wsl_push_binary_args(clean_distro: &str, script: &str) -> Vec<String> {
+    vec![
+        "-d".to_string(),
+        clean_distro.to_string(),
+        "--exec".to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        script.to_string(),
+    ]
+}
+
+fn resolve_wsl_push_outcome(
+    success: bool,
+    exit_code: Option<i32>,
+    installed: bool,
+    logs: Vec<String>,
+    stderr_lines: &[String],
+    stdin_res: Result<(), String>,
+) -> Result<(Vec<String>, bool), String> {
+    if !success {
+        let tail = stderr_lines
+            .last()
+            .cloned()
+            .or_else(|| stdin_res.err())
+            .or_else(|| logs.last().cloned())
+            .unwrap_or_else(|| format!("WSL 写入退出码 {:?}", exit_code));
+        return Err(tail);
+    }
+    if installed {
+        stdin_res?;
+    }
+    Ok((logs, installed))
 }
 
 /// Per-chunk stall timeout: abort/retry only if ZERO bytes arrive for 60 seconds.
@@ -4800,7 +4856,7 @@ fn push_binary_into_wsl(
     let script = build_wsl_stdin_binary_install_script();
     let mut cmd = Command::new("wsl.exe");
     configure_hidden(&mut cmd);
-    cmd.args(["-d", &clean_distro, "--", "sh", "-c", &script])
+    cmd.args(build_wsl_push_binary_args(&clean_distro, &script))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -4879,27 +4935,24 @@ fn push_binary_into_wsl(
         }
     };
 
-    if let Some(h) = stdin_handle {
-        if let Ok(Err(io_err)) = h.join() {
-            if !status.success() {
-                return Err(io_err);
-            }
-        }
-    }
     let (mut logs, installed) = stdout_handle.join().unwrap_or_default();
     let stderr_lines = stderr_handle.join().unwrap_or_default();
+    let stdin_res = match stdin_handle {
+        Some(h) => h
+            .join()
+            .unwrap_or_else(|_| Err("向 WSL 传输二进制线程异常".to_string())),
+        None => Ok(()),
+    };
     logs.extend(stderr_lines.iter().cloned());
 
-    if !status.success() {
-        let tail = stderr_lines
-            .last()
-            .or_else(|| logs.last())
-            .cloned()
-            .unwrap_or_else(|| format!("WSL 写入退出码 {:?}", status.code()));
-        return Err(tail);
-    }
-
-    Ok((logs, installed))
+    resolve_wsl_push_outcome(
+        status.success(),
+        status.code(),
+        installed,
+        logs,
+        &stderr_lines,
+        stdin_res,
+    )
 }
 
 /// Runs install, legacy-node migration, or upgrade inside a WSL2 distro.
@@ -5022,7 +5075,7 @@ pub async fn provision_or_migrate_wsl_runtime(
     let distro_owned = clean_distro.clone();
     let (mut logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("wsl.exe");
-        cmd.args(["-d", &distro_owned, "--", "sh", "-s"]);
+        cmd.args(["-d", &distro_owned, "--exec", "sh", "-s"]);
         run_command_streaming_for(&app_clone, pid_owned.as_deref(), cmd, Some(script))
     })
     .await
@@ -5152,7 +5205,7 @@ pub async fn run_mobile_export_on_wsl(
     let pid_owned = profile_id.map(str::to_string);
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("wsl.exe");
-        cmd.args(["-d", &clean_distro, "--", "sh", "-s"]);
+        cmd.args(["-d", &clean_distro, "--exec", "sh", "-s"]);
         run_command_streaming_with_redaction_for(
             &app_clone,
             pid_owned.as_deref(),
@@ -5447,7 +5500,7 @@ pub async fn provision_wsl_node(
     let secrets = vec![clean_token];
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("wsl.exe");
-        cmd.args(["-d", &distro_owned, "--", "sh", "-s"]);
+        cmd.args(["-d", &distro_owned, "--exec", "sh", "-s"]);
         run_command_streaming_with_redaction(&app_clone, cmd, Some(script), secrets)
     })
     .await
@@ -7425,6 +7478,73 @@ exit 0
         })));
     }
 
+    #[test]
+    fn wsl_push_binary_args_use_exec_to_bypass_outer_shell_expansion() {
+        let script = build_wsl_stdin_binary_install_script();
+        let args = build_wsl_push_binary_args("Ubuntu-24.04", &script);
+        assert_eq!(args.len(), 6);
+        assert_eq!(args[0], "-d");
+        assert_eq!(args[1], "Ubuntu-24.04");
+        assert_eq!(args[2], "--exec");
+        assert_eq!(args[3], "sh");
+        assert_eq!(args[4], "-c");
+        assert_eq!(args[5], script);
+        assert!(args[5].contains(r#"mkdir -p "$INSTALL_DIR""#));
+    }
+
+    #[test]
+    fn wsl_push_outcome_prefers_wsl_stderr_over_secondary_broken_pipe() {
+        let err = resolve_wsl_push_outcome(
+            false,
+            Some(1),
+            false,
+            vec!["mkdir: cannot create directory '': No such file or directory".to_string()],
+            &["mkdir: cannot create directory '': No such file or directory".to_string()],
+            Err("向 WSL 传输二进制失败: 管道正在被关闭。 (os error 232)".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "mkdir: cannot create directory '': No such file or directory"
+        );
+
+        // Falls back to stdin error when WSL produced no stderr.
+        let err_no_stderr = resolve_wsl_push_outcome(
+            false,
+            Some(1),
+            false,
+            Vec::new(),
+            &[],
+            Err("向 WSL 传输二进制失败: broken pipe".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(err_no_stderr, "向 WSL 传输二进制失败: broken pipe");
+
+        // Propagates stdin failure if installed=true to avoid accepting truncated binaries.
+        let err_truncated = resolve_wsl_push_outcome(
+            true,
+            Some(0),
+            true,
+            vec!["已推送并更新 mgs 二进制".to_string()],
+            &[],
+            Err("向 WSL 传输二进制失败: short write".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(err_truncated, "向 WSL 传输二进制失败: short write");
+
+        // Source-install skip succeeds cleanly.
+        let ok_source = resolve_wsl_push_outcome(
+            true,
+            Some(0),
+            false,
+            vec!["skipped".to_string()],
+            &[],
+            Ok(()),
+        )
+        .unwrap();
+        assert_eq!(ok_source.1, false);
+    }
+
     #[cfg(unix)]
     #[test]
     fn wsl_stdin_binary_install_script_atomically_installs_and_protects_source_symlinks() {
@@ -7435,7 +7555,7 @@ exit 0
         let home = tmp.join("home");
         let bin_dir = home.join(".local/bin");
         let hub_dir = home.join(".mangosteen-hub");
-        std::fs::create_dir_all(&bin_dir).unwrap();
+        // Intentionally do NOT pre-create `bin_dir` so Case 1 exercises `mkdir -p "$INSTALL_DIR"`.
         std::fs::create_dir_all(&hub_dir).unwrap();
 
         // Case 1: standalone binary gets atomically replaced from stdin payload.
