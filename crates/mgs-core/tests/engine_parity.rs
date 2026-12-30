@@ -1687,6 +1687,7 @@ async fn promotions_and_handoff_links_with_fallbacks() {
             target_task_id: target.id.clone(),
             target_task_title: "  ".to_string(),
             close_source: true,
+            ..Default::default()
         },
     )
     .await
@@ -1777,6 +1778,7 @@ async fn promotions_and_handoff_links_with_fallbacks() {
             target_task_id: target.id.clone(),
             target_task_title: "Overflow Target".to_string(),
             close_source: true,
+            ..Default::default()
         },
     )
     .await

@@ -175,6 +175,12 @@ pub struct DesktopConfig {
     /// App-level desktop-hosted Feishu channel config (secret stored in OS keychain).
     #[serde(default)]
     pub feishu: DesktopFeishuConfig,
+    /// User explicitly deleted the local host profile; do not silently re-bootstrap it on launch.
+    #[serde(default)]
+    pub local_oob_dismissed: bool,
+    /// Preferred profile ID for routing the unified general conversation entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_general_profile_id: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -332,8 +338,21 @@ impl Default for DesktopConfig {
             output_language: None,
             webhook: None,
             feishu: DesktopFeishuConfig::default(),
+            local_oob_dismissed: false,
+            default_general_profile_id: None,
         }
     }
+}
+
+/// Returns `true` when the desktop app should ensure the default host local profile exists.
+#[must_use]
+pub fn should_bootstrap_default_local_profile(cfg: &DesktopConfig) -> bool {
+    if cfg.local_oob_dismissed {
+        return false;
+    }
+    !cfg.profiles
+        .iter()
+        .any(|p| is_local_host_profile_kind(&p.kind))
 }
 
 pub fn load_config(dir: &Path) -> DesktopConfig {
@@ -350,6 +369,13 @@ pub fn load_config(dir: &Path) -> DesktopConfig {
         .is_some_and(|id| !cfg.profiles.iter().any(|p| &p.id == id))
     {
         cfg.active_profile_id = cfg.profiles.first().map(|p| p.id.clone());
+    }
+    if cfg
+        .default_general_profile_id
+        .as_ref()
+        .is_some_and(|id| !cfg.profiles.iter().any(|p| &p.id == id))
+    {
+        cfg.default_general_profile_id = None;
     }
     cfg
 }
@@ -478,6 +504,9 @@ pub fn upsert_profile_with_meta(
         created
     };
 
+    if is_local_host_profile_kind(&saved.kind) {
+        cfg.local_oob_dismissed = false;
+    }
     if activate || cfg.active_profile_id.is_none() {
         cfg.active_profile_id = Some(saved.id.clone());
     }
@@ -502,13 +531,29 @@ pub fn upsert_profile(
 }
 
 pub fn delete_profile(cfg: &mut DesktopConfig, id: &str) -> Result<(), String> {
+    let removed_local = cfg
+        .profiles
+        .iter()
+        .find(|p| p.id == id)
+        .is_some_and(|p| is_local_host_profile_kind(&p.kind));
     let before = cfg.profiles.len();
     cfg.profiles.retain(|p| p.id != id);
     if cfg.profiles.len() == before {
         return Err("未找到目标 Hub 配置".to_string());
     }
+    if removed_local
+        && !cfg
+            .profiles
+            .iter()
+            .any(|p| is_local_host_profile_kind(&p.kind))
+    {
+        cfg.local_oob_dismissed = true;
+    }
     if cfg.active_profile_id.as_deref() == Some(id) {
         cfg.active_profile_id = cfg.profiles.first().map(|p| p.id.clone());
+    }
+    if cfg.default_general_profile_id.as_deref() == Some(id) {
+        cfg.default_general_profile_id = None;
     }
     Ok(())
 }

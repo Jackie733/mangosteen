@@ -899,6 +899,126 @@ pub struct OrchestratePromoteGeneralTaskResult {
     pub dispatch_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedPromoteAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<AttachmentSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedPromoteBundle {
+    pub title: String,
+    pub source_revision: u64,
+    pub plan_markdown: Option<String>,
+    pub compacted_summary: Option<String>,
+    pub handoff_markdown: Option<String>,
+    pub system_notice: String,
+    pub skipped_attachments_count: usize,
+    pub attachments: Vec<ExportedPromoteAttachment>,
+}
+
+/// Exports a JSON-serializable promotion bundle (without raw attachment bytes; callers
+/// download each verified attachment via `/api/tasks/:id/attachments/:attId`).
+pub fn export_general_task_promote_bundle(
+    source_root: &Path,
+    source_task_id: &str,
+    title: Option<&str>,
+) -> MangosteenResult<ExportedPromoteBundle> {
+    let bundle = prepare_general_task_promote_bundle(source_root, source_task_id, title)?;
+    Ok(ExportedPromoteBundle {
+        title: bundle.title,
+        source_revision: bundle.source_task.revision,
+        plan_markdown: bundle.plan_markdown,
+        compacted_summary: bundle.compacted_summary,
+        handoff_markdown: bundle.handoff_markdown,
+        system_notice: bundle.system_notice,
+        skipped_attachments_count: bundle.skipped_attachments_count,
+        attachments: bundle
+            .attachments
+            .into_iter()
+            .map(|item| ExportedPromoteAttachment {
+                id: item.meta.id,
+                name: item.meta.name,
+                mime_type: item.meta.mime_type,
+                size: item.meta.size,
+                sha256: item.meta.sha256,
+                source: item.meta.source,
+                caption: item.meta.caption,
+            })
+            .collect(),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct FinalizeSourceTaskPromotionInput {
+    pub source_root: PathBuf,
+    pub source_task_id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub target_task_id: String,
+    pub target_task_title: String,
+    pub close_source: Option<bool>,
+    pub profile_id: Option<String>,
+    pub expected_source_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinalizeSourceTaskPromotionResult {
+    pub source_closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_close_skipped_reason: Option<TaskPromotionCloseSkippedReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_update_error: Option<String>,
+}
+
+pub type SourceUpdatedCallback<'a> = &'a (dyn Fn(&Path, &str) + Send + Sync);
+
+/// Records a completed promotion on the source general conversation and closes it
+/// if requested and not busy, degrading cleanly to `source_update_error` on failure.
+pub async fn finalize_source_task_promotion(
+    input: FinalizeSourceTaskPromotionInput,
+    executor: &dyn PromoteExecutorBridge,
+    on_source_updated: Option<SourceUpdatedCallback<'_>>,
+) -> MangosteenResult<FinalizeSourceTaskPromotionResult> {
+    let source_root = canonical_root(&input.source_root)?;
+    if !is_general_workspace(&source_root) {
+        return Err(MangosteenError::new(
+            MangosteenErrorCode::InvalidInput,
+            "仅支持在通用会话上记录转入结果",
+        ));
+    }
+    let want_close_source = input.close_source != Some(false);
+    let status = finalize_source_promotion_with_options(
+        &source_root,
+        &input.source_task_id,
+        want_close_source,
+        &input.project_id,
+        &input.project_name,
+        &input.target_task_id,
+        &input.target_task_title,
+        input.profile_id.as_deref(),
+        input.expected_source_revision,
+        executor,
+        on_source_updated,
+    )
+    .await;
+    Ok(FinalizeSourceTaskPromotionResult {
+        source_closed: status.source_closed,
+        source_close_skipped_reason: status.source_close_skipped_reason,
+        source_update_error: status.source_update_error,
+    })
+}
+
 struct SourcePromotionStatus {
     source_closed: bool,
     source_close_skipped_reason: Option<TaskPromotionCloseSkippedReason>,
@@ -916,23 +1036,55 @@ async fn finalize_source_promotion_best_effort(
     target_task_title: &str,
     deps: &OrchestratePromoteGeneralTaskDeps<'_>,
 ) -> SourcePromotionStatus {
+    finalize_source_promotion_with_options(
+        source_root,
+        source_task_id,
+        want_close_source,
+        project_id,
+        project_name,
+        target_task_id,
+        target_task_title,
+        None,
+        None,
+        deps.executor,
+        deps.on_source_updated,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_source_promotion_with_options(
+    source_root: &Path,
+    source_task_id: &str,
+    want_close_source: bool,
+    project_id: &str,
+    project_name: &str,
+    target_task_id: &str,
+    target_task_title: &str,
+    profile_id: Option<&str>,
+    expected_source_revision: Option<u64>,
+    executor: &dyn PromoteExecutorBridge,
+    on_source_updated: Option<SourceUpdatedCallback<'_>>,
+) -> SourcePromotionStatus {
     let op_res: MangosteenResult<(TaskState, Option<TaskPromotionCloseSkippedReason>)> = async {
         if want_close_source {
             let attempt: MangosteenResult<RecordTaskPromotionResult> =
-                if deps.executor.supports_exclusive_task_lock() {
+                if executor.supports_exclusive_task_lock() {
                     let slot: Arc<Mutex<Option<RecordTaskPromotionResult>>> =
                         Arc::new(Mutex::new(None));
                     let slot_inner = Arc::clone(&slot);
                     let src_root_owned = source_root.to_path_buf();
                     let src_task_owned = source_task_id.to_string();
                     let promo_input = RecordTaskPromotionInput {
+                        profile_id: profile_id.map(ToString::to_string),
                         project_id: project_id.to_string(),
                         project_name: project_name.to_string(),
                         target_task_id: target_task_id.to_string(),
                         target_task_title: target_task_title.to_string(),
                         close_source: true,
+                        expected_source_revision,
                     };
-                    deps.executor
+                    executor
                         .with_exclusive_task_lock(
                             source_root,
                             source_task_id,
@@ -959,7 +1111,7 @@ async fn finalize_source_promotion_best_effort(
                             "记录通用会话转入信息失败",
                         )
                     })
-                } else if deps.executor.is_task_busy(source_root, source_task_id) {
+                } else if executor.is_task_busy(source_root, source_task_id) {
                     Err(MangosteenError::new(
                         MangosteenErrorCode::AlreadyRunning,
                         "源通用会话正在运行，转入后将保持打开",
@@ -969,11 +1121,13 @@ async fn finalize_source_promotion_best_effort(
                         source_root,
                         source_task_id,
                         RecordTaskPromotionInput {
+                            profile_id: profile_id.map(ToString::to_string),
                             project_id: project_id.to_string(),
                             project_name: project_name.to_string(),
                             target_task_id: target_task_id.to_string(),
                             target_task_title: target_task_title.to_string(),
                             close_source: true,
+                            expected_source_revision,
                         },
                     )
                     .await
@@ -986,11 +1140,13 @@ async fn finalize_source_promotion_best_effort(
                         source_root,
                         source_task_id,
                         RecordTaskPromotionInput {
+                            profile_id: profile_id.map(ToString::to_string),
                             project_id: project_id.to_string(),
                             project_name: project_name.to_string(),
                             target_task_id: target_task_id.to_string(),
                             target_task_title: target_task_title.to_string(),
                             close_source: false,
+                            expected_source_revision: None,
                         },
                     )
                     .await?;
@@ -1006,11 +1162,13 @@ async fn finalize_source_promotion_best_effort(
                 source_root,
                 source_task_id,
                 RecordTaskPromotionInput {
+                    profile_id: profile_id.map(ToString::to_string),
                     project_id: project_id.to_string(),
                     project_name: project_name.to_string(),
                     target_task_id: target_task_id.to_string(),
                     target_task_title: target_task_title.to_string(),
                     close_source: false,
+                    expected_source_revision: None,
                 },
             )
             .await?;
@@ -1021,7 +1179,7 @@ async fn finalize_source_promotion_best_effort(
 
     match op_res {
         Ok((state, close_skipped_reason)) => {
-            if let Some(cb) = deps.on_source_updated {
+            if let Some(cb) = on_source_updated {
                 cb(source_root, source_task_id);
             }
             SourcePromotionStatus {

@@ -424,6 +424,7 @@ fn app_settings_preferences_atomicity_and_mcp_validation_parity() {
             webhook_enabled: Some(true),
             webhook_url: Some("".into()),
             public_base_url: None,
+            default_general_profile_id: None,
         },
     );
     assert!(err.is_err());
@@ -442,6 +443,7 @@ fn app_settings_preferences_atomicity_and_mcp_validation_parity() {
             webhook_enabled: Some(true),
             webhook_url: Some("https://open.feishu.cn/open-apis/bot/v2/hook/abc".into()),
             public_base_url: Some("mangosteen://open/".into()),
+            default_general_profile_id: None,
         },
     )
     .unwrap();

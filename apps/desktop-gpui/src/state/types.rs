@@ -260,6 +260,7 @@ pub struct DesktopUiSnapshot {
     pub motion_preference: MotionPreference,
     pub oob_state: OobStateSnapshot,
     pub active_profile_id: Option<String>,
+    pub default_general_profile_id: Option<String>,
     pub local_profile_id: String,
     pub local_runtime_id: String,
     pub profiles: Vec<HubProfileView>,

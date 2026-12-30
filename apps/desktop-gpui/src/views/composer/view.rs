@@ -287,6 +287,10 @@ impl ComposerDockView {
         let remembered_branch =
             controller.last_branch_for_project(profile_id.as_deref(), &project_id);
         let is_general = project_id == GENERAL_WORKSPACE_ID;
+        let selected_task_id = self.snapshot.navigation.selected_task_id.clone();
+        let is_local_profile = profile_id
+            .as_deref()
+            .is_none_or(|pid| pid == self.controller.local_profile_id());
         let expected_key = (profile_id.clone(), project_id.clone());
         let (tx, rx) = smol::channel::bounded(1);
 
@@ -304,10 +308,28 @@ impl ComposerDockView {
                     .ok()
             };
             let models_res = controller.list_models(profile_id.as_deref()).await.ok();
-            let files = project_root
-                .as_deref()
-                .map(|root| collect_code_root_files(root, 400))
-                .unwrap_or_default();
+            let mut files: Vec<String> = Vec::new();
+            if let Some(ref tid) = selected_task_id
+                && let Ok(val) = controller
+                    .list_task_files(profile_id.as_deref(), &project_id, tid, None)
+                    .await
+                && let Some(arr) = val.get("files").and_then(Value::as_array)
+            {
+                files = arr
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .or_else(|| v.get("path").and_then(Value::as_str))
+                            .map(ToString::to_string)
+                    })
+                    .collect();
+            }
+            if files.is_empty() && is_local_profile {
+                files = project_root
+                    .as_deref()
+                    .map(|root| collect_code_root_files(root, 400))
+                    .unwrap_or_default();
+            }
             let _ = tx.send((skills_res, branches_res, models_res, files)).await;
         });
 

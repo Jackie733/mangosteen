@@ -949,6 +949,84 @@ impl MobileExportDialog {
         .detach();
     }
 
+    fn approve_invite(&mut self, invite_id: String, cx: &mut Context<Self>) {
+        let controller = Arc::clone(&self.controller);
+        let pid = self.profile_id.clone();
+        self.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = controller
+                .approve_mobile_invite(Some(&pid), &invite_id, json!({}))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(_) => {
+                        this.feedback = Some(("已批准该 iOS 设备配对请求".to_string(), false));
+                        this.refresh(cx);
+                    }
+                    Err(err) => {
+                        this.feedback = Some((err, true));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn reject_invite(&mut self, invite_id: String, cx: &mut Context<Self>) {
+        let controller = Arc::clone(&self.controller);
+        let pid = self.profile_id.clone();
+        self.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = controller
+                .reject_mobile_invite(Some(&pid), &invite_id)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(_) => {
+                        this.feedback = Some(("已拒绝配对请求".to_string(), false));
+                        this.refresh(cx);
+                    }
+                    Err(err) => {
+                        this.feedback = Some((err, true));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn revoke_client(&mut self, client_id: String, cx: &mut Context<Self>) {
+        let controller = Arc::clone(&self.controller);
+        let pid = self.profile_id.clone();
+        self.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = controller
+                .revoke_mobile_client(Some(&pid), &client_id)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(_) => {
+                        this.feedback = Some(("已吊销设备授权".to_string(), false));
+                        this.refresh(cx);
+                    }
+                    Err(err) => {
+                        this.feedback = Some((err, true));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn reload_outbound_export(&mut self, cx: &mut Context<Self>) {
         self.relay_form.hub_url = self.relay_hub_url_input.read(cx).value().to_string();
         self.relay_form.node_id = self.relay_node_id_input.read(cx).value().to_string();
@@ -959,6 +1037,9 @@ impl MobileExportDialog {
             cx.notify();
             return;
         }
+        let hub_url = self.relay_form.hub_url.trim().to_string();
+        let node_id = self.relay_form.node_id.trim().to_string();
+        let token = self.relay_form.token.trim().to_string();
         self.relay_form.clear_sensitive();
 
         let controller = Arc::clone(&self.controller);
@@ -966,12 +1047,14 @@ impl MobileExportDialog {
         self.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = controller.reload_mobile_export(Some(&pid)).await;
+            let res = controller
+                .save_and_reload_node_export(Some(&pid), &hub_url, &node_id, &token)
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match res {
                     Ok(_) => {
-                        this.feedback = Some(("出站共享配置已重新加载".to_string(), false));
+                        this.feedback = Some(("出站共享配置已保存并重新加载".to_string(), false));
                     }
                     Err(err) => {
                         this.feedback = Some((err, true));
@@ -1105,26 +1188,59 @@ impl Render for MobileExportDialog {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child("待确认 SAS 配对请求"),
                                 )
-                                .children(self.pairing.pending_sas.iter().map(|sas| {
-                                    h_flex()
-                                        .p_2()
-                                        .rounded_md()
-                                        .bg(card_bg)
-                                        .border_1()
-                                        .border_color(theme.warning)
-                                        .justify_between()
-                                        .items_center()
-                                        .child(div().text_xs().child(format!(
-                                            "{} · SAS: {}",
-                                            sas.device_name, sas.sas_code
-                                        )))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.warning)
-                                                .child("请核对 6 位码"),
-                                        )
-                                })),
+                                .children(self.pairing.pending_sas.iter().enumerate().map(
+                                    |(ix, sas)| {
+                                        let approve_id = sas.session_id.clone();
+                                        let reject_id = sas.session_id.clone();
+                                        h_flex()
+                                            .p_2()
+                                            .rounded_md()
+                                            .bg(card_bg)
+                                            .border_1()
+                                            .border_color(theme.warning)
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().text_xs().child(format!(
+                                                "{} · SAS: {}",
+                                                sas.device_name, sas.sas_code
+                                            )))
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new(("sas-approve", ix))
+                                                            .xsmall()
+                                                            .primary()
+                                                            .disabled(self.busy)
+                                                            .label("批准")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.approve_invite(
+                                                                        approve_id.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("sas-reject", ix))
+                                                            .xsmall()
+                                                            .danger()
+                                                            .disabled(self.busy)
+                                                            .label("拒绝")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.reject_invite(
+                                                                        reject_id.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                    },
+                                )),
                         )
                     })
                     .child(
@@ -1141,30 +1257,59 @@ impl Render for MobileExportDialog {
                                         .child("暂无已配对移动设备。"),
                                 )
                             })
-                            .children(self.pairing.paired_devices.iter().map(|dev| {
-                                h_flex()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(card_bg)
-                                    .border_1()
-                                    .border_color(border)
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .child(format!("{} ({})", dev.name, dev.platform)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(if dev.online {
-                                                theme.success
-                                            } else {
-                                                muted
-                                            })
-                                            .child(if dev.online { "在线" } else { "离线" }),
-                                    )
-                            })),
+                            .children(self.pairing.paired_devices.iter().enumerate().map(
+                                |(ix, dev)| {
+                                    let revoke_id = dev.device_id.clone();
+                                    h_flex()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(card_bg)
+                                        .border_1()
+                                        .border_color(border)
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .child(format!("{} ({})", dev.name, dev.platform)),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(if dev.online {
+                                                            theme.success
+                                                        } else {
+                                                            muted
+                                                        })
+                                                        .child(if dev.online {
+                                                            "在线"
+                                                        } else {
+                                                            "离线"
+                                                        }),
+                                                )
+                                                .child(
+                                                    Button::new(("mobile-revoke", ix))
+                                                        .xsmall()
+                                                        .danger()
+                                                        .disabled(self.busy)
+                                                        .label("吊销")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.revoke_client(
+                                                                    revoke_id.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                },
+                            )),
                     )
                     .into_any_element(),
                 MobileExportTab::OutboundRelay => v_flex()

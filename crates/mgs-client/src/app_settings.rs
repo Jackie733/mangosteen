@@ -29,6 +29,15 @@ fn default_mcp_scope() -> String {
     "all".to_string()
 }
 
+fn deserialize_optional_nullable_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopAppPreferencesView {
@@ -39,6 +48,8 @@ pub struct DesktopAppPreferencesView {
     pub webhook_url: String,
     pub public_base_url: String,
     pub webhook_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_general_profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -49,6 +60,8 @@ pub struct UpdateAppPreferencesInput {
     pub webhook_enabled: Option<bool>,
     pub webhook_url: Option<String>,
     pub public_base_url: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    pub default_general_profile_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -205,6 +218,7 @@ pub fn build_app_preferences_view(cfg: &DesktopConfig) -> DesktopAppPreferencesV
         webhook_url: wh.webhook_url,
         public_base_url: wh.public_base_url,
         webhook_configured: cfg.webhook.is_some(),
+        default_general_profile_id: cfg.default_general_profile_id.clone(),
     }
 }
 
@@ -285,6 +299,20 @@ pub fn apply_preferences_update(
             return Err("启用 Webhook 推送前请填写 Webhook URL".to_string());
         }
         next.webhook = Some(wh);
+    }
+    if let Some(opt_profile_id) = input.default_general_profile_id {
+        match opt_profile_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            None => next.default_general_profile_id = None,
+            Some(pid) => {
+                if !next.profiles.iter().any(|p| p.id == pid) {
+                    return Err(format!("未找到指定的默认通用对话设备: {pid}"));
+                }
+                next.default_general_profile_id = Some(pid);
+            }
+        }
     }
     *cfg = next;
     Ok(())

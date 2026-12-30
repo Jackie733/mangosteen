@@ -118,6 +118,7 @@ pub struct TaskHandoffPreview {
 pub enum HandoffCloseSkippedReason {
     Running,
     QueuedTurns,
+    StaleRevision,
     SizeLimit,
     Dirty,
 }
@@ -127,6 +128,7 @@ impl From<TaskPromotionCloseSkippedReason> for HandoffCloseSkippedReason {
         match reason {
             TaskPromotionCloseSkippedReason::Running => Self::Running,
             TaskPromotionCloseSkippedReason::QueuedTurns => Self::QueuedTurns,
+            TaskPromotionCloseSkippedReason::StaleRevision => Self::StaleRevision,
             TaskPromotionCloseSkippedReason::SizeLimit => Self::SizeLimit,
         }
     }

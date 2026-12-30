@@ -67,6 +67,7 @@ pub struct MangosteenDesktopApp {
     oob_flow: OobFlowState,
     layout: ShellLayoutCoordinator,
     on_rebind_hotkey: Option<HotkeyRebindCallback>,
+    notification_toast: Option<(String, String)>,
 
     _subscriptions: Vec<Subscription>,
     _ui_watch_task: Task<()>,
@@ -197,6 +198,17 @@ impl MangosteenDesktopApp {
                             break;
                         }
                     }
+                    Ok(ClientEvent::Notification { title, body, .. }) => {
+                        let alive = this
+                            .update(cx, |this, cx| {
+                                this.notification_toast = Some((title, body));
+                                cx.notify();
+                            })
+                            .is_ok();
+                        if !alive {
+                            break;
+                        }
+                    }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -236,6 +248,7 @@ impl MangosteenDesktopApp {
             oob_flow,
             layout: ShellLayoutCoordinator::new(),
             on_rebind_hotkey,
+            notification_toast: None,
             _subscriptions: vec![sub_search],
             _ui_watch_task: ui_watch_task,
             _client_events_task: client_events_task,
@@ -1198,6 +1211,8 @@ impl Render for MangosteenDesktopApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let bg = theme.background;
+        let secondary = theme.secondary;
+        let muted_fg = theme.muted_foreground;
         let border = theme.border;
         let backdrop = theme.overlay;
 
@@ -1221,6 +1236,49 @@ impl Render for MangosteenDesktopApp {
                 v_flex()
                     .size_full()
                     .child(self.render_titlebar(&sidebar_vm, cx))
+                    .when_some(self.notification_toast.clone(), |col, (title, body)| {
+                        col.child(
+                            h_flex()
+                                .w_full()
+                                .px_3()
+                                .py_1p5()
+                                .bg(secondary)
+                                .border_b_1()
+                                .border_color(border)
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .truncate()
+                                                .child(body),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("dismiss-notif-toast")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("关闭")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.notification_toast = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     .child(
                         h_flex()
                             .flex_1()

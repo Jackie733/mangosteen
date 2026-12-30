@@ -635,6 +635,59 @@ impl SettingsCanvas {
         .detach();
     }
 
+    fn save_mobile_bark_url(&mut self, cx: &mut Context<Self>) {
+        let raw = self.mobile_bark_input.read(cx).value().trim().to_string();
+        self.state.mobile_export.bark_server_url = raw.clone();
+        if !raw.is_empty()
+            && let Err(err) = self.state.mobile_export.validate_bark_url()
+        {
+            self.set_feedback(err, true, cx);
+            return;
+        }
+        let body = if raw.is_empty() {
+            json!({ "barkEnabled": false, "barkUrl": serde_json::Value::Null })
+        } else {
+            json!({ "barkEnabled": true, "barkUrl": raw })
+        };
+        let controller = Arc::clone(&self.controller);
+        self.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = controller.update_mobile_config(None, body).await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(_) => this.set_feedback("Bark 推送配置已保存", false, cx),
+                    Err(err) => this.set_feedback(format!("保存 Bark 失败：{err}"), true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn test_mobile_bark(&mut self, cx: &mut Context<Self>) {
+        let raw = self.mobile_bark_input.read(cx).value().trim().to_string();
+        let body = if raw.is_empty() {
+            json!({})
+        } else {
+            json!({ "barkUrl": raw })
+        };
+        let controller = Arc::clone(&self.controller);
+        self.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = controller.test_mobile_bark(None, body).await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(_) => this.set_feedback("Bark 测试推送已发送", false, cx),
+                    Err(err) => this.set_feedback(format!("Bark 测试失败：{err}"), true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     fn render_general_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
@@ -770,6 +823,50 @@ impl SettingsCanvas {
                                         cx.notify();
                                     }))
                             })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .w(px(110.0))
+                                    .child("默认通用对话设备"),
+                            )
+                            .child({
+                                let selected =
+                                    self.state.general.default_general_profile_id.is_none();
+                                Button::new("default-gen-auto")
+                                    .xsmall()
+                                    .when(selected, |b| b.primary())
+                                    .when(!selected, |b| b.outline())
+                                    .label("自动（优先本机）")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.general.default_general_profile_id = None;
+                                        cx.notify();
+                                    }))
+                            })
+                            .children(self.controller.list_profiles().into_iter().enumerate().map(
+                                |(ix, prof)| {
+                                    let pid = prof.id.clone();
+                                    let selected =
+                                        self.state.general.default_general_profile_id.as_deref()
+                                            == Some(pid.as_str());
+                                    Button::new(("default-gen-prof", ix))
+                                        .xsmall()
+                                        .when(selected, |b| b.primary())
+                                        .when(!selected, |b| b.outline())
+                                        .label(prof.name)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.general.default_general_profile_id =
+                                                Some(pid.clone());
+                                            cx.notify();
+                                        }))
+                                },
+                            )),
                     )
                     .child(
                         h_flex()
@@ -1664,7 +1761,35 @@ impl SettingsCanvas {
                     v_flex()
                         .gap_1()
                         .child(div().text_xs().text_color(muted).child("Bark 推送服务地址"))
-                        .child(Input::new(&self.mobile_bark_input).small()),
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.mobile_bark_input).small()),
+                                )
+                                .child(
+                                    Button::new("mobile-bark-save-btn")
+                                        .small()
+                                        .primary()
+                                        .disabled(self.busy)
+                                        .label("保存 Bark")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_mobile_bark_url(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mobile-bark-test-btn")
+                                        .small()
+                                        .outline()
+                                        .disabled(self.busy)
+                                        .label("测试推送")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.test_mobile_bark(cx);
+                                        })),
+                                ),
+                        ),
                 )
                 .child(
                     h_flex().gap_2().child(

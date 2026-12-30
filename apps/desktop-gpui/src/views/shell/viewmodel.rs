@@ -1382,6 +1382,39 @@ pub struct QuickBarViewModel {
     pub status_banner: Option<(String, StatusTone)>,
 }
 
+/// Resolves the single preferred online device for unified general conversation entry:
+/// 1) explicit `default_general_profile_id` if online and not stale
+/// 2) online local host profile
+/// 3) first online workspace source
+#[must_use]
+pub fn resolve_general_chat_target_profile_id(snapshot: &DesktopUiSnapshot) -> Option<String> {
+    if let Some(ref pref) = snapshot.default_general_profile_id
+        && snapshot
+            .workspace
+            .sources
+            .iter()
+            .filter(|s| s.status == ConnectionStatus::Online && !s.stale)
+            .any(|s| &s.profile_id == pref)
+    {
+        return Some(pref.clone());
+    }
+    if let Some(local) = snapshot
+        .workspace
+        .sources
+        .iter()
+        .filter(|s| s.status == ConnectionStatus::Online && !s.stale)
+        .find(|s| s.profile_id == snapshot.local_profile_id)
+    {
+        return Some(local.profile_id.clone());
+    }
+    snapshot
+        .workspace
+        .sources
+        .iter()
+        .find(|s| s.status == ConnectionStatus::Online && !s.stale)
+        .map(|s| s.profile_id.clone())
+}
+
 impl QuickBarViewModel {
     pub fn sync_from_snapshot(&mut self, snapshot: &DesktopUiSnapshot) {
         self.total_source_count = snapshot.workspace.sources.len();
@@ -1392,10 +1425,21 @@ impl QuickBarViewModel {
             .filter(|s| s.status == ConnectionStatus::Online && !s.stale)
             .count();
 
+        let preferred_general_pid = resolve_general_chat_target_profile_id(snapshot);
+        let mut emitted_general = false;
         let mut options = Vec::new();
         for source in &snapshot.workspace.sources {
             let source_online = source.status == ConnectionStatus::Online && !source.stale;
             for proj in &source.projects {
+                if proj.is_general {
+                    let is_preferred = preferred_general_pid
+                        .as_deref()
+                        .is_some_and(|pid| pid == source.profile_id);
+                    if !is_preferred || emitted_general {
+                        continue;
+                    }
+                    emitted_general = true;
+                }
                 options.push(QuickBarProjectOption {
                     key: QuickBarProjectOption::make_key(&source.profile_id, &proj.id),
                     profile_id: source.profile_id.clone(),
@@ -1410,6 +1454,28 @@ impl QuickBarViewModel {
                     online: source_online && proj.online,
                     stale: source.stale || proj.stale,
                 });
+            }
+        }
+        // Fallback if preferred general source had no general workspace entry yet
+        if !emitted_general {
+            for source in &snapshot.workspace.sources {
+                let source_online = source.status == ConnectionStatus::Online && !source.stale;
+                if let Some(proj) = source.projects.iter().find(|p| p.is_general) {
+                    options.insert(
+                        0,
+                        QuickBarProjectOption {
+                            key: QuickBarProjectOption::make_key(&source.profile_id, &proj.id),
+                            profile_id: source.profile_id.clone(),
+                            profile_name: source.name.clone(),
+                            project_id: proj.id.clone(),
+                            project_name: "通用对话".to_string(),
+                            is_general: true,
+                            online: source_online && proj.online,
+                            stale: source.stale || proj.stale,
+                        },
+                    );
+                    break;
+                }
             }
         }
         self.projects = options;

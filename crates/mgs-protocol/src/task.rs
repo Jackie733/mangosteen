@@ -581,6 +581,8 @@ pub struct TaskCompactedFileSet {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskPromotionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     pub project_id: String,
     pub project_name: String,
     pub task_id: String,

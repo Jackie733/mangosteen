@@ -74,7 +74,7 @@ pub(crate) fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
         if let Some(stripped) = s.strip_prefix(r"\\?\") {
             return Ok(PathBuf::from(normalize_platform_path(stripped)));
         }
-        return Ok(PathBuf::from(normalize_platform_path(&s)));
+        Ok(PathBuf::from(normalize_platform_path(&s)))
     }
     #[cfg(not(windows))]
     {

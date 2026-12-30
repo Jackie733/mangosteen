@@ -2626,6 +2626,7 @@ impl ChannelController {
 
         let projects: Vec<PromoteCardProjectItem> = (self.inner.projects)()
             .iter()
+            .filter(|p| !self.is_general_workspace(Some(p)))
             .enumerate()
             .map(|(i, p)| PromoteCardProjectItem {
                 index: i + 1,
@@ -2762,6 +2763,9 @@ impl ChannelController {
                 }
                 Some(mgs_core::engine::TaskPromotionCloseSkippedReason::QueuedTurns) => {
                     "原通用会话存在排队中的消息，已保持打开。".to_string()
+                }
+                Some(mgs_core::engine::TaskPromotionCloseSkippedReason::StaleRevision) => {
+                    "原通用会话在转入期间发生了新变更，已保持打开。".to_string()
                 }
                 Some(mgs_core::engine::TaskPromotionCloseSkippedReason::SizeLimit) => {
                     "原通用会话记录接近容量上限，已保留原样。".to_string()

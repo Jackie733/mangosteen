@@ -954,8 +954,11 @@ pub fn validate_task_promotion_record(raw: &Value) -> MangosteenResult<TaskPromo
     };
     assert_safe_extension_keys(obj, "promotedTo", MangosteenErrorCode::CorruptRecord, 128)?;
     let ok = obj
-        .get("projectId")
-        .is_some_and(|v| is_safe_text(v, 256, false))
+        .get("profileId")
+        .is_none_or(|v| is_safe_text(v, 256, false))
+        && obj
+            .get("projectId")
+            .is_some_and(|v| is_safe_text(v, 256, false))
         && obj
             .get("projectName")
             .is_some_and(|v| is_safe_text(v, 256, false))

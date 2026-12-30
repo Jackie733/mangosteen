@@ -43,7 +43,9 @@ use mgs_hub::handoff::{
 };
 use mgs_hub::preview::StopPreviewReason;
 use mgs_hub::promote::{
-    ImportPromotedTaskInput, PromotedAttachmentMetadataOverride, import_promoted_task_into_project,
+    FinalizeSourceTaskPromotionInput, ImportPromotedTaskInput, PromotedAttachmentMetadataOverride,
+    export_general_task_promote_bundle, finalize_source_task_promotion,
+    import_promoted_task_into_project,
 };
 use mgs_hub::terminal::CreateTerminalOptions;
 use mgs_protocol::{
@@ -792,6 +794,97 @@ async fn handle_task_turn_and_rewind_routes(
             json!({ "detail": detail }),
             StatusCode::OK,
         )));
+    }
+
+    if *method == Method::POST && sub == "promote-bundle" {
+        if !is_general_workspace(base) {
+            return Err(MangosteenError::new(
+                MangosteenErrorCode::InvalidInput,
+                "仅支持从通用会话导出转入数据",
+            ));
+        }
+        let body = parse_json_body(raw_body)?;
+        let title = body.get("title").and_then(Value::as_str);
+        let bundle = export_general_task_promote_bundle(base, task_id, title)?;
+        return Ok(Some(json_response(bundle, StatusCode::OK)));
+    }
+
+    if *method == Method::POST && sub == "record-promotion" {
+        if !is_general_workspace(base) {
+            return Err(MangosteenError::new(
+                MangosteenErrorCode::InvalidInput,
+                "仅支持在通用会话上记录转入结果",
+            ));
+        }
+        let body = parse_json_body(raw_body)?;
+        let target_project_id = body
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let target_task_id = body
+            .get("targetTaskId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if target_project_id.is_empty() || target_task_id.is_empty() {
+            return Err(MangosteenError::new(
+                MangosteenErrorCode::InvalidInput,
+                "缺少目标项目或任务标识",
+            ));
+        }
+        let project_name = body
+            .get("projectName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&target_project_id)
+            .to_string();
+        let target_task_title = body
+            .get("targetTaskTitle")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&target_task_id)
+            .to_string();
+        let close_source = body.get("closeSource").and_then(Value::as_bool);
+        let profile_id = body
+            .get("profileId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let expected_source_revision = body.get("expectedSourceRevision").and_then(Value::as_u64);
+        let on_source_updated = |src_root: &Path, src_tid: &str| {
+            ctx.broadcast(json!({
+                "type": "task.updated",
+                "root": src_root.to_string_lossy(),
+                "taskId": src_tid,
+            }));
+            ctx.broadcast(json!({
+                "type": "project.updated",
+                "root": src_root.to_string_lossy(),
+            }));
+        };
+        let result = finalize_source_task_promotion(
+            FinalizeSourceTaskPromotionInput {
+                source_root: base.to_path_buf(),
+                source_task_id: task_id.to_string(),
+                project_id: target_project_id,
+                project_name,
+                target_task_id,
+                target_task_title,
+                close_source,
+                profile_id,
+                expected_source_revision,
+            },
+            &ctx.executor,
+            Some(&on_source_updated),
+        )
+        .await?;
+        return Ok(Some(json_response(result, StatusCode::OK)));
     }
 
     if *method == Method::POST && sub == "consult" {

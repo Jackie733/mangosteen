@@ -1031,10 +1031,45 @@ impl Render for ContextTabView {
                                                         })
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
+                                                                let next_disp = if is_waived {
+                                                                    "open"
+                                                                } else {
+                                                                    "waived"
+                                                                };
                                                                 this.model
                                                                     .toggle_finding_disposition(
                                                                         &id_waive,
                                                                     );
+                                                                let snap =
+                                                                    this.controller.ui_snapshot();
+                                                                if let (Some(proj), Some(tid)) = (
+                                                                    snap.navigation
+                                                                        .selected_project_id,
+                                                                    snap.navigation
+                                                                        .selected_task_id,
+                                                                ) {
+                                                                    let pid = snap
+                                                                        .navigation
+                                                                        .selected_profile_id;
+                                                                    let ctrl =
+                                                                        Arc::clone(&this.controller);
+                                                                    let fid = id_waive.clone();
+                                                                    let disp =
+                                                                        next_disp.to_string();
+                                                                    this.controller
+                                                                        .local_hub()
+                                                                        .spawn_on_hub(async move {
+                                                                            let _ = ctrl
+                                                                                .update_review_finding_disposition(
+                                                                                    pid.as_deref(),
+                                                                                    &proj,
+                                                                                    &tid,
+                                                                                    &fid,
+                                                                                    &disp,
+                                                                                )
+                                                                                .await;
+                                                                        });
+                                                                }
                                                                 cx.notify();
                                                             },
                                                         )),

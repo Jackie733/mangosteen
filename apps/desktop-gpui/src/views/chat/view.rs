@@ -17,7 +17,6 @@ use mgs_client::editors::OpenInEditorRequest;
 use mgs_protocol::project::GENERAL_WORKSPACE_ID;
 use mgs_protocol::runs::{ElicitationAction, ElicitationFieldKind, PendingElicitationItem};
 use mgs_protocol::task::{TaskDetail, TaskMessageRole};
-use serde_json::json;
 
 use crate::state::{DesktopAppController, DesktopUiSnapshot, RightPanelTab, UpdateTaskMetaRequest};
 use crate::theme::{MangosteenThemeGlobal, MangosteenThemeTokens};
@@ -775,25 +774,6 @@ impl ChatStageView {
         cx.notify();
     }
 
-    fn trigger_quick_handoff(&mut self, cx: &mut Context<Self>) {
-        let Some((profile_id, project_id, task_id)) = self.loaded_task_key.clone() else {
-            return;
-        };
-        let controller = Arc::clone(&self.controller);
-        self.status_toast = Some("Creating handoff task…".to_string());
-        self.controller.local_hub().spawn_on_hub(async move {
-            let _ = controller
-                .execute_handoff(
-                    profile_id.as_deref(),
-                    &project_id,
-                    &task_id,
-                    json!({ "originMode": "current_state" }),
-                )
-                .await;
-        });
-        cx.notify();
-    }
-
     fn quote_selection_to_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((profile_id, project_id, task_id)) = self.loaded_task_key.clone() else {
             return;
@@ -1181,8 +1161,7 @@ impl ChatStageView {
                                 .ghost()
                                 .label("Rewind")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.set_right_panel_open(true);
-                                    this.controller.set_right_panel_tab(RightPanelTab::Context);
+                                    this.controller.request_code_dialog("rewind");
                                     cx.notify();
                                 })),
                         )
@@ -1192,7 +1171,8 @@ impl ChatStageView {
                                 .ghost()
                                 .label("Handoff")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger_quick_handoff(cx);
+                                    this.controller.request_code_dialog("handoff");
+                                    cx.notify();
                                 })),
                         )
                         .child(if header.is_general {
@@ -1201,8 +1181,7 @@ impl ChatStageView {
                                 .outline()
                                 .label("Promote")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.set_right_panel_open(true);
-                                    this.controller.set_right_panel_tab(RightPanelTab::Context);
+                                    this.controller.request_code_dialog("promote");
                                     cx.notify();
                                 }))
                         } else {
@@ -1211,11 +1190,32 @@ impl ChatStageView {
                                 .primary()
                                 .label("Deliver")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.set_right_panel_open(true);
-                                    this.controller.set_right_panel_tab(RightPanelTab::Diff);
+                                    this.controller.request_code_dialog("deliver");
                                     cx.notify();
                                 }))
                         })
+                    })
+                    .when(!header.promoted_to.is_empty(), |row| {
+                        row.children(header.promoted_to.iter().enumerate().map(|(ix, rec)| {
+                            let target_pid = rec.profile_id.clone();
+                            let target_proj = rec.project_id.clone();
+                            let target_tid = rec.task_id.clone();
+                            let label = format!("↗ {}: {}", rec.project_name, rec.task_title);
+                            Button::new(("chat-promoted-link", ix))
+                                .xsmall()
+                                .outline()
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let fallback_pid =
+                                        this.snapshot.navigation.selected_profile_id.clone();
+                                    this.controller.select_task(
+                                        target_pid.clone().or(fallback_pid),
+                                        Some(target_proj.clone()),
+                                        Some(target_tid.clone()),
+                                    );
+                                    cx.notify();
+                                }))
+                        }))
                     })
                     .child(
                         Button::new("chat-action-close-reopen")

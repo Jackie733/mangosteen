@@ -55,6 +55,7 @@ use mgs_client::stream::{
 use mgs_client::transport::{
     HubTransport, RemoteHttpWsTransport, TransportError, TransportEvent, TransportResult,
 };
+use mgs_core::node_export::{NodeExportConfigInput, write_node_export_config};
 use mgs_hub::channels::{FeishuSettingsUpdate, FeishuSettingsView};
 use mgs_hub::executor::HubExecutor;
 use mgs_protocol::runs::{PendingElicitationItem, RunTerminalStatus, RunTraceEvent, RunWorkerMode};
@@ -175,6 +176,7 @@ struct DesktopUiStateInner {
     motion_preference: MotionPreference,
     oob_state: OobStateSnapshot,
     pending_deeplink_notice: Option<DeeplinkNotice>,
+    pending_code_dialog: Option<String>,
     last_model_by_project: HashMap<(String, String), LastModelChoice>,
     last_branch_by_project: HashMap<(String, String), LastBranchChoice>,
     diff_comments_by_task: HashMap<(String, String, String), Vec<DiffReviewComment>>,
@@ -471,6 +473,7 @@ impl DesktopAppController {
             motion_preference: ui.motion_preference,
             oob_state: ui.oob_state.clone(),
             active_profile_id: cfg.active_profile_id.clone(),
+            default_general_profile_id: cfg.default_general_profile_id.clone(),
             local_profile_id: self.inner.local_profile_id.clone(),
             local_runtime_id: self.inner.local_hub.runtime_id().to_string(),
             profiles,
@@ -1027,6 +1030,29 @@ impl DesktopAppController {
             ui.navigation.quickbar_open = false;
         }
         self.notify_ui_changed("open_automations");
+    }
+
+    pub fn request_code_dialog(&self, kind: &str) {
+        {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            ui.navigation.right_panel_open = true;
+            ui.pending_code_dialog = Some(kind.to_string());
+        }
+        self.notify_ui_changed("request_code_dialog");
+    }
+
+    #[must_use]
+    pub fn take_pending_code_dialog(&self) -> Option<String> {
+        self.inner
+            .ui_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_code_dialog
+            .take()
     }
 
     pub fn select_profile(&self, profile_id: impl Into<String>) {
@@ -2796,6 +2822,168 @@ impl DesktopAppController {
         Ok(res)
     }
 
+    /// Promotes a general conversation to either a same-device or cross-device project:
+    /// - Same device: delegates directly to `POST /api/tasks/:id/promote`.
+    /// - Cross device: `POST /api/tasks/:id/promote-bundle` on source ->
+    ///   `POST /api/tasks/import-promoted` on target ->
+    ///   `POST /api/tasks/:id/record-promotion` on source with `profileId` & `expectedSourceRevision`.
+    pub async fn promote_general_task_across_devices(
+        &self,
+        source_profile_id: Option<&str>,
+        source_task_id: &str,
+        target_profile_id: Option<&str>,
+        target_project_id: &str,
+        target_project_name: &str,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let src_pid = self.effective_profile_id(source_profile_id);
+        let dst_pid = self.effective_profile_id(target_profile_id);
+
+        if src_pid == dst_pid {
+            let res = self
+                .promote_task(Some(&src_pid), source_task_id, payload)
+                .await?;
+            if let Some(new_tid) = res
+                .get("detail")
+                .and_then(|d| d.get("state"))
+                .and_then(|s| s.get("id"))
+                .or_else(|| res.get("taskId"))
+                .and_then(Value::as_str)
+            {
+                self.select_task(
+                    Some(dst_pid),
+                    Some(target_project_id.to_string()),
+                    Some(new_tid.to_string()),
+                );
+            }
+            return Ok(res);
+        }
+
+        // 1. Export portable bundle from source general workspace
+        let bundle_path = with_project_query(
+            &format!(
+                "/api/tasks/{}/promote-bundle",
+                encode_segment(source_task_id)
+            ),
+            mgs_protocol::GENERAL_WORKSPACE_ID,
+        );
+        let title_override = payload
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let bundle_req = match title_override {
+            Some(t) => json!({ "title": t }),
+            None => json!({}),
+        };
+        let bundle = self
+            .request_json(Some(&src_pid), "POST", &bundle_path, Some(bundle_req))
+            .await?;
+
+        // 2. Import promoted task into target device project
+        let mut import_body = serde_json::Map::new();
+        import_body.insert(
+            "title".into(),
+            Value::String(
+                bundle
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .or(title_override)
+                    .unwrap_or("转入任务")
+                    .to_string(),
+            ),
+        );
+        for key in [
+            "planMarkdown",
+            "compactedSummary",
+            "handoffMarkdown",
+            "systemNotice",
+        ] {
+            if let Some(v) = bundle.get(key)
+                && !v.is_null()
+            {
+                import_body.insert(key.into(), v.clone());
+            }
+        }
+        for key in [
+            "useWorktree",
+            "branchMode",
+            "branch",
+            "branchSource",
+            "baseBranch",
+            "initialPrompt",
+            "runnerOverride",
+        ] {
+            if let Some(v) = payload.get(key)
+                && !v.is_null()
+            {
+                import_body.insert(key.into(), v.clone());
+            }
+        }
+
+        let import_path = with_project_query("/api/tasks/import-promoted", target_project_id);
+        let imported = self
+            .request_json(
+                Some(&dst_pid),
+                "POST",
+                &import_path,
+                Some(Value::Object(import_body)),
+            )
+            .await?;
+
+        let target_task_id = imported
+            .get("detail")
+            .and_then(|d| d.get("state"))
+            .and_then(|s| s.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let target_task_title = imported
+            .get("detail")
+            .and_then(|d| d.get("state"))
+            .and_then(|s| s.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("转入任务")
+            .to_string();
+
+        // 3. Finalize & record cross-device promotion link on source general task
+        if !target_task_id.is_empty() {
+            let mut rec_body = json!({
+                "projectId": target_project_id,
+                "projectName": target_project_name,
+                "targetTaskId": target_task_id,
+                "targetTaskTitle": target_task_title,
+                "closeSource": payload.get("closeSource").and_then(Value::as_bool).unwrap_or(true),
+                "profileId": dst_pid,
+            });
+            if let Some(rev) = bundle.get("sourceRevision").and_then(Value::as_u64)
+                && let Some(obj) = rec_body.as_object_mut()
+            {
+                obj.insert("expectedSourceRevision".into(), json!(rev));
+            }
+            let rec_path = with_project_query(
+                &format!(
+                    "/api/tasks/{}/record-promotion",
+                    encode_segment(source_task_id)
+                ),
+                mgs_protocol::GENERAL_WORKSPACE_ID,
+            );
+            let _ = self
+                .request_json(Some(&src_pid), "POST", &rec_path, Some(rec_body))
+                .await;
+            self.select_task(
+                Some(dst_pid.clone()),
+                Some(target_project_id.to_string()),
+                Some(target_task_id),
+            );
+        }
+
+        if self.is_local_profile(&src_pid) || self.is_local_profile(&dst_pid) {
+            let _ = self.refresh_local_snapshot().await;
+        }
+        Ok(imported)
+    }
+
     pub async fn get_task_plan(
         &self,
         profile_id: Option<&str>,
@@ -2840,6 +3028,50 @@ impl DesktopAppController {
             project_id,
         );
         self.request_json(profile_id, "GET", &path, None).await
+    }
+
+    pub async fn list_task_files(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+        query: Option<&str>,
+    ) -> Result<Value, String> {
+        let base = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+            format!(
+                "/api/tasks/{}/files?q={}",
+                encode_segment(task_id),
+                encode_query(q)
+            )
+        } else {
+            format!("/api/tasks/{}/files", encode_segment(task_id))
+        };
+        let path = with_project_query(&base, project_id);
+        self.request_json(profile_id, "GET", &path, None).await
+    }
+
+    pub async fn update_review_finding_disposition(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+        finding_id: &str,
+        disposition: &str,
+    ) -> Result<Value, String> {
+        let path = with_project_query(
+            &format!("/api/tasks/{}/review-findings", encode_segment(task_id)),
+            project_id,
+        );
+        self.request_json(
+            profile_id,
+            "PATCH",
+            &path,
+            Some(json!({
+                "findingId": finding_id,
+                "disposition": disposition,
+            })),
+        )
+        .await
     }
 
     // -------------------------------------------------------------------------
@@ -2887,12 +3119,13 @@ impl DesktopAppController {
             }
             let transport = self.inner.local_hub.transport().clone();
             let payload = Value::Object(body);
+            let local_payload = payload.clone();
             match self
                 .inner
                 .local_hub
                 .run_on_hub(async move {
                     transport
-                        .http_json_request("PUT", "/api/hub/preferences", Some(payload))
+                        .http_json_request("PUT", "/api/hub/preferences", Some(local_payload))
                         .await
                 })
                 .await
@@ -2900,6 +3133,32 @@ impl DesktopAppController {
                 Ok(Ok(_)) => sync.synced_count += 1,
                 Ok(Err(err)) => sync.failed_profiles.push(format!("local: {err}")),
                 Err(err) => sync.failed_profiles.push(format!("local: {err}")),
+            }
+
+            // Fan-out to all online joined remote devices.
+            let remote_targets: Vec<(String, String)> = self
+                .list_profiles()
+                .into_iter()
+                .filter(|p| {
+                    !p.is_in_process_local
+                        && p.include_in_workspace
+                        && p.connection_status == ConnectionStatus::Online
+                })
+                .map(|p| (p.id, p.name))
+                .collect();
+            for (pid, pname) in remote_targets {
+                match self
+                    .request_json(
+                        Some(&pid),
+                        "PUT",
+                        "/api/hub/preferences",
+                        Some(payload.clone()),
+                    )
+                    .await
+                {
+                    Ok(_) => sync.synced_count += 1,
+                    Err(err) => sync.failed_profiles.push(format!("{pname}: {err}")),
+                }
             }
         }
 
@@ -2977,19 +3236,46 @@ impl DesktopAppController {
         let path = "/api/hub/mcp".to_string();
         let transport = self.inner.local_hub.transport().clone();
         let payload = Value::Object(body);
-        match self
-            .inner
-            .local_hub
-            .run_on_hub(async move {
-                transport
-                    .http_json_request("PUT", &path, Some(payload))
-                    .await
+        let should_sync_profile = |pid: &str| -> bool {
+            server.scope != "selected" || server.target_profile_ids.iter().any(|t| t == pid)
+        };
+        if should_sync_profile(&self.inner.local_profile_id) {
+            let local_payload = payload.clone();
+            let local_path = path.clone();
+            match self
+                .inner
+                .local_hub
+                .run_on_hub(async move {
+                    transport
+                        .http_json_request("PUT", &local_path, Some(local_payload))
+                        .await
+                })
+                .await
+            {
+                Ok(Ok(_)) => sync.synced_count += 1,
+                Ok(Err(err)) => sync.failed_profiles.push(format!("local: {err}")),
+                Err(err) => sync.failed_profiles.push(format!("local: {err}")),
+            }
+        }
+        let remote_targets: Vec<(String, String)> = self
+            .list_profiles()
+            .into_iter()
+            .filter(|p| {
+                !p.is_in_process_local
+                    && p.include_in_workspace
+                    && p.connection_status == ConnectionStatus::Online
+                    && should_sync_profile(&p.id)
             })
-            .await
-        {
-            Ok(Ok(_)) => sync.synced_count += 1,
-            Ok(Err(err)) => sync.failed_profiles.push(format!("local: {err}")),
-            Err(err) => sync.failed_profiles.push(format!("local: {err}")),
+            .map(|p| (p.id, p.name))
+            .collect();
+        for (pid, pname) in remote_targets {
+            match self
+                .request_json(Some(&pid), "PUT", &path, Some(payload.clone()))
+                .await
+            {
+                Ok(_) => sync.synced_count += 1,
+                Err(err) => sync.failed_profiles.push(format!("{pname}: {err}")),
+            }
         }
 
         self.notify_ui_changed("mcp_upserted");
@@ -3011,16 +3297,40 @@ impl DesktopAppController {
         let mut sync = AppSyncReport::default();
         let path = format!("/api/hub/mcp/{}", encode_segment(server_id));
         let transport = self.inner.local_hub.transport().clone();
+        let local_path = path.clone();
         match self
             .inner
             .local_hub
-            .run_on_hub(async move { transport.http_json_request("DELETE", &path, None).await })
+            .run_on_hub(async move {
+                transport
+                    .http_json_request("DELETE", &local_path, None)
+                    .await
+            })
             .await
         {
             Ok(Ok(_)) => sync.synced_count += 1,
             Ok(Err(TransportError::RemoteError { status: 404, .. })) => sync.synced_count += 1,
             Ok(Err(err)) => sync.failed_profiles.push(format!("local: {err}")),
             Err(err) => sync.failed_profiles.push(format!("local: {err}")),
+        }
+        let remote_targets: Vec<(String, String)> = self
+            .list_profiles()
+            .into_iter()
+            .filter(|p| {
+                !p.is_in_process_local
+                    && p.include_in_workspace
+                    && p.connection_status == ConnectionStatus::Online
+            })
+            .map(|p| (p.id, p.name))
+            .collect();
+        for (pid, pname) in remote_targets {
+            match self.request_json(Some(&pid), "DELETE", &path, None).await {
+                Ok(_) => sync.synced_count += 1,
+                Err(err) if err.contains("404") || err.contains("未找到") => {
+                    sync.synced_count += 1
+                }
+                Err(err) => sync.failed_profiles.push(format!("{pname}: {err}")),
+            }
         }
 
         self.notify_ui_changed("mcp_deleted");
@@ -3178,6 +3488,81 @@ impl DesktopAppController {
     ) -> Result<Value, String> {
         self.request_json(profile_id, "POST", "/api/hub/mobile/invites", Some(body))
             .await
+    }
+
+    pub async fn approve_mobile_invite(
+        &self,
+        profile_id: Option<&str>,
+        invite_id: &str,
+        body: Value,
+    ) -> Result<Value, String> {
+        let path = format!(
+            "/api/hub/mobile/invites/{}/approve",
+            encode_segment(invite_id)
+        );
+        self.request_json(profile_id, "POST", &path, Some(body))
+            .await
+    }
+
+    pub async fn reject_mobile_invite(
+        &self,
+        profile_id: Option<&str>,
+        invite_id: &str,
+    ) -> Result<Value, String> {
+        let path = format!(
+            "/api/hub/mobile/invites/{}/reject",
+            encode_segment(invite_id)
+        );
+        self.request_json(profile_id, "POST", &path, Some(json!({})))
+            .await
+    }
+
+    pub async fn revoke_mobile_client(
+        &self,
+        profile_id: Option<&str>,
+        client_id: &str,
+    ) -> Result<Value, String> {
+        let path = format!("/api/hub/mobile/clients/{}", encode_segment(client_id));
+        self.request_json(profile_id, "DELETE", &path, None).await
+    }
+
+    pub async fn update_mobile_config(
+        &self,
+        profile_id: Option<&str>,
+        body: Value,
+    ) -> Result<Value, String> {
+        self.request_json(profile_id, "PUT", "/api/hub/mobile/config", Some(body))
+            .await
+    }
+
+    pub async fn test_mobile_bark(
+        &self,
+        profile_id: Option<&str>,
+        body: Value,
+    ) -> Result<Value, String> {
+        self.request_json(profile_id, "POST", "/api/hub/mobile/bark/test", Some(body))
+            .await
+    }
+
+    pub async fn save_and_reload_node_export(
+        &self,
+        profile_id: Option<&str>,
+        hub_url: &str,
+        node_id: &str,
+        _token: &str,
+    ) -> Result<Value, String> {
+        let pid = self.effective_profile_id(profile_id);
+        if self.is_local_profile(&pid) {
+            let hub_dir = self.inner.local_hub.hub_dir().to_path_buf();
+            let input = NodeExportConfigInput {
+                hub_url: hub_url.to_string(),
+                node_id: node_id.to_string(),
+            };
+            write_node_export_config(&input, Some(&hub_dir))
+                .await
+                .map_err(|e| e.message)?;
+        }
+        self.reload_mobile_export(profile_id).await
     }
 
     // -------------------------------------------------------------------------
@@ -3459,6 +3844,10 @@ fn ensure_local_in_process_profile(cfg: &mut DesktopConfig, runtime_id: &str) ->
             cfg.active_profile_id = Some(existing.id.clone());
         }
         return existing.id.clone();
+    }
+
+    if cfg.local_oob_dismissed && !cfg.profiles.is_empty() {
+        return DEFAULT_LOCAL_HUB_ID.to_string();
     }
 
     let ts = now_ms_u64();

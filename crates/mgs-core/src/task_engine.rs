@@ -2490,16 +2490,19 @@ fn sanitize_promotion_field(raw: &str, fallback: &str, max_bytes: usize) -> Stri
 pub enum TaskPromotionCloseSkippedReason {
     Running,
     QueuedTurns,
+    StaleRevision,
     SizeLimit,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RecordTaskPromotionInput {
+    pub profile_id: Option<String>,
     pub project_id: String,
     pub project_name: String,
     pub target_task_id: String,
     pub target_task_title: String,
     pub close_source: bool,
+    pub expected_source_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2516,11 +2519,18 @@ pub async fn record_task_promotion(
     input: RecordTaskPromotionInput,
 ) -> MangosteenResult<RecordTaskPromotionResult> {
     assert_task_id(&input.target_task_id)?;
+    let profile_id = input
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| sanitize_promotion_field(s, "profile", 256));
     let project_id = sanitize_promotion_field(&input.project_id, "project", 256);
     let project_name = sanitize_promotion_field(&input.project_name, &project_id, 200);
     let task_title = sanitize_promotion_field(&input.target_task_title, "转入任务", 200);
     let target_task_id = input.target_task_id;
     let close_source = input.close_source;
+    let expected_source_revision = input.expected_source_revision;
 
     struct PromotionCapture {
         record: Option<TaskPromotionRecord>,
@@ -2535,6 +2545,7 @@ pub async fn record_task_promotion(
     }));
 
     let attempt_write = |include_notice: bool| {
+        let profile_id = profile_id.clone();
         let project_id = project_id.clone();
         let project_name = project_name.clone();
         let target_task_id = target_task_id.clone();
@@ -2543,11 +2554,17 @@ pub async fn record_task_promotion(
         async move {
             mutate_task(root, task_id, None, move |mut current, now| async move {
                 let existing = current.promoted_to.clone().unwrap_or_default();
+                let same_target = |item: &TaskPromotionRecord| {
+                    item.profile_id == profile_id
+                        && item.project_id == project_id
+                        && item.task_id == target_task_id
+                };
                 let existing_promoted_at = existing
                     .iter()
-                    .find(|item| item.project_id == project_id && item.task_id == target_task_id)
+                    .find(|item| same_target(item))
                     .map(|item| item.promoted_at);
                 let created_record = TaskPromotionRecord {
+                    profile_id: profile_id.clone(),
                     project_id: project_id.clone(),
                     project_name: project_name.clone(),
                     task_id: target_task_id.clone(),
@@ -2556,9 +2573,7 @@ pub async fn record_task_promotion(
                 };
                 let mut promoted_to: Vec<TaskPromotionRecord> = existing
                     .into_iter()
-                    .filter(|item| {
-                        !(item.project_id == project_id && item.task_id == target_task_id)
-                    })
+                    .filter(|item| !same_target(item))
                     .collect();
                 promoted_to.push(created_record.clone());
                 promoted_to.sort_by_key(|a| a.promoted_at);
@@ -2568,20 +2583,32 @@ pub async fn record_task_promotion(
                 }
 
                 let can_close = close_source && current.status != TaskStatus::Closed;
-                let has_queued_turns = can_close && !current.queued_turns.is_empty();
-                let should_close = can_close && !has_queued_turns;
+                let stale_revision = can_close
+                    && expected_source_revision.is_some_and(|exp| current.revision != exp);
+                let has_queued_turns =
+                    can_close && !stale_revision && !current.queued_turns.is_empty();
+                let should_close = can_close && !stale_revision && !has_queued_turns;
 
                 if let Ok(mut guard) = capture.lock() {
                     guard.record = Some(created_record);
                     guard.closed_now = should_close;
-                    guard.close_skipped_reason =
-                        has_queued_turns.then_some(TaskPromotionCloseSkippedReason::QueuedTurns);
+                    guard.close_skipped_reason = if stale_revision {
+                        Some(TaskPromotionCloseSkippedReason::StaleRevision)
+                    } else if has_queued_turns {
+                        Some(TaskPromotionCloseSkippedReason::QueuedTurns)
+                    } else {
+                        None
+                    };
                 }
 
                 if include_notice {
                     let notice_text = if should_close {
                         format!(
                             "已转入项目「{project_name}」的任务「{task_title}」，当前通用会话已关闭归档。"
+                        )
+                    } else if stale_revision {
+                        format!(
+                            "已转入项目「{project_name}」的任务「{task_title}」（转入期间会话内容已变更，原会话保持打开）。"
                         )
                     } else if has_queued_turns {
                         format!(
@@ -2664,6 +2691,7 @@ pub async fn record_task_promotion(
                 .ok()
                 .and_then(|g| g.record.clone())
                 .unwrap_or(TaskPromotionRecord {
+                    profile_id,
                     project_id,
                     project_name,
                     task_id: target_task_id,

@@ -1494,11 +1494,10 @@ impl TaskPromoteDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let workspace = controller.workspace_snapshot();
-        let target_profile = profile_id.as_deref();
         let projects: Vec<PromoteProjectOption> = workspace
             .sources
             .iter()
-            .filter(|s| target_profile.is_none_or(|pid| s.profile_id == pid))
+            .filter(|s| s.status == mgs_client::registry::ConnectionStatus::Online && !s.stale)
             .flat_map(|s| s.projects.iter())
             .filter(|p| !p.is_general)
             .map(|p| PromoteProjectOption {
@@ -1558,6 +1557,17 @@ impl TaskPromoteDialog {
                 return;
             }
         };
+        let target_project = self.form.selected_project().cloned();
+        let target_profile_id = target_project
+            .as_ref()
+            .and_then(|p| p.node_id.clone())
+            .or_else(|| self.profile_id.clone());
+        let target_project_id = self.form.target_project_id.clone().unwrap_or_default();
+        let target_project_name = target_project
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| target_project_id.clone());
+
         let controller = Arc::clone(&self.controller);
         let pid = self.profile_id.clone();
         let tid = self.task_id.clone();
@@ -1569,7 +1579,17 @@ impl TaskPromoteDialog {
             let ctrl = Arc::clone(&controller);
             let res = controller
                 .local_hub()
-                .run_on_hub(async move { ctrl.promote_task(pid.as_deref(), &tid, payload).await })
+                .run_on_hub(async move {
+                    ctrl.promote_general_task_across_devices(
+                        pid.as_deref(),
+                        &tid,
+                        target_profile_id.as_deref(),
+                        &target_project_id,
+                        &target_project_name,
+                        payload,
+                    )
+                    .await
+                })
                 .await
                 .and_then(|inner| inner);
 

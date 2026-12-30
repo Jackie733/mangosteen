@@ -278,6 +278,7 @@ fn sample_snapshot() -> DesktopUiSnapshot {
             message: None,
         },
         active_profile_id: Some("local-default".to_string()),
+        default_general_profile_id: None,
         local_profile_id: "local-default".to_string(),
         local_runtime_id: "rt-local-default".to_string(),
         profiles: vec![
@@ -646,6 +647,7 @@ fn settings_tabs_and_all_section_forms_validation() {
             webhook_url: "".to_string(),
             public_base_url: "".to_string(),
             webhook_configured: false,
+            default_general_profile_id: None,
         },
         MangosteenThemeMode::Dark,
         MotionPreference::Reduced,

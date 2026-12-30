@@ -257,6 +257,19 @@ mod panel {
                     || snap.navigation.quickbar_open
                     || snap.navigation.active_view != ActiveView::TaskWorkspace,
             );
+            if let Some(req) = self.controller.take_pending_code_dialog() {
+                let kind = match req.as_str() {
+                    "deliver" => Some(CodeDialogKind::Delivery(DeliveryActionMode::Merge)),
+                    "promote" => Some(CodeDialogKind::Promote),
+                    "handoff" => Some(CodeDialogKind::Handoff),
+                    "rewind" => Some(CodeDialogKind::Rewind { message_id: None }),
+                    _ => None,
+                };
+                if let Some(dialog_kind) = kind {
+                    self.open_dialog(dialog_kind, cx);
+                    return;
+                }
+            }
             self.apply_webview_visibility(cx);
 
             let sandbox_theme = if cx.theme().is_dark() {

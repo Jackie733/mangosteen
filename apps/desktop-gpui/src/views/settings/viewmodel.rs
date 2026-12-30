@@ -117,8 +117,7 @@ impl SettingsTab {
 pub const OUTPUT_LANGUAGE_OPTIONS: &[(&str, &str)] = &[
     ("auto", "跟随系统 / 自动"),
     ("zh-CN", "简体中文"),
-    ("en-US", "English"),
-    ("ja-JP", "日本語"),
+    ("en", "English"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +127,7 @@ pub struct GeneralSettingsForm {
     pub webhook_enabled: bool,
     pub webhook_url: String,
     pub public_base_url: String,
+    pub default_general_profile_id: Option<String>,
     pub theme_mode: MangosteenThemeMode,
     pub motion_preference: MotionPreference,
     pub quick_bar_shortcut: String,
@@ -142,6 +142,7 @@ impl Default for GeneralSettingsForm {
             webhook_enabled: false,
             webhook_url: String::new(),
             public_base_url: String::new(),
+            default_general_profile_id: None,
             theme_mode: MangosteenThemeMode::System,
             motion_preference: MotionPreference::Full,
             quick_bar_shortcut: crate::platform::DEFAULT_SHORTCUT.to_string(),
@@ -168,6 +169,7 @@ impl GeneralSettingsForm {
             webhook_enabled: prefs.webhook_enabled,
             webhook_url: prefs.webhook_url.clone(),
             public_base_url: prefs.public_base_url.clone(),
+            default_general_profile_id: prefs.default_general_profile_id.clone(),
             theme_mode,
             motion_preference,
             quick_bar_shortcut: quick_bar_shortcut.into(),
@@ -194,6 +196,7 @@ impl GeneralSettingsForm {
             webhook_enabled: Some(self.webhook_enabled),
             webhook_url: Some(clean_webhook),
             public_base_url: Some(clean_public),
+            default_general_profile_id: Some(self.default_general_profile_id.clone()),
         })
     }
 }
