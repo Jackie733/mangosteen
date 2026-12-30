@@ -16,6 +16,7 @@ export const RUNTIME_ID_FILENAME = "runtime.json";
 export const RUNTIME_CAPABILITY_RUNTIME_ID = "runtime-id" as const;
 export const RUNTIME_CAPABILITY_ATTACHED_RUNTIME = "attached-runtime" as const;
 export const RUNTIME_CAPABILITY_SCOPE_LOCAL = "scope-local" as const;
+export const RUNTIME_CAPABILITY_AUTOMATIONS = "automations" as const;
 
 export const RUNTIME_CAPABILITIES_M0 = [
   RUNTIME_CAPABILITY_RUNTIME_ID,
@@ -27,7 +28,10 @@ export const RUNTIME_CAPABILITIES_M2 = [
   RUNTIME_CAPABILITY_SCOPE_LOCAL,
 ] as const;
 
-export type RuntimeCapability = (typeof RUNTIME_CAPABILITIES_M2)[number] | (string & {});
+export type RuntimeCapability =
+  | (typeof RUNTIME_CAPABILITIES_M2)[number]
+  | typeof RUNTIME_CAPABILITY_AUTOMATIONS
+  | (string & {});
 
 const RUNTIME_LOCK_MAX_BYTES = 16 * 1024;
 const RUNTIME_ID_MAX_BYTES = 4 * 1024;
@@ -82,6 +86,7 @@ export interface RuntimeLeaseHandle {
 export function buildRuntimeCapabilities(options?: {
   scopeLocal?: boolean;
   attachedRuntime?: boolean;
+  automations?: boolean;
 }): string[] {
   const caps: string[] = [RUNTIME_CAPABILITY_RUNTIME_ID];
   if (options?.attachedRuntime !== false) {
@@ -89,6 +94,9 @@ export function buildRuntimeCapabilities(options?: {
   }
   if (options?.scopeLocal === true) {
     caps.push(RUNTIME_CAPABILITY_SCOPE_LOCAL);
+  }
+  if (options?.automations === true) {
+    caps.push(RUNTIME_CAPABILITY_AUTOMATIONS);
   }
   return caps;
 }

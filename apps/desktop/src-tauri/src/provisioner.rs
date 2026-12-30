@@ -96,6 +96,9 @@ pub struct HttpHubProbe {
     pub authenticated: bool,
     pub auth_required: bool,
     pub hub_version: Option<String>,
+    pub hub_commit: Option<String>,
+    pub hub_build_time: Option<String>,
+    pub install_mode: Option<String>,
     pub runtime_id: Option<String>,
     pub instance_nonce: Option<String>,
     pub capabilities: Vec<String>,
@@ -562,25 +565,120 @@ pub fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MgsBinaryBuildInfo {
+    pub version: String,
+    pub commit: Option<String>,
+    pub build_time: Option<String>,
+}
+
 /// Pure policy check for bundled seed installation:
 /// - NEVER overwrites a source-repo symlink (`bun link` developer checkout).
 /// - Seeds when no binary is installed yet.
-/// - Upgrades monotonically only when `seed_version > installed_version` (never downgrades).
-pub fn should_seed_binary(
-    installed_version: Option<&str>,
-    seed_version: Option<&str>,
+/// - Upgrades monotonically when `seed.version > installed.version`, OR when versions match and
+///   `seed.build_time` is strictly newer than `installed.build_time` (never downgrades).
+pub fn should_seed_binary_build(
+    installed: Option<&MgsBinaryBuildInfo>,
+    seed: Option<&MgsBinaryBuildInfo>,
     is_source_symlink: bool,
 ) -> bool {
     if is_source_symlink {
         return false;
     }
-    let Some(inst_raw) = installed_version else {
+    let Some(inst) = installed else {
         return true;
     };
-    let (Some(inst), Some(seed)) = (parse_semver_tuple(inst_raw), seed_version.and_then(parse_semver_tuple)) else {
+    let Some(seed_info) = seed else {
         return false;
     };
-    seed > inst
+    let (Some(inst_ver), Some(seed_ver)) = (
+        parse_semver_tuple(&inst.version),
+        parse_semver_tuple(&seed_info.version),
+    ) else {
+        return false;
+    };
+    if seed_ver != inst_ver {
+        return seed_ver > inst_ver;
+    }
+    match (
+        inst.build_time.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        seed_info.build_time.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(inst_bt), Some(seed_bt)) => seed_bt > inst_bt,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+pub fn should_seed_binary(
+    installed_version: Option<&str>,
+    seed_version: Option<&str>,
+    is_source_symlink: bool,
+) -> bool {
+    let inst = installed_version.map(|v| MgsBinaryBuildInfo {
+        version: v.to_string(),
+        commit: None,
+        build_time: None,
+    });
+    let seed = seed_version.map(|v| MgsBinaryBuildInfo {
+        version: v.to_string(),
+        commit: None,
+        build_time: None,
+    });
+    should_seed_binary_build(inst.as_ref(), seed.as_ref(), is_source_symlink)
+}
+
+/// Returns whether a running Hub's `/api/health` identity matches the expected on-disk binary.
+pub fn running_hub_matches_binary(probe: &HttpHubProbe, bin_info: &MgsBinaryBuildInfo) -> bool {
+    if probe.hub_version.as_deref() != Some(bin_info.version.as_str()) {
+        return false;
+    }
+    let commit_matches = match (
+        probe.hub_commit.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        bin_info.commit.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(running_commit), Some(bin_commit)) => running_commit == bin_commit,
+        (None, Some(_)) => false,
+        _ => true,
+    };
+    if !commit_matches {
+        return false;
+    }
+    match (
+        probe.hub_build_time.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        bin_info.build_time.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(running_bt), Some(bin_bt)) => running_bt == bin_bt,
+        (None, Some(_)) => false,
+        _ => true,
+    }
+}
+
+pub fn release_is_newer_than_build(tag_name: &str, current: Option<&MgsBinaryBuildInfo>) -> bool {
+    let Some(cur) = current else {
+        return true;
+    };
+    let (Some(rel_ver), Some(cur_ver)) = (
+        parse_semver_tuple(tag_name),
+        parse_semver_tuple(&cur.version),
+    ) else {
+        return false;
+    };
+    rel_ver > cur_ver
+}
+
+/// Fail-closed check: returns `true` ONLY when `/api/hub/state?scope=local` contains an explicit
+/// `activeRuns` array with zero running entries.
+pub fn is_hub_state_explicitly_idle(val: &serde_json::Value) -> bool {
+    let Some(runs) = val.get("activeRuns").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    !runs.iter().any(|r| {
+        r.get("status")
+            .and_then(|s| s.as_str())
+            .map(|s| s == "running")
+            .unwrap_or(true)
+    })
 }
 
 pub fn is_source_mgs_symlink(path: &Path) -> bool {
@@ -597,6 +695,47 @@ pub fn is_source_mgs_symlink(path: &Path) -> bool {
         }
     }
     true
+}
+
+pub fn probe_mgs_binary_build_info(bin: &Path) -> Option<MgsBinaryBuildInfo> {
+    let mut json_cmd = Command::new(bin);
+    configure_hidden(&mut json_cmd);
+    json_cmd.args(["version", "--json"]).stdin(Stdio::null());
+    if let Ok(out) = json_cmd.output() {
+        if out.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if let Some(version) = val
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|v| parse_semver_tuple(v).is_some())
+                {
+                    let commit = val
+                        .get("commit")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let build_time = val
+                        .get("buildTime")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    return Some(MgsBinaryBuildInfo {
+                        version: version.to_string(),
+                        commit,
+                        build_time,
+                    });
+                }
+            }
+        }
+    }
+    probe_mgs_binary_version(bin).map(|version| MgsBinaryBuildInfo {
+        version,
+        commit: None,
+        build_time: None,
+    })
 }
 
 pub fn probe_mgs_binary_version(bin: &Path) -> Option<String> {
@@ -651,7 +790,9 @@ pub struct SeedBinaryOutcome {
     pub path: PathBuf,
     pub seeded: bool,
     pub upgraded: bool,
+    pub is_source_symlink: bool,
     pub version: Option<String>,
+    pub build_info: Option<MgsBinaryBuildInfo>,
 }
 
 /// Ensures the user's standard `mgs` binary (`%LOCALAPPDATA%\Mangosteen\bin\mgs.exe` on Windows,
@@ -666,12 +807,14 @@ pub fn ensure_seeded_local_mgs_binary(app: &AppHandle) -> Result<Option<SeedBina
     };
 
     if is_source_mgs_symlink(&target_path) {
-        let ver = probe_mgs_binary_version(&target_path);
+        let build_info = probe_mgs_binary_build_info(&target_path);
         return Ok(Some(SeedBinaryOutcome {
             path: target_path,
             seeded: false,
             upgraded: false,
-            version: ver,
+            is_source_symlink: true,
+            version: build_info.as_ref().map(|b| b.version.clone()),
+            build_info,
         }));
     }
 
@@ -679,30 +822,35 @@ pub fn ensure_seeded_local_mgs_binary(app: &AppHandle) -> Result<Option<SeedBina
     // so seeding `~/.local/bin/mgs` never silently shadows an active source checkout.
     if let Some(existing_bin) = find_local_mgs_binary() {
         if existing_bin != target_path && is_source_mgs_symlink(&existing_bin) {
-            let ver = probe_mgs_binary_version(&existing_bin);
+            let build_info = probe_mgs_binary_build_info(&existing_bin);
             return Ok(Some(SeedBinaryOutcome {
                 path: existing_bin,
                 seeded: false,
                 upgraded: false,
-                version: ver,
+                is_source_symlink: true,
+                version: build_info.as_ref().map(|b| b.version.clone()),
+                build_info,
             }));
         }
     }
 
     let existed = target_path.is_file();
-    let installed_ver = if existed {
-        probe_mgs_binary_version(&target_path)
+    let installed_info = if existed {
+        probe_mgs_binary_build_info(&target_path)
     } else {
         None
     };
-    let seed_ver = probe_mgs_binary_version(&seed_path);
+    let seed_info = probe_mgs_binary_build_info(&seed_path);
 
-    if !should_seed_binary(installed_ver.as_deref(), seed_ver.as_deref(), false) {
+    if !should_seed_binary_build(installed_info.as_ref(), seed_info.as_ref(), false) {
+        let current = installed_info.or(seed_info);
         return Ok(Some(SeedBinaryOutcome {
             path: target_path,
             seeded: false,
             upgraded: false,
-            version: installed_ver.or(seed_ver),
+            is_source_symlink: false,
+            version: current.as_ref().map(|b| b.version.clone()),
+            build_info: current,
         }));
     }
 
@@ -744,7 +892,9 @@ pub fn ensure_seeded_local_mgs_binary(app: &AppHandle) -> Result<Option<SeedBina
         path: target_path,
         seeded: true,
         upgraded: existed,
-        version: seed_ver,
+        is_source_symlink: false,
+        version: seed_info.as_ref().map(|b| b.version.clone()),
+        build_info: seed_info,
     }))
 }
 
@@ -1459,6 +1609,9 @@ pub async fn probe_hub_http(base_url: &str, bearer: Option<&str>) -> HttpHubProb
     }
 
     let mut hub_version = None;
+    let mut hub_commit = None;
+    let mut hub_build_time = None;
+    let mut install_mode = None;
     let mut runtime_id = None;
     let mut instance_nonce = None;
     let mut capabilities: Vec<String> = Vec::new();
@@ -1470,6 +1623,24 @@ pub async fn probe_hub_http(base_url: &str, bearer: Option<&str>) -> HttpHubProb
                 hub_version = v
                     .get("version")
                     .and_then(|s| s.as_str())
+                    .map(ToString::to_string);
+                hub_commit = v
+                    .get("commit")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                hub_build_time = v
+                    .get("buildTime")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                install_mode = v
+                    .get("installMode")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
                 runtime_id = v
                     .get("runtimeId")
@@ -1532,6 +1703,9 @@ pub async fn probe_hub_http(base_url: &str, bearer: Option<&str>) -> HttpHubProb
         authenticated: true,
         auth_required: required,
         hub_version,
+        hub_commit,
+        hub_build_time,
+        install_mode,
         runtime_id,
         instance_nonce,
         capabilities,
@@ -2026,6 +2200,15 @@ pub fn build_hub_bootstrap_script(
     repo: &str,
     installer: Option<&ResolvedHubReleaseInstaller>,
 ) -> Result<String, String> {
+    build_hub_bootstrap_script_inner(options, repo, installer, false)
+}
+
+fn build_hub_bootstrap_script_inner(
+    options: &HubBootstrapOptions,
+    repo: &str,
+    installer: Option<&ResolvedHubReleaseInstaller>,
+    pre_upgraded_binary: bool,
+) -> Result<String, String> {
     let safe_host = validate_bind_or_remote_host(&options.host, "服务监听地址")?;
     let port = validate_port(options.port, "服务端口")?;
     let q_host = shell_single_quote(&safe_host);
@@ -2051,6 +2234,7 @@ pub fn build_hub_bootstrap_script(
     let migrate_legacy_flag = if options.migrate_legacy_node { "1" } else { "0" };
     let enable_export_flag = if options.enable_mobile_export { "1" } else { "0" };
     let preserve_bind_flag = if options.preserve_existing_bind { "1" } else { "0" };
+    let initial_upgraded_binary = if pre_upgraded_binary { "true" } else { "false" };
     let export_enable_args = if options.allow_insecure_lan {
         "node export enable --allow-insecure-lan"
     } else {
@@ -2151,7 +2335,7 @@ ENABLE_MOBILE_EXPORT={enable_export_flag}
 PRESERVE_BIND={preserve_bind_flag}
 MIGRATED_LEGACY_NODE="false"
 MOBILE_EXPORT_ENABLED="false"
-UPGRADED_BINARY="false"
+UPGRADED_BINARY="{initial_upgraded_binary}"
 BACKUP_DIR=""
 
 {POSIX_MGS_DETECTION_HELPERS}
@@ -2914,6 +3098,7 @@ async fn provision_or_upgrade_windows_local_runtime(
 ) -> Result<ProvisionResult, String> {
     let mut logs: Vec<String> = Vec::new();
     let mut upgraded_binary = false;
+    let mut seeded_build_info: Option<MgsBinaryBuildInfo> = None;
 
     let app_for_seed = app.clone();
     match tauri::async_runtime::spawn_blocking(move || ensure_seeded_local_mgs_binary(&app_for_seed))
@@ -2923,6 +3108,7 @@ async fn provision_or_upgrade_windows_local_runtime(
         Ok(Some(outcome)) => {
             if outcome.seeded {
                 upgraded_binary = outcome.upgraded;
+                seeded_build_info = outcome.build_info.clone();
                 let msg = format!(
                     "已从桌面端离线释放本机 Runtime 至 {} ({})",
                     outcome.path.display(),
@@ -2940,8 +3126,24 @@ async fn provision_or_upgrade_windows_local_runtime(
     }
 
     let mut mgs_bin = find_local_mgs_binary();
-    if (mgs_bin.is_none() || options.force_upgrade) && allow_remote_download {
-        let repo = release_repo();
+    let repo = release_repo();
+    let should_remote_windows_install = if !allow_remote_download {
+        false
+    } else if mgs_bin.is_none() {
+        true
+    } else if options.force_upgrade {
+        if !upgraded_binary {
+            true
+        } else {
+            matches!(
+                resolve_latest_hub_installer(&repo).await,
+                Ok(rel) if release_is_newer_than_build(&rel.tag_name, seeded_build_info.as_ref())
+            )
+        }
+    } else {
+        false
+    };
+    if should_remote_windows_install {
         let script_url = format!(
             "https://raw.githubusercontent.com/{repo}/main/scripts/install.ps1"
         );
@@ -2987,7 +3189,7 @@ async fn provision_or_upgrade_windows_local_runtime(
     let bin_start = bin.clone();
     let host_arg = options.host.clone();
     let port_str = options.port.to_string();
-    let force_restart = options.force_upgrade;
+    let force_restart = options.force_upgrade || upgraded_binary;
     let app_clone = app.clone();
     let (start_logs, _) = tauri::async_runtime::spawn_blocking(move || {
         // Check if managed scheduled-task service is already installed; if so, restart/start via service manager
@@ -3093,11 +3295,15 @@ pub async fn provision_or_upgrade_local_runtime(
 
     // Seed bundled macOS/Linux binary into `~/.local/bin/mgs` first so fresh Desktop installs work 100% offline.
     let app_for_seed = app.clone();
+    let mut seed_upgraded = false;
+    let mut seeded_build_info: Option<MgsBinaryBuildInfo> = None;
     if let Ok(Ok(Some(outcome))) =
         tauri::async_runtime::spawn_blocking(move || ensure_seeded_local_mgs_binary(&app_for_seed))
             .await
     {
         if outcome.seeded {
+            seed_upgraded = outcome.upgraded;
+            seeded_build_info = outcome.build_info.clone();
             emit_log(
                 app,
                 &format!(
@@ -3114,6 +3320,7 @@ pub async fn provision_or_upgrade_local_runtime(
     let mgs_state = tauri::async_runtime::spawn_blocking(probe_local_mgs_state)
         .await
         .unwrap_or(TargetMgsState::Missing);
+    let mut effective_force_upgrade = options.force_upgrade;
     let installer = if should_fetch_installer_for_target(
         mgs_state,
         options.force_upgrade,
@@ -3121,19 +3328,34 @@ pub async fn provision_or_upgrade_local_runtime(
     ) {
         emit_log(app, "正在查询最新已发布的 Hub 独立安装包...", "stdout");
         match resolve_latest_hub_installer(&repo).await {
-            Ok(rel) => Some(rel),
-            Err(err) => {
-                if options.force_upgrade || matches!(mgs_state, TargetMgsState::Missing | TargetMgsState::Outdated) {
-                    return Err(format!("无法获取最新 Hub 安装包：{err}；请检查网络或 GitHub 访问后重试"));
-                }
+            Ok(rel) if !seed_upgraded || release_is_newer_than_build(&rel.tag_name, seeded_build_info.as_ref()) => {
+                Some(rel)
+            }
+            Ok(_) => {
+                effective_force_upgrade = false;
                 None
+            }
+            Err(err) => {
+                if seed_upgraded {
+                    effective_force_upgrade = false;
+                    None
+                } else if options.force_upgrade || matches!(mgs_state, TargetMgsState::Missing | TargetMgsState::Outdated) {
+                    return Err(format!("无法获取最新 Hub 安装包：{err}；请检查网络或 GitHub 访问后重试"));
+                } else {
+                    None
+                }
             }
         }
     } else {
+        if seed_upgraded {
+            effective_force_upgrade = false;
+        }
         None
     };
 
-    let script = build_hub_bootstrap_script(options, &repo, installer.as_ref())?;
+    let mut script_opts = options.clone();
+    script_opts.force_upgrade = effective_force_upgrade;
+    let script = build_hub_bootstrap_script_inner(&script_opts, &repo, installer.as_ref(), seed_upgraded)?;
     let app_clone = app.clone();
     let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("sh");
@@ -3159,6 +3381,161 @@ pub async fn provision_or_upgrade_local_runtime(
         logs,
         parsed,
     ))
+}
+
+async fn probe_local_hub_is_explicitly_idle(base_url: &str, bearer: Option<&str>) -> bool {
+    let clean_base = base_url.trim_end_matches('/');
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()
+    else {
+        return false;
+    };
+    let mut req = client.get(format!("{clean_base}/api/hub/state?scope=local"));
+    if let Some(tok) = bearer.filter(|t| !t.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let Ok(res) = req.send().await else {
+        return false;
+    };
+    if !res.status().is_success() {
+        return false;
+    }
+    let Ok(val) = res.json::<serde_json::Value>().await else {
+        return false;
+    };
+    is_hub_state_explicitly_idle(&val)
+}
+
+fn probe_detached_daemon_bind(bin: &Path, fallback_host: &str, fallback_port: u16) -> (String, u16) {
+    let mut cmd = Command::new(bin);
+    configure_hidden(&mut cmd);
+    cmd.args(["status", "--json"]).stdin(Stdio::null());
+    #[cfg(target_os = "macos")]
+    if let Some(login_path) = resolve_macos_login_shell_path() {
+        cmd.env("PATH", login_path);
+    }
+    let Ok(out) = cmd.output() else {
+        return (fallback_host.to_string(), fallback_port);
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return (fallback_host.to_string(), fallback_port);
+    };
+    let info = val.get("info").and_then(|v| v.as_object());
+    let host = info
+        .and_then(|i| i.get("hostname"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or(fallback_host)
+        .to_string();
+    let port = info
+        .and_then(|i| i.get("port"))
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(fallback_port);
+    (host, port)
+}
+
+fn restart_local_mgs_service(bin: &Path, host: &str, port: u16) -> Result<(), String> {
+    let mut status_cmd = Command::new(bin);
+    configure_hidden(&mut status_cmd);
+    status_cmd
+        .args(["service", "status", "--json"])
+        .stdin(Stdio::null());
+    #[cfg(target_os = "macos")]
+    if let Some(login_path) = resolve_macos_login_shell_path() {
+        status_cmd.env("PATH", login_path);
+    }
+    let has_service = status_cmd
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v.get("installed").and_then(|b| b.as_bool()))
+        .unwrap_or(false);
+
+    let mut cmd = Command::new(bin);
+    configure_hidden(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "macos")]
+    if let Some(login_path) = resolve_macos_login_shell_path() {
+        cmd.env("PATH", login_path);
+    }
+    if has_service {
+        cmd.args(["service", "restart"]);
+    } else {
+        let (bind_host, bind_port) = probe_detached_daemon_bind(bin, host, port);
+        let port_str = bind_port.to_string();
+        cmd.args(["restart", "--host", &bind_host, "--port", &port_str]);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("重启本机 Runtime 服务失败: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Synchronizes the Desktop-bundled `mgs-seed` binary on every launch (including upgrade installs
+/// over existing profiles) and restarts the running local Hub only after verifying it is an
+/// authenticated standalone binary install that is explicitly idle.
+pub async fn sync_local_bundled_seed_on_startup(
+    app: &AppHandle,
+    local_port: u16,
+    bearer: Option<&str>,
+) -> bool {
+    let app_for_seed = app.clone();
+    let Ok(Ok(Some(outcome))) =
+        tauri::async_runtime::spawn_blocking(move || ensure_seeded_local_mgs_binary(&app_for_seed))
+            .await
+    else {
+        return false;
+    };
+
+    if outcome.is_source_symlink {
+        return false;
+    }
+
+    let target_url = format!("http://127.0.0.1:{local_port}");
+    let probe = probe_hub_http(&target_url, bearer).await;
+    if !probe.reachable
+        || !probe.authenticated
+        || probe.install_mode.as_deref() != Some("binary")
+    {
+        return false;
+    }
+
+    let needs_restart = outcome.upgraded
+        || outcome
+            .build_info
+            .as_ref()
+            .is_some_and(|info| !running_hub_matches_binary(&probe, info));
+    if !needs_restart {
+        return false;
+    }
+
+    if !probe_local_hub_is_explicitly_idle(&target_url, bearer).await {
+        return false;
+    }
+
+    let bin_path = outcome.path.clone();
+    let restarted = tauri::async_runtime::spawn_blocking(move || {
+        restart_local_mgs_service(&bin_path, "127.0.0.1", local_port)
+    })
+    .await
+    .ok()
+    .is_some_and(|r| r.is_ok());
+
+    if restarted {
+        let _ = wait_for_hub_health(&target_url, Duration::from_secs(10)).await;
+    }
+    restarted
 }
 
 /// Runs install, legacy-node migration, or upgrade inside a WSL2 distro.
@@ -5471,5 +5848,60 @@ exit 0
         // Never overwrite a source-repo symlink (`bun link`).
         assert!(!should_seed_binary(None, Some("1.2.0"), true));
         assert!(!should_seed_binary(Some("1.0.0"), Some("9.9.9"), true));
+
+        // Same semver upgrades when bundled seed has a strictly newer buildTime (never downgrades).
+        let old_build = MgsBinaryBuildInfo {
+            version: "1.2.0".into(),
+            commit: Some("aaaa1111".into()),
+            build_time: Some("2026-12-29T05:00:00.000Z".into()),
+        };
+        let new_build = MgsBinaryBuildInfo {
+            version: "1.2.0".into(),
+            commit: Some("bbbb2222".into()),
+            build_time: Some("2026-12-30T01:00:00.000Z".into()),
+        };
+        let legacy_no_bt = MgsBinaryBuildInfo {
+            version: "1.2.0".into(),
+            commit: None,
+            build_time: None,
+        };
+        assert!(should_seed_binary_build(Some(&old_build), Some(&new_build), false));
+        assert!(should_seed_binary_build(Some(&legacy_no_bt), Some(&new_build), false));
+        assert!(!should_seed_binary_build(Some(&new_build), Some(&old_build), false));
+        assert!(!should_seed_binary_build(Some(&new_build), Some(&new_build), false));
+        assert!(!should_seed_binary_build(Some(&old_build), Some(&new_build), true));
+
+        // Running Hub mismatch detection compares version, commit, and buildTime cleanly.
+        let matching_probe = HttpHubProbe {
+            reachable: true,
+            authenticated: true,
+            hub_version: Some("1.2.0".into()),
+            hub_commit: Some("bbbb2222".into()),
+            hub_build_time: Some("2026-12-30T01:00:00.000Z".into()),
+            ..Default::default()
+        };
+        let stale_commit_probe = HttpHubProbe {
+            hub_commit: Some("aaaa1111".into()),
+            ..matching_probe.clone()
+        };
+        let stale_build_time_probe = HttpHubProbe {
+            hub_build_time: Some("2026-12-29T05:00:00.000Z".into()),
+            ..matching_probe.clone()
+        };
+        assert!(running_hub_matches_binary(&matching_probe, &new_build));
+        assert!(!running_hub_matches_binary(&stale_commit_probe, &new_build));
+        assert!(!running_hub_matches_binary(&stale_build_time_probe, &new_build));
+
+        // Explicit release comparison prevents downgrading a newer bundled seed.
+        assert!(release_is_newer_than_build("hub-v1.3.0", Some(&new_build)));
+        assert!(!release_is_newer_than_build("hub-v1.2.0", Some(&new_build)));
+        assert!(!release_is_newer_than_build("hub-v1.1.0", Some(&new_build)));
+
+        // Idle check is fail-closed when activeRuns is absent or non-empty.
+        assert!(is_hub_state_explicitly_idle(&serde_json::json!({ "activeRuns": [] })));
+        assert!(!is_hub_state_explicitly_idle(&serde_json::json!({})));
+        assert!(!is_hub_state_explicitly_idle(&serde_json::json!({
+            "activeRuns": [{ "id": "r1", "status": "running" }]
+        })));
     }
 }

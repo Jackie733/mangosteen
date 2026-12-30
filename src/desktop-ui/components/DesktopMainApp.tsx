@@ -1155,6 +1155,7 @@ export function DesktopMainApp() {
             summary,
           }));
         } else {
+          showDesktopToast(summary.title, "ok");
           setDeviceOps((prev) => {
             const next = new Map(prev);
             const cur = next.get(profileId);
@@ -1176,6 +1177,7 @@ export function DesktopMainApp() {
             prev ? { ...prev, running: false, title: `升级「${displayName}」失败` } : null,
           );
         } else {
+          showDesktopToast(`${classified.headline}：${classified.hint}`, "err");
           setDeviceOps((prev) => {
             const next = new Map(prev);
             const cur = next.get(profileId);
@@ -1985,6 +1987,9 @@ export function DesktopMainApp() {
                 initialProfileId={automationSeed?.profileId ?? sources.find((s) => automationCounts[s.profileId] > 0)?.profileId ?? activeSession?.profileId ?? null}
                 seed={automationSeed}
                 onChanged={() => setAutomationSeed(null)}
+                onUpgradeDevice={(id) => void handleUpgradeDevice(id, false)}
+                upgradingProfileIds={inFlightUpgrades}
+                onRefreshDevice={(id) => void refreshWorkspace(id)}
               />
             ) : (
               <div

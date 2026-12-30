@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { RotateCcw, TerminalSquare } from "lucide-react";
+import { ArrowUpCircle, RotateCcw, TerminalSquare } from "lucide-react";
 import { Badge } from "../../../web/components/ui/badge.tsx";
 import { Button } from "../../../web/components/ui/button.tsx";
 import { Switch } from "../../../web/components/ui/switch.tsx";
@@ -11,10 +11,14 @@ export function DeviceOperationalControls({
   source,
   onFeedback,
   onAfterRestart,
+  onUpgrade,
+  upgrading = false,
 }: {
   source: WorkspaceSourceSnapshot;
   onFeedback: (text: string, tone: StatusTone) => void;
   onAfterRestart: () => void;
+  onUpgrade?: () => void;
+  upgrading?: boolean;
 }) {
   const [baseUrl, setBaseUrl] = useState<string | null>(null);
   const [allowRemoteTerminal, setAllowRemoteTerminal] = useState<boolean | null>(null);
@@ -106,17 +110,32 @@ export function DeviceOperationalControls({
         )}
       </div>
 
-      <Button
-        size="xs"
-        variant="outline"
-        loading={restarting}
-        disabled={!baseUrl || restarting}
-        data-testid={`device-restart-hub-btn-${source.profileId}`}
-        onClick={() => void handleRestartHub()}
-      >
-        <RotateCcw aria-hidden="true" className="size-3" />
-        <span>重启服务</span>
-      </Button>
+      <div className="flex shrink-0 items-center gap-1.5">
+        {onUpgrade && (
+          <Button
+            size="xs"
+            variant="outline"
+            loading={upgrading}
+            disabled={upgrading || restarting}
+            data-testid={`device-upgrade-hub-btn-${source.profileId}`}
+            onClick={onUpgrade}
+          >
+            <ArrowUpCircle aria-hidden="true" className="size-3" />
+            <span>升级服务</span>
+          </Button>
+        )}
+        <Button
+          size="xs"
+          variant="outline"
+          loading={restarting}
+          disabled={!baseUrl || restarting || upgrading}
+          data-testid={`device-restart-hub-btn-${source.profileId}`}
+          onClick={() => void handleRestartHub()}
+        >
+          <RotateCcw aria-hidden="true" className="size-3" />
+          <span>重启服务</span>
+        </Button>
+      </div>
     </div>
   );
 }

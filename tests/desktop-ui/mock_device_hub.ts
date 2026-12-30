@@ -264,7 +264,14 @@ export function startMockDeviceHub(spec: MockDeviceHubSpec): RunningMockDeviceHu
         return jsonResponse(req, { required: false, authenticated: true });
       }
 
-      if (spec.automations && url.pathname.startsWith("/api/hub/automations")) {
+      if (url.pathname === "/api/hub/automations" || url.pathname.startsWith("/api/hub/automations/")) {
+        if (!spec.automations) {
+          return jsonResponse(
+            req,
+            { error: { code: "not_found", message: `未知接口: ${req.method} ${url.pathname}` } },
+            404,
+          );
+        }
         return handleAutomationApi(req, url.pathname, spec.automations).then((response) => {
           for (const [name, value] of Object.entries(corsHeadersFor(req))) response.headers.set(name, value);
           return response;
@@ -276,7 +283,7 @@ export function startMockDeviceHub(spec: MockDeviceHubSpec): RunningMockDeviceHu
           hubMode: true,
           runtimeId: spec.runtimeId,
           scope: url.searchParams.get("scope") || "local",
-          capabilities: ["scope-local"],
+          capabilities: spec.automations ? ["scope-local", "automations"] : ["scope-local"],
           activeProjectId,
           generalWorkspace: {
             id: GENERAL_WORKSPACE_ID,

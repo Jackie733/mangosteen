@@ -9,6 +9,18 @@ import type { AcpAgentsResponse, api, HubStateResponse } from "../web/api.ts";
 import { desktopIpc } from "./ipc.ts";
 import type { WorkspaceSourceSnapshot } from "./types.ts";
 
+export class DeviceApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "DeviceApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function deviceReqJson<T>(baseUrl: string, pathname: string, init?: RequestInit): Promise<T> {
   const base = baseUrl.replace(/\/+$/, "");
   const res = await fetch(`${base}${pathname}`, {
@@ -29,8 +41,12 @@ async function deviceReqJson<T>(baseUrl: string, pathname: string, init?: Reques
     }
   }
   if (!res.ok) {
-    const errObj = (parsed as { error?: { message?: string }; message?: string } | null);
-    throw new Error(errObj?.error?.message || errObj?.message || `HTTP ${res.status}`);
+    const errObj = (parsed as { error?: { code?: string; message?: string }; message?: string } | null);
+    throw new DeviceApiError(
+      errObj?.error?.message || errObj?.message || `HTTP ${res.status}`,
+      res.status,
+      errObj?.error?.code,
+    );
   }
   return parsed as T;
 }

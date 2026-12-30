@@ -54,6 +54,12 @@ describe("runtime_lease", () => {
       "runtime-id",
       "scope-local",
     ]);
+    expect(buildRuntimeCapabilities({ scopeLocal: true, automations: true })).toEqual([
+      "runtime-id",
+      "attached-runtime",
+      "scope-local",
+      "automations",
+    ]);
 
     expect(httpStatusForError(new MangosteenError("runtime_already_running", "busy"))).toBe(409);
     expect(httpStatusForError(new MangosteenError("corrupt_record", "corrupt"))).toBe(422);

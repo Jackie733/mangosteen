@@ -19,7 +19,8 @@ use crate::provisioner::{
     provision_local_mac_hub, provision_local_node, provision_or_migrate_ssh_runtime,
     provision_or_migrate_wsl_runtime, provision_or_upgrade_local_runtime, provision_ssh_hub,
     provision_ssh_node, provision_wsl_hub, provision_wsl_node, run_mobile_export_local,
-    run_mobile_export_on_ssh, run_mobile_export_on_wsl, set_wsl_keepalive, validate_port,
+    run_mobile_export_on_ssh, run_mobile_export_on_wsl, set_wsl_keepalive,
+    sync_local_bundled_seed_on_startup, validate_port,
     validate_ssh_forward_spec, validate_ssh_target, validate_wsl_distro_name,
     wait_for_hub_probe_with_scope_local, wait_for_hub_reachable, wake_wsl_and_probe,
     CliStatusProbe, DesktopEnvironmentInfo, DesktopUpdateCheckResult, HttpHubProbe,
@@ -3267,11 +3268,32 @@ fn emit_oob_state(app: &AppHandle, status: &str, message: Option<String>) {
 /// offline-seeds & starts the bundled `mgs-seed` binary so the user lands directly in a ready workspace.
 pub async fn bootstrap_local_oob_on_startup(app: AppHandle) {
     let state = app.state::<DesktopAppState>();
-    let should_run = {
+    let (should_run, existing_local_profile) = {
         let cfg = state.config.lock().unwrap();
-        cfg.profiles.is_empty()
+        let local_prof = cfg
+            .profiles
+            .iter()
+            .find(|p| matches!(p.kind, HubProfileKind::LocalMac | HubProfileKind::LocalWindows))
+            .cloned();
+        (cfg.profiles.is_empty(), local_prof)
     };
+
+    let sync_port = existing_local_profile
+        .as_ref()
+        .map(|p| profile_url_port(&p.url))
+        .unwrap_or_else(default_local_hub_port);
+    let sync_bearer = existing_local_profile
+        .as_ref()
+        .and_then(|p| load_hub_password(&state.config_dir, &p.id));
+    let restarted_local =
+        sync_local_bundled_seed_on_startup(&app, sync_port, sync_bearer.as_deref()).await;
+
     if !should_run {
+        if restarted_local {
+            if let Some(local_prof) = existing_local_profile.filter(|p| p.include_in_workspace) {
+                spawn_profile_watcher(app.clone(), local_prof.id);
+            }
+        }
         emit_oob_state(&app, "ready", None);
         return;
     }

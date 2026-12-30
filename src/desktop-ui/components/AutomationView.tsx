@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { Clock3, ExternalLink, Play, Plus, RefreshCw, Server } from "lucide-react";
+import { ArrowUpCircle, Clock3, ExternalLink, Play, Plus, RefreshCw, RotateCcw, Server } from "lucide-react";
 import type {
   AutomationAction,
   AutomationInput,
@@ -20,14 +20,14 @@ import {
   Dialog, DialogClose, DialogDescription, DialogFooter, DialogHeader,
   DialogPanel, DialogPopup, DialogTitle,
 } from "../../web/components/ui/dialog.tsx";
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../../web/components/ui/empty.tsx";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../../web/components/ui/empty.tsx";
 import { Input } from "../../web/components/ui/input.tsx";
 import { Label } from "../../web/components/ui/label.tsx";
 import { ScrollArea } from "../../web/components/ui/scroll-area.tsx";
 import { SimpleSelect } from "../../web/components/ui/select.tsx";
 import { Switch } from "../../web/components/ui/switch.tsx";
 import { Textarea } from "../../web/components/ui/textarea.tsx";
-import { createDeviceApi, resolveDeviceApiBaseUrl, type AutomationApi, type AutomationList } from "../deviceApi.ts";
+import { createDeviceApi, DeviceApiError, resolveDeviceApiBaseUrl, type AutomationApi, type AutomationList } from "../deviceApi.ts";
 import { desktopIpc, listenTauri } from "../ipc.ts";
 import { isLoopbackHostname } from "../logic.ts";
 import type { WorkspaceSourceSnapshot } from "../types.ts";
@@ -430,11 +430,22 @@ function RuleEditor({ editor, api, deviceName, unavailable, onRetry, onClose, on
   );
 }
 
-export function AutomationView({ sources, initialProfileId, seed, onChanged }: {
+export function AutomationView({
+  sources,
+  initialProfileId,
+  seed,
+  onChanged,
+  onUpgradeDevice,
+  upgradingProfileIds,
+  onRefreshDevice,
+}: {
   sources: WorkspaceSourceSnapshot[];
   initialProfileId: string | null;
   seed: AutomationSeed | null;
   onChanged: () => void;
+  onUpgradeDevice?: (profileId: string) => void;
+  upgradingProfileIds?: ReadonlySet<string>;
+  onRefreshDevice?: (profileId: string) => void;
 }) {
   const online = sources.filter((item) => item.status === "online" && !item.stale);
   const [selection, select] = useState(() => seed?.profileId ??
@@ -447,19 +458,29 @@ export function AutomationView({ sources, initialProfileId, seed, onChanged }: {
     [source?.profileId, source?.generation, source?.apiBaseUrl]);
   const [loaded, setLoaded] = useState<(AutomationList & { endpoint: typeof endpoint; api: AutomationApi }) | null>(null);
   const [error, setError] = useState("");
+  const [unsupported, setUnsupported] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [restarting, setRestarting] = useState(false);
   const [revision, refresh] = useReducer((value) => value + 1, 0);
   const current = endpoint && loaded?.endpoint === endpoint ? loaded : null;
+  const isUpgrading = Boolean(source && upgradingProfileIds?.has(source.profileId));
 
   useEffect(() => listenTauri<{ profileId: string }>("desktop:automation-updated", (event) => {
     if (event.profileId === profileId) refresh();
   }), [profileId]);
 
   useEffect(() => {
-    if (!endpoint) return;
+    if (!endpoint) {
+      setLoaded(null);
+      setUnsupported(false);
+      setLoading(false);
+      setError("");
+      return;
+    }
     let cancelled = false;
     let timer: number;
     setLoading(true);
+    setUnsupported(false);
     setError("");
     async function load(target: NonNullable<typeof endpoint>) {
       try {
@@ -470,6 +491,7 @@ export function AutomationView({ sources, initialProfileId, seed, onChanged }: {
         async function poll() {
           const { rules, loadFailures } = await api.listAutomations();
           if (cancelled) return;
+          setUnsupported(false);
           setLoaded({ endpoint: target, api, rules, loadFailures });
           setLoading(false);
           if (rules.some((rule) => rule.running)) timer = window.setTimeout(() => void poll().catch(failed), 2000);
@@ -482,12 +504,39 @@ export function AutomationView({ sources, initialProfileId, seed, onChanged }: {
     function failed(err: unknown) {
       if (cancelled) return;
       setLoaded(null);
-      setError(err instanceof Error ? err.message : "读取自动化失败");
+      if (
+        err instanceof DeviceApiError &&
+        (err.status === 404 || err.code === "not_found" || err.code === "capability_unsupported")
+      ) {
+        setUnsupported(true);
+        setError("");
+      } else {
+        setUnsupported(false);
+        setError(err instanceof Error ? err.message : "读取自动化失败");
+      }
       setLoading(false);
     }
     void load(endpoint);
     return () => { cancelled = true; window.clearTimeout(timer); };
   }, [endpoint, revision]);
+
+  async function restartDevice() {
+    if (!source || restarting) return;
+    setRestarting(true);
+    setError("");
+    try {
+      const baseUrl = await resolveDeviceApiBaseUrl(source);
+      await createDeviceApi(baseUrl).restartHub();
+      window.setTimeout(() => {
+        onRefreshDevice?.(source.profileId);
+        refresh();
+      }, 1500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "重启 Hub 服务失败");
+    } finally {
+      setRestarting(false);
+    }
+  }
 
   function changed() {
     refresh();
@@ -533,6 +582,45 @@ export function AutomationView({ sources, initialProfileId, seed, onChanged }: {
                 <EmptyDescription>请先连接设备，或选择其他在线设备。</EmptyDescription>
               </EmptyHeader>
             </Empty>
+          ) : unsupported ? (
+            <div className="space-y-4">
+              {error && <ErrorAlert message={error} />}
+              <Empty className="py-16" data-testid="automation-unsupported">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon"><Clock3 aria-hidden="true" /></EmptyMedia>
+                  <EmptyTitle>「{source.name}」的 Hub 服务暂不支持自动化</EmptyTitle>
+                  <EmptyDescription>请升级或重启该设备的 Hub 服务后重试。</EmptyDescription>
+                </EmptyHeader>
+                <EmptyContent className="flex-row flex-wrap justify-center gap-2">
+                  {source.kind !== "manual_url" && onUpgradeDevice && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="default"
+                      loading={isUpgrading}
+                      disabled={isUpgrading || restarting}
+                      data-testid="automation-upgrade-btn"
+                      onClick={() => onUpgradeDevice(source.profileId)}
+                    >
+                      <ArrowUpCircle aria-hidden="true" />
+                      升级服务
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    loading={restarting}
+                    disabled={restarting || isUpgrading}
+                    data-testid="automation-restart-btn"
+                    onClick={() => void restartDevice()}
+                  >
+                    <RotateCcw aria-hidden="true" />
+                    重启服务
+                  </Button>
+                </EmptyContent>
+              </Empty>
+            </div>
           ) : (
             <>
               {error ? <ErrorAlert message={error} /> : current && current.loadFailures > 0 && (
@@ -560,7 +648,7 @@ export function AutomationView({ sources, initialProfileId, seed, onChanged }: {
           )}
         </div>
       </ScrollArea>
-      {editor && (
+      {editor && !unsupported && (
         <RuleEditor editor={editor} api={current?.api ?? null} deviceName={deviceName}
           unavailable={!source ? "目标设备已离线。请等待原设备重新连接，或取消编辑。" : error}
           onRetry={source && error ? refresh : undefined}

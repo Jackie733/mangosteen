@@ -158,7 +158,11 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
   const hubDir = resolveHubDir();
   const runtimeId = options.runtimeId ?? ensureRuntimeId(hubDir);
   const instanceNonce = options.instanceNonce ?? readRuntimeLockRecord(hubDir)?.instanceNonce ?? randomUUID();
-  const runtimeCapabilities = buildRuntimeCapabilities({ scopeLocal: true, attachedRuntime: true });
+  const runtimeCapabilities = buildRuntimeCapabilities({
+    scopeLocal: true,
+    attachedRuntime: true,
+    automations: hubMode,
+  });
   if (!isLoopbackBind(hostname)) ensureAuthCredentials(hubDir);
   const isAuthenticated = createSessionVerifier(hubDir);
   const isHubAuthHeader = createHubAuthorizationMatcher(hubDir);
@@ -615,7 +619,7 @@ export async function startMangosteenServer(options: StartMangosteenServerOption
       },
       publishEvent: (ev) => broadcastUi(ev, "local"),
       subscribeEvents: (handler) => eventBus.subscribe(outboundEventFilter, (ev) => handler(ev)),
-      capabilities: runtimeCapabilities,
+      capabilities: buildRuntimeCapabilities({ scopeLocal: true, attachedRuntime: true }),
       onStatusChange: (status, detail) => {
         if (attemptGen !== exportAttemptGen) return;
         if (status === "connected") {

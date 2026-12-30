@@ -174,6 +174,7 @@ export function createHubApiHandler(context: HubApiContext) {
     buildRuntimeCapabilities({
       scopeLocal: true,
       attachedRuntime: runtimeRole === "hub" || attachedMode,
+      automations: Boolean(context.automations),
     });
 
   const localNodeName = (): string => os.hostname() || "本机";
@@ -411,6 +412,7 @@ export function createHubApiHandler(context: HubApiContext) {
         schemaVersion: 7,
         version: versionInfo.version,
         commit: versionInfo.commit,
+        buildTime: versionInfo.buildTime,
         installMode: versionInfo.installMode,
         protocolVersion: versionInfo.protocolVersion,
         runtimeId: resolvedRuntimeId,

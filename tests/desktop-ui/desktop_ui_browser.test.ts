@@ -41,7 +41,7 @@ function buildMockFixtures() {
       lastSeenAt: now - 30_000,
       error: null,
       hubVersion: "1.2.0",
-      capabilities: ["scope-local"],
+      capabilities: ["scope-local", "automations"],
       bridgeUrl: "http://wsl111.localhost:4319",
       legacyAggregatedUrl: null,
       localServiceStatus: { state: "running", version: "1.2.0", pid: 4821, detail: "systemd user" },
@@ -1423,8 +1423,15 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
         id: "task-desktop01", title: "巡检", branch: "review", baseBranch: "main", userPrompt: prompt, assistantReply: "1 项",
       }] }],
     });
+    const legacyDevice = startMockDeviceHub({
+      profileId: "ssh-ubuntu", runtimeId: "22222222-2222-2222-2222-222222222222", deviceName: "Ubuntu 构建机", generation: 2,
+      projects: [],
+    });
     const { page, consoleErrors, pageErrors } = await openPage("/", { width: 1360, height: 900 }, {
-      bridgeRoutes: { "wsl-ubuntu": { apiBaseUrl: device.url, runtimeId: "11111111-1111-1111-1111-111111111111", generation: 3 } },
+      bridgeRoutes: {
+        "wsl-ubuntu": { apiBaseUrl: device.url, runtimeId: "11111111-1111-1111-1111-111111111111", generation: 3 },
+        "ssh-ubuntu": { apiBaseUrl: legacyDevice.url, runtimeId: "22222222-2222-2222-2222-222222222222", generation: 2 },
+      },
     });
     page.setDefaultTimeout(5_000);
     const click = async (selector: string) => {
@@ -1483,10 +1490,19 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await action("确认删除");
       await page.waitForFunction(() => document.body.innerText.includes("还没有自动化"));
       expect(automations.list()).toEqual([]);
-      await assertCleanLayout(page, consoleErrors, pageErrors);
+      // Switching to a legacy device returning 404 for /api/hub/automations shows upgrade/restart CTA instead of raw 404 error.
+      await click('[data-testid="automation-device"]');
+      await click('[role="option"][data-value="ssh-ubuntu"]');
+      await page.waitForSelector('[data-testid="automation-unsupported"]');
+      await page.waitForSelector('[data-testid="automation-upgrade-btn"]');
+      await page.waitForSelector('[data-testid="automation-restart-btn"]');
+      // Filter expected browser console 404 log from probing legacy Hub /api/hub/automations
+      const unexpectedConsoleErrors = consoleErrors.filter((m) => !m.includes("404 (Not Found)"));
+      await assertCleanLayout(page, unexpectedConsoleErrors, pageErrors);
     } finally {
       await page.close();
       device.stop();
+      legacyDevice.stop();
       automations.stop();
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -2029,8 +2045,10 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       await page.waitForSelector('[data-testid="settings-section-connections"]');
       // Old nested "服务设置" button must be completely gone from Devices section
       expect(await page.$('[data-testid="device-service-settings-btn-wsl-ubuntu"]')).toBeNull();
-      // Device operational controls (remote terminal toggle + restart button) live inline in Devices
+      // Device operational controls (remote terminal toggle + upgrade + restart buttons) live inline in Devices
       await page.waitForSelector('[data-testid="device-ops-strip-wsl-ubuntu"]');
+      await page.waitForSelector('[data-testid="device-upgrade-hub-btn-wsl-ubuntu"]');
+      await page.waitForSelector('[data-testid="device-restart-hub-btn-wsl-ubuntu"]');
 
       // Verify all 7 top-level flat navigation items exist and legacy "设备节点" does not
       const navIds = await page.$$eval('[data-testid="settings-nav"] [data-testid^="settings-nav-"]', (els) =>

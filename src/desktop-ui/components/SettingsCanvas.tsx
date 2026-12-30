@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowUpCircle,
   ArrowUpRight,
   Bell,
   ChevronDown,
@@ -913,6 +914,16 @@ export function SettingsCanvas({
                                         <span>刷新状态</span>
                                       </MenuItem>
                                     )}
+                                    {profile.kind !== "manual_url" && primaryAction !== "upgrade" && (
+                                      <MenuItem
+                                        disabled={isBusy}
+                                        data-testid={`profile-menu-upgrade-${profile.id}`}
+                                        onClick={() => onUpgradeProfile(profile.id)}
+                                      >
+                                        <ArrowUpCircle aria-hidden="true" className="size-3.5" />
+                                        <span>升级服务</span>
+                                      </MenuItem>
+                                    )}
                                     {canConfigureMobileExport && matchedSource && (
                                       <MenuItem
                                         onClick={() => onConfigureMobileExport(matchedSource)}
@@ -1114,6 +1125,12 @@ export function SettingsCanvas({
                                     source={matchedSource}
                                     onFeedback={onShowFeedback}
                                     onAfterRestart={() => onReconnectProfile(profile.id)}
+                                    onUpgrade={
+                                      profile.kind !== "manual_url"
+                                        ? () => onUpgradeProfile(profile.id)
+                                        : undefined
+                                    }
+                                    upgrading={isUpgrading}
                                   />
                                 )}
                               </div>

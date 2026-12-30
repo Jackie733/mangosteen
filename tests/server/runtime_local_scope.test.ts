@@ -1434,7 +1434,7 @@ describe("M0 & M2 Runtime Identity, Local Scope, Outbound Export & Security Boun
     };
     expect(statusJson.running).toBe(true);
     expect(statusJson.runtimeId).toBe(wsl.runtimeId);
-    expect(statusJson.capabilities).toEqual(["runtime-id", "attached-runtime", "scope-local"]);
+    expect(statusJson.capabilities).toEqual(["runtime-id", "attached-runtime", "scope-local", "automations"]);
     expect(statusJson.info.port).toBe(wsl.port);
 
     // 3. Configure node_client.json via real CLI `--save-only` (outbound export still disabled).
