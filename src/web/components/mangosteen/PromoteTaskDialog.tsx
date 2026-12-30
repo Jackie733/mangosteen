@@ -12,7 +12,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { GENERAL_WORKSPACE_ID, type TaskDetail } from "../../../core/types.ts";
-import { api, type HubProjectSummary } from "../../api.ts";
+import { api } from "../../api.ts";
 import { cn } from "../../lib/utils.ts";
 import { invalidateProjectTasks, queryClient, qk, useHubStateQuery } from "../../queries.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
@@ -33,6 +33,19 @@ import { Input } from "../ui/input.tsx";
 import { Label } from "../ui/label.tsx";
 import { Switch } from "../ui/switch.tsx";
 import { Textarea } from "../ui/textarea.tsx";
+import { useDesktopComposerContext } from "./DesktopComposerContext.tsx";
+
+interface PromoteProjectOption {
+  key: string;
+  id: string;
+  name: string;
+  root: string;
+  isGitRepo: boolean;
+  offline: boolean;
+  deviceBadge: string | null;
+  profileId: string | null;
+  testId: string;
+}
 
 export function PromoteTaskDialog({
   open,
@@ -51,14 +64,54 @@ export function PromoteTaskDialog({
   const setAddProjectOpen = useUiStore((s) => s.setAddProjectOpen);
   const showToast = useUiStore((s) => s.showToast);
   const patchDraft = useDraftStore((s) => s.patchDraft);
+  const desktopCtx = useDesktopComposerContext();
 
   const { data: hub } = useHubStateQuery(open);
-  const projects = useMemo<HubProjectSummary[]>(
-    () => (hub?.hubMode ? (hub.projects ?? []) : []),
-    [hub?.hubMode, hub?.projects],
-  );
+  const isDesktopMode = Boolean(desktopCtx?.onPromoteTask);
+  const projects = useMemo<PromoteProjectOption[]>(() => {
+    if (desktopCtx && isDesktopMode) {
+      const showDeviceBadge = desktopCtx.devices.length > 1;
+      const list = desktopCtx.projects
+        .filter((p) => !p.isGeneral && p.projectId !== GENERAL_WORKSPACE_ID)
+        .map((p): PromoteProjectOption => ({
+          key: `${p.profileId}::${p.projectId}`,
+          id: p.projectId,
+          name: p.projectName,
+          root: p.root || "",
+          isGitRepo: p.isGitRepo !== false,
+          offline: !p.online,
+          deviceBadge:
+            showDeviceBadge || p.profileId !== desktopCtx.activeProfileId ? p.profileName : null,
+          profileId: p.profileId,
+          testId: `promote-project-option-${p.profileId}-${p.projectId}`,
+        }));
+      // Online projects first, active device first within online, then alphabetical.
+      list.sort((a, b) => {
+        if (a.offline !== b.offline) return a.offline ? 1 : -1;
+        const aActive = a.profileId === desktopCtx.activeProfileId;
+        const bActive = b.profileId === desktopCtx.activeProfileId;
+        if (aActive !== bActive) return aActive ? -1 : 1;
+        const nameCmp = a.name.localeCompare(b.name, "zh-CN");
+        if (nameCmp !== 0) return nameCmp;
+        return (a.deviceBadge ?? "").localeCompare(b.deviceBadge ?? "", "zh-CN");
+      });
+      return list;
+    }
+    const hubProjects = hub?.hubMode ? (hub.projects ?? []) : [];
+    return hubProjects.map((p): PromoteProjectOption => ({
+      key: p.id,
+      id: p.id,
+      name: p.name,
+      root: p.root,
+      isGitRepo: p.isGitRepo,
+      offline: p.nodeOnline === false,
+      deviceBadge: p.nodeId && p.nodeId !== "local" ? (p.nodeName || p.nodeId) : null,
+      profileId: null,
+      testId: `promote-project-option-${p.id}`,
+    }));
+  }, [desktopCtx, hub?.hubMode, hub?.projects, isDesktopMode]);
 
-  const [targetProjectId, setTargetProjectId] = useState<string>("");
+  const [targetProjectKey, setTargetProjectKey] = useState<string>("");
   const [title, setTitle] = useState("");
   const [useWorktree, setUseWorktree] = useState(true);
   const [closeSource, setCloseSource] = useState(true);
@@ -87,22 +140,22 @@ export function PromoteTaskDialog({
   // Preserve user's explicit selection even if its node disconnects; only initialize or recover when removed.
   useEffect(() => {
     if (!open) return;
-    setTargetProjectId((prev) => {
-      if (prev && projects.some((p) => p.id === prev)) return prev;
-      return (projects.find((p) => p.nodeOnline !== false) ?? projects[0])?.id ?? "";
+    setTargetProjectKey((prev) => {
+      if (prev && projects.some((p) => p.key === prev)) return prev;
+      return (projects.find((p) => !p.offline) ?? projects[0])?.key ?? "";
     });
   }, [open, projects]);
 
   const selectedProject = useMemo(
-    () => projects.find((p) => p.id === targetProjectId) ?? null,
-    [projects, targetProjectId],
+    () => projects.find((p) => p.key === targetProjectKey) ?? null,
+    [projects, targetProjectKey],
   );
-  const selectedOffline = selectedProject?.nodeOnline === false;
+  const selectedOffline = selectedProject?.offline === true;
 
   useEffect(() => {
     if (!selectedProject) return;
     setUseWorktree(selectedProject.isGitRepo);
-  }, [selectedProject?.id, selectedProject?.isGitRepo]);
+  }, [selectedProject?.key, selectedProject?.isGitRepo]);
 
   const uniqueAttachmentCount = useMemo(() => {
     const ids = new Set<string>();
@@ -122,25 +175,51 @@ export function PromoteTaskDialog({
     try {
       const trimmedPrompt = initialPrompt.trim();
       const effectiveCloseSource = !isSourceClosed && !closeBlockedReason && closeSource;
-      const res = await api.promoteTask(
-        detail.state.id,
-        {
-          targetProjectId: selectedProject.id,
-          title: title.trim() || detail.state.title,
-          useWorktree: selectedProject.isGitRepo ? useWorktree : false,
-          closeSource: effectiveCloseSource,
-          ...(trimmedPrompt ? { initialPrompt: trimmedPrompt } : {}),
-        },
-        projectId,
+      const isCrossDevice = Boolean(
+        desktopCtx?.onPromoteTask &&
+          selectedProject.profileId &&
+          selectedProject.profileId !== desktopCtx.activeProfileId,
       );
-      await queryClient.invalidateQueries({ queryKey: qk.hub });
-      invalidateProjectTasks(res.projectId, res.detail.state.id);
+      const res =
+        desktopCtx?.onPromoteTask && selectedProject.profileId
+          ? await desktopCtx.onPromoteTask({
+              sourceTaskId: detail.state.id,
+              targetProfileId: selectedProject.profileId,
+              targetProjectId: selectedProject.id,
+              targetProjectName: selectedProject.name,
+              title: title.trim() || detail.state.title,
+              useWorktree: selectedProject.isGitRepo ? useWorktree : false,
+              closeSource: effectiveCloseSource,
+              ...(trimmedPrompt ? { initialPrompt: trimmedPrompt } : {}),
+            })
+          : await api.promoteTask(
+              detail.state.id,
+              {
+                targetProjectId: selectedProject.id,
+                title: title.trim() || detail.state.title,
+                useWorktree: selectedProject.isGitRepo ? useWorktree : false,
+                closeSource: effectiveCloseSource,
+                ...(trimmedPrompt ? { initialPrompt: trimmedPrompt } : {}),
+              },
+              projectId,
+            );
       invalidateProjectTasks(projectId ?? GENERAL_WORKSPACE_ID, detail.state.id);
-      if (res.dispatchError && trimmedPrompt) {
-        patchDraft(res.detail.state.id, { text: trimmedPrompt });
-      }
       onOpenChange(false);
-      selectTask(res.detail.state.id, res.projectId);
+      if (isCrossDevice && selectedProject.profileId && desktopCtx?.onOpenCrossDeviceTask) {
+        desktopCtx.onOpenCrossDeviceTask({
+          profileId: selectedProject.profileId,
+          projectId: res.projectId,
+          taskId: res.detail.state.id,
+          ...(res.dispatchError && trimmedPrompt ? { preserveDraftText: trimmedPrompt } : {}),
+        });
+      } else {
+        if (res.dispatchError && trimmedPrompt) {
+          patchDraft(res.detail.state.id, { text: trimmedPrompt });
+        }
+        await queryClient.invalidateQueries({ queryKey: qk.hub });
+        invalidateProjectTasks(res.projectId, res.detail.state.id);
+        selectTask(res.detail.state.id, res.projectId);
+      }
       if (res.sourceUpdateError) {
         const extra = res.dispatchError ? `；且首条消息发送失败：${res.dispatchError}` : "";
         showToast(
@@ -155,6 +234,8 @@ export function PromoteTaskDialog({
         showToast(`已转入项目「${res.projectName}」（原会话存在待执行指令，已保持打开）`, "success");
       } else if (res.sourceCloseSkippedReason === "size_limit") {
         showToast(`已转入项目「${res.projectName}」（原会话记录接近容量上限，已保留原样）`, "success");
+      } else if (res.sourceCloseSkippedReason === "stale_revision") {
+        showToast(`已转入项目「${res.projectName}」（导出后原会话有新变动，已保持打开）`, "success");
       } else if (res.sourceClosed && !isSourceClosed) {
         showToast(`已转入项目「${res.projectName}」，原通用会话已关闭归档`, "success");
       } else {
@@ -210,19 +291,18 @@ export function PromoteTaskDialog({
                   className="flex max-h-44 flex-col gap-2 overflow-y-auto pr-1"
                 >
                   {projects.map((proj) => {
-                    const active = selectedProject?.id === proj.id;
-                    const offline = proj.nodeOnline === false;
-                    const isRemote = Boolean(proj.nodeId && proj.nodeId !== "local");
+                    const active = selectedProject?.key === proj.key;
+                    const offline = proj.offline;
                     const Icon = proj.isGitRepo ? FolderGit2 : Folder;
                     return (
                       <button
-                        key={proj.id}
+                        key={proj.key}
                         type="button"
                         role="radio"
                         aria-checked={active}
                         disabled={offline}
-                        data-testid={`promote-project-option-${proj.id}`}
-                        onClick={() => setTargetProjectId(proj.id)}
+                        data-testid={proj.testId}
+                        onClick={() => setTargetProjectKey(proj.key)}
                         className={cn(
                           "flex w-full items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                           offline
@@ -236,15 +316,17 @@ export function PromoteTaskDialog({
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
                             <span className="truncate text-sm font-medium text-foreground">{proj.name}</span>
-                            {isRemote && (
+                            {proj.deviceBadge && (
                               <Badge size="sm" variant={offline ? "outline" : "secondary"} className="shrink-0">
-                                {proj.nodeName || proj.nodeId}{offline ? " · 离线" : ""}
+                                {proj.deviceBadge}{offline ? " · 离线" : ""}
                               </Badge>
                             )}
                           </div>
-                          <div className="truncate font-mono text-xs text-muted-foreground" title={proj.root}>
-                            {proj.root}
-                          </div>
+                          {proj.root && (
+                            <div className="truncate font-mono text-xs text-muted-foreground" title={proj.root}>
+                              {proj.root}
+                            </div>
+                          )}
                         </div>
                         {active && !offline && <Check aria-hidden="true" className="size-4 shrink-0 text-brand" />}
                       </button>

@@ -22,6 +22,14 @@ fn default_mcp_scope() -> String {
     "all".to_string()
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopAppPreferencesView {
@@ -32,6 +40,7 @@ pub struct DesktopAppPreferencesView {
     pub webhook_url: String,
     pub public_base_url: String,
     pub webhook_configured: bool,
+    pub default_general_profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -42,6 +51,8 @@ pub struct UpdateAppPreferencesInput {
     pub webhook_enabled: Option<bool>,
     pub webhook_url: Option<String>,
     pub public_base_url: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub default_general_profile_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -189,6 +200,7 @@ pub fn build_app_preferences_view(cfg: &DesktopConfig) -> DesktopAppPreferencesV
         webhook_url: wh.webhook_url,
         public_base_url: wh.public_base_url,
         webhook_configured: cfg.webhook.is_some(),
+        default_general_profile_id: cfg.default_general_profile_id.clone(),
     }
 }
 
@@ -264,6 +276,17 @@ pub fn apply_preferences_update(
             return Err("启用 Webhook 推送前请填写 Webhook URL".to_string());
         }
         next.webhook = Some(wh);
+    }
+    if let Some(default_general_opt) = input.default_general_profile_id {
+        let normalized = default_general_opt
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        if let Some(ref pid) = normalized {
+            if !next.profiles.iter().any(|p| &p.id == pid) {
+                return Err("所选默认通用对话设备不存在".to_string());
+            }
+        }
+        next.default_general_profile_id = normalized;
     }
     *cfg = next;
     Ok(())
@@ -905,6 +928,7 @@ mod tests {
                 webhook_enabled: Some(true),
                 webhook_url: Some("".into()),
                 public_base_url: None,
+                default_general_profile_id: None,
             },
         );
         assert!(err.is_err());
@@ -920,6 +944,7 @@ mod tests {
                 webhook_enabled: Some(true),
                 webhook_url: Some("https://open.feishu.cn/open-apis/bot/v2/hook/abc".into()),
                 public_base_url: Some("mangosteen://open/".into()),
+                default_general_profile_id: None,
             },
         )
         .unwrap();
@@ -931,6 +956,62 @@ mod tests {
         assert!(view.webhook_enabled);
         assert!(view.webhook_configured);
         assert_eq!(view.public_base_url, "mangosteen://open");
+        assert_eq!(view.default_general_profile_id, None);
+    }
+
+    #[test]
+    fn default_general_profile_preference_validates_and_clears() {
+        let mut cfg = DesktopConfig::default();
+        cfg.profiles.push(crate::profiles::HubProfile {
+            id: "local-mac".into(),
+            name: "本机 macOS".into(),
+            url: "http://127.0.0.1:4318".into(),
+            kind: crate::profiles::HubProfileKind::LocalMac,
+            wsl_distro: None,
+            ssh_target: None,
+            ssh_remote_port: None,
+            use_ssh_tunnel: false,
+            runtime_id: None,
+            include_in_workspace: true,
+            wsl_keepalive_enabled: false,
+            fallback_bridge_port: None,
+            created_at: 1,
+            updated_at: 1,
+        });
+
+        // Unknown profile ID is rejected cleanly.
+        assert!(apply_preferences_update(
+            &mut cfg,
+            UpdateAppPreferencesInput {
+                default_general_profile_id: Some(Some("non-existent".into())),
+                ..Default::default()
+            },
+        )
+        .is_err());
+        assert_eq!(cfg.default_general_profile_id, None);
+
+        // Existing profile ID is accepted.
+        apply_preferences_update(
+            &mut cfg,
+            UpdateAppPreferencesInput {
+                default_general_profile_id: Some(Some("local-mac".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.default_general_profile_id.as_deref(), Some("local-mac"));
+
+        // Omitting field preserves existing selection.
+        let omitted: UpdateAppPreferencesInput = serde_json::from_str(r#"{"notificationsEnabled":false}"#).unwrap();
+        assert!(omitted.default_general_profile_id.is_none());
+        apply_preferences_update(&mut cfg, omitted).unwrap();
+        assert_eq!(cfg.default_general_profile_id.as_deref(), Some("local-mac"));
+
+        // Explicit null clears back to auto.
+        let clear: UpdateAppPreferencesInput = serde_json::from_str(r#"{"defaultGeneralProfileId":null}"#).unwrap();
+        assert_eq!(clear.default_general_profile_id, Some(None));
+        apply_preferences_update(&mut cfg, clear).unwrap();
+        assert_eq!(cfg.default_general_profile_id, None);
     }
 
     #[test]

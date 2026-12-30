@@ -297,6 +297,8 @@ export interface TaskPromotionRecord {
   taskId: string;
   taskTitle: string;
   promotedAt: number;
+  /** Optional target Desktop device profile ID when promoted across distinct Hubs. */
+  profileId?: string;
 }
 
 export const TASK_HANDOFF_ORIGIN_MODES = ["base", "current_branch", "current_state"] as const;

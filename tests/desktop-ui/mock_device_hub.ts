@@ -27,6 +27,13 @@ export interface MockDeviceHubSpec {
   deviceName: string;
   generation: number;
   projects: MockDeviceProjectSpec[];
+  generalTasks?: Array<{
+    id: string;
+    title: string;
+    userPrompt: string;
+    assistantReply: string;
+    planMarkdown?: string | null;
+  }>;
   automations?: AutomationService;
 }
 
@@ -178,6 +185,30 @@ export function startMockDeviceHub(spec: MockDeviceHubSpec): RunningMockDeviceHu
   detailsByProject.set(GENERAL_WORKSPACE_ID, new Map());
   summariesByProject.set(GENERAL_WORKSPACE_ID, []);
 
+  if (spec.generalTasks && spec.generalTasks.length > 0) {
+    const genMap = detailsByProject.get(GENERAL_WORKSPACE_ID)!;
+    const genList = summariesByProject.get(GENERAL_WORKSPACE_ID)!;
+    for (const gt of spec.generalTasks) {
+      const detail = buildTaskDetail(
+        {
+          id: gt.id,
+          title: gt.title,
+          branch: "",
+          baseBranch: "",
+          userPrompt: gt.userPrompt,
+          assistantReply: gt.assistantReply,
+          diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+        },
+        "/tmp/general",
+        now,
+      );
+      detail.state.worktree = { enabled: false, branchMode: "main_dir", branchOwned: false, branch: null, baseBranch: null, baseHead: null, path: null };
+      detail.planMarkdown = gt.planMarkdown ?? null;
+      genMap.set(gt.id, detail);
+      genList.push(buildTaskSummary(detail));
+    }
+  }
+
   for (const proj of spec.projects) {
     const taskMap = new Map<string, TaskDetail>();
     const list: TaskSummary[] = [];
@@ -242,7 +273,7 @@ export function startMockDeviceHub(spec: MockDeviceHubSpec): RunningMockDeviceHu
         sockets.delete(ws);
       },
     },
-    fetch(req, srv) {
+    async fetch(req, srv) {
       const url = new URL(req.url);
       if (req.method === "OPTIONS") {
         return new Response(null, { status: 204, headers: corsHeadersFor(req) });
@@ -289,10 +320,10 @@ export function startMockDeviceHub(spec: MockDeviceHubSpec): RunningMockDeviceHu
             id: GENERAL_WORKSPACE_ID,
             kind: "general",
             name: "通用会话",
-            openCount: 0,
+            openCount: (summariesByProject.get(GENERAL_WORKSPACE_ID) ?? []).length,
             attentionCount: 0,
             runningCount: 0,
-            openTasks: [],
+            openTasks: summariesByProject.get(GENERAL_WORKSPACE_ID) ?? [],
           },
           nodes: [
             {
@@ -431,6 +462,110 @@ export function startMockDeviceHub(spec: MockDeviceHubSpec): RunningMockDeviceHu
       if (url.pathname === "/api/tasks" && req.method === "GET") {
         const items = summariesByProject.get(projectId ?? "") ?? [];
         return jsonResponse(req, { items });
+      }
+
+      if (url.pathname === "/api/tasks/import-promoted" && req.method === "POST") {
+        const body = (await req.json().catch(() => ({}))) as {
+          title?: string;
+          planMarkdown?: string | null;
+          compactedSummary?: string | null;
+          systemNotice?: string | null;
+        };
+        const targetProj = spec.projects.find((p) => p.id === projectId) ?? spec.projects[0];
+        const targetPid = targetProj?.id ?? projectId ?? "demo";
+        const newId = `task-prom${Math.floor(Math.random() * 9000 + 1000)}`;
+        const detail = buildTaskDetail(
+          {
+            id: newId,
+            title: body.title || "转入任务",
+            branch: `feat/${newId}`,
+            baseBranch: targetProj?.defaultBranch ?? "main",
+            userPrompt: "已从跨设备通用对话转入",
+            assistantReply: body.systemNotice || "已继承通用对话上下文",
+            diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+          },
+          targetProj?.root ?? "/tmp",
+          Date.now(),
+        );
+        detail.planMarkdown = body.planMarkdown ?? null;
+        detail.state.compactedSummary = body.compactedSummary ?? undefined;
+        if (body.systemNotice) {
+          detail.state.messages = [
+            {
+              id: `${newId}-sys`,
+              role: "system",
+              text: body.systemNotice,
+              at: Date.now(),
+            },
+          ];
+        }
+        const taskMap = detailsByProject.get(targetPid) ?? new Map<string, TaskDetail>();
+        taskMap.set(newId, detail);
+        detailsByProject.set(targetPid, taskMap);
+        const list = summariesByProject.get(targetPid) ?? [];
+        list.unshift(buildTaskSummary(detail));
+        summariesByProject.set(targetPid, list);
+        return jsonResponse(
+          req,
+          {
+            detail,
+            copiedPlan: Boolean(body.planMarkdown),
+            copiedAttachmentsCount: 0,
+            hasSummary: Boolean(body.compactedSummary),
+            dispatch: null,
+          },
+          201,
+        );
+      }
+
+      const promoteBundleMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/promote-bundle$/);
+      if (promoteBundleMatch && req.method === "POST") {
+        const taskId = decodeURIComponent(promoteBundleMatch[1]!);
+        const body = (await req.json().catch(() => ({}))) as { title?: string };
+        const detail = detailsByProject.get(GENERAL_WORKSPACE_ID)?.get(taskId);
+        if (!detail) {
+          return jsonResponse(req, { error: { code: "not_found", message: "Task not found" } }, 404);
+        }
+        return jsonResponse(req, {
+          title: body.title || detail.state.title,
+          planMarkdown: detail.planMarkdown ?? null,
+          compactedSummary: `Inherited from general conversation "${detail.state.title}"`,
+          handoffMarkdown: `# Handoff\n${detail.state.title}`,
+          systemNotice: `已从通用会话「${detail.state.title}」转入本项目（讨论交接摘要）。`,
+          skippedAttachmentsCount: 0,
+          attachments: [],
+        });
+      }
+
+      const recordPromotionMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/record-promotion$/);
+      if (recordPromotionMatch && req.method === "POST") {
+        const taskId = decodeURIComponent(recordPromotionMatch[1]!);
+        const body = (await req.json().catch(() => ({}))) as {
+          profileId?: string;
+          projectId?: string;
+          projectName?: string;
+          targetTaskId?: string;
+          targetTaskTitle?: string;
+          closeSource?: boolean;
+        };
+        const detail = detailsByProject.get(GENERAL_WORKSPACE_ID)?.get(taskId);
+        if (detail) {
+          detail.state.promotedTo = [
+            ...(detail.state.promotedTo ?? []),
+            {
+              profileId: body.profileId,
+              projectId: body.projectId || "project",
+              projectName: body.projectName || body.projectId || "project",
+              taskId: body.targetTaskId || "task-promoted",
+              taskTitle: body.targetTaskTitle || "转入任务",
+              promotedAt: Date.now(),
+            },
+          ];
+          if (body.closeSource !== false) {
+            detail.state.status = "closed";
+          }
+        }
+        return jsonResponse(req, { sourceClosed: body.closeSource !== false });
       }
 
       const diffMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/diff$/);

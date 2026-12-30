@@ -5,11 +5,13 @@ import type {
   DesktopEnvironmentInfo,
   DeviceRuntimeProvisionResponse,
   DirectConnectionStatus,
+  HubProfileKind,
   HubProfileView,
   LocalServiceStatus,
   MobileExportStatus,
   NavigatePayload,
   OobStateSnapshot,
+  QuickProjectOption,
   SshForwardInput,
   WorkspaceElicitationItem,
   WorkspaceInboxTaskItem,
@@ -1289,4 +1291,61 @@ export function resolveWorkspaceFallbackState(input: {
     unjoinedProfiles: [...unjoinedProfiles],
     hasProfiles: profiles.length > 0,
   };
+}
+
+export function isLocalHostProfileKind(kind?: HubProfileKind | string | null): boolean {
+  return kind === "local_mac" || kind === "local_windows";
+}
+
+export function sourceSupportsGeneralWorkspace(
+  source: Pick<WorkspaceSourceSnapshot, "projects">,
+): boolean {
+  return source.projects.some((p) => p.isGeneral || p.id === "__general__");
+}
+
+/**
+ * Resolves the single execution device for new general conversations among online
+ * devices that actually expose a general workspace (excluding `--single` Hubs):
+ * 1. Explicit `preferredProfileId` (if online & supports general)
+ * 2. Online local host device (`local_mac` / `local_windows`)
+ * 3. First online joined device supporting general
+ */
+export function resolveGeneralChatTargetSource(
+  sources: readonly WorkspaceSourceSnapshot[],
+  preferredProfileId?: string | null,
+): WorkspaceSourceSnapshot | null {
+  const online = sources.filter(
+    (s) => s.status === "online" && !s.stale && sourceSupportsGeneralWorkspace(s),
+  );
+  if (online.length === 0) return null;
+  const preferred = preferredProfileId?.trim();
+  if (preferred) {
+    const matched = online.find((s) => s.profileId === preferred);
+    if (matched) return matched;
+  }
+  const localHost = online.find((s) => isLocalHostProfileKind(s.kind));
+  if (localHost) return localHost;
+  return online[0] ?? null;
+}
+
+/**
+ * Picks the single general-conversation option for QuickBar using the same priority:
+ * explicit preferred device (online) -> online local host -> first online general option -> first offline fallback.
+ */
+export function resolveQuickBarGeneralOption(
+  projects: readonly QuickProjectOption[],
+  preferredProfileId?: string | null,
+): QuickProjectOption | null {
+  const generalOptions = projects.filter((p) => p.isGeneral || p.id === "__general__");
+  if (generalOptions.length === 0) return null;
+  const online = generalOptions.filter((p) => p.online && !p.stale);
+  if (online.length === 0) return generalOptions[0] ?? null;
+  const preferred = preferredProfileId?.trim();
+  if (preferred) {
+    const matched = online.find((p) => p.profileId === preferred);
+    if (matched) return matched;
+  }
+  const localHost = online.find((p) => Boolean(p.isLocalHost));
+  if (localHost) return localHost;
+  return online[0] ?? null;
 }

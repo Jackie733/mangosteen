@@ -883,6 +883,7 @@ async function injectMockTauri(
                   webhookUrl: "",
                   publicBaseUrl: "",
                   webhookConfigured: false,
+                  defaultGeneralProfileId: null,
                 };
               case "desktop_update_app_preferences": {
                 const inp = (args?.input ?? {}) as Record<string, unknown>;
@@ -894,6 +895,7 @@ async function injectMockTauri(
                   webhookUrl: "",
                   publicBaseUrl: "",
                   webhookConfigured: false,
+                  defaultGeneralProfileId: null,
                 });
                 const next = {
                   ...prev,
@@ -902,6 +904,9 @@ async function injectMockTauri(
                   ...(inp.webhookEnabled !== undefined ? { webhookEnabled: Boolean(inp.webhookEnabled), webhookConfigured: true } : {}),
                   ...(inp.webhookUrl !== undefined ? { webhookUrl: String(inp.webhookUrl), webhookConfigured: true } : {}),
                   ...(inp.publicBaseUrl !== undefined ? { publicBaseUrl: String(inp.publicBaseUrl), webhookConfigured: true } : {}),
+                  ...(inp.defaultGeneralProfileId !== undefined
+                    ? { defaultGeneralProfileId: inp.defaultGeneralProfileId ? String(inp.defaultGeneralProfileId) : null }
+                    : {}),
                 };
                 (window as unknown as { __APP_PREFS__?: unknown }).__APP_PREFS__ = next;
                 return { preferences: next, sync: { syncedCount: 2, failedProfiles: [] } };
@@ -1313,6 +1318,9 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       expect(sshGridText).not.toContain("WSL 登录后保持在线");
       expect(sshGridText).not.toContain("不适用");
       expect(await page.$('[data-testid="device-keepalive-switch-ssh-ubuntu"]')).toBeNull();
+      await page.$eval('[data-testid="device-export-config-btn-ssh-ubuntu"]', (el) =>
+        el.scrollIntoView({ block: "center" }),
+      );
       await page.click('[data-testid="device-export-config-btn-ssh-ubuntu"]');
       await page.waitForSelector('[data-testid="mobile-export-dialog"]');
       await page.type('[data-testid="me-hub-url-input"]', "http://127.evil.com:4318");
@@ -1574,6 +1582,17 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       );
       expect(initialVal).toBe("");
 
+      // General conversation must be unified into a single top-level option (no duplicate per-device 通用会话)
+      const generalOptionSummary = await page.evaluate(() => {
+        const opts = Array.from(
+          document.querySelectorAll<HTMLOptionElement>('[data-testid="qb-project-select"] option'),
+        );
+        return opts
+          .filter((o) => Boolean(o.value) && o.textContent?.includes("通用"))
+          .map((o) => ({ text: o.textContent?.trim(), parentTag: o.parentElement?.tagName }));
+      });
+      expect(generalOptionSummary).toEqual([{ text: "通用对话", parentTag: "SELECT" }]);
+
       // Offline project option must be disabled & marked 已过期
       const offlineOpt = await page.evaluate(() => {
         const opts = Array.from(
@@ -1718,6 +1737,15 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
               diffStats: { filesChanged: 3, additions: 96, deletions: 14 },
             },
           ],
+        },
+      ],
+      generalTasks: [
+        {
+          id: "task-gen-wsl1",
+          title: "梳理新版本发布清单",
+          userPrompt: "先帮我整理一下桌面端 v1.2 发布前要核对的清单。",
+          assistantReply: "已整理完发布清单，可以直接转入 workbench 仓库执行发布脚本改动。",
+          planMarkdown: "# Release Checklist\n- Verify cross-device promote\n",
         },
       ],
     });
@@ -1979,8 +2007,10 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
       // Open cross-device project selector inside Composer & switch from Ubuntu 116 -> workbench to 本机 WSL -> demo
       await page.click('[data-testid="composer-project-btn"]');
       await page.waitForSelector('[data-testid="desktop-composer-project-popover"]');
-      await page.waitForSelector('[data-testid="desktop-composer-target-wsl-ubuntu-__general__"]');
-      await page.waitForSelector('[data-testid="desktop-composer-target-ubuntu-116-__general__"]');
+      await page.waitForSelector('[data-testid="desktop-composer-target-general"]');
+      expect(
+        await page.$$('[data-testid^="desktop-composer-target-"][data-testid$="-__general__"]'),
+      ).toHaveLength(0);
       await page.waitForSelector('[data-testid="desktop-composer-target-wsl-ubuntu-demo"]');
 
       if (CAPTURE_DIR) {
@@ -2142,6 +2172,26 @@ describe("Desktop Built-in React UI Chromium E2E", () => {
 
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => !document.querySelector('[data-testid="settings-canvas"]'));
+
+      // 5b. Test cross-device Promote: open WSL general conversation -> promote directly into Ubuntu 116 -> workbench!
+      await page.click('[data-testid="sidebar-timeline-task-wsl-ubuntu-task-gen-wsl1"]');
+      await page.waitForSelector('[data-testid="header-promote-btn"]');
+      await page.click('[data-testid="header-promote-btn"]');
+      await page.waitForSelector('[data-testid="promote-task-dialog"]');
+      await page.waitForSelector('[data-testid="promote-project-option-wsl-ubuntu-demo"]');
+      await page.waitForSelector('[data-testid="promote-project-option-ubuntu-116-workbench"]');
+      await page.click('[data-testid="promote-project-option-ubuntu-116-workbench"]');
+      await page.click('[data-testid="promote-submit-btn"]');
+      await page.waitForFunction(() => !document.querySelector('[data-testid="promote-task-dialog"]'));
+      await page.waitForFunction(
+        () =>
+          document.querySelector("[data-active-profile]")?.getAttribute("data-active-profile") ===
+          "ubuntu-116",
+      );
+      await waitForWs(devUbuntu116);
+      await page.waitForFunction(() =>
+        (document.body.innerText || "").includes("已从通用会话「梳理新版本发布清单」转入本项目"),
+      );
 
       // 6. Test Unsaved Draft Guard when clicking a DIFFERENT device's task in the sidebar
       await page.click('[data-testid="sidebar-timeline-task-wsl-ubuntu-task-wsl-demo1"]');

@@ -324,6 +324,7 @@ pub struct QuickProjectOption {
     pub online: bool,
     pub stale: bool,
     pub is_general: bool,
+    pub is_local_host: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -335,6 +336,7 @@ pub struct QuickProjectsResponse {
     pub hub_name: Option<String>,
     pub active_profile_id: Option<String>,
     pub active_project_id: Option<String>,
+    pub default_general_profile_id: Option<String>,
     pub projects: Vec<QuickProjectOption>,
     pub error: Option<String>,
 }
@@ -2755,6 +2757,7 @@ pub async fn desktop_quick_list_projects(
     let mut projects = Vec::new();
     for src in &snap.sources {
         let is_online = src.status == ConnectionStatus::Online;
+        let is_local_host = crate::profiles::is_local_host_profile_kind(&src.kind);
         for p in &src.projects {
             projects.push(QuickProjectOption {
                 profile_id: src.profile_id.clone(),
@@ -2769,9 +2772,17 @@ pub async fn desktop_quick_list_projects(
                 online: is_online && p.online && !p.stale,
                 stale: !is_online || p.stale,
                 is_general: p.is_general,
+                is_local_host,
             });
         }
     }
+
+    let default_general_profile_id = state
+        .config
+        .lock()
+        .unwrap()
+        .default_general_profile_id
+        .clone();
 
     let hub_name = match online_source_count {
         0 => None,
@@ -2794,6 +2805,7 @@ pub async fn desktop_quick_list_projects(
         hub_name,
         active_profile_id: snap.active_profile_id,
         active_project_id: None,
+        default_general_profile_id,
         projects,
         error,
     })
@@ -4430,12 +4442,17 @@ pub async fn desktop_update_app_preferences(
         || input.webhook_enabled.is_some()
         || input.webhook_url.is_some()
         || input.public_base_url.is_some();
+    let should_notify_feishu =
+        input.default_general_profile_id.is_some() || input.public_base_url.is_some();
     let view = {
         let mut cfg = state.config.lock().unwrap();
         crate::app_settings::apply_preferences_update(&mut cfg, input)?;
         save_config(&state.config_dir, &cfg)?;
         crate::app_settings::build_app_preferences_view(&cfg)
     };
+    if should_notify_feishu {
+        state.feishu_manager.notify_devices_changed(&state);
+    }
     let sync = if should_sync {
         sync_app_settings_to_all_online_state(&state).await
     } else {

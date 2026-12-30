@@ -15,6 +15,7 @@ import {
   Laptop,
   LogOut,
   MessageCircle,
+  MessageSquare,
   MoreHorizontal,
   Pencil,
   Plug,
@@ -64,11 +65,13 @@ import {
   getProfilePrimaryAction,
   getProfileSubtitle,
   getUndiscoveredWslDistros,
+  isLocalHostProfileKind,
   keepaliveMeta,
   localServiceMeta,
   mobileExportMeta,
   profileStatusBadgeMeta,
   shortId,
+  sourceSupportsGeneralWorkspace,
   type ClassifiedMigrationError,
   type ProvisionSummaryView,
   type SettingsSection,
@@ -309,6 +312,7 @@ export function SettingsCanvas({
   const [shortcutDraft, setShortcutDraft] = useState(quickBarShortcut);
   const [savingShortcut, setSavingShortcut] = useState(false);
   const [savingLanguage, setSavingLanguage] = useState(false);
+  const [savingDefaultGeneralDevice, setSavingDefaultGeneralDevice] = useState(false);
   const [webhookEnabledDraft, setWebhookEnabledDraft] = useState(appPreferences.webhookEnabled);
   const [webhookUrlDraft, setWebhookUrlDraft] = useState(appPreferences.webhookUrl);
   const [publicBaseUrlDraft, setPublicBaseUrlDraft] = useState(appPreferences.publicBaseUrl);
@@ -409,6 +413,61 @@ export function SettingsCanvas({
       setSavingLanguage(false);
     }
   };
+
+  const handleChangeDefaultGeneralDevice = async (nextValue: string) => {
+    if (savingDefaultGeneralDevice) return;
+    setSavingDefaultGeneralDevice(true);
+    try {
+      await onUpdateAppPreferences({
+        defaultGeneralProfileId: nextValue === "__auto__" ? null : nextValue,
+      });
+    } finally {
+      setSavingDefaultGeneralDevice(false);
+    }
+  };
+
+  const defaultGeneralDeviceOptions = (() => {
+    const eligibleSources = sources.filter(
+      (s) =>
+        sourceSupportsGeneralWorkspace(s) ||
+        ((s.status !== "online" || s.stale) && s.projects.length === 0),
+    );
+    const localHostSource = eligibleSources.find((s) => isLocalHostProfileKind(s.kind));
+    const opts: Array<{ value: string; label: string }> = [
+      {
+        value: "__auto__",
+        label: localHostSource ? `自动（优先 ${localHostSource.name}）` : "自动（优先本机）",
+      },
+    ];
+    for (const s of eligibleSources) {
+      const online = s.status === "online" && !s.stale;
+      opts.push({
+        value: s.profileId,
+        label: online ? s.name : `${s.name}（离线）`,
+      });
+    }
+    const savedId = appPreferences.defaultGeneralProfileId?.trim();
+    if (savedId && !opts.some((o) => o.value === savedId)) {
+      const savedProfile = profiles.find((p) => p.id === savedId);
+      if (savedProfile) {
+        const matchedSource = sources.find((s) => s.profileId === savedId);
+        const suffix = matchedSource ? "（不支持通用对话）" : "（未加入）";
+        opts.push({
+          value: savedProfile.id,
+          label: `${savedProfile.name}${suffix}`,
+        });
+      }
+    }
+    return opts;
+  })();
+
+  const defaultGeneralDeviceValue = (() => {
+    const savedId = appPreferences.defaultGeneralProfileId?.trim();
+    if (savedId && defaultGeneralDeviceOptions.some((o) => o.value === savedId)) {
+      return savedId;
+    }
+    return "__auto__";
+  })();
 
   const webhookDirty =
     webhookEnabledDraft !== appPreferences.webhookEnabled ||
@@ -1288,6 +1347,34 @@ export function SettingsCanvas({
                         />
                       </div>
                     </div>
+
+                    {/* Default General Conversation Execution Device */}
+                    {sources.length > 0 && (
+                      <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+                        <div className="flex items-start gap-2.5">
+                          <MessageSquare aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                          <div>
+                            <div className="text-sm font-medium text-foreground">默认通用对话设备</div>
+                            <p className="mt-0.5 text-xs text-muted-foreground">
+                              新建通用对话与飞书自动入口优先使用此设备，离线时自动回退到其他在线设备。
+                            </p>
+                          </div>
+                        </div>
+                        <div className="w-full shrink-0 sm:w-56">
+                          <SimpleSelect
+                            id="desktop-default-general-device"
+                            data-testid="settings-default-general-device-select"
+                            size="sm"
+                            disabled={savingDefaultGeneralDevice}
+                            value={defaultGeneralDeviceValue}
+                            onValueChange={(v) => {
+                              if (v) void handleChangeDefaultGeneralDevice(v);
+                            }}
+                            options={defaultGeneralDeviceOptions}
+                          />
+                        </div>
+                      </div>
+                    )}
 
                     {/* Close to Tray */}
                     <div className="flex items-center justify-between gap-4 px-4 py-3.5">

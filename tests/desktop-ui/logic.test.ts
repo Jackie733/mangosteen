@@ -13,6 +13,7 @@ import {
   getProfilePrimaryAction,
   getUndiscoveredWslDistros,
   isInsecurePlaintextLanUrl,
+  isLocalHostProfileKind,
   isLoopbackHostname,
   keepaliveMeta,
   localServiceMeta,
@@ -22,12 +23,15 @@ import {
   normalizeSettingsSection,
   parseHashRoute,
   pickDefaultDeviceProjectId,
+  resolveGeneralChatTargetSource,
   resolveNavigatePayload,
+  resolveQuickBarGeneralOption,
   resolveWorkspaceFallbackState,
 } from "../../src/desktop-ui/logic.ts";
 import type {
   DesktopEnvironmentInfo,
   HubProfileView,
+  QuickProjectOption,
   WorkspaceSnapshot,
   WorkspaceSourceSnapshot,
 } from "../../src/desktop-ui/types.ts";
@@ -703,6 +707,136 @@ describe("desktop-ui logic", () => {
       unjoinedProfiles: [],
       hasProfiles: false,
     });
+  });
+
+  test("resolveGeneralChatTargetSource & resolveQuickBarGeneralOption follow explicit -> local host -> first online and exclude single-project hubs", () => {
+    expect(isLocalHostProfileKind("local_mac")).toBe(true);
+    expect(isLocalHostProfileKind("local_windows")).toBe(true);
+    expect(isLocalHostProfileKind("local_wsl")).toBe(false);
+    expect(isLocalHostProfileKind("remote_ssh")).toBe(false);
+
+    const makeGenProj = (profileId: string, profileName: string) => ({
+      profileId,
+      profileName,
+      id: "__general__",
+      name: "通用对话",
+      root: "",
+      isGeneral: true,
+      initialized: true,
+      isGitRepo: false,
+      openCount: 0,
+      attentionCount: 0,
+      runningCount: 0,
+      online: true,
+      stale: false,
+    });
+
+    const singleOnly = makeSource({
+      profileId: "single-only",
+      name: "Single Hub",
+      kind: "local_mac",
+      status: "online",
+      stale: false,
+      projects: [
+        {
+          profileId: "single-only",
+          profileName: "Single Hub",
+          id: "only-repo",
+          name: "only-repo",
+          root: "/tmp/only-repo",
+          isGeneral: false,
+          initialized: true,
+          isGitRepo: true,
+          openCount: 0,
+          attentionCount: 0,
+          runningCount: 0,
+          online: true,
+          stale: false,
+        },
+      ],
+    });
+    const wsl = makeSource({
+      profileId: "wsl-1",
+      name: "WSL",
+      kind: "local_wsl",
+      status: "online",
+      stale: false,
+      projects: [makeGenProj("wsl-1", "WSL")],
+    });
+    const winHost = makeSource({
+      profileId: "win-local",
+      name: "本机 Windows",
+      kind: "local_windows",
+      status: "online",
+      stale: false,
+      projects: [makeGenProj("win-local", "本机 Windows")],
+    });
+    const sshOffline = makeSource({
+      profileId: "ssh-1",
+      name: "远端",
+      kind: "remote_ssh",
+      status: "offline",
+      stale: true,
+      projects: [makeGenProj("ssh-1", "远端")],
+    });
+
+    // Single-project Hub without __general__ is excluded even when explicitly preferred
+    expect(resolveGeneralChatTargetSource([singleOnly, wsl], "single-only")?.profileId).toBe("wsl-1");
+    expect(resolveGeneralChatTargetSource([singleOnly], null)).toBeNull();
+    // Auto prefers online local host over earlier WSL device
+    expect(resolveGeneralChatTargetSource([singleOnly, wsl, winHost, sshOffline], null)?.profileId).toBe("win-local");
+    // Explicit preferred online device wins
+    expect(resolveGeneralChatTargetSource([wsl, winHost, sshOffline], "wsl-1")?.profileId).toBe("wsl-1");
+    // Offline explicit preference falls back to online local host
+    expect(resolveGeneralChatTargetSource([wsl, winHost, sshOffline], "ssh-1")?.profileId).toBe("win-local");
+    // Without local host, falls back to first online device
+    expect(resolveGeneralChatTargetSource([sshOffline, wsl], null)?.profileId).toBe("wsl-1");
+    // All offline -> null
+    expect(resolveGeneralChatTargetSource([sshOffline], null)).toBeNull();
+
+    const qbOpts: QuickProjectOption[] = [
+      {
+        profileId: "wsl-1",
+        profileName: "WSL",
+        generation: 1,
+        id: "__general__",
+        name: "通用对话",
+        root: "",
+        nodeId: "local",
+        online: true,
+        stale: false,
+        isGeneral: true,
+        isLocalHost: false,
+      },
+      {
+        profileId: "win-local",
+        profileName: "本机 Windows",
+        generation: 1,
+        id: "__general__",
+        name: "通用对话",
+        root: "",
+        nodeId: "local",
+        online: true,
+        stale: false,
+        isGeneral: true,
+        isLocalHost: true,
+      },
+      {
+        profileId: "wsl-1",
+        profileName: "WSL",
+        generation: 1,
+        id: "demo",
+        name: "demo",
+        root: "/demo",
+        nodeId: "local",
+        online: true,
+        stale: false,
+        isGeneral: false,
+        isLocalHost: false,
+      },
+    ];
+    expect(resolveQuickBarGeneralOption(qbOpts, null)?.profileId).toBe("win-local");
+    expect(resolveQuickBarGeneralOption(qbOpts, "wsl-1")?.profileId).toBe("wsl-1");
   });
 
   test("static guard: src/desktop-ui never calls desktop_set_badge_count, never renders 返回工作空间, and has zero magic z-index >= 100", () => {

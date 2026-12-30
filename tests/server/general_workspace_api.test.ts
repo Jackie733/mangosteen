@@ -22,6 +22,7 @@ import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { registerHubProject } from "../../src/hub/registry.ts";
+import { promoteGeneralTaskAcrossDevices } from "../../src/desktop-ui/deviceApi.ts";
 import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
 
 const tempDirs: string[] = [];
@@ -728,6 +729,218 @@ describe("Mangosteen Server General Workspace API", () => {
     // Restore the transient fault and verify source stayed intact.
     fs.writeFileSync(errTaskPath, errTaskBackup, "utf8");
     expect(readTaskState(genRoot, errTaskId).status).toBe("open");
-
   });
+
+  test("cross-device promote exports bundle, transfers attachments, imports on target Hub, and records profileId on source", async () => {
+    const rootA = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-xdev-src-"));
+    const rootB = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-xdev-dst-"));
+    tempDirs.push(rootA, rootB);
+    const plainA = path.join(rootA, "plain");
+    const hubDirA = path.join(rootA, "hub");
+    const hubDirB = path.join(rootB, "hub");
+    fs.mkdirSync(plainA, { recursive: true });
+    fs.mkdirSync(hubDirA, { recursive: true });
+    fs.mkdirSync(hubDirB, { recursive: true });
+    const repoB = makeGitRepo(rootB, "remote-app");
+
+    const mockDriver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
+      attach: (_child, options) => {
+        const done = (async () => {
+          options.onDelta("text", "跨设备方案讨论完成。");
+          options.onReplyText("跨设备方案讨论完成。");
+          return { exitCode: 0 };
+        })();
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
+          done,
+          cancel: () => {},
+          steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    // Start Source Hub A
+    process.env.MANGOSTEEN_HUB_DIR = hubDirA;
+    const { root: genRootA } = ensureGeneralWorkspaceInitializedSync();
+    const executorA = new HubExecutor({
+      initialHarnesses: [mockCodexHarness()],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+    });
+    const serverA = await startMangosteenServer({
+      root: plainA,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: true,
+      executor: executorA,
+    });
+    handles.push(serverA);
+
+    // Upload a real PNG attachment to Hub A and create a general conversation with plan.md
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const uploadForm = new FormData();
+    uploadForm.append("files", new Blob([pngBytes], { type: "image/png" }), "architecture.png");
+    const uploadRes = (await fetch(`${serverA.url}/api/uploads`, {
+      method: "POST",
+      body: uploadForm,
+    }).then((r) => r.json())) as { attachments: Array<{ id: string }> };
+    const stagedId = uploadRes.attachments[0]!.id;
+
+    const createdGen = (await fetch(
+      `${serverA.url}/api/tasks?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "设计跨设备转入协议",
+          initialPrompt: "帮我梳理从本机通用对话转入远端 WSL 项目的步骤",
+          stagedAttachmentIds: [stagedId],
+        }),
+      },
+    ).then((r) => r.json())) as { detail: { state: { id: string } } };
+    const genTaskId = createdGen.detail.state.id;
+    // Wait for mock turn to finish
+    for (let i = 0; i < 40 && executorA.isTaskBusy(genRootA, genTaskId); i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await saveTaskPlan(genRootA, genTaskId, "# Cross-Device Plan\n- Export bundle\n- Import promoted\n");
+
+    // Start Target Hub B with a real Git repo project
+    process.env.MANGOSTEEN_HUB_DIR = hubDirB;
+    const { project: targetProject } = registerHubProject(repoB, { name: "remote-app" });
+    const executorB = new HubExecutor({
+      initialHarnesses: [mockCodexHarness()],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+    });
+    const serverB = await startMangosteenServer({
+      root: repoB,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: true,
+      executor: executorB,
+    });
+    handles.push(serverB);
+
+    // Non-general workspaces must reject /promote-bundle and /record-promotion
+    const badBundleRes = await fetch(
+      `${serverB.url}/api/tasks/${genTaskId}/promote-bundle?project=${encodeURIComponent(targetProject.id)}`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
+    );
+    expect(badBundleRes.status).toBe(400);
+
+    // Run full cross-device promotion: Hub A (local-mac) -> Hub B (wsl-ubuntu / remote-app)
+    // Note: restore hubDirA before calling source hub routes that resolve general workspace.
+    // Source Hub A already resolved its general root at request time via resolveHubBaseDir(),
+    // so run the two-server flow with Hub A serving its own general root via MANGOSTEEN_HUB_DIR:
+    // Wait: both servers share this test process's process.env.MANGOSTEEN_HUB_DIR!
+    // Target Hub B doesn't need MANGOSTEEN_HUB_DIR for a registered project (`targetProject.root`),
+    // only for `/api/uploads` staging dir, which lives under MANGOSTEEN_HUB_DIR/uploads.
+    // Setting MANGOSTEEN_HUB_DIR = hubDirA keeps Hub A's general workspace path valid while Hub B
+    // reads/writes its registered project root cleanly.
+    process.env.MANGOSTEEN_HUB_DIR = hubDirA;
+    // Register targetProject in hubDirA? No — Hub B uses readHubConfig() from MANGOSTEEN_HUB_DIR!
+    // Register targetProject in hubDirA only for this in-process 2-server test isn't needed if Hub B
+    // runs in single-project root mode (`hubMode: false`, which also serves `/api/tasks/import-promoted`
+    // and `/api/uploads` on `repoB`!). Let's start a clean standalone Hub B or pass root directly.
+    serverB.stop();
+    const serverBStandalone = await startMangosteenServer({
+      root: repoB,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor: executorB,
+    });
+    handles.push(serverBStandalone);
+
+    const promoted = await promoteGeneralTaskAcrossDevices({
+      sourceProfileId: "local-mac",
+      sourceBaseUrl: serverA.url,
+      sourceTaskId: genTaskId,
+      targetProfileId: "wsl-ubuntu",
+      targetProfileName: "本机 WSL",
+      targetBaseUrl: serverBStandalone.url,
+      targetProjectId: "default",
+      targetProjectName: "remote-app",
+      title: "跨设备转入的远端任务",
+      useWorktree: true,
+      closeSource: true,
+    });
+
+    expect(promoted.targetProfileId).toBe("wsl-ubuntu");
+    expect(promoted.projectId).toBe("default");
+    expect(promoted.projectName).toBe("[本机 WSL] remote-app");
+    expect(promoted.copiedPlan).toBe(true);
+    expect(promoted.copiedAttachmentsCount).toBe(1);
+    expect(promoted.hasSummary).toBe(true);
+    expect(promoted.sourceClosed).toBe(true);
+    expect(promoted.sourceUpdateError).toBeUndefined();
+
+    // Verify target task on Hub B received plan, attachment, summary, and system notice
+    const targetTaskId = promoted.detail.state.id;
+    const targetState = readTaskState(repoB, targetTaskId);
+    expect(targetState.title).toBe("跨设备转入的远端任务");
+    expect(targetState.attachments).toHaveLength(1);
+    expect(targetState.attachments[0]!.name).toBe("architecture.png");
+    expect(targetState.compactedSummary).toContain("设计跨设备转入协议");
+    expect(targetState.messages.some((m) => m.role === "system" && m.text.includes("设计跨设备转入协议"))).toBe(true);
+
+    // Verify source general task on Hub A is closed and carries target profileId in promotedTo
+    const sourceState = readTaskState(genRootA, genTaskId);
+    expect(sourceState.status).toBe("closed");
+    expect(sourceState.promotedTo).toHaveLength(1);
+    expect(sourceState.promotedTo![0]).toMatchObject({
+      profileId: "wsl-ubuntu",
+      projectId: "default",
+      projectName: "[本机 WSL] remote-app",
+      taskId: targetTaskId,
+      taskTitle: "跨设备转入的远端任务",
+    });
+
+    // Verify stale_revision guard: if source changes after export, record-promotion records link but keeps source open.
+    const staleGen = (await fetch(
+      `${serverA.url}/api/tasks?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "导出后有新变动的会话" }),
+      },
+    ).then((r) => r.json())) as { detail: { state: { id: string } } };
+    const staleId = staleGen.detail.state.id;
+    const exportedBundle = (await fetch(
+      `${serverA.url}/api/tasks/${staleId}/promote-bundle?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
+    ).then((r) => r.json())) as { sourceRevision: number };
+    await updateTaskMeta(genRootA, staleId, { title: "导出后用户改了标题或发了新消息" });
+
+    const staleRecordRes = (await fetch(
+      `${serverA.url}/api/tasks/${staleId}/record-promotion?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          profileId: "wsl-ubuntu",
+          projectId: "default",
+          projectName: "[本机 WSL] remote-app",
+          targetTaskId,
+          targetTaskTitle: "跨设备转入的远端任务",
+          closeSource: true,
+          expectedSourceRevision: exportedBundle.sourceRevision,
+        }),
+      },
+    ).then((r) => r.json())) as { sourceClosed: boolean; sourceCloseSkippedReason?: string };
+    expect(staleRecordRes.sourceClosed).toBe(false);
+    expect(staleRecordRes.sourceCloseSkippedReason).toBe("stale_revision");
+    const staleAfter = readTaskState(genRootA, staleId);
+    expect(staleAfter.status).toBe("open");
+    expect(staleAfter.promotedTo).toHaveLength(1);
+  }, 30_000);
 });

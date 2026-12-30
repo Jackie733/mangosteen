@@ -421,13 +421,16 @@ export function TrayApp() {
                         {item.taskTitle || item.taskId || "待确认提问"}
                       </div>
                       <div className="flex flex-wrap items-center gap-1">
-                        <Badge size="sm" variant="brand">
-                          <Laptop aria-hidden="true" className="size-2.5" />
-                          <span>{item.profileName || item.profileId}</span>
-                        </Badge>
+                        {item.projectId !== "__general__" && (
+                          <Badge size="sm" variant="brand">
+                            <Laptop aria-hidden="true" className="size-2.5" />
+                            <span>{item.profileName || item.profileId}</span>
+                          </Badge>
+                        )}
                         <Badge size="sm" variant="secondary">
-                          {item.projectName ||
-                            (item.projectId === "__general__" ? "通用会话" : item.projectId || "项目")}
+                          {item.projectId === "__general__"
+                            ? "通用对话"
+                            : item.projectName || item.projectId || "项目"}
                         </Badge>
                       </div>
                       <p className="text-[11px] leading-relaxed text-muted-foreground">
@@ -531,15 +534,16 @@ export function TrayApp() {
                         <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge>
                       </div>
                       <div className="flex w-full items-center gap-1.5">
-                        <Badge size="sm" variant="brand">
-                          <Laptop aria-hidden="true" className="size-2.5" />
-                          <span>{t.profileName || t.profileId}</span>
-                        </Badge>
+                        {!(t.isGeneral || t.projectId === "__general__") && (
+                          <Badge size="sm" variant="brand">
+                            <Laptop aria-hidden="true" className="size-2.5" />
+                            <span>{t.profileName || t.profileId}</span>
+                          </Badge>
+                        )}
                         <Badge size="sm" variant="secondary">
-                          {t.projectName ||
-                            (t.isGeneral || t.projectId === "__general__"
-                              ? "通用会话"
-                              : t.projectId || "任务")}
+                          {t.isGeneral || t.projectId === "__general__"
+                            ? "通用对话"
+                            : t.projectName || t.projectId || "任务"}
                         </Badge>
                         {t.updatedAt > 0 && (
                           <span className="ml-auto text-[10px] tabular-nums text-muted-foreground">

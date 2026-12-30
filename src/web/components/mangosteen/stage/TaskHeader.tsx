@@ -38,6 +38,7 @@ import {
   MenuTrigger,
 } from "../../ui/menu.tsx";
 import { Skeleton } from "../../ui/skeleton.tsx";
+import { useDesktopComposerContext } from "../DesktopComposerContext.tsx";
 import { DesktopOpenInMenu } from "../DesktopOpenInMenu.tsx";
 import type { WorkspaceDeliveryController } from "../MangosteenWorkspace.tsx";
 import { deriveLocalDeliveryReceipt, isLocalPushFailed } from "../TaskDeliveryBar.tsx";
@@ -220,6 +221,7 @@ export function TaskHeader({
   const [titleDraft, setTitleDraft] = useState("");
   const [controlPopoverOpen, setControlPopoverOpen] = useState(false);
   const deliveryTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const desktopCtx = useDesktopComposerContext();
 
   useEffect(() => {
     setControlPopoverOpen(false);
@@ -695,15 +697,55 @@ export function TaskHeader({
                       </MenuItem>
                     ))}
                     {detail.state.promotedTo?.map((record) => {
-                      const targetProj = hub?.projects?.find((p) => p.id === record.projectId) ?? null;
-                      const disabled = Boolean(
-                        (hub?.hubMode && !targetProj) || targetProj?.nodeOnline === false,
+                      const hasTargetProfile = Boolean(record.profileId);
+                      const isExternalBrowserCrossDevice = hasTargetProfile && !desktopCtx;
+                      const isCrossDeviceRecord = Boolean(
+                        record.profileId &&
+                          desktopCtx?.onOpenCrossDeviceTask &&
+                          record.profileId !== desktopCtx.activeProfileId,
                       );
+                      const desktopTargetProj =
+                        isCrossDeviceRecord && desktopCtx
+                          ? desktopCtx.projects.find(
+                              (p) => p.profileId === record.profileId && p.projectId === record.projectId,
+                            ) ?? null
+                          : null;
+                      const desktopTargetDev =
+                        isCrossDeviceRecord && desktopCtx
+                          ? desktopCtx.devices.find((d) => d.profileId === record.profileId) ?? null
+                          : null;
+                      const targetProj =
+                        !isCrossDeviceRecord && !isExternalBrowserCrossDevice
+                          ? hub?.projects?.find((p) => p.id === record.projectId) ?? null
+                          : null;
+                      const disabled = isExternalBrowserCrossDevice
+                        ? true
+                        : isCrossDeviceRecord
+                          ? desktopTargetProj
+                            ? !desktopTargetProj.online
+                            : !desktopTargetDev?.online
+                          : Boolean((hub?.hubMode && !targetProj) || targetProj?.nodeOnline === false);
                       return (
                         <MenuItem
-                          key={`${record.projectId}:${record.taskId}`}
+                          key={`${record.profileId ?? ""}:${record.projectId}:${record.taskId}`}
                           disabled={disabled}
-                          onClick={() => onSelectTask(record.taskId, record.projectId)}
+                          title={
+                            isExternalBrowserCrossDevice
+                              ? "该任务位于其他设备，请在 Mangosteen 桌面端打开"
+                              : undefined
+                          }
+                          onClick={() => {
+                            if (isExternalBrowserCrossDevice) return;
+                            if (isCrossDeviceRecord && record.profileId && desktopCtx?.onOpenCrossDeviceTask) {
+                              desktopCtx.onOpenCrossDeviceTask({
+                                profileId: record.profileId,
+                                projectId: record.projectId,
+                                taskId: record.taskId,
+                              });
+                            } else {
+                              onSelectTask(record.taskId, record.projectId);
+                            }
+                          }}
                         >
                           <FolderInput aria-hidden="true" className="size-3.5" />
                           <span className="truncate">

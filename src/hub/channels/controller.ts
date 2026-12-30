@@ -462,12 +462,15 @@ export function createChannelController(deps: ChannelControllerDeps) {
       closeSource = false;
     }
 
-    const projects = deps.projects().map((p, i) => ({
-      index: i + 1,
-      id: p.id,
-      name: workspaceLabel(p),
-      online: p.online !== false,
-    }));
+    const projects = deps
+      .projects()
+      .filter((p) => !isGeneralWorkspace(p))
+      .map((p, i) => ({
+        index: i + 1,
+        id: p.id,
+        name: workspaceLabel(p),
+        online: p.online !== false,
+      }));
     const previousPromotions = (state.promotedTo ?? []).map((item) => ({
       projectId: item.projectId,
       projectName: item.projectName,
@@ -546,7 +549,9 @@ export function createChannelController(deps: ChannelControllerDeps) {
           ? "原通用会话存在排队中的消息，已保持打开。"
           : res.sourceCloseSkippedReason === "size_limit"
             ? "原通用会话记录接近容量上限，已保留原样。"
-            : res.sourceClosed && !wasAlreadyClosed
+            : res.sourceCloseSkippedReason === "stale_revision"
+              ? "导出后原通用会话有新变动，已保持打开。"
+              : res.sourceClosed && !wasAlreadyClosed
               ? "原通用会话已自动归档关闭。"
               : wasAlreadyClosed
                 ? "原通用会话保持已关闭状态。"

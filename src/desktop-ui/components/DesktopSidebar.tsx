@@ -611,6 +611,10 @@ export function DesktopSidebar({
     () => sources.filter((s) => s.status === "online" && !s.stale),
     [sources],
   );
+  const offlineProfileIds = useMemo(
+    () => new Set(sources.filter((s) => s.status !== "online" || s.stale).map((s) => s.profileId)),
+    [sources],
+  );
   const onlineDeviceCount = onlineSources.length;
   const hasMultipleOnlineDevices = onlineDeviceCount > 1;
   const hasMultipleJoinedDevices = sources.length > 1;
@@ -939,9 +943,13 @@ export function DesktopSidebar({
                     </div>
                     {unifiedTasks.attention.map((item) => {
                       const baseTag = item.isGeneral ? "对话" : item.projectName;
-                      const rightTag = hasMultipleOnlineDevices
-                        ? `${baseTag} · ${item.profileName}`
-                        : baseTag;
+                      const rightTag = item.isGeneral
+                        ? offlineProfileIds.has(item.profileId)
+                          ? "对话 · 离线"
+                          : "对话"
+                        : hasMultipleOnlineDevices
+                          ? `${baseTag} · ${item.profileName}`
+                          : baseTag;
                       return (
                         <CrossDeviceTaskRow
                           key={makeTaskIdentityKey(item)}
@@ -974,9 +982,13 @@ export function DesktopSidebar({
                   ) : (
                     unifiedTasks.recent.map((item) => {
                       const baseTag = item.isGeneral ? "对话" : item.projectName;
-                      const rightTag = hasMultipleOnlineDevices
-                        ? `${baseTag} · ${item.profileName}`
-                        : baseTag;
+                      const rightTag = item.isGeneral
+                        ? offlineProfileIds.has(item.profileId)
+                          ? "对话 · 离线"
+                          : "对话"
+                        : hasMultipleOnlineDevices
+                          ? `${baseTag} · ${item.profileName}`
+                          : baseTag;
                       return (
                         <CrossDeviceTaskRow
                           key={makeTaskIdentityKey(item)}
@@ -1059,7 +1071,7 @@ export function DesktopSidebar({
                           key={makeTaskIdentityKey(item)}
                           item={item}
                           selected={isTaskSelected(item)}
-                          rightTag={hasMultipleOnlineDevices ? item.profileName : null}
+                          rightTag={offlineProfileIds.has(item.profileId) ? "离线" : null}
                           testId={`sidebar-general-task-${item.profileId}-${item.taskId}`}
                           onClick={() =>
                             onOpenTask({

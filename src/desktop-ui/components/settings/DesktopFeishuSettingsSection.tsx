@@ -56,7 +56,11 @@ export function DesktopFeishuSettingsSection({
       setAppId(next.appId);
       setOpenId(next.openId);
       setAppSecret("");
-      if (next.defaultTarget?.profileId && next.defaultTarget?.projectId) {
+      if (
+        next.defaultTarget?.profileId &&
+        next.defaultTarget?.projectId &&
+        next.defaultTarget.projectId !== GENERAL_WORKSPACE_ID
+      ) {
         setTargetValue(`${next.defaultTarget.profileId}::${next.defaultTarget.projectId}`);
       } else {
         setTargetValue(AUTO_TARGET_VALUE);
@@ -98,15 +102,11 @@ export function DesktopFeishuSettingsSection({
 
   const targetOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string }> = [
-      { value: AUTO_TARGET_VALUE, label: "自动（首个在线设备的通用对话）" },
+      { value: AUTO_TARGET_VALUE, label: "自动（跟随默认通用对话设备）" },
     ];
     for (const s of sources) {
       const online = s.status === "online" && !s.stale;
       const suffix = online ? "" : "（离线）";
-      opts.push({
-        value: `${s.profileId}::${GENERAL_WORKSPACE_ID}`,
-        label: `[${s.name}] 通用对话${suffix}`,
-      });
       for (const p of s.projects) {
         if (p.isGeneral || p.id === GENERAL_WORKSPACE_ID) continue;
         opts.push({
@@ -119,7 +119,9 @@ export function DesktopFeishuSettingsSection({
   }, [sources]);
 
   const savedTargetValue =
-    data?.defaultTarget?.profileId && data?.defaultTarget?.projectId
+    data?.defaultTarget?.profileId &&
+    data?.defaultTarget?.projectId &&
+    data.defaultTarget.projectId !== GENERAL_WORKSPACE_ID
       ? `${data.defaultTarget.profileId}::${data.defaultTarget.projectId}`
       : AUTO_TARGET_VALUE;
 

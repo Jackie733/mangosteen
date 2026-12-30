@@ -404,6 +404,7 @@ export interface QuickProjectOption {
   online: boolean;
   stale: boolean;
   isGeneral: boolean;
+  isLocalHost?: boolean;
 }
 
 export interface QuickProjectsResponse {
@@ -413,6 +414,7 @@ export interface QuickProjectsResponse {
   hubName?: string | null;
   activeProfileId?: string | null;
   activeProjectId?: string | null;
+  defaultGeneralProfileId?: string | null;
   projects: QuickProjectOption[];
   error?: string | null;
 }
@@ -525,6 +527,7 @@ export interface DesktopAppPreferencesView {
   webhookUrl: string;
   publicBaseUrl: string;
   webhookConfigured: boolean;
+  defaultGeneralProfileId?: string | null;
 }
 
 export interface UpdateAppPreferencesInput {
@@ -533,6 +536,7 @@ export interface UpdateAppPreferencesInput {
   webhookEnabled?: boolean;
   webhookUrl?: string;
   publicBaseUrl?: string;
+  defaultGeneralProfileId?: string | null;
 }
 
 export interface AppSyncReport {

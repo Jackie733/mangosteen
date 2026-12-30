@@ -468,7 +468,8 @@ export function validateTaskPromotionRecord(raw: unknown): TaskPromotionRecord {
     typeof raw.taskId !== "string" ||
     !TASK_ID_RE.test(raw.taskId) ||
     !isSafeText(raw.taskTitle, 256) ||
-    !isSafeInt(raw.promotedAt, 0)
+    !isSafeInt(raw.promotedAt, 0) ||
+    (raw.profileId !== undefined && !isSafeText(raw.profileId, 128))
   ) {
     throw new MangosteenError("corrupt_record", "task.json promotedTo 条目损坏");
   }

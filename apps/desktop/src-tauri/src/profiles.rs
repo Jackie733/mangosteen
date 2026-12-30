@@ -183,6 +183,9 @@ pub struct DesktopConfig {
     /// Set to `true` when the user explicitly removes the host's default local device so startup OOB does not re-create it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub local_oob_dismissed: bool,
+    /// Optional preferred profile ID for general conversations (`None` = auto, preferring online local host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_general_profile_id: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -321,6 +324,7 @@ impl Default for DesktopConfig {
             webhook: None,
             feishu: DesktopFeishuConfig::default(),
             local_oob_dismissed: false,
+            default_general_profile_id: None,
         }
     }
 }
@@ -339,6 +343,13 @@ pub fn load_config(dir: &Path) -> DesktopConfig {
         .is_some_and(|id| !cfg.profiles.iter().any(|p| &p.id == id))
     {
         cfg.active_profile_id = cfg.profiles.first().map(|p| p.id.clone());
+    }
+    if cfg
+        .default_general_profile_id
+        .as_ref()
+        .is_some_and(|id| !cfg.profiles.iter().any(|p| &p.id == id))
+    {
+        cfg.default_general_profile_id = None;
     }
     cfg
 }
@@ -510,6 +521,9 @@ pub fn delete_profile(cfg: &mut DesktopConfig, id: &str) -> Result<(), String> {
     }
     if cfg.active_profile_id.as_deref() == Some(id) {
         cfg.active_profile_id = cfg.profiles.first().map(|p| p.id.clone());
+    }
+    if cfg.default_general_profile_id.as_deref() == Some(id) {
+        cfg.default_general_profile_id = None;
     }
     Ok(())
 }

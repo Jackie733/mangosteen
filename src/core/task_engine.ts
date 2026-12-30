@@ -1416,7 +1416,7 @@ function sanitizePromotionField(raw: string, fallback: string, maxBytes = 200): 
   return `${truncateUtf8(base, Math.max(0, maxBytes - 3)).text.trimEnd()}...`;
 }
 
-export type TaskPromotionCloseSkippedReason = "running" | "queued_turns" | "size_limit";
+export type TaskPromotionCloseSkippedReason = "running" | "queued_turns" | "size_limit" | "stale_revision";
 
 export async function recordTaskPromotion(
   root: string,
@@ -1427,6 +1427,8 @@ export async function recordTaskPromotion(
     targetTaskId: string;
     targetTaskTitle: string;
     closeSource?: boolean;
+    profileId?: string;
+    expectedSourceRevision?: number;
   },
 ): Promise<{
   state: TaskState;
@@ -1438,24 +1440,32 @@ export async function recordTaskPromotion(
   const projectId = sanitizePromotionField(input.projectId, "project", 256);
   const projectName = sanitizePromotionField(input.projectName, projectId, 200);
   const taskTitle = sanitizePromotionField(input.targetTaskTitle, "转入任务", 200);
+  const rawProfileId = typeof input.profileId === "string" ? input.profileId.trim() : "";
+  const profileId = rawProfileId ? sanitizePromotionField(rawProfileId, "", 128) || undefined : undefined;
 
   let createdRecord!: TaskPromotionRecord;
   let closedNow = false;
   let closeSkippedReason: Exclude<TaskPromotionCloseSkippedReason, "running"> | undefined;
 
+  const isSameTarget = (item: TaskPromotionRecord) =>
+    (item.profileId ?? "") === (profileId ?? "") &&
+    item.projectId === projectId &&
+    item.taskId === input.targetTaskId;
+
   const attemptWrite = async (includeNotice: boolean): Promise<TaskState> =>
     mutateTask(root, taskId, undefined, (current, now) => {
       const existing = current.promotedTo ?? [];
-      const existingMatch = existing.find((item) => item.projectId === projectId && item.taskId === input.targetTaskId);
+      const existingMatch = existing.find(isSameTarget);
       createdRecord = {
         projectId,
         projectName,
         taskId: input.targetTaskId,
         taskTitle,
         promotedAt: existingMatch?.promotedAt ?? now,
+        ...(profileId ? { profileId } : {}),
       };
       const promotedTo = [
-        ...existing.filter((item) => !(item.projectId === projectId && item.taskId === input.targetTaskId)),
+        ...existing.filter((item) => !isSameTarget(item)),
         createdRecord,
       ]
         .sort((a, b) => a.promotedAt - b.promotedAt)
@@ -1463,9 +1473,19 @@ export async function recordTaskPromotion(
 
       const canClose = input.closeSource === true && current.status !== "closed";
       const hasQueuedTurns = canClose && current.queuedTurns.length > 0;
-      const shouldClose = canClose && !hasQueuedTurns;
+      const isStaleRevision =
+        canClose &&
+        !hasQueuedTurns &&
+        typeof input.expectedSourceRevision === "number" &&
+        Number.isInteger(input.expectedSourceRevision) &&
+        current.revision !== input.expectedSourceRevision;
+      const shouldClose = canClose && !hasQueuedTurns && !isStaleRevision;
       closedNow = shouldClose;
-      closeSkippedReason = hasQueuedTurns ? "queued_turns" : undefined;
+      closeSkippedReason = hasQueuedTurns
+        ? "queued_turns"
+        : isStaleRevision
+          ? "stale_revision"
+          : undefined;
 
       let nextMessages = current.messages;
       if (includeNotice) {
@@ -1473,7 +1493,9 @@ export async function recordTaskPromotion(
           ? `已转入项目「${projectName}」的任务「${taskTitle}」，当前通用会话已关闭归档。`
           : hasQueuedTurns
             ? `已转入项目「${projectName}」的任务「${taskTitle}」（当前存在待执行指令，原会话保持打开）。`
-            : `已转入项目「${projectName}」的任务「${taskTitle}」。`;
+            : isStaleRevision
+              ? `已转入项目「${projectName}」的任务「${taskTitle}」（导出后原会话有新变动，原会话保持打开）。`
+              : `已转入项目「${projectName}」的任务「${taskTitle}」。`;
         const noticeMessage: TaskMessage = {
           id: `msg-${randomBytes(5).toString("hex")}`,
           at: now,
@@ -1518,7 +1540,15 @@ export async function recordTaskPromotion(
     const now = Date.now();
     return {
       state: current,
-      record: createdRecord ?? { projectId, projectName, taskId: input.targetTaskId, taskTitle, promotedAt: now },
+      record:
+        createdRecord ?? {
+          projectId,
+          projectName,
+          taskId: input.targetTaskId,
+          taskTitle,
+          promotedAt: now,
+          ...(profileId ? { profileId } : {}),
+        },
       closedNow: false,
       closeSkippedReason: "size_limit",
     };

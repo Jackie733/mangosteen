@@ -33,6 +33,7 @@ import {
 import { hasUnsentDraftContent, useDraftStore } from "../../web/stores/draftStore.ts";
 import { useUiStore, type ToastOptions, type ToastTone } from "../../web/stores/uiStore.ts";
 import { useDesktopTheme } from "../hooks/useDesktopTheme.ts";
+import { promoteGeneralTaskAcrossDevices, resolveDeviceApiBaseUrl } from "../deviceApi.ts";
 import { desktopIpc, hasTauriIpc, isWindowFullscreen, listenTauri, windowControl } from "../ipc.ts";
 import {
   classifyMigrationError,
@@ -45,6 +46,7 @@ import {
   normalizeRouteMode,
   parseHashRoute,
   pickDefaultDeviceProjectId,
+  resolveGeneralChatTargetSource,
   resolveNavigatePayload,
   resolveWorkspaceFallbackState,
   type MainView,
@@ -168,6 +170,7 @@ export function DesktopMainApp() {
     webhookUrl: "",
     publicBaseUrl: "",
     webhookConfigured: false,
+    defaultGeneralProfileId: null,
   });
 
   // Transient UI feedback & async locks
@@ -214,6 +217,10 @@ export function DesktopMainApp() {
   settingsOpenRef.current = settingsOpen;
   const activeSessionRef = useRef(activeSession);
   activeSessionRef.current = activeSession;
+  const defaultGeneralProfileIdRef = useRef<string | null>(
+    appPreferences.defaultGeneralProfileId ?? null,
+  );
+  defaultGeneralProfileIdRef.current = appPreferences.defaultGeneralProfileId ?? null;
   const sourcesRef = useRef<WorkspaceSourceSnapshot[]>([]);
   const profilesRef = useRef<HubProfileView[]>([]);
 
@@ -546,17 +553,21 @@ export function DesktopMainApp() {
         ui.setHasUnsavedPlanEdit(false);
       }
 
-      if (req.preserveDraftText !== undefined && targetTaskId === null) {
-        const nextDraftKey = `__new__:${targetProjectId ?? "__local__"}`;
-        if (!isDifferentDevice && prevProjectId !== targetProjectId) {
-          const prevDraftKey = `__new__:${prevProjectId ?? "__local__"}`;
-          const prevDraft = useDraftStore.getState().getDraft(prevDraftKey);
-          if (prevDraft.text === req.preserveDraftText) {
-            useDraftStore.getState().patchDraft(prevDraftKey, { text: "" });
+      if (req.preserveDraftText !== undefined) {
+        if (targetTaskId === null) {
+          const nextDraftKey = `__new__:${targetProjectId ?? "__local__"}`;
+          if (!isDifferentDevice && prevProjectId !== targetProjectId) {
+            const prevDraftKey = `__new__:${prevProjectId ?? "__local__"}`;
+            const prevDraft = useDraftStore.getState().getDraft(prevDraftKey);
+            if (prevDraft.text === req.preserveDraftText) {
+              useDraftStore.getState().patchDraft(prevDraftKey, { text: "" });
+            }
           }
-        }
-        if (req.preserveDraftText) {
-          useDraftStore.getState().patchDraft(nextDraftKey, { text: req.preserveDraftText });
+          if (req.preserveDraftText) {
+            useDraftStore.getState().patchDraft(nextDraftKey, { text: req.preserveDraftText });
+          }
+        } else if (req.preserveDraftText) {
+          useDraftStore.getState().patchDraft(targetTaskId, { text: req.preserveDraftText });
         }
       }
 
@@ -632,12 +643,20 @@ export function DesktopMainApp() {
       (s) => s.status === "online" && !s.stale && !autoOpenTriedRef.current.has(s.profileId),
     );
     if (!candidate) return;
-    autoOpenTriedRef.current.add(candidate.profileId);
+    const defaultProjectId = pickDefaultDeviceProjectId(candidate);
+    const resolvedTarget =
+      defaultProjectId === GENERAL_WORKSPACE_ID
+        ? (resolveGeneralChatTargetSource(
+            sources.filter((s) => !autoOpenTriedRef.current.has(s.profileId)),
+            defaultGeneralProfileIdRef.current,
+          ) ?? candidate)
+        : candidate;
+    autoOpenTriedRef.current.add(resolvedTarget.profileId);
     setAutoOpenVersion((v) => v + 1);
     void executeOpenDeviceWorkspace({
-      profileId: candidate.profileId,
+      profileId: resolvedTarget.profileId,
       mode: "local",
-      projectId: pickDefaultDeviceProjectId(candidate),
+      projectId: defaultProjectId,
       taskId: null,
     });
   }, [activeSession, activeView, bootstrapped, executeOpenDeviceWorkspace, settingsOpen, sources]);
@@ -660,6 +679,22 @@ export function DesktopMainApp() {
         const ui = useUiStore.getState();
         const targetProjectId =
           ui.activeProjectId ?? pickDefaultDeviceProjectId(curSource);
+        if (targetProjectId === GENERAL_WORKSPACE_ID) {
+          const generalTarget = resolveGeneralChatTargetSource(
+            allSources,
+            defaultGeneralProfileIdRef.current,
+          );
+          if (generalTarget) {
+            openDeviceWorkspace({
+              profileId: generalTarget.profileId,
+              mode: "local",
+              projectId: GENERAL_WORKSPACE_ID,
+              taskId: null,
+              afterOpen: "focus-composer",
+            });
+            return;
+          }
+        }
         openDeviceWorkspace({
           profileId: cur.profileId,
           mode: cur.mode,
@@ -672,10 +707,16 @@ export function DesktopMainApp() {
     }
     const firstOnline = allSources.find((s) => s.status === "online" && !s.stale);
     if (firstOnline) {
+      const defaultProjId = pickDefaultDeviceProjectId(firstOnline);
+      const targetSource =
+        defaultProjId === GENERAL_WORKSPACE_ID
+          ? (resolveGeneralChatTargetSource(allSources, defaultGeneralProfileIdRef.current) ??
+            firstOnline)
+          : firstOnline;
       openDeviceWorkspace({
-        profileId: firstOnline.profileId,
+        profileId: targetSource.profileId,
         mode: "local",
-        projectId: pickDefaultDeviceProjectId(firstOnline),
+        projectId: defaultProjId,
         taskId: null,
         afterOpen: "focus-composer",
       });
@@ -698,14 +739,10 @@ export function DesktopMainApp() {
   }, [openDeviceWorkspace, openSettings, refreshWorkspace]);
 
   const handleNewGeneralChat = useCallback(() => {
-    const cur = activeSessionRef.current;
-    const allSources = sourcesRef.current;
-    const targetSource =
-      (cur
-        ? allSources.find(
-            (s) => s.profileId === cur.profileId && s.status === "online" && !s.stale,
-          )
-        : null) ?? allSources.find((s) => s.status === "online" && !s.stale);
+    const targetSource = resolveGeneralChatTargetSource(
+      sourcesRef.current,
+      defaultGeneralProfileIdRef.current,
+    );
     if (!targetSource) {
       openSettings("connections");
       showDesktopToast("暂无在线设备，请先连接设备后再开始通用对话。", "warn");
@@ -1659,8 +1696,26 @@ export function DesktopMainApp() {
               webhookConfigured: res.preferences.webhookConfigured,
             }
           : {}),
+        ...(input.defaultGeneralProfileId !== undefined
+          ? {
+              defaultGeneralProfileId: res.preferences.defaultGeneralProfileId ?? null,
+            }
+          : {}),
       }));
-      if (input.notificationsEnabled !== undefined && input.outputLanguage === undefined && input.webhookEnabled === undefined) {
+      const isOnlyDefaultGeneralUpdate =
+        input.defaultGeneralProfileId !== undefined &&
+        input.notificationsEnabled === undefined &&
+        input.outputLanguage === undefined &&
+        input.webhookEnabled === undefined &&
+        input.webhookUrl === undefined &&
+        input.publicBaseUrl === undefined;
+      if (isOnlyDefaultGeneralUpdate) {
+        showDesktopToast("默认通用对话设备已更新。", "ok");
+      } else if (
+        input.notificationsEnabled !== undefined &&
+        input.outputLanguage === undefined &&
+        input.webhookEnabled === undefined
+      ) {
         showDesktopToast(
           res.preferences.notificationsEnabled
             ? "已开启桌面原生系统提醒。"
@@ -1745,9 +1800,15 @@ export function DesktopMainApp() {
       }
     }
 
+    const defaultGeneralSource = resolveGeneralChatTargetSource(
+      sources,
+      appPreferences.defaultGeneralProfileId,
+    );
+
     return {
       activeProfileId: activeSession?.profileId ?? null,
       activeProfileName: activeSession?.deviceName ?? null,
+      defaultGeneralProfileId: defaultGeneralSource?.profileId ?? null,
       devices,
       projects: projectOptions,
       onSelectTarget: (profileId, projectId, preserveDraftText) => {
@@ -1768,8 +1829,76 @@ export function DesktopMainApp() {
           afterOpen: "add-project",
         });
       },
+      onPromoteTask: async (input) => {
+        const curSession = activeSessionRef.current;
+        if (!curSession) {
+          throw new Error("当前没有活跃设备会话，无法执行转入项目。");
+        }
+        const sourceProfileId = curSession.profileId;
+        const sourceObj = sourcesRef.current.find((s) => s.profileId === sourceProfileId);
+        const targetObj = sourcesRef.current.find((s) => s.profileId === input.targetProfileId);
+        if (!targetObj || targetObj.status !== "online" || targetObj.stale) {
+          throw new Error("目标设备当前离线，请待设备上线后再转入。");
+        }
+        const sourceBaseUrl =
+          curSession.apiBaseUrl ||
+          (sourceObj ? await resolveDeviceApiBaseUrl(sourceObj) : "");
+        if (!sourceBaseUrl) {
+          throw new Error("未获取到源设备的本地桥接地址。");
+        }
+        const targetBaseUrl =
+          sourceProfileId === input.targetProfileId
+            ? sourceBaseUrl
+            : await resolveDeviceApiBaseUrl(targetObj);
+
+        const res = await promoteGeneralTaskAcrossDevices({
+          sourceProfileId,
+          sourceBaseUrl,
+          sourceGeneration: curSession.generation,
+          sourceTaskId: input.sourceTaskId,
+          targetProfileId: input.targetProfileId,
+          targetProfileName: targetObj.name,
+          targetBaseUrl,
+          targetGeneration:
+            sourceProfileId === input.targetProfileId
+              ? curSession.generation
+              : targetObj.generation,
+          targetProjectId: input.targetProjectId,
+          targetProjectName: input.targetProjectName,
+          title: input.title,
+          useWorktree: input.useWorktree,
+          closeSource: input.closeSource,
+          initialPrompt: input.initialPrompt,
+        });
+        void refreshWorkspace(null);
+        return res;
+      },
+      onOpenCrossDeviceTask: ({
+        profileId,
+        projectId,
+        taskId,
+        preserveDraftText,
+        bypassUnsavedGuard,
+      }) => {
+        openDeviceWorkspace({
+          profileId,
+          mode: "local",
+          projectId,
+          taskId,
+          ...(preserveDraftText ? { preserveDraftText } : {}),
+          ...(bypassUnsavedGuard ? { bypassUnsavedGuard: true } : {}),
+        });
+      },
     };
-  }, [activeHub, activeSession?.deviceName, activeSession?.profileId, openDeviceWorkspace, sources]);
+  }, [
+    activeHub,
+    activeSession?.deviceName,
+    activeSession?.profileId,
+    appPreferences.defaultGeneralProfileId,
+    openDeviceWorkspace,
+    refreshWorkspace,
+    sources,
+  ]);
 
   const openDefaultAddDevice = useCallback(() => {
     setAddDialogState({

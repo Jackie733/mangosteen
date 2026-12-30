@@ -246,8 +246,10 @@ pub fn build_feishu_context_snapshot(state: &DesktopAppState) -> Value {
                 "profileId": s.profile_id,
                 "profileName": s.name,
                 "runtimeId": s.runtime_id,
+                "generation": s.generation,
                 "apiBaseUrl": s.api_base_url,
                 "online": online,
+                "isLocalHost": crate::profiles::is_local_host_profile_kind(&s.kind),
                 "projects": projects,
             })
         })
@@ -262,6 +264,7 @@ pub fn build_feishu_context_snapshot(state: &DesktopAppState) -> Value {
 
     json!({
         "publicBaseUrl": public_base_url,
+        "defaultGeneralProfileId": cfg.default_general_profile_id,
         "defaultTarget": cfg.feishu.default_target,
         "devices": devices,
     })

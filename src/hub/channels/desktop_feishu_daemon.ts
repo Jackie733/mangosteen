@@ -16,7 +16,9 @@ import {
   type TaskState,
   type TaskSummary,
 } from "../../core/types.ts";
-import type { TaskDiffResponse } from "../../core/engine.ts";
+import type { TaskDiffResponse, TaskPromotionCloseSkippedReason } from "../../core/engine.ts";
+import type { ExportedPromoteBundle, FinalizeSourceTaskPromotionResult } from "../promote.ts";
+import { PromoteTransferError, transferPromotedAttachments } from "../promote_transfer.ts";
 import { getVisibleModelsForHarness, isHarnessDisabled } from "../model_visibility.ts";
 import { buildTaskDeepLink } from "../notifications.ts";
 import type { HarnessInfo, HubModelVisibilityConfig } from "../types.ts";
@@ -36,13 +38,16 @@ export interface DesktopFeishuContextDevice {
   profileId: string;
   profileName: string;
   runtimeId?: string | null;
+  generation?: number | null;
   apiBaseUrl: string;
   online: boolean;
+  isLocalHost?: boolean;
   projects: DesktopFeishuContextProject[];
 }
 
 export interface DesktopFeishuContextSnapshot {
   publicBaseUrl?: string;
+  defaultGeneralProfileId?: string | null;
   defaultTarget?: { profileId: string; projectId: string } | null;
   devices: DesktopFeishuContextDevice[];
 }
@@ -68,6 +73,72 @@ export function buildDesktopTaskDeepLink(
   if (!cleanRuntime) return base;
   const sep = base.includes("?") ? "&" : "?";
   return `${base}${sep}runtime=${encodeURIComponent(cleanRuntime)}`;
+}
+
+export function resolveDesktopFeishuWorkspaces(context: DesktopFeishuContextSnapshot): {
+  general: ChannelWorkspace;
+  projects: ChannelWorkspace[];
+  defaultWorkspace: ChannelWorkspace;
+} {
+  const all: ChannelWorkspace[] = [];
+  const generalEntries: Array<{ ws: ChannelWorkspace; dev: DesktopFeishuContextDevice }> = [];
+  for (const dev of context.devices) {
+    for (const proj of dev.projects) {
+      const isGen = Boolean(proj.isGeneral || proj.id === GENERAL_WORKSPACE_ID);
+      const ws: ChannelWorkspace = {
+        id: makeScopedProjectId(dev.profileId, proj.id),
+        name: isGen ? `${GENERAL_WORKSPACE_NAME}` : proj.name || proj.id,
+        root: proj.root || `${dev.profileId}:${proj.id}`,
+        nodeId: dev.profileId,
+        nodeName: dev.profileName,
+        online: dev.online,
+        ...(isGen ? { isGeneral: true } : {}),
+      };
+      if (isGen) {
+        generalEntries.push({ ws, dev });
+      }
+      all.push(ws);
+    }
+  }
+
+  const onlineGenerals = generalEntries.filter((e) => e.dev.online);
+  const preferredId = context.defaultGeneralProfileId?.trim();
+  const chosenEntry =
+    (preferredId ? onlineGenerals.find((e) => e.dev.profileId === preferredId) : undefined) ??
+    onlineGenerals.find((e) => Boolean(e.dev.isLocalHost)) ??
+    onlineGenerals[0] ??
+    generalEntries[0] ??
+    null;
+
+  const chosen = chosenEntry?.ws ?? null;
+  const general: ChannelWorkspace = chosen
+    ? { ...chosen, isGeneral: true }
+    : {
+        id: GENERAL_WORKSPACE_ID,
+        name: GENERAL_WORKSPACE_NAME,
+        root: "__offline__",
+        nodeId: undefined,
+        nodeName: undefined,
+        online: false,
+        isGeneral: true,
+      };
+  const projects = chosen ? all.filter((w) => w !== chosen) : all;
+
+  let defaultWorkspace = general;
+  const target = context.defaultTarget;
+  if (
+    target?.profileId &&
+    target?.projectId &&
+    target.projectId !== GENERAL_WORKSPACE_ID
+  ) {
+    const targetId = makeScopedProjectId(target.profileId, target.projectId);
+    const matched = [general, ...projects].find((p) => p.id === targetId);
+    if (matched) {
+      defaultWorkspace = matched;
+    }
+  }
+
+  return { general, projects, defaultWorkspace };
 }
 
 function splitScopedProjectId(scopedId: string): { profileId: string; localProjectId: string } {
@@ -451,6 +522,183 @@ export function createDesktopBridgeChannelBackend(options: {
       return { closed: true, worktreeCleaned: Boolean(body?.worktreeCleaned) };
     },
 
+    async promoteGeneralTask(sourceWs, sourceTaskId, targetWs, opts = {}) {
+      const srcDev = resolveDevice(sourceWs);
+      const dstDev = resolveDevice(targetWs);
+      const targetLocalProjectId = splitScopedProjectId(targetWs.id).localProjectId;
+      const baseAuthHeaders: Record<string, string> = activeInternalToken
+        ? { "X-Mangosteen-Internal-Token": activeInternalToken }
+        : {};
+      const srcHeaders: Record<string, string> = {
+        ...baseAuthHeaders,
+        ...(typeof srcDev.generation === "number" && srcDev.generation > 0
+          ? { "X-Mangosteen-Generation": String(srcDev.generation) }
+          : {}),
+      };
+      const dstHeaders: Record<string, string> = {
+        ...baseAuthHeaders,
+        ...(typeof dstDev.generation === "number" && dstDev.generation > 0
+          ? { "X-Mangosteen-Generation": String(dstDev.generation) }
+          : {}),
+      };
+      // Cover target worktree init scripts up to task_worktree.ts's 5-minute ceiling plus transfer overhead.
+      const PROMOTE_IMPORT_TIMEOUT_MS = 330_000;
+
+      if (srcDev.profileId === dstDev.profileId) {
+        const res = await bridgeJson<{
+          projectId: string;
+          projectName: string;
+          detail: { state: { id: string; title?: string } };
+          copiedPlan: boolean;
+          copiedAttachmentsCount: number;
+          hasSummary: boolean;
+          sourceClosed?: boolean;
+          sourceCloseSkippedReason?: TaskPromotionCloseSkippedReason;
+          sourceUpdateError?: string;
+        }>(
+          srcDev.apiBaseUrl,
+          `/api/tasks/${encodeURIComponent(sourceTaskId)}/promote?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+          {
+            method: "POST",
+            headers: srcHeaders,
+            body: JSON.stringify({
+              targetProjectId: targetLocalProjectId,
+              ...(opts.title ? { title: opts.title } : {}),
+              ...(opts.closeSource !== undefined ? { closeSource: opts.closeSource } : {}),
+            }),
+            timeoutMs: PROMOTE_IMPORT_TIMEOUT_MS,
+          },
+        );
+        return {
+          projectId: targetWs.id,
+          projectName: res.projectName || targetWs.name,
+          targetRoot: targetWs.root,
+          nodeId: dstDev.profileId,
+          taskId: res.detail?.state?.id ?? "",
+          taskTitle: res.detail?.state?.title || opts.title || "转入任务",
+          copiedPlan: Boolean(res.copiedPlan),
+          copiedAttachmentsCount: Number(res.copiedAttachmentsCount ?? 0),
+          hasSummary: Boolean(res.hasSummary),
+          sourceClosed: Boolean(res.sourceClosed),
+          ...(res.sourceCloseSkippedReason ? { sourceCloseSkippedReason: res.sourceCloseSkippedReason } : {}),
+          ...(res.sourceUpdateError ? { sourceUpdateError: res.sourceUpdateError } : {}),
+        };
+      }
+
+      // Cross-device promotion: export bundle -> verify/batch transfer attachments -> import on target -> record on source
+      const bundle = await bridgeJson<ExportedPromoteBundle>(
+        srcDev.apiBaseUrl,
+        `/api/tasks/${encodeURIComponent(sourceTaskId)}/promote-bundle?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+        {
+          method: "POST",
+          headers: srcHeaders,
+          body: JSON.stringify(opts.title ? { title: opts.title } : {}),
+          timeoutMs: 30_000,
+        },
+      );
+
+      let stagedAttachmentIds: string[] = [];
+      let attachmentMetadata: Array<{ stagedId: string; source?: "user" | "assistant"; caption?: string }> = [];
+      if (bundle.attachments.length > 0) {
+        try {
+          const transferred = await transferPromotedAttachments({
+            sourceBaseUrl: srcDev.apiBaseUrl,
+            sourceTaskId,
+            targetBaseUrl: dstDev.apiBaseUrl,
+            targetProfileName: dstDev.profileName,
+            attachments: bundle.attachments,
+            sourceHeaders: srcHeaders,
+            targetHeaders: dstHeaders,
+          });
+          stagedAttachmentIds = transferred.stagedAttachmentIds;
+          attachmentMetadata = transferred.attachmentMetadata;
+        } catch (err) {
+          if (err instanceof PromoteTransferError) {
+            throw new MangosteenError(
+              err.code === "corrupt_record" ? "corrupt_record" : "execution_failed",
+              err.message,
+            );
+          }
+          throw err;
+        }
+      }
+
+      const imported = await bridgeJson<{
+        detail: { state: { id: string; title?: string } };
+        copiedPlan: boolean;
+        copiedAttachmentsCount: number;
+        hasSummary: boolean;
+      }>(
+        dstDev.apiBaseUrl,
+        `/api/tasks/import-promoted?project=${encodeURIComponent(targetLocalProjectId)}`,
+        {
+          method: "POST",
+          headers: dstHeaders,
+          body: JSON.stringify({
+            title: bundle.title,
+            planMarkdown: bundle.planMarkdown,
+            compactedSummary: bundle.compactedSummary,
+            handoffMarkdown: bundle.handoffMarkdown,
+            stagedAttachmentIds,
+            ...(attachmentMetadata.length > 0 ? { attachmentMetadata } : {}),
+            systemNotice: bundle.systemNotice,
+          }),
+          timeoutMs: PROMOTE_IMPORT_TIMEOUT_MS,
+        },
+      );
+
+      const createdTaskId = imported.detail?.state?.id ?? "";
+      const createdTaskTitle = imported.detail?.state?.title || bundle.title;
+      const displayProjectName = `[${dstDev.profileName}] ${targetWs.name}`;
+      let sourceStatus: FinalizeSourceTaskPromotionResult = { sourceClosed: false };
+      if (createdTaskId) {
+        try {
+          sourceStatus = await bridgeJson<FinalizeSourceTaskPromotionResult>(
+            srcDev.apiBaseUrl,
+            `/api/tasks/${encodeURIComponent(sourceTaskId)}/record-promotion?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+            {
+              method: "POST",
+              headers: srcHeaders,
+              body: JSON.stringify({
+                profileId: dstDev.profileId,
+                projectId: targetLocalProjectId,
+                projectName: displayProjectName,
+                targetTaskId: createdTaskId,
+                targetTaskTitle: createdTaskTitle,
+                closeSource: opts.closeSource,
+                ...(typeof bundle.sourceRevision === "number"
+                  ? { expectedSourceRevision: bundle.sourceRevision }
+                  : {}),
+              }),
+              timeoutMs: 20_000,
+            },
+          );
+        } catch (err) {
+          sourceStatus = {
+            sourceClosed: false,
+            sourceUpdateError: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      return {
+        projectId: targetWs.id,
+        projectName: displayProjectName,
+        targetRoot: targetWs.root,
+        nodeId: dstDev.profileId,
+        taskId: createdTaskId,
+        taskTitle: createdTaskTitle,
+        copiedPlan: Boolean(imported.copiedPlan),
+        copiedAttachmentsCount: Number(imported.copiedAttachmentsCount ?? 0),
+        hasSummary: Boolean(imported.hasSummary),
+        sourceClosed: sourceStatus.sourceClosed,
+        ...(sourceStatus.sourceCloseSkippedReason
+          ? { sourceCloseSkippedReason: sourceStatus.sourceCloseSkippedReason }
+          : {}),
+        ...(sourceStatus.sourceUpdateError ? { sourceUpdateError: sourceStatus.sourceUpdateError } : {}),
+      };
+    },
+
     async readAttachment(ws, taskId, attachment) {
       const pid = ws.nodeId || splitScopedProjectId(ws.id).profileId;
       const dev = options.getDevices().find((d) => d.profileId === pid);
@@ -543,57 +791,28 @@ export async function runDesktopFeishuDaemon(): Promise<number> {
   };
 
   const buildAllWorkspaces = (): { general: ChannelWorkspace; projects: ChannelWorkspace[] } => {
-    const all: ChannelWorkspace[] = [];
-    let primaryGeneral: ChannelWorkspace | null = null;
-    for (const dev of context.devices) {
-      for (const proj of dev.projects) {
-        const isGen = Boolean(proj.isGeneral || proj.id === GENERAL_WORKSPACE_ID);
-        const ws: ChannelWorkspace = {
-          id: makeScopedProjectId(dev.profileId, proj.id),
-          name: isGen ? `${GENERAL_WORKSPACE_NAME}` : proj.name || proj.id,
-          root: proj.root || `${dev.profileId}:${proj.id}`,
-          nodeId: dev.profileId,
-          nodeName: dev.profileName,
-          online: dev.online,
-          ...(isGen ? { isGeneral: true } : {}),
-        };
-        if (isGen && !primaryGeneral && dev.online) {
-          primaryGeneral = ws;
-        }
-        all.push(ws);
-      }
-    }
-    const chosen = primaryGeneral ?? all.find((w) => w.isGeneral) ?? null;
-    if (chosen) {
-      liveGeneral.id = chosen.id;
-      liveGeneral.name = chosen.name;
-      liveGeneral.root = chosen.root;
-      liveGeneral.nodeId = chosen.nodeId;
-      liveGeneral.nodeName = chosen.nodeName;
-      liveGeneral.online = chosen.online;
-      liveGeneral.isGeneral = true;
-    } else {
-      liveGeneral.id = GENERAL_WORKSPACE_ID;
-      liveGeneral.name = GENERAL_WORKSPACE_NAME;
-      liveGeneral.root = "__offline__";
-      liveGeneral.nodeId = undefined;
-      liveGeneral.nodeName = undefined;
-      liveGeneral.online = false;
-      liveGeneral.isGeneral = true;
-    }
-    const projects = chosen ? all.filter((w) => w !== chosen) : all;
-    return { general: liveGeneral, projects };
+    const resolved = resolveDesktopFeishuWorkspaces(context);
+    liveGeneral.id = resolved.general.id;
+    liveGeneral.name = resolved.general.name;
+    liveGeneral.root = resolved.general.root;
+    liveGeneral.nodeId = resolved.general.nodeId;
+    liveGeneral.nodeName = resolved.general.nodeName;
+    liveGeneral.online = resolved.general.online;
+    liveGeneral.isGeneral = true;
+    return { general: liveGeneral, projects: resolved.projects };
   };
 
   const resolveDefaultWorkspace = (): ChannelWorkspace => {
-    const { general, projects } = buildAllWorkspaces();
-    const target = context.defaultTarget;
-    if (target?.profileId && target?.projectId) {
-      const targetId = makeScopedProjectId(target.profileId, target.projectId);
-      const matched = [general, ...projects].find((p) => p.id === targetId);
-      if (matched) return matched;
-    }
-    return general;
+    const resolved = resolveDesktopFeishuWorkspaces(context);
+    liveGeneral.id = resolved.general.id;
+    liveGeneral.name = resolved.general.name;
+    liveGeneral.root = resolved.general.root;
+    liveGeneral.nodeId = resolved.general.nodeId;
+    liveGeneral.nodeName = resolved.general.nodeName;
+    liveGeneral.online = resolved.general.online;
+    liveGeneral.isGeneral = true;
+    // Return an immutable snapshot so an in-flight createAndDispatch cannot be mutated mid-await by reloadContext().
+    return { ...resolved.defaultWorkspace };
   };
 
   const resolveFocusView = () => {

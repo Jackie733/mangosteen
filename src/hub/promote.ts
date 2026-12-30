@@ -127,6 +127,168 @@ export interface GeneralTaskPromoteBundle {
   systemNotice: string;
 }
 
+export interface ExportedPromoteAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  sha256: string;
+  source?: AttachmentSource;
+  caption?: string;
+}
+
+export interface ExportedPromoteBundle {
+  title: string;
+  sourceRevision: number;
+  planMarkdown: string | null;
+  compactedSummary: string | null;
+  handoffMarkdown: string | null;
+  systemNotice: string;
+  skippedAttachmentsCount: number;
+  attachments: ExportedPromoteAttachment[];
+}
+
+/**
+ * Exports a JSON-serializable promotion bundle (without raw attachment bytes; callers
+ * download each verified attachment via `/api/tasks/:id/attachments/:attId`).
+ */
+export function exportGeneralTaskPromoteBundle(input: {
+  sourceRoot: string;
+  sourceTaskId: string;
+  title?: string;
+}): ExportedPromoteBundle {
+  const bundle = prepareGeneralTaskPromoteBundle(input);
+  return {
+    title: bundle.title,
+    sourceRevision: bundle.sourceTask.revision,
+    planMarkdown: bundle.planMarkdown,
+    compactedSummary: bundle.compactedSummary,
+    handoffMarkdown: bundle.handoffMarkdown,
+    systemNotice: bundle.systemNotice,
+    skippedAttachmentsCount: bundle.skippedAttachmentsCount,
+    attachments: bundle.attachments.map(({ meta }) => ({
+      id: meta.id,
+      name: meta.name,
+      mimeType: meta.mimeType,
+      size: meta.size,
+      sha256: meta.sha256,
+      ...(meta.source ? { source: meta.source } : {}),
+      ...(meta.caption ? { caption: meta.caption } : {}),
+    })),
+  };
+}
+
+export interface FinalizeSourceTaskPromotionResult {
+  sourceClosed: boolean;
+  sourceCloseSkippedReason?: TaskPromotionCloseSkippedReason;
+  sourceUpdateError?: string;
+}
+
+/**
+ * Records a completed promotion on the source general conversation and closes it
+ * if requested and not busy, degrading cleanly to `sourceUpdateError` on failure.
+ */
+export async function finalizeSourceTaskPromotion(
+  input: {
+    sourceRoot: string;
+    sourceTaskId: string;
+    projectId: string;
+    projectName: string;
+    targetTaskId: string;
+    targetTaskTitle: string;
+    closeSource?: boolean;
+    profileId?: string;
+    expectedSourceRevision?: number;
+  },
+  deps: {
+    executor: Partial<Pick<HubExecutor, "withExclusiveTaskLock" | "isTaskBusy">>;
+    onSourceUpdated?(info: { sourceRoot: string; sourceTaskId: string }): void;
+  },
+): Promise<FinalizeSourceTaskPromotionResult> {
+  const sourceRoot = canonicalRoot(input.sourceRoot);
+  if (!isGeneralWorkspace(sourceRoot)) {
+    throw new MangosteenError("invalid_input", "仅支持在通用会话上记录转入结果");
+  }
+  const wantCloseSource = input.closeSource !== false;
+  const expectedRevisionOpt =
+    typeof input.expectedSourceRevision === "number" && Number.isInteger(input.expectedSourceRevision)
+      ? { expectedSourceRevision: input.expectedSourceRevision }
+      : {};
+  try {
+    let recorded: Awaited<ReturnType<typeof recordTaskPromotion>>;
+    let closeSkippedReason: TaskPromotionCloseSkippedReason | undefined;
+    if (wantCloseSource) {
+      try {
+        if (deps.executor.withExclusiveTaskLock) {
+          recorded = await deps.executor.withExclusiveTaskLock(
+            sourceRoot,
+            input.sourceTaskId,
+            "源通用会话正在运行，转入后将保持打开",
+            async () =>
+              recordTaskPromotion(sourceRoot, input.sourceTaskId, {
+                projectId: input.projectId,
+                projectName: input.projectName,
+                targetTaskId: input.targetTaskId,
+                targetTaskTitle: input.targetTaskTitle,
+                closeSource: true,
+                ...(input.profileId ? { profileId: input.profileId } : {}),
+                ...expectedRevisionOpt,
+              }),
+          );
+        } else if (deps.executor.isTaskBusy?.(sourceRoot, input.sourceTaskId)) {
+          throw new MangosteenError("already_running", "源通用会话正在运行，转入后将保持打开");
+        } else {
+          recorded = await recordTaskPromotion(sourceRoot, input.sourceTaskId, {
+            projectId: input.projectId,
+            projectName: input.projectName,
+            targetTaskId: input.targetTaskId,
+            targetTaskTitle: input.targetTaskTitle,
+            closeSource: true,
+            ...(input.profileId ? { profileId: input.profileId } : {}),
+            ...expectedRevisionOpt,
+          });
+        }
+        closeSkippedReason = recorded.closeSkippedReason;
+      } catch (err) {
+        if (err instanceof MangosteenError && err.code === "already_running") {
+          closeSkippedReason = "running";
+          recorded = await recordTaskPromotion(sourceRoot, input.sourceTaskId, {
+            projectId: input.projectId,
+            projectName: input.projectName,
+            targetTaskId: input.targetTaskId,
+            targetTaskTitle: input.targetTaskTitle,
+            closeSource: false,
+            ...(input.profileId ? { profileId: input.profileId } : {}),
+          });
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      recorded = await recordTaskPromotion(sourceRoot, input.sourceTaskId, {
+        projectId: input.projectId,
+        projectName: input.projectName,
+        targetTaskId: input.targetTaskId,
+        targetTaskTitle: input.targetTaskTitle,
+        closeSource: false,
+        ...(input.profileId ? { profileId: input.profileId } : {}),
+      });
+      closeSkippedReason = recorded.closeSkippedReason;
+    }
+    deps.onSourceUpdated?.({ sourceRoot, sourceTaskId: input.sourceTaskId });
+    return {
+      sourceClosed: recorded.state.status === "closed",
+      ...(closeSkippedReason ? { sourceCloseSkippedReason: closeSkippedReason } : {}),
+    };
+  } catch (err) {
+    // Target task is already persisted; degrade cleanly instead of dropping targetTaskId.
+    return {
+      sourceClosed: false,
+      sourceUpdateError: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export interface PromotedAttachmentMetadataOverride {
   stagedId: string;
   source?: AttachmentSource;
@@ -504,79 +666,22 @@ export async function orchestratePromoteGeneralTask(
     projectName: string;
     targetTaskId: string;
     targetTaskTitle: string;
-  }): Promise<{
-    sourceClosed: boolean;
-    sourceCloseSkippedReason?: TaskPromotionCloseSkippedReason;
-    sourceUpdateError?: string;
-  }> => {
-    try {
-      let recorded: Awaited<ReturnType<typeof recordTaskPromotion>>;
-      let closeSkippedReason: TaskPromotionCloseSkippedReason | undefined;
-      if (wantCloseSource) {
-        try {
-          if (deps.executor.withExclusiveTaskLock) {
-            recorded = await deps.executor.withExclusiveTaskLock(
-              sourceRoot,
-              input.sourceTaskId,
-              "源通用会话正在运行，转入后将保持打开",
-              async () =>
-                recordTaskPromotion(sourceRoot, input.sourceTaskId, {
-                  projectId: opts.projectId,
-                  projectName: opts.projectName,
-                  targetTaskId: opts.targetTaskId,
-                  targetTaskTitle: opts.targetTaskTitle,
-                  closeSource: true,
-                }),
-            );
-          } else if (deps.executor.isTaskBusy?.(sourceRoot, input.sourceTaskId)) {
-            throw new MangosteenError("already_running", "源通用会话正在运行，转入后将保持打开");
-          } else {
-            recorded = await recordTaskPromotion(sourceRoot, input.sourceTaskId, {
-              projectId: opts.projectId,
-              projectName: opts.projectName,
-              targetTaskId: opts.targetTaskId,
-              targetTaskTitle: opts.targetTaskTitle,
-              closeSource: true,
-            });
-          }
-          closeSkippedReason = recorded.closeSkippedReason;
-        } catch (err) {
-          if (err instanceof MangosteenError && err.code === "already_running") {
-            closeSkippedReason = "running";
-            recorded = await recordTaskPromotion(sourceRoot, input.sourceTaskId, {
-              projectId: opts.projectId,
-              projectName: opts.projectName,
-              targetTaskId: opts.targetTaskId,
-              targetTaskTitle: opts.targetTaskTitle,
-              closeSource: false,
-            });
-          } else {
-            throw err;
-          }
-        }
-      } else {
-        recorded = await recordTaskPromotion(sourceRoot, input.sourceTaskId, {
-          projectId: opts.projectId,
-          projectName: opts.projectName,
-          targetTaskId: opts.targetTaskId,
-          targetTaskTitle: opts.targetTaskTitle,
-          closeSource: false,
-        });
-        closeSkippedReason = recorded.closeSkippedReason;
-      }
-      deps.onSourceUpdated?.({ sourceRoot, sourceTaskId: input.sourceTaskId });
-      return {
-        sourceClosed: recorded.state.status === "closed",
-        ...(closeSkippedReason ? { sourceCloseSkippedReason: closeSkippedReason } : {}),
-      };
-    } catch (err) {
-      // Target task is already persisted; degrade cleanly instead of dropping targetTaskId.
-      return {
-        sourceClosed: false,
-        sourceUpdateError: err instanceof Error ? err.message : String(err),
-      };
-    }
-  };
+  }): Promise<FinalizeSourceTaskPromotionResult> =>
+    finalizeSourceTaskPromotion(
+      {
+        sourceRoot,
+        sourceTaskId: input.sourceTaskId,
+        projectId: opts.projectId,
+        projectName: opts.projectName,
+        targetTaskId: opts.targetTaskId,
+        targetTaskTitle: opts.targetTaskTitle,
+        closeSource: wantCloseSource,
+      },
+      {
+        executor: deps.executor,
+        onSourceUpdated: deps.onSourceUpdated,
+      },
+    );
 
   const scopedTarget = parseScopedProjectId(targetProjectId);
   if (scopedTarget.isRemote) {

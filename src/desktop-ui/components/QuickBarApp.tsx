@@ -8,7 +8,12 @@ import { Textarea } from "../../web/components/ui/textarea.tsx";
 import { cn } from "../../web/lib/utils.ts";
 import { useDesktopTheme } from "../hooks/useDesktopTheme.ts";
 import { desktopIpc, hasTauriIpc, listenTauri } from "../ipc.ts";
-import { isTimeoutError, makeProjectOptionKey, type StatusTone } from "../logic.ts";
+import {
+  isTimeoutError,
+  makeProjectOptionKey,
+  resolveQuickBarGeneralOption,
+  type StatusTone,
+} from "../logic.ts";
 import type { InlineAttachmentInput, QuickProjectOption } from "../types.ts";
 import { StatusBadge } from "./StatusPill.tsx";
 
@@ -35,6 +40,7 @@ export function QuickBarApp() {
   useDesktopTheme();
 
   const [projects, setProjects] = useState<QuickProjectOption[]>([]);
+  const [defaultGeneralProfileId, setDefaultGeneralProfileId] = useState<string | null>(null);
   const [onlineCount, setOnlineCount] = useState(0);
   const [totalCount, setTotalCount] = useState(0);
   const [hubName, setHubName] = useState<string | null>(null);
@@ -74,12 +80,18 @@ export function QuickBarApp() {
     return map;
   }, [projects]);
 
+  const generalOption = useMemo(
+    () => resolveQuickBarGeneralOption(projects, defaultGeneralProfileId),
+    [projects, defaultGeneralProfileId],
+  );
+
   const groupedProjects = useMemo(() => {
     const groups = new Map<
       string,
       { profileId: string; profileName: string; online: boolean; items: QuickProjectOption[] }
     >();
     for (const p of projects) {
+      if (p.isGeneral || p.id === "__general__") continue;
       const groupKey = p.profileId || p.profileName || "default";
       let group = groups.get(groupKey);
       if (!group) {
@@ -122,21 +134,31 @@ export function QuickBarApp() {
         const online = Number(res?.onlineSourceCount ?? 0);
         const list = Array.isArray(res?.projects) ? res.projects : [];
 
+        const nextDefaultGeneralProfileId = res?.defaultGeneralProfileId ?? null;
         setTotalCount(total);
         setOnlineCount(online);
         setHubName(res?.hubName ?? null);
         setConnected(Boolean(res?.connected));
+        setDefaultGeneralProfileId(nextDefaultGeneralProfileId);
         setProjects(list);
 
-        const nextMap = new Map<string, QuickProjectOption>();
-        for (const p of list) nextMap.set(makeProjectOptionKey(p), p);
+        // Validate preserved selection strictly against actually rendered options (single resolved general + code projects).
+        const visibleMap = new Map<string, QuickProjectOption>();
+        const visibleGeneral = resolveQuickBarGeneralOption(list, nextDefaultGeneralProfileId);
+        if (visibleGeneral) {
+          visibleMap.set(makeProjectOptionKey(visibleGeneral), visibleGeneral);
+        }
+        for (const p of list) {
+          if (p.isGeneral || p.id === "__general__") continue;
+          visibleMap.set(makeProjectOptionKey(p), p);
+        }
 
         if (preserveSelection && selectedKeyRef.current) {
-          const prevProj = nextMap.get(selectedKeyRef.current);
+          const prevProj = visibleMap.get(selectedKeyRef.current);
           if (!prevProj || !prevProj.online || prevProj.stale) {
             setSelectedKey("");
             setStatus({
-              text: "之前选择的目标设备或项目当前不可用，请重新明确选择目标项目。",
+              text: "之前选择的目标设备或项目已变更或当前不可用，请重新明确选择目标。",
               tone: "warn",
             });
           }
@@ -220,7 +242,10 @@ export function QuickBarApp() {
 
       setSelectionError(false);
       setBusy(true);
-      const targetName = `${proj.profileName || proj.profileId} / ${proj.isGeneral ? "通用会话" : proj.name}`;
+      const targetName =
+        proj.isGeneral || proj.id === "__general__"
+          ? "通用对话"
+          : `${proj.profileName || proj.profileId} / ${proj.name}`;
       setStatus({ text: `正在派发至 ${targetName}…`, tone: "info" });
 
       try {
@@ -394,8 +419,17 @@ export function QuickBarApp() {
           )}
         >
           <option value="">
-            {hasOnlineProject ? "请选择目标设备与项目（必选）…" : "暂无可用的在线项目"}
+            {hasOnlineProject ? "请选择目标（通用对话或项目）…" : "暂无可用的在线目标"}
           </option>
+          {generalOption && (() => {
+            const key = makeProjectOptionKey(generalOption);
+            const available = Boolean(generalOption.online && !generalOption.stale);
+            return (
+              <option key={`general:${key}`} value={key} disabled={!available}>
+                {available ? "通用对话" : "通用对话（离线 · 已过期）"}
+              </option>
+            );
+          })()}
           {groupedProjects.map((group) => (
             <optgroup
               key={group.profileId || group.profileName}
@@ -408,7 +442,7 @@ export function QuickBarApp() {
               {group.items.map((p) => {
                 const key = makeProjectOptionKey(p);
                 const deviceLabel = p.profileName || group.profileName;
-                const projLabel = p.isGeneral || p.id === "__general__" ? "通用会话" : p.name || p.id;
+                const projLabel = p.name || p.id;
                 const available = Boolean(p.online && !p.stale);
                 return (
                   <option key={key} value={key} disabled={!available}>

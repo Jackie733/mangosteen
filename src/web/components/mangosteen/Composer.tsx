@@ -1305,14 +1305,18 @@ export function Composer({
     }
     return Array.from(groups.values());
   }, [desktopCtx, desktopProjectPopoverOpen, desktopOnlineProjects, projectQuery]);
-  const desktopFilteredGeneralDevices = useMemo(() => {
-    if (!desktopCtx || !desktopProjectPopoverOpen) return [];
-    const q = projectQuery.trim().toLowerCase();
-    if (!q) return desktopOnlineDevices;
-    return desktopOnlineDevices.filter((d) =>
-      `通用对话 通用 会话 general ${d.profileName}`.toLowerCase().includes(q),
+  const desktopGeneralTarget = useMemo(() => {
+    if (!desktopCtx || !desktopCtx.defaultGeneralProfileId) return null;
+    return (
+      desktopOnlineDevices.find((d) => d.profileId === desktopCtx.defaultGeneralProfileId) ?? null
     );
-  }, [desktopCtx, desktopProjectPopoverOpen, desktopOnlineDevices, projectQuery]);
+  }, [desktopCtx, desktopOnlineDevices]);
+  const showDesktopGeneralTarget = useMemo(() => {
+    if (!desktopGeneralTarget || !desktopProjectPopoverOpen) return false;
+    const q = projectQuery.trim().toLowerCase();
+    if (!q) return true;
+    return `通用对话 通用 会话 general ${desktopGeneralTarget.profileName}`.toLowerCase().includes(q);
+  }, [desktopGeneralTarget, desktopProjectPopoverOpen, projectQuery]);
   const useDesktopCrossDevicePicker =
     !mobile && !taskId && Boolean(desktopCtx) && desktopOnlineDevices.length > 0;
   const desktopCurrentTargetLabel = useMemo(() => {
@@ -2019,7 +2023,7 @@ export function Composer({
                         <span className="truncate font-medium text-foreground/90">
                           {desktopCurrentTargetLabel}
                         </span>
-                        {desktopOnlineDevices.length > 1 && desktopCtx.activeProfileName && (
+                        {!isGeneral && desktopOnlineDevices.length > 1 && desktopCtx.activeProfileName && (
                           <span className="max-w-[100px] truncate text-muted-foreground/75">
                             · {desktopCtx.activeProfileName}
                           </span>
@@ -2062,43 +2066,47 @@ export function Composer({
                     </div>
 
                     <div className="max-h-72 overflow-y-auto p-1.5">
-                      {desktopFilteredGeneralDevices.length > 0 && (
-                        <div className="mb-1.5 space-y-0.5">
-                          <div className="px-2 py-1 text-xs font-medium text-muted-foreground">
-                            通用对话
+                      {showDesktopGeneralTarget && desktopGeneralTarget && (() => {
+                        const isCurrentGeneralTarget =
+                          isGeneral && desktopCtx.activeProfileId === desktopGeneralTarget.profileId;
+                        return (
+                          <div className="mb-1.5 space-y-0.5">
+                            <button
+                              type="button"
+                              data-testid="desktop-composer-target-general"
+                              title={
+                                desktopOnlineDevices.length > 1
+                                  ? `通用对话 · 默认执行设备：${desktopGeneralTarget.profileName}`
+                                  : "通用对话"
+                              }
+                              onClick={() => {
+                                setDesktopProjectPopoverOpen(false);
+                                setProjectQuery("");
+                                if (isCurrentGeneralTarget) {
+                                  return;
+                                }
+                                desktopCtx.onSelectTarget(
+                                  desktopGeneralTarget.profileId,
+                                  GENERAL_WORKSPACE_ID,
+                                  draft.text,
+                                );
+                              }}
+                              className={cn(
+                                "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent",
+                                isCurrentGeneralTarget && "bg-accent/70 text-foreground",
+                              )}
+                            >
+                              <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                              <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                                通用对话
+                              </span>
+                              {isCurrentGeneralTarget && (
+                                <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
+                              )}
+                            </button>
                           </div>
-                          {desktopFilteredGeneralDevices.map((dev) => {
-                            const isCurrent =
-                              dev.profileId === desktopCtx.activeProfileId &&
-                              projectId === GENERAL_WORKSPACE_ID;
-                            return (
-                              <button
-                                key={`general:${dev.profileId}`}
-                                type="button"
-                                data-testid={`desktop-composer-target-${dev.profileId}-${GENERAL_WORKSPACE_ID}`}
-                                onClick={() => {
-                                  setDesktopProjectPopoverOpen(false);
-                                  setProjectQuery("");
-                                  if (isCurrent) return;
-                                  desktopCtx.onSelectTarget(dev.profileId, GENERAL_WORKSPACE_ID, draft.text);
-                                }}
-                                className={cn(
-                                  "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent",
-                                  isCurrent && "bg-accent/70 text-foreground",
-                                )}
-                              >
-                                <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                                <span className="min-w-0 flex-1 truncate font-medium text-foreground">
-                                  {desktopOnlineDevices.length > 1
-                                    ? `通用对话 · ${dev.profileName}`
-                                    : "通用对话"}
-                                </span>
-                                {isCurrent && <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
+                        );
+                      })()}
 
                       {desktopFilteredProjectGroups.length > 0 && (
                         <div className="space-y-1.5">
@@ -2153,7 +2161,7 @@ export function Composer({
                         </div>
                       )}
 
-                      {desktopFilteredGeneralDevices.length === 0 && desktopFilteredProjectGroups.length === 0 && (
+                      {!showDesktopGeneralTarget && desktopFilteredProjectGroups.length === 0 && (
                         <div className="py-5 text-center text-xs text-muted-foreground">
                           未找到匹配的项目或设备
                         </div>

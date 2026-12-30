@@ -43,7 +43,11 @@ import { checkoutMainWorkspaceBranch, readCurrentGitBranch } from "../../core/gi
 import { revParseCommit } from "../../core/git/commands.ts";
 import { buildLivingHandoffMarkdown } from "../../hub/context_brief.ts";
 import { createHandedOffTask, previewTaskHandoff } from "../../hub/handoff.ts";
-import { importPromotedTaskIntoProject } from "../../hub/promote.ts";
+import {
+  exportGeneralTaskPromoteBundle,
+  finalizeSourceTaskPromotion,
+  importPromotedTaskIntoProject,
+} from "../../hub/promote.ts";
 import type {
   BranchRefSource,
   ModelTarget,
@@ -394,6 +398,70 @@ export async function handleTaskRoutes(
     const detail = getTask(base, taskId, { runtime });
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse({ detail });
+  }
+
+  if (method === "POST" && sub === "promote-bundle") {
+    if (!isGeneralWorkspace(base)) {
+      throw new MangosteenError("invalid_input", "仅支持从通用会话导出转入数据");
+    }
+    const body = await readBody<{ title?: string }>(req);
+    const bundle = exportGeneralTaskPromoteBundle({
+      sourceRoot: base,
+      sourceTaskId: taskId,
+      title: typeof body.title === "string" ? body.title : undefined,
+    });
+    return jsonResponse(bundle);
+  }
+
+  if (method === "POST" && sub === "record-promotion") {
+    if (!isGeneralWorkspace(base)) {
+      throw new MangosteenError("invalid_input", "仅支持在通用会话上记录转入结果");
+    }
+    const body = await readBody<{
+      projectId?: string;
+      projectName?: string;
+      targetTaskId?: string;
+      targetTaskTitle?: string;
+      closeSource?: boolean;
+      profileId?: string;
+      expectedSourceRevision?: number;
+    }>(req);
+    const targetProjectId = typeof body.projectId === "string" ? body.projectId.trim() : "";
+    const targetTaskId = typeof body.targetTaskId === "string" ? body.targetTaskId.trim() : "";
+    if (!targetProjectId || !targetTaskId) {
+      throw new MangosteenError("invalid_input", "缺少目标项目或任务标识");
+    }
+    const result = await finalizeSourceTaskPromotion(
+      {
+        sourceRoot: base,
+        sourceTaskId: taskId,
+        projectId: targetProjectId,
+        projectName:
+          typeof body.projectName === "string" && body.projectName.trim()
+            ? body.projectName.trim()
+            : targetProjectId,
+        targetTaskId,
+        targetTaskTitle:
+          typeof body.targetTaskTitle === "string" && body.targetTaskTitle.trim()
+            ? body.targetTaskTitle.trim()
+            : targetTaskId,
+        closeSource: body.closeSource,
+        ...(typeof body.profileId === "string" && body.profileId.trim()
+          ? { profileId: body.profileId.trim() }
+          : {}),
+        ...(typeof body.expectedSourceRevision === "number" && Number.isInteger(body.expectedSourceRevision)
+          ? { expectedSourceRevision: body.expectedSourceRevision }
+          : {}),
+      },
+      {
+        executor: ctx.executor,
+        onSourceUpdated: () => {
+          ctx.broadcastUi({ type: "task.updated", root: base, taskId });
+          ctx.broadcastUi({ type: "project.updated", root: base });
+        },
+      },
+    );
+    return jsonResponse(result);
   }
 
   if (method === "POST" && sub === "consult") {

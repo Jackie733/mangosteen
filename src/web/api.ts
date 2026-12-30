@@ -339,7 +339,7 @@ export interface PromoteTaskResponse {
   copiedAttachmentsCount: number;
   hasSummary: boolean;
   sourceClosed?: boolean;
-  sourceCloseSkippedReason?: "running" | "queued_turns" | "size_limit";
+  sourceCloseSkippedReason?: "running" | "queued_turns" | "size_limit" | "stale_revision";
   sourceUpdateError?: string | null;
   dispatch: { kind: string; runId?: string; queuedId?: string } | null;
   dispatchError?: string | null;

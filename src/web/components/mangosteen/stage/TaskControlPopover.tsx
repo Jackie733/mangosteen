@@ -48,6 +48,7 @@ import {
 } from "../../ui/alert-dialog.tsx";
 import { Badge } from "../../ui/badge.tsx";
 import { Button } from "../../ui/button.tsx";
+import { useDesktopComposerContext } from "../DesktopComposerContext.tsx";
 import { Popover, PopoverPopup, PopoverTrigger } from "../../ui/popover.tsx";
 import type { WorkspaceDeliveryController } from "../MangosteenWorkspace.tsx";
 import {
@@ -95,6 +96,7 @@ export function TaskControlPopover({
   onSelectTask,
 }: TaskControlPopoverProps) {
   const showToast = useUiStore((s) => s.showToast);
+  const desktopCtx = useDesktopComposerContext();
   const suppressReturnFocusRef = useRef(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [overlapsExpanded, setOverlapsExpanded] = useState(false);
@@ -853,18 +855,46 @@ export function TaskControlPopover({
                   ))}
 
                   {state.promotedTo?.map((record) => {
-                    const targetProj = hub?.projects?.find((p) => p.id === record.projectId) ?? null;
-                    const targetOffline = targetProj?.nodeOnline === false;
-                    const targetMissing = Boolean(hub?.hubMode && !targetProj);
-                    const disabled = targetMissing || targetOffline;
-                    const tooltip = targetMissing
-                      ? `项目「${record.projectName}」已从工作台移除`
-                      : targetOffline
-                        ? `项目「${record.projectName}」所在设备当前离线`
-                        : `跳转到「${record.projectName}」的任务「${record.taskTitle}」`;
+                    const hasTargetProfile = Boolean(record.profileId);
+                    const isExternalBrowserCrossDevice = hasTargetProfile && !desktopCtx;
+                    const isCrossDeviceRecord = Boolean(
+                      record.profileId &&
+                        desktopCtx?.onOpenCrossDeviceTask &&
+                        record.profileId !== desktopCtx.activeProfileId,
+                    );
+                    const desktopTargetProj =
+                      isCrossDeviceRecord && desktopCtx
+                        ? desktopCtx.projects.find(
+                            (p) => p.profileId === record.profileId && p.projectId === record.projectId,
+                          ) ?? null
+                        : null;
+                    const desktopTargetDev =
+                      isCrossDeviceRecord && desktopCtx
+                        ? desktopCtx.devices.find((d) => d.profileId === record.profileId) ?? null
+                        : null;
+                    const targetProj =
+                      !isCrossDeviceRecord && !isExternalBrowserCrossDevice
+                        ? hub?.projects?.find((p) => p.id === record.projectId) ?? null
+                        : null;
+                    const targetOffline = isCrossDeviceRecord
+                      ? desktopTargetProj
+                        ? !desktopTargetProj.online
+                        : Boolean(desktopTargetDev && !desktopTargetDev.online)
+                      : targetProj?.nodeOnline === false;
+                    const targetMissing = isCrossDeviceRecord
+                      ? !desktopTargetProj && !desktopTargetDev
+                      : !isExternalBrowserCrossDevice && Boolean(hub?.hubMode && !targetProj);
+                    const disabled = isExternalBrowserCrossDevice || targetMissing || targetOffline;
+                    const tooltip = isExternalBrowserCrossDevice
+                      ? `该任务位于其他设备（${record.projectName}），请在 Mangosteen 桌面端打开`
+                      : targetMissing
+                        ? `项目「${record.projectName}」已从工作台移除`
+                        : targetOffline
+                          ? `项目「${record.projectName}」所在设备当前离线`
+                          : `跳转到「${record.projectName}」的任务「${record.taskTitle}」`;
                     return (
                       <Button
-                        key={`${record.projectId}:${record.taskId}`}
+                        key={`${record.profileId ?? ""}:${record.projectId}:${record.taskId}`}
                         type="button"
                         size="xs"
                         variant="outline"
@@ -873,7 +903,16 @@ export function TaskControlPopover({
                         data-testid={`promoted-target-${record.taskId}`}
                         className="max-w-full"
                         onClick={() => {
-                          onSelectTask(record.taskId, record.projectId);
+                          if (isExternalBrowserCrossDevice) return;
+                          if (isCrossDeviceRecord && record.profileId && desktopCtx?.onOpenCrossDeviceTask) {
+                            desktopCtx.onOpenCrossDeviceTask({
+                              profileId: record.profileId,
+                              projectId: record.projectId,
+                              taskId: record.taskId,
+                            });
+                          } else {
+                            onSelectTask(record.taskId, record.projectId);
+                          }
                           onOpenChange(false);
                         }}
                       >
