@@ -11,6 +11,7 @@ members = [
   "crates/mgs-git",
   "crates/mgs-relay",
   "crates/mgs-ffi",
+  "crates/mgs-core",
 ]
 
 # CRITICAL: Keep the existing Tauri desktop app 100% isolated with its own
@@ -29,6 +30,7 @@ publish = false
 mgs-protocol = { path = "crates/mgs-protocol" }
 mgs-crypto = { path = "crates/mgs-crypto" }
 mgs-git = { path = "crates/mgs-git" }
+mgs-core = { path = "crates/mgs-core" }
 
 # Shared foundation dependencies
 anyhow = "1"
