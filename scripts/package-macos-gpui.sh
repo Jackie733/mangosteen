@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist/macos"
 APP_NAME="Mangosteen.app"
 APP_DIR="$DIST_DIR/$APP_NAME"
-CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$REPO_ROOT/apps/desktop-gpui/Cargo.toml" | head -n 1)"
+CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$REPO_ROOT/apps/desktop/Cargo.toml" | head -n 1)"
 VERSION="${MANGOSTEEN_BUILD_VERSION:-${CARGO_VERSION:-1.4.0}}"
 ARCH="$(uname -m)"
 DMG_PATH="$DIST_DIR/Mangosteen-${VERSION}-${ARCH}.dmg"
@@ -48,9 +48,9 @@ chmod +x "$APP_DIR/Contents/MacOS/mangosteen-desktop"
 cp "$REPO_ROOT/target/release/mgs" "$APP_DIR/Contents/Resources/seed/mgs-seed"
 chmod +x "$APP_DIR/Contents/Resources/seed/mgs-seed"
 
-cp "$REPO_ROOT/apps/desktop-gpui/assets/icons/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"
-cp "$REPO_ROOT/apps/desktop-gpui/assets/vendor/chart.umd.min.js" "$APP_DIR/Contents/Resources/vendor/chart.umd.min.js"
-cp "$REPO_ROOT/apps/desktop-gpui/assets/vendor/mermaid.min.js" "$APP_DIR/Contents/Resources/vendor/mermaid.min.js"
+cp "$REPO_ROOT/apps/desktop/assets/icons/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"
+cp "$REPO_ROOT/apps/desktop/assets/vendor/chart.umd.min.js" "$APP_DIR/Contents/Resources/vendor/chart.umd.min.js"
+cp "$REPO_ROOT/apps/desktop/assets/vendor/mermaid.min.js" "$APP_DIR/Contents/Resources/vendor/mermaid.min.js"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

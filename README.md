@@ -2,7 +2,7 @@
 
 # Mangosteen — Local-First Agentic Development Environment
 
-A single-machine, resident, agent-agnostic **Conversational Async Worktree Control Plane (ADE)** for coordinating multiple local Git repositories and multiple Coding Agent CLIs (`codex`, `agy`, and custom ACP agents) from one clean three-column web workspace.
+A local-first, multi-device, agent-agnostic **Conversational Async Worktree Control Plane (ADE)** built in **Rust + GPUI** for coordinating multiple Git repositories and multiple Coding Agent CLIs (`codex`, `agy`, and custom ACP agents) from one fast native desktop app (`apps/desktop`) with a SwiftUI iOS companion (`apps/ios`) and headless CLI/Hub (`mgs`).
 
 Instead of juggling terminal windows or heavy ticket state machines, every **Task** owns one isolated **Git Worktree**, one unified **conversation stream**, optional `plan.md`, transparent Checks signals, heterogeneous review cards, and one-click local merge or GitHub/Gitee PR delivery.
 
@@ -45,18 +45,36 @@ Repository: [Jackie733/mangosteen](https://github.com/Jackie733/mangosteen)
 
 ## Quick Start
 
-### 1. User-Level Service Deployment (Recommended)
+### 1. Native Desktop App (Rust + GPUI, Recommended)
 
-Requires Git and a current stable Bun from a fixed source checkout:
+Requires Git and Rust (`rust-toolchain.toml` auto-selects the workspace toolchain):
 
 ```sh
-bun run deploy
-mgs open
+cargo run --release -p mgs-desktop --bin mangosteen-desktop
 ```
 
-macOS uses a LaunchAgent; Linux/WSL2 uses a systemd user service (`127.0.0.1:4318` by default, reusing your local CLI credentials without modifying login state). Add projects directly in the Web sidebar, or run `mgs check` / `mgs status` anytime to inspect service health.
+The desktop app embeds a zero-hop in-process local Hub, native system tray, global QuickBar hotkey (`Cmd/Ctrl+Shift+M`), GPU PTY terminal (local + remote devices), and lazy HTML/Mermaid sandbox preview.
 
-To access the Hub from other devices on your LAN or Tailnet:
+To build distributable installers:
+
+```sh
+./scripts/package-macos-gpui.sh                  # macOS .app + .dmg + mgs + mgs-relay
+pwsh -File scripts/package-windows-gpui.ps1      # Windows portable ZIP + NSIS installer
+```
+
+### 2. Headless Hub CLI (`mgs`) & User-Level Service
+
+Build or install the standalone Rust `mgs` binary (`scripts/install.sh` on macOS/Linux/WSL2, `scripts/install.ps1` on Windows):
+
+```sh
+cargo build --release -p mgs-cli --bin mgs -p mgs-relay --bin mgs-relay
+./target/release/mgs service install
+./target/release/mgs status
+```
+
+macOS uses a LaunchAgent; Linux/WSL2 uses a systemd user service (`127.0.0.1:4318` by default, reusing your local CLI credentials without modifying login state).
+
+To access a headless Hub from other devices on your LAN or Tailnet:
 
 ```sh
 mgs service install --host 0.0.0.0
@@ -64,21 +82,12 @@ mgs service install --host 0.0.0.0
 
 First non-loopback installation automatically generates and prints an access password (stored as a scrypt hash in `~/.mangosteen-hub/auth.json` with mode `0600`). To rotate it later, run `mgs service password`.
 
-### 2. Local Foreground Development
-
-```sh
-bun install
-bun run dev
-```
-
-`bun run dev` starts the foreground Hub on `127.0.0.1:4318` with live UI asset rebuilds (`MANGOSTEEN_DEV_WEB=1`). Do not start a foreground Hub alongside a managed service Hub for the same installation.
-
 ### 3. Connecting Remote Execution Nodes (`mgs node`)
 
-To manage repositories and Agent CLIs on another machine (such as Windows WSL2) from your Primary Hub:
+To manage repositories and Agent CLIs on another machine (such as Windows WSL2) from your Primary Hub or Desktop App:
 
-1. Expose the Primary Hub on your LAN or Tailnet (`mgs service install --host 0.0.0.0`).
-2. In Web UI **Global Settings → Device Nodes**, create a node (e.g., `wsl`) and copy the one-time connect command:
+1. Expose the Hub on your LAN or Tailnet (`mgs service install --host 0.0.0.0`), or add a WSL/SSH/HTTP device directly in Desktop **Add Device**.
+2. To attach an outbound node, create a node token in **Settings → Remote Nodes** and run:
 
 ```sh
 mgs node connect http://<hub-host>:4318 --id wsl --token <one-time-token> --save-only
@@ -88,14 +97,14 @@ mgs node status
 
 Remote nodes dial outbound over `/ws/node` (no inbound port required), automatically capture shell proxy variables on `mgs node install`, and support full task execution, PTY terminals, cross-node General-workspace promotion, and reverse-proxied Sandbox Previews. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for details.
 
-### 4. Typecheck & Tests
+### 4. Format, Clippy & Tests
 
 ```sh
-bun run typecheck          # strict tsc --noEmit
-bun run test:fast          # isolated non-browser test suite
-bun run test:browser:smoke # fast Chromium bundle & shell smoke test
-bun run test:browser       # parallel Chromium browser E2E suites
-bun run test               # full isolated regression
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p mgs-desktop --no-default-features --all-targets -- -D warnings
+cargo test --workspace
+cargo test -p mgs-desktop --no-default-features
 ```
 
 ---

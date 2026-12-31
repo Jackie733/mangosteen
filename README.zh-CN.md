@@ -2,7 +2,7 @@
 
 # Mangosteen — 本地优先的智能体开发环境 ADE
 
-单机、常驻运行、Agent 无关的**对话驱动异步多 Worktree 指挥台（Conversational Async Worktree Control Plane）**。帮助开发者在一个极简三栏 Web 工作台内，并行统筹**多个本地 Git 项目**与**多份 Coding Agent CLI 算力（Codex、AGY 及自定义 ACP Agent）**。
+本地优先、多设备、Agent 无关的**对话驱动异步多 Worktree 指挥台（Conversational Async Worktree Control Plane）**，采用纯 **Rust + GPUI** 原生架构（`apps/desktop` + `crates/mgs-*`）并配套原生 SwiftUI iOS 客户端（`apps/ios`），帮助开发者并行统筹**多个 Git 项目**与**多份 Coding Agent CLI 算力（Codex、AGY 及自定义 ACP Agent）**。
 
 告别满屏终端窗口和重型工单状态机：每个 **Task** 默认独占 1 个隔离 **Git Worktree** + 1 条统一**主对话流** + 可选 `plan.md` + 透明 Checks 信号与异构代码审查，随时查看 Diff、批注修复并一键合入主干或提交 GitHub / Gitee PR。
 
@@ -45,18 +45,36 @@
 
 ## 快速上手
 
-### 1. 用户级服务部署（推荐）
+### 1. 原生桌面端（Rust + GPUI，推荐）
 
-准备 Git、当前稳定版 Bun 与固定位置的源码目录，在仓库根目录执行：
+准备 Git 与 Rust（`rust-toolchain.toml` 会自动选择工作区工具链），在仓库根目录执行：
 
 ```sh
-bun run deploy
-mgs open
+cargo run --release -p mgs-desktop --bin mangosteen-desktop
 ```
 
-macOS 使用 LaunchAgent，Linux/WSL2 使用 systemd 用户服务（默认监听 `127.0.0.1:4318`，直接复用当前用户的 Agent CLI 与认证状态）。打开 Web 后直接在左侧栏添加本地 Git 项目即可，随时可运行 `mgs status` 或 `mgs check` 验证服务健康状态。
+桌面端内置零跳进程内本地 Hub、原生系统托盘、全局 QuickBar 快捷键（`Cmd/Ctrl+Shift+M`）、GPU 终端（支持本机与远端设备 `/ws/terminal`）以及按需挂载的离线 HTML / Mermaid 沙箱预览。
 
-需要从局域网或 Tailscale 其他设备（含手机/平板）访问时：
+本地打包安装包：
+
+```sh
+./scripts/package-macos-gpui.sh                  # macOS .app + .dmg + mgs + mgs-relay
+pwsh -File scripts/package-windows-gpui.ps1      # Windows 便携 ZIP + NSIS 安装包
+```
+
+### 2. 无头 Hub CLI（`mgs`）与用户级常驻服务
+
+可通过一键安装脚本（`scripts/install.sh` / `scripts/install.ps1`）或源码编译独立 Rust 二进制：
+
+```sh
+cargo build --release -p mgs-cli --bin mgs -p mgs-relay --bin mgs-relay
+./target/release/mgs service install
+./target/release/mgs status
+```
+
+macOS 使用 LaunchAgent，Linux/WSL2 使用 systemd 用户服务（默认监听 `127.0.0.1:4318`，直接复用当前用户的 Agent CLI 与认证状态）。
+
+需要从局域网或 Tailscale 其他设备接入时：
 
 ```sh
 mgs service install --host 0.0.0.0
@@ -64,21 +82,12 @@ mgs service install --host 0.0.0.0
 
 首次非 loopback 安装会自动生成并在终端打印访问密码（密码以 scrypt 哈希保存在 `~/.mangosteen-hub/auth.json`，权限 `0600`）；后续如需重置密码再运行 `mgs service password`。
 
-### 2. 本地前台开发
-
-```sh
-bun install
-bun run dev
-```
-
-`bun run dev` 会开启 `MANGOSTEEN_DEV_WEB=1` 并在 `127.0.0.1:4318` 前台启动多项目 Hub。注意：不要在同一套安装上同时运行前台 Hub 与托管后台服务。
-
 #### 多设备执行节点接入（`mgs node`）
 
-如果需要在一台常驻主控 Hub（例如家用服务器或 Mac）里统一调度其他设备（如 Windows WSL2）上的本地代码仓与 Agent CLI：
+如果需要在一台常驻主控 Hub 或桌面端里统一调度其他设备（如 Windows WSL2、Linux 服务器）上的代码仓与 Agent CLI：
 
-1. 先确保主控 Hub 允许局域网或 Tailscale 访问（例如 `mgs service install --host 0.0.0.0`）。
-2. 在 Web UI「全局设置 → 设备节点」中点击新增节点（如 `id: wsl`），复制一次性接入命令：
+1. 在桌面端「添加设备」直接一键初始化 WSL / SSH / 直连设备，或确保主控 Hub 开启局域网访问（`mgs service install --host 0.0.0.0`）。
+2. 如需通过出站隧道接入，在「设置 → 远端节点」新增节点（如 `id: wsl`）并复制一次性接入命令：
 
 ```sh
 # 仅保存凭证并安装为用户级常驻节点服务（推荐，自动捕获当前 shell 代理环境变量）
@@ -113,14 +122,14 @@ mgs node status
 
 当前任务、按节点模型选择、编号与消息对应关系保存在 Hub 目录的 `channels/feishu.json`，Hub 重启后仍可直接续聊或引用旧消息。
 
-### 3. 类型检查与测试
+### 3. 代码检查与测试
 
 ```sh
-bun run typecheck          # 严格 tsc --noEmit
-bun run test:fast          # 隔离无浏览器快速回归
-bun run test:browser:smoke # 极速 Chromium 打包与三栏冒烟测试
-bun run test:browser       # 并行 Chromium 浏览器 E2E 测试
-bun run test               # 完整隔离回归
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p mgs-desktop --no-default-features --all-targets -- -D warnings
+cargo test --workspace
+cargo test -p mgs-desktop --no-default-features
 ```
 
 ---

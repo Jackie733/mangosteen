@@ -18,17 +18,14 @@ RUN rustup show
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY apps/desktop-gpui/Cargo.toml ./apps/desktop-gpui/Cargo.toml
-COPY experiments/gpui-poc/Cargo.toml ./experiments/gpui-poc/Cargo.toml
+COPY apps/desktop/Cargo.toml ./apps/desktop/Cargo.toml
 
-# Provide minimal stub targets for non-relay workspace members so Cargo can resolve
-# the workspace manifest without copying unrelated desktop/PoC sources into the builder layer.
-RUN mkdir -p apps/desktop-gpui/src apps/desktop-gpui/examples experiments/gpui-poc/src \
-    && printf 'fn main() {}\n' > apps/desktop-gpui/src/main.rs \
-    && printf '\n' > apps/desktop-gpui/src/lib.rs \
-    && printf 'fn main() {}\n' > apps/desktop-gpui/examples/capture_ui_showcase.rs \
-    && printf 'fn main() {}\n' > experiments/gpui-poc/src/main.rs \
-    && printf '\n' > experiments/gpui-poc/src/lib.rs
+# Provide minimal stub targets for the desktop workspace member so Cargo can resolve
+# the workspace manifest without copying unrelated desktop sources into the builder layer.
+RUN mkdir -p apps/desktop/src apps/desktop/examples \
+    && printf 'fn main() {}\n' > apps/desktop/src/main.rs \
+    && printf '\n' > apps/desktop/src/lib.rs \
+    && printf 'fn main() {}\n' > apps/desktop/examples/capture_ui_showcase.rs
 
 RUN cargo build --release -p mgs-relay --bin mgs-relay
 

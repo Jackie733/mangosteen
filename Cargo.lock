@@ -4460,21 +4460,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpui-poc"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "anyhow",
- "global-hotkey",
- "gpui-kit",
- "gpui-webview",
- "portable-pty",
- "smol",
- "tray-icon",
- "wry",
-]
-
-[[package]]
 name = "gpui-pre-macros"
 version = "0.3.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"

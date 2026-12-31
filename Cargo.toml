@@ -1,11 +1,6 @@
 [workspace]
 resolver = "2"
-# Members are added incrementally by migration phase:
-# - Phase 0: experiments/gpui-poc
-# - Phase 1: crates/mgs-{protocol,crypto,git,relay,ffi}
-# - Later phases: crates/mgs-{core,hub,server,client,cli}, apps/desktop-gpui
 members = [
-  "experiments/gpui-poc",
   "crates/mgs-protocol",
   "crates/mgs-crypto",
   "crates/mgs-git",
@@ -16,13 +11,7 @@ members = [
   "crates/mgs-server",
   "crates/mgs-cli",
   "crates/mgs-client",
-  "apps/desktop-gpui",
-]
-
-# CRITICAL: Keep the existing Tauri desktop app 100% isolated with its own
-# Cargo.toml and Cargo.lock until Phase 5 cutover.
-exclude = [
-  "apps/desktop/src-tauri",
+  "apps/desktop",
 ]
 
 [workspace.package]

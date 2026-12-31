@@ -17,7 +17,7 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $DistDir = Join-Path $RepoRoot "dist\windows"
 $StageDir = Join-Path $DistDir "Mangosteen"
 
-$CargoToml = Get-Content (Join-Path $RepoRoot "apps\desktop-gpui\Cargo.toml") -Raw
+$CargoToml = Get-Content (Join-Path $RepoRoot "apps\desktop\Cargo.toml") -Raw
 $VersionMatch = [regex]::Match($CargoToml, '(?m)^version\s*=\s*"([^"]+)"')
 $Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { "1.4.0" }
 
@@ -54,9 +54,9 @@ try {
 
   Copy-Item (Join-Path $RepoRoot "target\release\mangosteen-desktop.exe") (Join-Path $StageDir "mangosteen-desktop.exe")
   Copy-Item (Join-Path $RepoRoot "target\release\mgs.exe") (Join-Path $StageDir "seed\mgs-seed.exe")
-  Copy-Item (Join-Path $RepoRoot "apps\desktop-gpui\assets\icons\icon.ico") (Join-Path $StageDir "icons\icon.ico")
-  Copy-Item (Join-Path $RepoRoot "apps\desktop-gpui\assets\vendor\chart.umd.min.js") (Join-Path $StageDir "vendor\chart.umd.min.js")
-  Copy-Item (Join-Path $RepoRoot "apps\desktop-gpui\assets\vendor\mermaid.min.js") (Join-Path $StageDir "vendor\mermaid.min.js")
+  Copy-Item (Join-Path $RepoRoot "apps\desktop\assets\icons\icon.ico") (Join-Path $StageDir "icons\icon.ico")
+  Copy-Item (Join-Path $RepoRoot "apps\desktop\assets\vendor\chart.umd.min.js") (Join-Path $StageDir "vendor\chart.umd.min.js")
+  Copy-Item (Join-Path $RepoRoot "apps\desktop\assets\vendor\mermaid.min.js") (Join-Path $StageDir "vendor\mermaid.min.js")
 
   Write-Host "==> [3/5] Creating portable ZIP archive..."
   $ZipName = "Mangosteen-$Version-windows-x64.zip"

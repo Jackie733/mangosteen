@@ -261,8 +261,7 @@ fn format_service_status_lines(action: &str, result: &ServiceStatus) -> String {
         return if action == "uninstall" {
             "Mangosteen 用户服务已卸载（项目与 Hub 数据均已保留）。".to_string()
         } else {
-            "Mangosteen 用户服务未安装（运行 mgs service install 或 bun run deploy 安装）。"
-                .to_string()
+            "Mangosteen 用户服务未安装（运行 mgs service install 安装）。".to_string()
         };
     }
     let mut lines: Vec<String> = Vec::new();
@@ -954,10 +953,7 @@ pub async fn execute_cli_command(
                         lines.push(format!("  提示：{warn}"));
                     }
                 } else {
-                    lines.push(
-                        "系统服务：未安装（可运行 bun run deploy 或 mgs service install）"
-                            .to_string(),
-                    );
+                    lines.push("系统服务：未安装（可运行 mgs service install 安装）".to_string());
                 }
                 lines.push(format!("已注册项目：{} 个", status.projects_count));
                 ctx.write_stdout(&format!("{}\n", lines.join("\n")));

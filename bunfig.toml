@@ -1,2 +1,0 @@
-[test]
-preload = ["./tests/test_env_preload.ts"]
