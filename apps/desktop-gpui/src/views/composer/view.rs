@@ -106,9 +106,8 @@ impl ComposerDockView {
                 .rows(2)
                 .placeholder("输入指令… (/ 命令与技能，@ 引用文件，⌘↵ 发送)")
         });
-        let model_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索模型、厂商或引擎…")
-        });
+        let model_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索模型、厂商或引擎…"));
 
         let sub_textarea = cx.subscribe_in(
             &textarea,
@@ -791,8 +790,7 @@ impl ComposerDockView {
                         return;
                     }
                     "up" => {
-                        self.mention_selected_idx =
-                            (self.mention_selected_idx + count - 1) % count;
+                        self.mention_selected_idx = (self.mention_selected_idx + count - 1) % count;
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -944,555 +942,522 @@ impl Render for ComposerDockView {
 
         // Build optional zero-layout-shift floating overlay popup (rendered via `deferred` +
         // `anchored(Anchor::BottomLeft)` so opening ANY popover never shifts ChatStageView!).
-        let floating_overlay: Option<AnyElement> =
-            if let Some((_, entries)) = self.active_slash.clone() {
-                let selected_idx = self.slash_selected_idx.min(entries.len().saturating_sub(1));
-                let mut popup = v_flex()
-                    .id("composer-slash-popup")
-                    .w(px(440.0))
-                    .max_w(px(reading_col_w))
-                    .p_1p5()
-                    .gap_0p5()
-                    .rounded(px(14.0))
-                    .bg(p.surface_floating.to_hsla())
-                    .border_1()
-                    .border_color(p.border_strong.to_hsla())
-                    .shadow(floating_shadows(is_dark))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if this.active_slash.is_some() {
-                            this.active_slash = None;
-                            this.slash_selected_idx = 0;
+        let floating_overlay: Option<AnyElement> = if let Some((_, entries)) =
+            self.active_slash.clone()
+        {
+            let selected_idx = self.slash_selected_idx.min(entries.len().saturating_sub(1));
+            let mut popup = v_flex()
+                .id("composer-slash-popup")
+                .w(px(440.0))
+                .max_w(px(reading_col_w))
+                .p_1p5()
+                .gap_0p5()
+                .rounded(px(14.0))
+                .bg(p.surface_floating.to_hsla())
+                .border_1()
+                .border_color(p.border_strong.to_hsla())
+                .shadow(floating_shadows(is_dark))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if this.active_slash.is_some() {
+                        this.active_slash = None;
+                        this.slash_selected_idx = 0;
+                        cx.notify();
+                    }
+                }));
+            for (i, entry) in entries.iter().take(8).enumerate() {
+                let e_clone = entry.clone();
+                let is_sel = i == selected_idx;
+                popup = popup.child(
+                    native_list_row(
+                        SharedString::from(format!("slash-item-{i}")),
+                        32.0,
+                        is_sel,
+                        &tokens,
+                    )
+                    .justify_between()
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered && this.slash_selected_idx != i {
+                            this.slash_selected_idx = i;
                             cx.notify();
                         }
-                    }));
-                for (i, entry) in entries.iter().take(8).enumerate() {
-                    let e_clone = entry.clone();
-                    let is_sel = i == selected_idx;
-                    popup = popup.child(
-                        native_list_row(
-                            SharedString::from(format!("slash-item-{i}")),
-                            32.0,
-                            is_sel,
-                            &tokens,
-                        )
-                        .justify_between()
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            if *hovered && this.slash_selected_idx != i {
-                                this.slash_selected_idx = i;
-                                cx.notify();
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_slash_entry(&e_clone, window, cx);
-                        }))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.brand_text.to_hsla())
-                                        .child(entry.label.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(if is_sel {
-                                            text_primary
-                                        } else {
-                                            text_secondary
-                                        })
-                                        .truncate()
-                                        .child(entry.description.clone()),
-                                ),
-                        )
-                        .when_some(entry.badge.clone(), |row, badge| {
-                            row.child(
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_slash_entry(&e_clone, window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
                                 div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(p.surface_sunken.to_hsla())
                                     .text_xs()
-                                    .text_color(text_tertiary)
-                                    .child(badge),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.brand_text.to_hsla())
+                                    .child(entry.label.clone()),
                             )
-                        }),
-                    );
-                }
-                popup = popup.child(
-                    h_flex()
-                        .px_2p5()
-                        .pt_1()
-                        .pb_0p5()
-                        .justify_between()
-                        .items_center()
-                        .child(
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_sel { text_primary } else { text_secondary })
+                                    .truncate()
+                                    .child(entry.description.clone()),
+                            ),
+                    )
+                    .when_some(entry.badge.clone(), |row, badge| {
+                        row.child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(text_tertiary)
-                                .child("↑↓ 选择 · ↵ / Tab 确认 · Esc 关闭"),
-                        ),
-                );
-                Some(popup.into_any_element())
-            } else if let Some((_, candidates)) = self.active_mention.clone() {
-                let selected_idx = self
-                    .mention_selected_idx
-                    .min(candidates.len().saturating_sub(1));
-                let mut popup = v_flex()
-                    .id("composer-mention-popup")
-                    .w(px(440.0))
-                    .max_w(px(reading_col_w))
-                    .p_1p5()
-                    .gap_0p5()
-                    .rounded(px(14.0))
-                    .bg(p.surface_floating.to_hsla())
-                    .border_1()
-                    .border_color(p.border_strong.to_hsla())
-                    .shadow(floating_shadows(is_dark))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if this.active_mention.is_some() {
-                            this.active_mention = None;
-                            this.mention_selected_idx = 0;
-                            cx.notify();
-                        }
-                    }));
-                for (i, cand) in candidates.iter().enumerate() {
-                    let path_clone = cand.path.clone();
-                    let is_sel = i == selected_idx;
-                    popup = popup.child(
-                        native_list_row(
-                            SharedString::from(format!("mention-item-{i}")),
-                            30.0,
-                            is_sel,
-                            &tokens,
-                        )
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            if *hovered && this.mention_selected_idx != i {
-                                this.mention_selected_idx = i;
-                                cx.notify();
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_file_mention(&path_clone, window, cx);
-                        }))
-                        .child(icon(LucideIcon::FileCode, IconSize::Sm, text_tertiary))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(p.surface_sunken.to_hsla())
                                 .text_xs()
-                                .text_color(text_primary)
-                                .child(cand.path.clone()),
-                        ),
-                    );
-                }
-                popup = popup.child(
-                    h_flex().px_2p5().pt_1().pb_0p5().child(
+                                .text_color(text_tertiary)
+                                .child(badge),
+                        )
+                    }),
+                );
+            }
+            popup = popup.child(
+                h_flex()
+                    .px_2p5()
+                    .pt_1()
+                    .pb_0p5()
+                    .justify_between()
+                    .items_center()
+                    .child(
                         div()
                             .text_size(px(11.0))
                             .text_color(text_tertiary)
-                            .child("↑↓ 选择 · ↵ / Tab 引用 · Esc 关闭"),
+                            .child("↑↓ 选择 · ↵ / Tab 确认 · Esc 关闭"),
+                    ),
+            );
+            Some(popup.into_any_element())
+        } else if let Some((_, candidates)) = self.active_mention.clone() {
+            let selected_idx = self
+                .mention_selected_idx
+                .min(candidates.len().saturating_sub(1));
+            let mut popup = v_flex()
+                .id("composer-mention-popup")
+                .w(px(440.0))
+                .max_w(px(reading_col_w))
+                .p_1p5()
+                .gap_0p5()
+                .rounded(px(14.0))
+                .bg(p.surface_floating.to_hsla())
+                .border_1()
+                .border_color(p.border_strong.to_hsla())
+                .shadow(floating_shadows(is_dark))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if this.active_mention.is_some() {
+                        this.active_mention = None;
+                        this.mention_selected_idx = 0;
+                        cx.notify();
+                    }
+                }));
+            for (i, cand) in candidates.iter().enumerate() {
+                let path_clone = cand.path.clone();
+                let is_sel = i == selected_idx;
+                popup = popup.child(
+                    native_list_row(
+                        SharedString::from(format!("mention-item-{i}")),
+                        30.0,
+                        is_sel,
+                        &tokens,
+                    )
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered && this.mention_selected_idx != i {
+                            this.mention_selected_idx = i;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_file_mention(&path_clone, window, cx);
+                    }))
+                    .child(icon(LucideIcon::FileCode, IconSize::Sm, text_tertiary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(text_primary)
+                            .child(cand.path.clone()),
                     ),
                 );
-                Some(popup.into_any_element())
-            } else if self.branch_picker.open && is_new_task && !is_general {
-                let buckets = self.branch_picker.filtered_buckets();
-                let active_mode = self.branch_picker.active_mode;
-                let mut picker_panel = v_flex()
-                    .id("composer-branch-popup")
-                    .w(px(360.0))
-                    .max_w(px(reading_col_w))
-                    .p_3()
-                    .gap_2p5()
-                    .rounded(px(14.0))
-                    .bg(p.surface_floating.to_hsla())
-                    .border_1()
-                    .border_color(p.border_strong.to_hsla())
-                    .shadow(floating_shadows(is_dark))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if this.branch_picker.open {
-                            this.branch_picker.open = false;
-                            this.dismissed_popup_guard =
-                                Some((ComposerPopupKind::Branch, Instant::now()));
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        recessed_segment_track(&tokens)
-                            .w_full()
-                            .child(
-                                recessed_segment_item(
-                                    "branch-mode-spawn",
-                                    "独立工作区",
-                                    active_mode == TaskBranchMode::Spawn,
-                                    &tokens,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(sel) =
-                                        this.branch_picker.switch_mode(TaskBranchMode::Spawn)
-                                        && let Some(pid) = this
-                                            .snapshot
-                                            .navigation
-                                            .selected_project_id
-                                            .as_deref()
-                                    {
-                                        this.controller.remember_last_branch(
-                                            this.snapshot
-                                                .navigation
-                                                .selected_profile_id
-                                                .as_deref(),
-                                            pid,
-                                            sel.to_last_branch_choice(),
-                                        );
-                                    }
-                                    cx.notify();
-                                })),
+            }
+            popup = popup.child(
+                h_flex().px_2p5().pt_1().pb_0p5().child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(text_tertiary)
+                        .child("↑↓ 选择 · ↵ / Tab 引用 · Esc 关闭"),
+                ),
+            );
+            Some(popup.into_any_element())
+        } else if self.branch_picker.open && is_new_task && !is_general {
+            let buckets = self.branch_picker.filtered_buckets();
+            let active_mode = self.branch_picker.active_mode;
+            let mut picker_panel = v_flex()
+                .id("composer-branch-popup")
+                .w(px(360.0))
+                .max_w(px(reading_col_w))
+                .p_3()
+                .gap_2p5()
+                .rounded(px(14.0))
+                .bg(p.surface_floating.to_hsla())
+                .border_1()
+                .border_color(p.border_strong.to_hsla())
+                .shadow(floating_shadows(is_dark))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if this.branch_picker.open {
+                        this.branch_picker.open = false;
+                        this.dismissed_popup_guard =
+                            Some((ComposerPopupKind::Branch, Instant::now()));
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    recessed_segment_track(&tokens)
+                        .w_full()
+                        .child(
+                            recessed_segment_item(
+                                "branch-mode-spawn",
+                                "独立工作区",
+                                active_mode == TaskBranchMode::Spawn,
+                                &tokens,
                             )
-                            .child(
-                                recessed_segment_item(
-                                    "branch-mode-attach",
-                                    "续写分支",
-                                    active_mode == TaskBranchMode::Attach,
-                                    &tokens,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ =
-                                        this.branch_picker.switch_mode(TaskBranchMode::Attach);
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                recessed_segment_item(
-                                    "branch-mode-maindir",
-                                    "主目录直跑",
-                                    active_mode == TaskBranchMode::MainDir,
-                                    &tokens,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ =
-                                        this.branch_picker.switch_mode(TaskBranchMode::MainDir);
-                                    cx.notify();
-                                })),
-                            ),
-                    );
-
-                let mut branch_list = v_flex().gap_0p5();
-                for (idx, item) in buckets
-                    .pinned_local
-                    .iter()
-                    .chain(buckets.other_local.iter())
-                    .chain(buckets.remote.iter())
-                    .take(10)
-                    .enumerate()
-                {
-                    let opt = item.clone();
-                    let label = if opt.source == mgs_protocol::task::BranchRefSource::Remote {
-                        format!("origin/{}", opt.name)
-                    } else {
-                        opt.name.clone()
-                    };
-                    branch_list = branch_list.child(
-                        native_list_row(
-                            SharedString::from(format!("branch-opt-{idx}")),
-                            28.0,
-                            false,
-                            &tokens,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            match this.branch_picker.select_branch(&opt) {
-                                BranchSelectOutcome::Selected { selection, notice } => {
-                                    this.notice = notice;
-                                    if let Some(pid) = this
-                                        .snapshot
-                                        .navigation
-                                        .selected_project_id
-                                        .as_deref()
-                                    {
-                                        this.controller.remember_last_branch(
-                                            this.snapshot
-                                                .navigation
-                                                .selected_profile_id
-                                                .as_deref(),
-                                            pid,
-                                            selection.to_last_branch_choice(),
-                                        );
-                                    }
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(sel) =
+                                    this.branch_picker.switch_mode(TaskBranchMode::Spawn)
+                                    && let Some(pid) =
+                                        this.snapshot.navigation.selected_project_id.as_deref()
+                                {
+                                    this.controller.remember_last_branch(
+                                        this.snapshot.navigation.selected_profile_id.as_deref(),
+                                        pid,
+                                        sel.to_last_branch_choice(),
+                                    );
                                 }
-                                BranchSelectOutcome::Blocked { reason } => {
-                                    this.notice = Some(reason);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            recessed_segment_item(
+                                "branch-mode-attach",
+                                "续写分支",
+                                active_mode == TaskBranchMode::Attach,
+                                &tokens,
+                            )
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.branch_picker.switch_mode(TaskBranchMode::Attach);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            recessed_segment_item(
+                                "branch-mode-maindir",
+                                "主目录直跑",
+                                active_mode == TaskBranchMode::MainDir,
+                                &tokens,
+                            )
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.branch_picker.switch_mode(TaskBranchMode::MainDir);
+                                cx.notify();
+                            })),
+                        ),
+                );
+
+            let mut branch_list = v_flex().gap_0p5();
+            for (idx, item) in buckets
+                .pinned_local
+                .iter()
+                .chain(buckets.other_local.iter())
+                .chain(buckets.remote.iter())
+                .take(10)
+                .enumerate()
+            {
+                let opt = item.clone();
+                let label = if opt.source == mgs_protocol::task::BranchRefSource::Remote {
+                    format!("origin/{}", opt.name)
+                } else {
+                    opt.name.clone()
+                };
+                branch_list = branch_list.child(
+                    native_list_row(
+                        SharedString::from(format!("branch-opt-{idx}")),
+                        28.0,
+                        false,
+                        &tokens,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match this.branch_picker.select_branch(&opt) {
+                            BranchSelectOutcome::Selected { selection, notice } => {
+                                this.notice = notice;
+                                if let Some(pid) =
+                                    this.snapshot.navigation.selected_project_id.as_deref()
+                                {
+                                    this.controller.remember_last_branch(
+                                        this.snapshot.navigation.selected_profile_id.as_deref(),
+                                        pid,
+                                        selection.to_last_branch_choice(),
+                                    );
                                 }
                             }
-                            cx.notify();
-                        }))
-                        .child(lucide(LucideIcon::GitBranch, 12.5, text_tertiary))
-                        .child(div().text_xs().text_color(text_primary).child(label)),
-                    );
-                }
-                picker_panel = picker_panel.child(branch_list);
-                Some(picker_panel.into_any_element())
-            } else if self.model_picker.open && !self.model_picker.options.is_empty() {
-                let query = self.model_search_input.read(cx).value().to_string();
-                let groups = self.model_picker.grouped_filtered_options(&query);
-                let selected_pair = self
-                    .model_picker
-                    .selected
-                    .as_ref()
-                    .map(|s| (s.harness.as_str(), s.model.as_str()));
-                let supported_efforts = self.model_picker.selected_supported_efforts();
-                let cur_effort = self
-                    .model_picker
-                    .selected
-                    .as_ref()
-                    .and_then(|s| s.reasoning_effort.as_deref());
-                let show_search = self.model_picker.options.len() > 4;
-
-                let mut model_list = v_flex()
-                    .id("composer-model-list-scroll")
-                    .w_full()
-                    .max_h(px(280.0))
-                    .overflow_y_scroll()
-                    .p_1p5()
-                    .gap_2();
-
-                if groups.is_empty() {
-                    model_list = model_list.child(
-                        div()
-                            .py_6()
-                            .text_center()
-                            .text_xs()
-                            .text_color(text_tertiary)
-                            .child("未找到匹配的模型"),
-                    );
-                } else {
-                    let mut row_idx = 0usize;
-                    for (hid, hlabel, items) in groups {
-                        let mut group_col = v_flex().gap_0p5().child(
-                            div()
-                                .px_2p5()
-                                .pt_1()
-                                .pb_0p5()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(text_tertiary)
-                                .child(format!("{hlabel} ({hid})")),
-                        );
-                        for opt in items {
-                            let idx = row_idx;
-                            row_idx += 1;
-                            let is_selected =
-                                selected_pair == Some((opt.harness.as_str(), opt.model.as_str()));
-                            let vendor = opt.vendor();
-                            let opt_clone = opt.clone();
-                            let show_id_sub = opt.display_name != opt.model;
-                            group_col = group_col.child(
-                                native_list_row(
-                                    SharedString::from(format!("model-opt-{idx}")),
-                                    34.0,
-                                    is_selected,
-                                    &tokens,
-                                )
-                                .justify_between()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let choice = this.model_picker.select_option(&opt_clone);
-                                    this.model_search_input.update(cx, |s, cx| {
-                                        s.set_value("", window, cx);
-                                    });
-                                    if let Some(pid) = this
-                                        .snapshot
-                                        .navigation
-                                        .selected_project_id
-                                        .as_deref()
-                                    {
-                                        this.controller.remember_last_model(
-                                            this.snapshot
-                                                .navigation
-                                                .selected_profile_id
-                                                .as_deref(),
-                                            pid,
-                                            choice,
-                                        );
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(
-                                    h_flex()
-                                        .gap_2p5()
-                                        .items_center()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(model_vendor_icon(
-                                            vendor,
-                                            16.0,
-                                            is_dark,
-                                            text_tertiary,
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(if is_selected {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(if is_selected {
-                                                    p.brand_text.to_hsla()
-                                                } else {
-                                                    text_primary
-                                                })
-                                                .truncate()
-                                                .child(opt.display_name.clone()),
-                                        )
-                                        .when(show_id_sub, |r| {
-                                            r.child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(text_tertiary)
-                                                    .truncate()
-                                                    .child(opt.model.clone()),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .flex_shrink_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(text_tertiary)
-                                                .child(vendor.label()),
-                                        )
-                                        .when(is_selected, |r| {
-                                            r.child(icon(
-                                                LucideIcon::Check,
-                                                IconSize::Sm,
-                                                p.brand_text.to_hsla(),
-                                            ))
-                                        }),
-                                ),
-                            );
+                            BranchSelectOutcome::Blocked { reason } => {
+                                this.notice = Some(reason);
+                            }
                         }
-                        model_list = model_list.child(group_col);
-                    }
-                }
-
-                let model_panel = v_flex()
-                    .id("composer-model-popup")
-                    .w(px(400.0))
-                    .max_w(px(reading_col_w))
-                    .rounded(px(14.0))
-                    .bg(p.surface_floating.to_hsla())
-                    .border_1()
-                    .border_color(p.border_strong.to_hsla())
-                    .shadow(floating_shadows(is_dark))
-                    .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if this.model_picker.open {
-                            this.model_picker.open = false;
-                            this.dismissed_popup_guard =
-                                Some((ComposerPopupKind::Model, Instant::now()));
-                            cx.notify();
-                        }
+                        cx.notify();
                     }))
-                    .when(show_search, |card| {
-                        card.child(
-                            h_flex()
-                                .px_3()
-                                .py_2()
-                                .gap_2()
-                                .items_center()
-                                .border_b_1()
-                                .border_color(p.border.to_hsla())
-                                .child(icon(LucideIcon::Search, IconSize::Sm, text_tertiary))
-                                .child(
-                                    div().flex_1().child(
-                                        Input::new(&self.model_search_input)
-                                            .appearance(false)
-                                            .bordered(false),
-                                    ),
-                                ),
-                        )
-                    })
-                    .child(model_list)
-                    .when(!supported_efforts.is_empty(), |card| {
-                        let hint = cur_effort
-                            .map(|e| {
-                                format!(
-                                    "{} · {}",
-                                    effort_label_zh(e),
-                                    effort_description_zh(e)
-                                )
-                            })
-                            .unwrap_or_else(|| "跟随模型默认".to_string());
-                        card.child(
-                            v_flex()
-                                .px_3()
-                                .py_2p5()
-                                .gap_1p5()
-                                .bg(p.surface_sunken.to_hsla())
-                                .border_t_1()
-                                .border_color(p.border.to_hsla())
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .child(icon(
-                                                    LucideIcon::Brain,
-                                                    IconSize::Xs,
-                                                    text_secondary,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(text_primary)
-                                                        .child("思考深度"),
-                                                ),
-                                        )
-                                        .child(
+                    .child(lucide(LucideIcon::GitBranch, 12.5, text_tertiary))
+                    .child(div().text_xs().text_color(text_primary).child(label)),
+                );
+            }
+            picker_panel = picker_panel.child(branch_list);
+            Some(picker_panel.into_any_element())
+        } else if self.model_picker.open && !self.model_picker.options.is_empty() {
+            let query = self.model_search_input.read(cx).value().to_string();
+            let groups = self.model_picker.grouped_filtered_options(&query);
+            let selected_pair = self
+                .model_picker
+                .selected
+                .as_ref()
+                .map(|s| (s.harness.as_str(), s.model.as_str()));
+            let supported_efforts = self.model_picker.selected_supported_efforts();
+            let cur_effort = self
+                .model_picker
+                .selected
+                .as_ref()
+                .and_then(|s| s.reasoning_effort.as_deref());
+            let show_search = self.model_picker.options.len() > 4;
+
+            let mut model_list = v_flex()
+                .id("composer-model-list-scroll")
+                .w_full()
+                .max_h(px(280.0))
+                .overflow_y_scroll()
+                .p_1p5()
+                .gap_2();
+
+            if groups.is_empty() {
+                model_list = model_list.child(
+                    div()
+                        .py_6()
+                        .text_center()
+                        .text_xs()
+                        .text_color(text_tertiary)
+                        .child("未找到匹配的模型"),
+                );
+            } else {
+                let mut row_idx = 0usize;
+                for (hid, hlabel, items) in groups {
+                    let mut group_col = v_flex().gap_0p5().child(
+                        div()
+                            .px_2p5()
+                            .pt_1()
+                            .pb_0p5()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_tertiary)
+                            .child(format!("{hlabel} ({hid})")),
+                    );
+                    for opt in items {
+                        let idx = row_idx;
+                        row_idx += 1;
+                        let is_selected =
+                            selected_pair == Some((opt.harness.as_str(), opt.model.as_str()));
+                        let vendor = opt.vendor();
+                        let opt_clone = opt.clone();
+                        let show_id_sub = opt.display_name != opt.model;
+                        group_col = group_col.child(
+                            native_list_row(
+                                SharedString::from(format!("model-opt-{idx}")),
+                                34.0,
+                                is_selected,
+                                &tokens,
+                            )
+                            .justify_between()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let choice = this.model_picker.select_option(&opt_clone);
+                                this.model_search_input.update(cx, |s, cx| {
+                                    s.set_value("", window, cx);
+                                });
+                                if let Some(pid) =
+                                    this.snapshot.navigation.selected_project_id.as_deref()
+                                {
+                                    this.controller.remember_last_model(
+                                        this.snapshot.navigation.selected_profile_id.as_deref(),
+                                        pid,
+                                        choice,
+                                    );
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2p5()
+                                    .items_center()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(model_vendor_icon(vendor, 16.0, is_dark, text_tertiary))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if is_selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if is_selected {
+                                                p.brand_text.to_hsla()
+                                            } else {
+                                                text_primary
+                                            })
+                                            .truncate()
+                                            .child(opt.display_name.clone()),
+                                    )
+                                    .when(show_id_sub, |r| {
+                                        r.child(
                                             div()
                                                 .text_size(px(11.0))
                                                 .text_color(text_tertiary)
-                                                .child(hint),
-                                        ),
-                                )
-                                .child(recessed_segment_track(&tokens).w_full().children(
-                                    supported_efforts.iter().enumerate().map(|(ix, eff)| {
-                                        let eff_val = eff.clone();
-                                        let is_sel = cur_effort == Some(eff.as_str());
-                                        recessed_segment_item(
-                                            SharedString::from(format!("model-pop-eff-{ix}")),
-                                            effort_label_zh(eff),
-                                            is_sel,
-                                            &tokens,
+                                                .truncate()
+                                                .child(opt.model.clone()),
                                         )
-                                        .flex_1()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(text_tertiary)
+                                            .child(vendor.label()),
+                                    )
+                                    .when(is_selected, |r| {
+                                        r.child(icon(
+                                            LucideIcon::Check,
+                                            IconSize::Sm,
+                                            p.brand_text.to_hsla(),
+                                        ))
+                                    }),
+                            ),
+                        );
+                    }
+                    model_list = model_list.child(group_col);
+                }
+            }
+
+            let model_panel = v_flex()
+                .id("composer-model-popup")
+                .w(px(400.0))
+                .max_w(px(reading_col_w))
+                .rounded(px(14.0))
+                .bg(p.surface_floating.to_hsla())
+                .border_1()
+                .border_color(p.border_strong.to_hsla())
+                .shadow(floating_shadows(is_dark))
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if this.model_picker.open {
+                        this.model_picker.open = false;
+                        this.dismissed_popup_guard =
+                            Some((ComposerPopupKind::Model, Instant::now()));
+                        cx.notify();
+                    }
+                }))
+                .when(show_search, |card| {
+                    card.child(
+                        h_flex()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(p.border.to_hsla())
+                            .child(icon(LucideIcon::Search, IconSize::Sm, text_tertiary))
+                            .child(
+                                div().flex_1().child(
+                                    Input::new(&self.model_search_input)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                            ),
+                    )
+                })
+                .child(model_list)
+                .when(!supported_efforts.is_empty(), |card| {
+                    let hint = cur_effort
+                        .map(|e| format!("{} · {}", effort_label_zh(e), effort_description_zh(e)))
+                        .unwrap_or_else(|| "跟随模型默认".to_string());
+                    card.child(
+                        v_flex()
+                            .px_3()
+                            .py_2p5()
+                            .gap_1p5()
+                            .bg(p.surface_sunken.to_hsla())
+                            .border_t_1()
+                            .border_color(p.border.to_hsla())
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(icon(
+                                                LucideIcon::Brain,
+                                                IconSize::Xs,
+                                                text_secondary,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(text_primary)
+                                                    .child("思考深度"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(text_tertiary)
+                                            .child(hint),
+                                    ),
+                            )
+                            .child(recessed_segment_track(&tokens).w_full().children(
+                                supported_efforts.iter().enumerate().map(|(ix, eff)| {
+                                    let eff_val = eff.clone();
+                                    let is_sel = cur_effort == Some(eff.as_str());
+                                    recessed_segment_item(
+                                        SharedString::from(format!("model-pop-eff-{ix}")),
+                                        effort_label_zh(eff),
+                                        is_sel,
+                                        &tokens,
+                                    )
+                                    .flex_1()
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
                                             if let Some(choice) = this
                                                 .model_picker
                                                 .select_effort(Some(eff_val.clone()))
@@ -1512,16 +1477,17 @@ impl Render for ComposerDockView {
                                                 );
                                             }
                                             cx.notify();
-                                        }))
-                                    }),
-                                )),
-                        )
-                    });
+                                        },
+                                    ))
+                                }),
+                            )),
+                    )
+                });
 
-                Some(model_panel.into_any_element())
-            } else {
-                None
-            };
+            Some(model_panel.into_any_element())
+        } else {
+            None
+        };
 
         v_flex()
             .id("mgs-composer-dock")

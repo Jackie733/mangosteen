@@ -24,9 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::state::{DesktopAppController, SendTurnRequest};
-use crate::theme::ui_kit::{
-    current_tokens, lucide, recessed_segment_item, recessed_segment_track,
-};
+use crate::theme::ui_kit::{current_tokens, lucide, recessed_segment_item, recessed_segment_track};
 
 use super::model::{
     DiffLineKind, DiffScope, DiffViewMode, TaskDiffViewModel, format_diff_comments_prompt,

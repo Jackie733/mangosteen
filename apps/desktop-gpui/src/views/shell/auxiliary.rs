@@ -239,10 +239,12 @@ impl Render for QuickBarWindow {
                                             self.vm.mode == QuickBarMode::Dispatch,
                                             &tokens,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.vm.mode = QuickBarMode::Dispatch;
-                                            cx.notify();
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.vm.mode = QuickBarMode::Dispatch;
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         recessed_segment_item(
@@ -251,10 +253,12 @@ impl Render for QuickBarWindow {
                                             self.vm.mode == QuickBarMode::SwitchTask,
                                             &tokens,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.vm.mode = QuickBarMode::SwitchTask;
-                                            cx.notify();
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.vm.mode = QuickBarMode::SwitchTask;
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ),
                             )
                             .child(
@@ -399,10 +403,12 @@ impl Render for QuickBarWindow {
                                             self.vm.dispatch_mode == QuickDispatchRunMode::Auto,
                                             &tokens,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.vm.dispatch_mode = QuickDispatchRunMode::Auto;
-                                            cx.notify();
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.vm.dispatch_mode = QuickDispatchRunMode::Auto;
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         recessed_segment_item(
@@ -411,10 +417,12 @@ impl Render for QuickBarWindow {
                                             self.vm.dispatch_mode == QuickDispatchRunMode::Plan,
                                             &tokens,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.vm.dispatch_mode = QuickDispatchRunMode::Plan;
-                                            cx.notify();
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.vm.dispatch_mode = QuickDispatchRunMode::Plan;
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ),
                             )
                             .child(
@@ -464,10 +472,12 @@ impl Render for QuickBarWindow {
                                     window.remove_window();
                                 }))
                                 .child(div().text_sm().truncate().child(row.title.clone()))
-                                .child(div().text_xs().text_color(muted).child(format!(
-                                    "{} · {}",
-                                    row.profile_name, row.project_name
-                                )))
+                                .child(
+                                    div().text_xs().text_color(muted).child(format!(
+                                        "{} · {}",
+                                        row.profile_name, row.project_name
+                                    )),
+                                )
                             })),
                     )
                     .into_any_element(),

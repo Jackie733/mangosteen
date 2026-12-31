@@ -251,7 +251,12 @@ impl Render for GlobalSearchDialog {
                             .child(div().text_xs().text_color(text_tertiary).child("↵ 打开"))
                             .child(div().text_xs().text_color(text_tertiary).child("Esc 关闭")),
                     )
-                    .child(div().text_xs().text_color(text_tertiary).child("Mangosteen")),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(text_tertiary)
+                            .child("Mangosteen"),
+                    ),
             )
     }
 }

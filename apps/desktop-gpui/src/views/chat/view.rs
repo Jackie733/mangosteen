@@ -101,10 +101,8 @@ impl ChatStageView {
         cx: &mut Context<Self>,
     ) -> Self {
         let snapshot = controller.ui_snapshot();
-        let title_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入新的任务标题…"));
-        let ask_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("针对选中片段追问…"));
+        let title_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入新的任务标题…"));
+        let ask_input = cx.new(|cx| InputState::new(window, cx).placeholder("针对选中片段追问…"));
         let scroller_state = cx.new(|cx| MessageScrollerState::new(0, cx));
 
         let sub_title = cx.subscribe_in(
@@ -1310,7 +1308,11 @@ impl ChatStageView {
                                                     } else {
                                                         text_primary
                                                     })
-                                                    .child(if is_gen { "转入项目" } else { "交付" }),
+                                                    .child(if is_gen {
+                                                        "转入项目"
+                                                    } else {
+                                                        "交付"
+                                                    }),
                                             ),
                                     )
                                 }),
@@ -1376,7 +1378,11 @@ impl ChatStageView {
                             this.header_menu_open = !this.header_menu_open;
                             cx.notify();
                         }))
-                        .child(icon(LucideIcon::Ellipsis, IconSize::Md, text_secondary)),
+                        .child(icon(
+                            LucideIcon::Ellipsis,
+                            IconSize::Md,
+                            text_secondary,
+                        )),
                     )
                     .child(
                         native_icon_button("chat-toggle-inspector", 28.0, right_open, tokens)
@@ -1460,7 +1466,12 @@ impl ChatStageView {
                             this.open_worktree_in_editor(cx);
                         }))
                         .child(lucide(LucideIcon::ExternalLink, 13.5, text_secondary))
-                        .child(div().text_xs().text_color(text_primary).child("在编辑器中打开")),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(text_primary)
+                                .child("在编辑器中打开"),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -1477,7 +1488,12 @@ impl ChatStageView {
                             this.open_worktree_in_terminal(cx);
                         }))
                         .child(lucide(LucideIcon::Terminal, 13.5, text_secondary))
-                        .child(div().text_xs().text_color(text_primary).child("在终端中打开")),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(text_primary)
+                                .child("在终端中打开"),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -1494,7 +1510,12 @@ impl ChatStageView {
                             this.reveal_worktree_folder(cx);
                         }))
                         .child(lucide(LucideIcon::Folder, 13.5, text_secondary))
-                        .child(div().text_xs().text_color(text_primary).child("在访达中显示")),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(text_primary)
+                                .child("在访达中显示"),
+                        ),
                 )
                 .child(div().my_1().h(px(1.0)).w_full().bg(p.border.to_hsla()));
         }
@@ -1535,7 +1556,12 @@ impl ChatStageView {
                             cx.notify();
                         }))
                         .child(lucide(LucideIcon::Share2, 13.5, text_secondary))
-                        .child(div().text_xs().text_color(text_primary).child("交接至新任务")),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(text_primary)
+                                .child("交接至新任务"),
+                        ),
                 )
                 .child(div().my_1().h(px(1.0)).w_full().bg(p.border.to_hsla()));
         }
@@ -1575,7 +1601,11 @@ impl ChatStageView {
                         } else {
                             p.danger.text.to_hsla()
                         })
-                        .child(if is_closed { "重新打开任务" } else { "关闭任务" }),
+                        .child(if is_closed {
+                            "重新打开任务"
+                        } else {
+                            "关闭任务"
+                        }),
                 ),
         );
 
@@ -1621,7 +1651,13 @@ impl ChatStageView {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .child(div().size(px(5.5)).rounded_full().flex_shrink_0().bg(status_dot))
+                    .child(
+                        div()
+                            .size(px(5.5))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(status_dot),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -1955,22 +1991,19 @@ impl ChatStageView {
                                     .truncate()
                                     .child(card.title.clone()),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_tertiary.to_hsla())
-                                    .child(format!(
-                                        "交互预览 · {} 行{}",
-                                        card.line_count,
-                                        if card.is_unclosed_streaming {
-                                            " (生成中…)"
-                                        } else if card.needs_chart_js {
-                                            " · Chart.js"
-                                        } else {
-                                            ""
-                                        }
-                                    )),
-                            ),
+                            .child(div().text_xs().text_color(p.text_tertiary.to_hsla()).child(
+                                format!(
+                                    "交互预览 · {} 行{}",
+                                    card.line_count,
+                                    if card.is_unclosed_streaming {
+                                        " (生成中…)"
+                                    } else if card.needs_chart_js {
+                                        " · Chart.js"
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                            )),
                     ),
             )
             .child(
@@ -2118,7 +2151,12 @@ impl ChatStageView {
                     h_flex()
                         .items_center()
                         .gap_2()
-                        .child(status_pill(badge_label, badge_bg, badge_fg, Some(badge_dot)))
+                        .child(status_pill(
+                            badge_label,
+                            badge_bg,
+                            badge_fg,
+                            Some(badge_dot),
+                        ))
                         .when_some(card.item.server_name.clone(), |r, srv| {
                             r.child(
                                 div()
@@ -2297,17 +2335,20 @@ impl ChatStageView {
                                             false,
                                             tokens,
                                         )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(c) = this.elicitation_cards.get_mut(idx) {
-                                                c.set_single_select(&fk, opt_val.clone());
-                                                if let Some(next_i) =
-                                                    c.next_unanswered_field_index()
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(c) = this.elicitation_cards.get_mut(idx)
                                                 {
-                                                    c.select_field_index(next_i);
+                                                    c.set_single_select(&fk, opt_val.clone());
+                                                    if let Some(next_i) =
+                                                        c.next_unanswered_field_index()
+                                                    {
+                                                        c.select_field_index(next_i);
+                                                    }
+                                                    cx.notify();
                                                 }
-                                                cx.notify();
-                                            }
-                                        })),
+                                            }),
+                                        ),
                                     );
                                 }
                                 field_box = field_box.child(opts_col);
@@ -2340,12 +2381,15 @@ impl ChatStageView {
                                             true,
                                             tokens,
                                         )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(c) = this.elicitation_cards.get_mut(idx) {
-                                                c.toggle_multi_select(&fk, &opt_val);
-                                                cx.notify();
-                                            }
-                                        })),
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(c) = this.elicitation_cards.get_mut(idx)
+                                                {
+                                                    c.toggle_multi_select(&fk, &opt_val);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
                                     );
                                 }
                                 field_box = field_box.child(opts_col);
@@ -2358,56 +2402,59 @@ impl ChatStageView {
                                 Some(mgs_protocol::runs::ElicitationValue::Bool(b)) => Some(b),
                                 _ => None,
                             };
-                            field_box = field_box.child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        div().flex_1().child(
-                                            approval_option_row(
-                                                SharedString::from(format!(
-                                                    "elicit-bool-yes-{card_id}-{fkey}"
-                                                )),
-                                                "是",
-                                                None,
-                                                cur_bool == Some(true),
-                                                false,
-                                                Some("1".to_string()),
-                                                false,
-                                                tokens,
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(c) = this.elicitation_cards.get_mut(idx)
-                                                {
-                                                    c.set_boolean(&fk_t, true);
-                                                    cx.notify();
-                                                }
-                                            })),
+                            field_box =
+                                field_box.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            div().flex_1().child(
+                                                approval_option_row(
+                                                    SharedString::from(format!(
+                                                        "elicit-bool-yes-{card_id}-{fkey}"
+                                                    )),
+                                                    "是",
+                                                    None,
+                                                    cur_bool == Some(true),
+                                                    false,
+                                                    Some("1".to_string()),
+                                                    false,
+                                                    tokens,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(c) =
+                                                        this.elicitation_cards.get_mut(idx)
+                                                    {
+                                                        c.set_boolean(&fk_t, true);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            ),
+                                        )
+                                        .child(
+                                            div().flex_1().child(
+                                                approval_option_row(
+                                                    SharedString::from(format!(
+                                                        "elicit-bool-no-{card_id}-{fkey}"
+                                                    )),
+                                                    "否",
+                                                    None,
+                                                    cur_bool == Some(false),
+                                                    false,
+                                                    Some("2".to_string()),
+                                                    false,
+                                                    tokens,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(c) =
+                                                        this.elicitation_cards.get_mut(idx)
+                                                    {
+                                                        c.set_boolean(&fk_f, false);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            ),
                                         ),
-                                    )
-                                    .child(
-                                        div().flex_1().child(
-                                            approval_option_row(
-                                                SharedString::from(format!(
-                                                    "elicit-bool-no-{card_id}-{fkey}"
-                                                )),
-                                                "否",
-                                                None,
-                                                cur_bool == Some(false),
-                                                false,
-                                                Some("2".to_string()),
-                                                false,
-                                                tokens,
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(c) = this.elicitation_cards.get_mut(idx)
-                                                {
-                                                    c.set_boolean(&fk_f, false);
-                                                    cx.notify();
-                                                }
-                                            })),
-                                        ),
-                                    ),
-                            );
+                                );
                         }
                         ElicitationFieldKind::Text | ElicitationFieldKind::Number => {
                             if let Some(input_entity) = active_input {

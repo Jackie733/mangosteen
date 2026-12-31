@@ -512,12 +512,24 @@ fn main() {
 
     // 1. Workspace Home — Plum Light
     controller.open_workspace_home();
-    snap(&mut session, &mut cx, &out_dir, "01_workspace_home_light.png");
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "01_workspace_home_light.png",
+    );
 
     // 2. Workspace Home — Plum Dark
     controller.set_theme_mode(MangosteenThemeMode::Dark);
-    cx.update(|cx| apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx));
-    snap(&mut session, &mut cx, &out_dir, "02_workspace_home_dark.png");
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx)
+    });
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "02_workspace_home_dark.png",
+    );
 
     // 3. Task Workspace + Diff Inspector — Plum Light
     controller.set_theme_mode(MangosteenThemeMode::Light);
@@ -535,7 +547,9 @@ fn main() {
 
     // 4. Task Workspace + Diff Inspector — Plum Dark
     controller.set_theme_mode(MangosteenThemeMode::Dark);
-    cx.update(|cx| apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx));
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx)
+    });
     snap(&mut session, &mut cx, &out_dir, "04_chat_diff_dark.png");
 
     // 5. Task Workspace + Elicitation Approval Card + Checks Inspector — Plum Light
@@ -606,14 +620,21 @@ fn main() {
     }
     // Bump UI revision by toggling filter back and forth or re-selecting tab
     controller.set_right_panel_tab(RightPanelTab::Checks);
-    snap(&mut session, &mut cx, &out_dir, "05_chat_elicitation_light.png");
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "05_chat_elicitation_light.png",
+    );
 
     // Clear elicitation & switch to Audit/Context tab — Plum Dark
     if let Ok(mut reducer) = controller.stream_reducer().write() {
         reducer.pending_elicitations.clear();
     }
     controller.set_theme_mode(MangosteenThemeMode::Dark);
-    cx.update(|cx| apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx));
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx)
+    });
     controller.set_right_panel_tab(RightPanelTab::Context);
     snap(&mut session, &mut cx, &out_dir, "06_chat_audit_dark.png");
 
@@ -623,17 +644,34 @@ fn main() {
         apply_mangosteen_theme(MangosteenThemeMode::Light, MotionPreference::Reduced, cx);
     });
     controller.set_search_dialog_open(true);
-    snap(&mut session, &mut cx, &out_dir, "07_global_search_light.png");
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "07_global_search_light.png",
+    );
     controller.set_search_dialog_open(false);
 
     // 8. Apple Grouped Settings (General) — Plum Light
     controller.open_settings(SettingsSection::General);
-    snap(&mut session, &mut cx, &out_dir, "08_settings_general_light.png");
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "08_settings_general_light.png",
+    );
 
     // 9. Apple Grouped Settings (General) — Plum Dark
     controller.set_theme_mode(MangosteenThemeMode::Dark);
-    cx.update(|cx| apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx));
-    snap(&mut session, &mut cx, &out_dir, "09_settings_general_dark.png");
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx)
+    });
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "09_settings_general_dark.png",
+    );
 
     // 10. Apple Grouped Settings (Feishu) — Plum Light
     controller.set_theme_mode(MangosteenThemeMode::Light);
@@ -641,7 +679,12 @@ fn main() {
         apply_mangosteen_theme(MangosteenThemeMode::Light, MotionPreference::Reduced, cx);
     });
     controller.open_settings(SettingsSection::Channels);
-    snap(&mut session, &mut cx, &out_dir, "10_settings_feishu_light.png");
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "10_settings_feishu_light.png",
+    );
 
     // 11. Automations View (with editor open to verify standard 32px controls) — Plum Light
     controller.open_automations();
@@ -661,7 +704,12 @@ fn main() {
     );
     controller.set_right_panel_open(false);
     controller.set_sidebar_open(false);
-    snap(&mut session, &mut cx, &out_dir, "14_sidebar_collapsed_light.png");
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "14_sidebar_collapsed_light.png",
+    );
     controller.set_sidebar_open(true);
 
     // 15. Antigravity-style Model Picker Popover (with multicolor product logos + uploaded attachment chip) — Plum Light
@@ -704,7 +752,9 @@ fn main() {
 
     // 16. Unified Model + Thinking Depth Picker Popover (Plum Dark), then verify click-outside dismiss!
     controller.set_theme_mode(MangosteenThemeMode::Dark);
-    cx.update(|cx| apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx));
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx)
+    });
     snap(
         &mut session,
         &mut cx,
@@ -728,7 +778,9 @@ fn main() {
 
     // 12. QuickBar Floating Window — Plum Dark
     controller.set_theme_mode(MangosteenThemeMode::Dark);
-    cx.update(|cx| apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx));
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx)
+    });
     let ctrl_qb = Arc::clone(&controller);
     let qb_open = cx.update(|cx| {
         gpui_kit::open_window(
@@ -746,7 +798,9 @@ fn main() {
         )
     });
     cx.run_until_parked();
-    let qb_handle = cx.update(|cx| cx.windows().last().copied()).expect("quickbar");
+    let qb_handle = cx
+        .update(|cx| cx.windows().last().copied())
+        .expect("quickbar");
     drop(qb_open);
     let mut qb_session = Session::new();
     qb_session.add_window(qb_handle);
@@ -778,7 +832,12 @@ fn main() {
     drop(tray_open);
     let mut tray_session = Session::new();
     tray_session.add_window(tray_handle);
-    snap(&mut tray_session, &mut cx, &out_dir, "13_tray_popover_light.png");
+    snap(
+        &mut tray_session,
+        &mut cx,
+        &out_dir,
+        "13_tray_popover_light.png",
+    );
 
     rt.block_on(async {
         controller.shutdown().await;

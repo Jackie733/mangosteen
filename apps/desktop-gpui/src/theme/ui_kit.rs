@@ -692,11 +692,7 @@ pub fn approval_option_row(
             p.surface_sunken.to_hsla()
         })
         .border_1()
-        .border_color(if selected {
-            brand
-        } else {
-            p.border.to_hsla()
-        })
+        .border_color(if selected { brand } else { p.border.to_hsla() })
         .when(!selected, move |d| {
             d.hover(move |s| s.bg(hover_bg))
                 .active(move |s| s.bg(active_bg))
@@ -749,9 +745,7 @@ pub fn approval_option_row(
                     )
                 }),
         )
-        .when_some(shortcut_hint, |row, hint| {
-            row.child(kbd_chip(hint, tokens))
-        })
+        .when_some(shortcut_hint, |row, hint| row.child(kbd_chip(hint, tokens)))
 }
 
 /// Minimalist keyboard shortcut badge (`⌘K`, `⌘↵`, `Esc`).

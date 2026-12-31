@@ -98,7 +98,11 @@ fn has_prefix_boundary(candidate: &str, prefixes: &[&str], allow_digit: bool) ->
 }
 
 fn match_bare_name(candidate: &str) -> Option<ModelVendorId> {
-    if has_prefix_boundary(candidate, &["gpt", "chatgpt", "codex", "o1", "o3", "o4"], false) {
+    if has_prefix_boundary(
+        candidate,
+        &["gpt", "chatgpt", "codex", "o1", "o3", "o4"],
+        false,
+    ) {
         return Some(ModelVendorId::OpenAi);
     }
     if has_prefix_boundary(candidate, &["claude"], false) {
@@ -113,7 +117,11 @@ fn match_bare_name(candidate: &str) -> Option<ModelVendorId> {
     if has_prefix_boundary(candidate, &["deepseek"], false) {
         return Some(ModelVendorId::DeepSeek);
     }
-    if has_prefix_boundary(candidate, &["glm", "chatglm", "zai-glm", "zhipu-glm"], false) {
+    if has_prefix_boundary(
+        candidate,
+        &["glm", "chatglm", "zai-glm", "zhipu-glm"],
+        false,
+    ) {
         return Some(ModelVendorId::Zhipu);
     }
     if has_prefix_boundary(candidate, &["kimi", "moonshot"], false) {
@@ -145,7 +153,14 @@ fn match_bare_name(candidate: &str) -> Option<ModelVendorId> {
     }
     if has_prefix_boundary(
         candidate,
-        &["mistral", "codestral", "devstral", "magistral", "ministral", "leanstral"],
+        &[
+            "mistral",
+            "codestral",
+            "devstral",
+            "magistral",
+            "ministral",
+            "leanstral",
+        ],
         false,
     ) {
         return Some(ModelVendorId::Mistral);
@@ -275,7 +290,9 @@ mod gui_logos {
     use super::ModelVendorId;
     use crate::theme::ui_kit::lucide;
 
-    static LOGO_CACHE: LazyLock<Mutex<HashMap<(ModelVendorId, bool), Arc<Image>>>> =
+    type VendorLogoCache = HashMap<(ModelVendorId, bool), Arc<Image>>;
+
+    static LOGO_CACHE: LazyLock<Mutex<VendorLogoCache>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
     fn svg_markup(vendor: ModelVendorId, is_dark: bool) -> Option<String> {

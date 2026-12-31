@@ -342,7 +342,11 @@ mod panel {
                 .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
                 .or_else(|| {
                     if project_id == GENERAL_WORKSPACE_ID {
-                        let gw = self.controller.local_hub().hub_dir().join("general-workspace");
+                        let gw = self
+                            .controller
+                            .local_hub()
+                            .hub_dir()
+                            .join("general-workspace");
                         let _ = std::fs::create_dir_all(&gw);
                         gw.is_dir().then_some(gw)
                     } else {
@@ -583,57 +587,54 @@ mod panel {
                                 .justify_between()
                                 .items_center()
                                 .gap_2()
-                                .child(
-                                    h_flex()
-                                        .gap_0p5()
-                                        .items_center()
-                                        .children(tabs.into_iter().enumerate().map(
-                                            |(ix, (tab, label, icon_name))| {
-                                                let active = active_tab == tab;
-                                                h_flex()
-                                                    .id(("mgs-inspector-tab", ix))
-                                                    .h(px(28.0))
-                                                    .px_2p5()
-                                                    .gap_1p5()
-                                                    .rounded(px(7.0))
-                                                    .items_center()
-                                                    .bg(if active {
-                                                        accent
+                                .child(h_flex().gap_0p5().items_center().children(
+                                    tabs.into_iter().enumerate().map(
+                                        |(ix, (tab, label, icon_name))| {
+                                            let active = active_tab == tab;
+                                            h_flex()
+                                                .id(("mgs-inspector-tab", ix))
+                                                .h(px(28.0))
+                                                .px_2p5()
+                                                .gap_1p5()
+                                                .rounded(px(7.0))
+                                                .items_center()
+                                                .bg(if active {
+                                                    accent
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .hover(move |s| s.bg(accent))
+                                                .active(move |s| s.bg(active_tint))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_active_tab(tab, cx);
+                                                }))
+                                                .child(icon(
+                                                    icon_name,
+                                                    IconSize::Xs,
+                                                    if active {
+                                                        p.brand_text.to_hsla()
                                                     } else {
-                                                        gpui_kit::transparent_black()
-                                                    })
-                                                    .hover(move |s| s.bg(accent))
-                                                    .active(move |s| s.bg(active_tint))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.set_active_tab(tab, cx);
-                                                    }))
-                                                    .child(icon(
-                                                        icon_name,
-                                                        IconSize::Xs,
-                                                        if active {
-                                                            p.brand_text.to_hsla()
+                                                        text_tertiary
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(if active {
+                                                            FontWeight::MEDIUM
                                                         } else {
-                                                            text_tertiary
-                                                        },
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(if active {
-                                                                FontWeight::MEDIUM
-                                                            } else {
-                                                                FontWeight::NORMAL
-                                                            })
-                                                            .text_color(if active {
-                                                                text_primary
-                                                            } else {
-                                                                text_secondary
-                                                            })
-                                                            .child(label),
-                                                    )
-                                            },
-                                        )),
-                                )
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if active {
+                                                            text_primary
+                                                        } else {
+                                                            text_secondary
+                                                        })
+                                                        .child(label),
+                                                )
+                                        },
+                                    ),
+                                ))
                                 .child(
                                     native_icon_button("mgs-close-inspector", 28.0, false, &tokens)
                                         .on_click(cx.listener(|this, _, _, cx| {

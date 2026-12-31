@@ -1075,16 +1075,13 @@ impl Render for TaskRewindDialog {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(
-                                Button::new("rewind-cancel")
-                                    .ghost()
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(cb) = &this.on_close {
-                                            cb(window, cx);
-                                        }
-                                    })),
-                            )
+                            .child(Button::new("rewind-cancel").ghost().label("取消").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    if let Some(cb) = &this.on_close {
+                                        cb(window, cx);
+                                    }
+                                }),
+                            ))
                             .child(
                                 Button::new("rewind-confirm")
                                     .primary()

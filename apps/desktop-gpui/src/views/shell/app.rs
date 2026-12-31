@@ -348,9 +348,8 @@ impl MangosteenDesktopApp {
                     let _ = this.update(cx, |this, cx| {
                         if this.right_panel_anim_seq == seq {
                             this.right_panel_animating = false;
-                            let final_vis = this
-                                .layout
-                                .effective_right_panel_visible(&this.snapshot);
+                            let final_vis =
+                                this.layout.effective_right_panel_visible(&this.snapshot);
                             this.right_panel.update(cx, |panel, cx| {
                                 panel.set_panel_visible(final_vis, cx);
                             });
@@ -636,7 +635,12 @@ impl MangosteenDesktopApp {
             StatusTone::Success => (p.success.raw.to_hsla(), None),
             StatusTone::Warning => (p.warning.raw.to_hsla(), Some(p.warning.soft.to_hsla())),
             StatusTone::Danger => (p.danger.raw.to_hsla(), Some(p.danger.soft.to_hsla())),
-            StatusTone::Neutral => (p.text_tertiary.mix_srgb(p.surface_navigator, 45.0).to_hsla(), None),
+            StatusTone::Neutral => (
+                p.text_tertiary
+                    .mix_srgb(p.surface_navigator, 45.0)
+                    .to_hsla(),
+                None,
+            ),
         }
     }
 
@@ -1936,7 +1940,11 @@ impl Render for MangosteenDesktopApp {
                 )
                 .into_any_element()
         } else {
-            div().size_full().min_w_0().child(center_el).into_any_element()
+            div()
+                .size_full()
+                .min_w_0()
+                .child(center_el)
+                .into_any_element()
         };
 
         let paper_card_inner = div()
@@ -1994,12 +2002,11 @@ impl Render for MangosteenDesktopApp {
                 .h_full()
                 .overflow_hidden()
                 .flex_shrink_0()
-                .child(
-                    div()
-                        .w(px(target_w))
-                        .h_full()
-                        .child(self.render_sidebar(&sidebar_vm, &tokens, cx)),
-                )
+                .child(div().w(px(target_w)).h_full().child(self.render_sidebar(
+                    &sidebar_vm,
+                    &tokens,
+                    cx,
+                )))
                 .with_animation(
                     ("mgs-sidebar-reveal", self.sidebar_anim_seq),
                     Animation::new(Duration::from_millis(duration_ms))
@@ -2047,11 +2054,7 @@ impl Render for MangosteenDesktopApp {
                         .w_full()
                         .overflow_hidden()
                         .flex_shrink_0()
-                        .child(self.render_collapsed_or_platform_titlebar(
-                            &sidebar_vm,
-                            &tokens,
-                            cx,
-                        ))
+                        .child(self.render_collapsed_or_platform_titlebar(&sidebar_vm, &tokens, cx))
                         .with_animation(
                             ("mgs-topbar-reveal", self.sidebar_anim_seq),
                             Animation::new(Duration::from_millis(duration_ms))
@@ -2140,7 +2143,11 @@ impl Render for MangosteenDesktopApp {
                                     this.notification_toast = None;
                                     cx.notify();
                                 }))
-                                .child(icon(LucideIcon::X, IconSize::Xs, p.text_tertiary.to_hsla())),
+                                .child(icon(
+                                    LucideIcon::X,
+                                    IconSize::Xs,
+                                    p.text_tertiary.to_hsla(),
+                                )),
                         ),
                 )
             })

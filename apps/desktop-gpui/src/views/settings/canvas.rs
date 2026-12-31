@@ -792,10 +792,13 @@ impl SettingsCanvas {
                                 selected,
                                 &tokens,
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.general.default_general_profile_id = Some(pid.clone());
-                                cx.notify();
-                            }))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.state.general.default_general_profile_id =
+                                        Some(pid.clone());
+                                    cx.notify();
+                                },
+                            ))
                         },
                     )),
             )
@@ -1474,7 +1477,9 @@ impl SettingsCanvas {
                                     .gap_2()
                                     .items_center()
                                     .child(model_vendor_icon(vendor, 15.0, is_dark, muted))
-                                    .child(div().text_xs().child(format!("{} ({})", m.label, m.id))),
+                                    .child(
+                                        div().text_xs().child(format!("{} ({})", m.label, m.id)),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -1591,9 +1596,7 @@ impl SettingsCanvas {
                             f.child(Input::new(&self.mcp_command_input))
                                 .child(Input::new(&self.mcp_args_input))
                         })
-                        .when(!is_stdio, |f| {
-                            f.child(Input::new(&self.mcp_url_input))
-                        })
+                        .when(!is_stdio, |f| f.child(Input::new(&self.mcp_url_input)))
                         .child(Textarea::new(&self.mcp_kv_input))
                         .child(
                             h_flex().justify_end().gap_2().child(
@@ -2124,7 +2127,11 @@ impl Render for SettingsCanvas {
                                     .on_click(cx.listener(|this, _, _, _| {
                                         this.emit_shell(SettingsShellRequest::CloseSettings);
                                     }))
-                                    .child(icon(LucideIcon::ArrowLeft, IconSize::Xs, text_secondary))
+                                    .child(icon(
+                                        LucideIcon::ArrowLeft,
+                                        IconSize::Xs,
+                                        text_secondary,
+                                    ))
                                     .child(
                                         div().text_xs().text_color(text_secondary).child("返回"),
                                     ),

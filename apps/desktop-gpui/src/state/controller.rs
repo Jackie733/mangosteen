@@ -1032,11 +1032,10 @@ impl DesktopAppController {
                 .selected_profile_id
                 .as_deref()
                 .unwrap_or(local_pid.as_str());
-            let valid = snap
-                .workspace
-                .sources
-                .iter()
-                .any(|s| s.profile_id == cur_pid && s.projects.iter().any(|p| p.id == cur_proj));
+            let valid =
+                snap.workspace.sources.iter().any(|s| {
+                    s.profile_id == cur_pid && s.projects.iter().any(|p| p.id == cur_proj)
+                });
             if valid || cur_proj == mgs_protocol::project::GENERAL_WORKSPACE_ID {
                 return (cur_pid.to_string(), cur_proj.to_string());
             }
@@ -2447,9 +2446,7 @@ impl DesktopAppController {
             return Ok(Vec::new());
         }
         if paths.len() > MAX_ATTACHMENTS_PER_ITEM {
-            return Err(format!(
-                "单次最多上传 {MAX_ATTACHMENTS_PER_ITEM} 个附件"
-            ));
+            return Err(format!("单次最多上传 {MAX_ATTACHMENTS_PER_ITEM} 个附件"));
         }
 
         let mut loaded: Vec<(String, Vec<u8>)> = Vec::with_capacity(paths.len());
@@ -2460,8 +2457,7 @@ impl DesktopAppController {
                 .and_then(|n| n.to_str())
                 .unwrap_or("attachment")
                 .to_string();
-            let meta = std::fs::metadata(path)
-                .map_err(|e| format!("无法读取附件 {name}：{e}"))?;
+            let meta = std::fs::metadata(path).map_err(|e| format!("无法读取附件 {name}：{e}"))?;
             if !meta.is_file() {
                 return Err(format!("所选路径不是普通文件：{name}"));
             }
@@ -2479,8 +2475,7 @@ impl DesktopAppController {
                     MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
                 ));
             }
-            let bytes =
-                std::fs::read(path).map_err(|e| format!("读取附件 {name} 失败：{e}"))?;
+            let bytes = std::fs::read(path).map_err(|e| format!("读取附件 {name} 失败：{e}"))?;
             loaded.push((name, bytes));
         }
 

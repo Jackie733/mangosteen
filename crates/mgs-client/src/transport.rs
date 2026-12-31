@@ -69,9 +69,9 @@ use mgs_server::event_bus::{
 use mgs_server::hub_api::{HubApiDeps, HubApiHandler, RuntimeRole};
 #[cfg(feature = "local-hub")]
 use mgs_server::project_api::{ProjectApiContext, ProjectApiDeps, ProjectApiRequestContext};
-use reqwest::header::{AUTHORIZATION, HeaderValue, ORIGIN};
 #[cfg(feature = "local-hub")]
-use reqwest::header::{CONTENT_TYPE, HeaderMap};
+use reqwest::header::HeaderMap;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, ORIGIN};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -1185,8 +1185,9 @@ impl RemoteHttpWsTransport {
         let parsed = if resp_bytes.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice::<Value>(&resp_bytes)
-                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&resp_bytes).into_owned()))
+            serde_json::from_slice::<Value>(&resp_bytes).unwrap_or_else(|_| {
+                Value::String(String::from_utf8_lossy(&resp_bytes).into_owned())
+            })
         };
         if !(200..300).contains(&status) {
             return Err(extract_remote_error(status, &parsed));
