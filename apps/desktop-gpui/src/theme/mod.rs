@@ -2,6 +2,7 @@
 //! and `gpui-kit` theme bridge aligned with `docs/design/`.
 
 pub mod tokens;
+pub mod vendor_icons;
 
 #[cfg(feature = "gui")]
 pub mod gpui_bridge;
@@ -13,9 +14,12 @@ pub use tokens::{
     MangosteenThemeTokens, MotionPreference, MotionTimings, ResolvedThemeMode, RgbaColor,
     SpacingScale, StatusColorTokens, TypographyScale, ZIndexLadder,
 };
+pub use vendor_icons::{ModelVendorId, resolve_model_vendor};
 
 #[cfg(feature = "gui")]
 pub use gpui_bridge::{MangosteenThemeGlobal, apply_mangosteen_theme, system_is_dark};
+#[cfg(feature = "gui")]
+pub use vendor_icons::model_vendor_icon;
 
 /// Module linkage marker preserved for Phase 5 scaffolding compatibility.
 pub const MODULE_READY: bool = true;

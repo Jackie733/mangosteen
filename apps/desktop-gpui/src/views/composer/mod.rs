@@ -23,7 +23,10 @@ pub use mentions::{
     AtMentionTrigger, FileMentionCandidate, apply_at_mention, collect_code_root_files,
     detect_at_mention_trigger, match_file_mentions,
 };
-pub use model_picker::{ModelEffortPickerState, ModelPickerOption};
+pub use model_picker::{
+    ModelEffortPickerState, ModelPickerOption, effort_description_zh, effort_label_zh,
+    is_high_effort,
+};
 pub use slash::{
     ParsedSlashInvocation, SlashCommandEntry, SlashEntryKind, SlashTrigger, apply_slash_selection,
     detect_slash_trigger, filter_slash_commands, parse_skills_json, parse_submitted_slash_command,

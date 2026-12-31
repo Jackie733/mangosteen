@@ -13,7 +13,10 @@ use gpui_kit::*;
 
 use crate::platform::default_quickbar_spec;
 use crate::state::{CreateTaskRequest, DesktopAppController};
-use crate::theme::ui_kit::{brand_mark, current_tokens, lucide, status_pill};
+use crate::theme::ui_kit::{
+    IconSize, brand_mark, current_tokens, dark_specular_shadows, icon, native_icon_button,
+    native_list_row, recessed_segment_item, recessed_segment_track, status_pill,
+};
 
 use super::viewmodel::{
     QuickBarMode, QuickBarViewModel, QuickDispatchRunMode, StatusTone, build_tray_popover_model,
@@ -188,28 +191,29 @@ impl Render for QuickBarWindow {
         let is_dark = tokens.mode.is_dark();
         let bg = p.surface_floating.to_hsla();
         let card_bg = p.surface_sunken.to_hsla();
+        let border = p.border.to_hsla();
         let muted = p.text_secondary.to_hsla();
         let tertiary = p.text_tertiary.to_hsla();
-        let primary = p.brand.to_hsla();
         let accent = p.accent.to_hsla();
+        let active_tint = p.active_tint(is_dark).to_hsla();
 
         v_flex()
             .size_full()
             .bg(bg)
             .border_1()
             .border_color(p.border_strong.to_hsla())
-            .rounded_2xl()
-            .p_4()
-            .gap_3()
+            .rounded(px(16.0))
+            .p_5()
+            .gap_3p5()
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_2p5()
                             .items_center()
-                            .child(brand_mark(18.0, is_dark))
+                            .child(brand_mark(20.0, is_dark))
                             .child(
                                 div()
                                     .text_sm()
@@ -224,45 +228,42 @@ impl Render for QuickBarWindow {
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .child(
-                                Button::new("qb-mode-dispatch")
-                                    .xsmall()
-                                    .when(self.vm.mode == QuickBarMode::Dispatch, |b| b.primary())
-                                    .when(self.vm.mode != QuickBarMode::Dispatch, |b| b.ghost())
-                                    .label("派发任务")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.vm.mode = QuickBarMode::Dispatch;
-                                        cx.notify();
-                                    })),
+                                recessed_segment_track(&tokens)
+                                    .child(
+                                        recessed_segment_item(
+                                            "qb-mode-dispatch",
+                                            "派发任务",
+                                            self.vm.mode == QuickBarMode::Dispatch,
+                                            &tokens,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.vm.mode = QuickBarMode::Dispatch;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        recessed_segment_item(
+                                            "qb-mode-switch",
+                                            "切换任务",
+                                            self.vm.mode == QuickBarMode::SwitchTask,
+                                            &tokens,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.vm.mode = QuickBarMode::SwitchTask;
+                                            cx.notify();
+                                        })),
+                                    ),
                             )
                             .child(
-                                Button::new("qb-mode-switch")
-                                    .xsmall()
-                                    .when(self.vm.mode == QuickBarMode::SwitchTask, |b| b.primary())
-                                    .when(self.vm.mode != QuickBarMode::SwitchTask, |b| b.ghost())
-                                    .label("切换任务")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.vm.mode = QuickBarMode::SwitchTask;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("qb-close")
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(24.0))
-                                    .rounded_md()
-                                    .hover(move |s| s.bg(accent))
+                                native_icon_button("qb-close", 26.0, false, &tokens)
                                     .on_click(cx.listener(|this, _, window, _| {
                                         this.controller.set_quickbar_open(false);
                                         window.remove_window();
                                     }))
-                                    .child(lucide(LucideIcon::X, 13.5, muted)),
+                                    .child(icon(LucideIcon::X, IconSize::Sm, muted)),
                             ),
                     ),
             )
@@ -277,7 +278,7 @@ impl Render for QuickBarWindow {
                     div()
                         .px_3()
                         .py_1p5()
-                        .rounded_lg()
+                        .rounded(px(8.0))
                         .bg(b_bg)
                         .text_xs()
                         .text_color(b_fg)
@@ -287,79 +288,137 @@ impl Render for QuickBarWindow {
             .child(match self.vm.mode {
                 QuickBarMode::Dispatch => v_flex()
                     .flex_1()
-                    .gap_2()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(tertiary).child("选择目标项目"))
+                            .child(h_flex().flex_wrap().gap_1p5().children(
+                                self.vm.projects.iter().take(12).map(|opt| {
+                                    let selected = self.vm.selected_project_key.as_deref()
+                                        == Some(opt.key.as_str());
+                                    let key = opt.key.clone();
+                                    let enabled = opt.is_dispatchable();
+                                    let multi_device = self.vm.total_source_count > 1;
+                                    let label = if multi_device {
+                                        format!("{} · {}", opt.project_name, opt.profile_name)
+                                    } else {
+                                        opt.project_name.clone()
+                                    };
+                                    h_flex()
+                                        .id(SharedString::from(format!("qb-proj-{}", opt.key)))
+                                        .h(px(28.0))
+                                        .px_2p5()
+                                        .gap_1p5()
+                                        .rounded(px(8.0))
+                                        .items_center()
+                                        .bg(if selected {
+                                            p.brand_soft.to_hsla()
+                                        } else {
+                                            card_bg
+                                        })
+                                        .border_1()
+                                        .border_color(if selected {
+                                            p.brand.to_hsla()
+                                        } else {
+                                            border
+                                        })
+                                        .when(enabled && !selected, move |d| {
+                                            d.hover(move |s| s.bg(accent))
+                                                .active(move |s| s.bg(active_tint))
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if enabled
+                                                && let Err(err) =
+                                                    this.vm.select_project(key.clone())
+                                            {
+                                                this.vm.status_banner =
+                                                    Some((err, StatusTone::Warning));
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(icon(
+                                            if opt.is_general {
+                                                LucideIcon::MessageSquare
+                                            } else {
+                                                LucideIcon::FolderGit2
+                                            },
+                                            IconSize::Xs,
+                                            if selected {
+                                                p.brand_text.to_hsla()
+                                            } else {
+                                                tertiary
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if selected {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if selected {
+                                                    p.brand_text.to_hsla()
+                                                } else if enabled {
+                                                    p.text_primary.to_hsla()
+                                                } else {
+                                                    tertiary
+                                                })
+                                                .child(label),
+                                        )
+                                }),
+                            )),
+                    )
+                    // Borderless Composer-style prompt well
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("明确选择目标设备与项目（不自动默认上一次项目）："),
+                            .flex_1()
+                            .min_h(px(110.0))
+                            .p_3()
+                            .rounded(px(12.0))
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border)
+                            .child(
+                                Textarea::new(&self.prompt_input)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
                     )
-                    .child(h_flex().flex_wrap().gap_1().children(
-                        self.vm.projects.iter().take(12).map(|opt| {
-                            let selected =
-                                self.vm.selected_project_key.as_deref() == Some(opt.key.as_str());
-                            let key = opt.key.clone();
-                            let enabled = opt.is_dispatchable();
-                            Button::new(SharedString::from(format!("qb-proj-{}", opt.key)))
-                                .xsmall()
-                                .disabled(!enabled)
-                                .when(selected, |b| b.primary())
-                                .when(!selected, |b| b.outline())
-                                .label(format!("[{}] {}", opt.profile_name, opt.project_name))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Err(err) = this.vm.select_project(key.clone()) {
-                                        this.vm.status_banner = Some((err, StatusTone::Warning));
-                                    }
-                                    cx.notify();
-                                }))
-                        }),
-                    ))
-                    .child(div().flex_1().child(Textarea::new(&self.prompt_input)))
                     .child(
                         h_flex()
                             .justify_between()
                             .items_center()
                             .child(
-                                h_flex()
-                                    .gap_1()
+                                recessed_segment_track(&tokens)
                                     .child(
-                                        Button::new("qb-run-auto")
-                                            .xsmall()
-                                            .when(
-                                                self.vm.dispatch_mode == QuickDispatchRunMode::Auto,
-                                                |b| b.primary(),
-                                            )
-                                            .when(
-                                                self.vm.dispatch_mode != QuickDispatchRunMode::Auto,
-                                                |b| b.outline(),
-                                            )
-                                            .label("自动执行")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.vm.dispatch_mode = QuickDispatchRunMode::Auto;
-                                                cx.notify();
-                                            })),
+                                        recessed_segment_item(
+                                            "qb-run-auto",
+                                            "自动执行",
+                                            self.vm.dispatch_mode == QuickDispatchRunMode::Auto,
+                                            &tokens,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.vm.dispatch_mode = QuickDispatchRunMode::Auto;
+                                            cx.notify();
+                                        })),
                                     )
                                     .child(
-                                        Button::new("qb-run-plan")
-                                            .xsmall()
-                                            .when(
-                                                self.vm.dispatch_mode == QuickDispatchRunMode::Plan,
-                                                |b| b.primary(),
-                                            )
-                                            .when(
-                                                self.vm.dispatch_mode != QuickDispatchRunMode::Plan,
-                                                |b| b.outline(),
-                                            )
-                                            .label("先规划 Plan")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.vm.dispatch_mode = QuickDispatchRunMode::Plan;
-                                                cx.notify();
-                                            })),
+                                        recessed_segment_item(
+                                            "qb-run-plan",
+                                            "Plan 规划",
+                                            self.vm.dispatch_mode == QuickDispatchRunMode::Plan,
+                                            &tokens,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.vm.dispatch_mode = QuickDispatchRunMode::Plan;
+                                            cx.notify();
+                                        })),
                                     ),
                             )
                             .child(
                                 Button::new("qb-submit-btn")
-                                    .small()
                                     .primary()
                                     .disabled(self.busy)
                                     .label(if self.busy {
@@ -376,7 +435,7 @@ impl Render for QuickBarWindow {
                 QuickBarMode::SwitchTask => v_flex()
                     .flex_1()
                     .gap_2()
-                    .child(Input::new(&self.switch_input).small())
+                    .child(Input::new(&self.switch_input))
                     .child(
                         v_flex()
                             .id("qb-task-list")
@@ -388,35 +447,27 @@ impl Render for QuickBarWindow {
                                 let pid = row.profile_id.clone();
                                 let proj = row.project_id.clone();
                                 let tid = row.task_id.clone();
-                                h_flex()
-                                    .id(SharedString::from(format!("qb-task-{i}")))
-                                    .cursor_pointer()
-                                    .h(px(32.0))
-                                    .px_2()
-                                    .rounded_md()
-                                    .justify_between()
-                                    .items_center()
-                                    .bg(if selected { accent } else { card_bg })
-                                    .border_l_2()
-                                    .border_color(if selected {
-                                        primary
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, _| {
-                                        this.controller.select_task(
-                                            Some(pid.clone()),
-                                            Some(proj.clone()),
-                                            Some(tid.clone()),
-                                        );
-                                        this.controller.set_quickbar_open(false);
-                                        window.remove_window();
-                                    }))
-                                    .child(div().text_sm().truncate().child(row.title.clone()))
-                                    .child(div().text_xs().text_color(muted).child(format!(
-                                        "{} · {}",
-                                        row.profile_name, row.project_name
-                                    )))
+                                native_list_row(
+                                    SharedString::from(format!("qb-task-{i}")),
+                                    34.0,
+                                    selected,
+                                    &tokens,
+                                )
+                                .justify_between()
+                                .on_click(cx.listener(move |this, _, window, _| {
+                                    this.controller.select_task(
+                                        Some(pid.clone()),
+                                        Some(proj.clone()),
+                                        Some(tid.clone()),
+                                    );
+                                    this.controller.set_quickbar_open(false);
+                                    window.remove_window();
+                                }))
+                                .child(div().text_sm().truncate().child(row.title.clone()))
+                                .child(div().text_xs().text_color(muted).child(format!(
+                                    "{} · {}",
+                                    row.profile_name, row.project_name
+                                )))
                             })),
                     )
                     .into_any_element(),
@@ -537,10 +588,13 @@ impl Render for TrayPopoverWindow {
                         let tid = item.task_id.clone();
                         h_flex()
                             .id(SharedString::from(format!("tray-att-{}", item.task_id)))
-                            .cursor_pointer()
-                            .p_2p5()
-                            .rounded_xl()
-                            .bg(card_bg)
+                            .px_3()
+                            .py_2p5()
+                            .rounded(px(10.0))
+                            .bg(p.surface_raised.to_hsla())
+                            .border_1()
+                            .border_color(border)
+                            .shadow(dark_specular_shadows(is_dark))
                             .hover(move |s| s.bg(accent))
                             .justify_between()
                             .items_center()
@@ -634,7 +688,7 @@ impl Render for TrayPopoverWindow {
                     .items_center()
                     .child(
                         Button::new("tray-open-main")
-                            .xsmall()
+                            .small()
                             .primary()
                             .label("打开主窗口")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -645,7 +699,7 @@ impl Render for TrayPopoverWindow {
                     )
                     .child(
                         Button::new("tray-quit-app")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("退出")
                             .on_click(|_, _, cx| {

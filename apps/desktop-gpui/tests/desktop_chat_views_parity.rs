@@ -861,4 +861,73 @@ fn header_selection_branch_picker_model_picker_and_composer_draft_parity() {
     let (final_submission, final_blocks) = edit_dock.assemble_submission_text();
     assert_eq!(final_blocks.len(), 1);
     assert_eq!(final_submission.matches("pub fn helper_0").count(), 1);
+
+    // 6. Model vendor resolution, grouped searchable picker & Antigravity effort controls
+    use mgs_desktop::theme::{ModelVendorId, resolve_model_vendor};
+    use mgs_desktop::views::composer::{effort_description_zh, effort_label_zh, is_high_effort};
+
+    assert_eq!(
+        resolve_model_vendor(Some("codex"), "gpt-5.2-codex", Some("openai")),
+        ModelVendorId::OpenAi
+    );
+    assert_eq!(
+        resolve_model_vendor(Some("codex"), "claude-sonnet-4", Some("anthropic")),
+        ModelVendorId::Anthropic
+    );
+    assert_eq!(
+        resolve_model_vendor(Some("agy"), "gemini-2.5-pro", Some("google-antigravity")),
+        ModelVendorId::Google
+    );
+    assert_eq!(
+        resolve_model_vendor(None, "deepseek-r1", None),
+        ModelVendorId::DeepSeek
+    );
+    assert_eq!(
+        resolve_model_vendor(None, "apac.anthropic.claude-3-7-sonnet", None),
+        ModelVendorId::Anthropic
+    );
+    assert_eq!(
+        resolve_model_vendor(None, "qwen3-coder", None),
+        ModelVendorId::Qwen
+    );
+    assert_eq!(effort_label_zh("high"), "高");
+    assert_eq!(effort_description_zh("xhigh"), "复杂重构");
+    assert!(is_high_effort("high"));
+    assert!(!is_high_effort("medium"));
+
+    let mut mp2 = ModelEffortPickerState::new();
+    mp2.load_from_json(
+        &json!({
+            "harnesses": [
+                {
+                    "id": "codex",
+                    "label": "Codex",
+                    "available": true,
+                    "models": [
+                        { "id": "gpt-5.2-codex", "label": "GPT-5.2 Codex", "provider": "openai", "supportedEfforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "high" },
+                        { "id": "claude-sonnet-4", "label": "Claude Sonnet 4", "provider": "anthropic", "supportedEfforts": ["low", "medium", "high"], "defaultEffort": "medium" }
+                    ]
+                },
+                {
+                    "id": "agy",
+                    "label": "Antigravity",
+                    "available": true,
+                    "models": [
+                        { "id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro", "provider": "google", "supportedEfforts": ["low", "medium", "high"], "defaultEffort": "medium" }
+                    ]
+                }
+            ]
+        }),
+        None,
+    );
+    assert_eq!(mp2.selected_vendor(), ModelVendorId::OpenAi);
+    assert_eq!(mp2.selected_display_name(), "GPT-5.2 Codex");
+    assert_eq!(mp2.grouped_filtered_options("").len(), 2);
+    let filtered_google = mp2.grouped_filtered_options("gemini");
+    assert_eq!(filtered_google.len(), 1);
+    assert_eq!(filtered_google[0].2[0].vendor(), ModelVendorId::Google);
+    let chosen_eff = mp2
+        .select_effort(Some("xhigh".to_string()))
+        .expect("effort updated");
+    assert_eq!(chosen_eff.reasoning_effort.as_deref(), Some("xhigh"));
 }

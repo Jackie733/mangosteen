@@ -61,7 +61,7 @@ impl SettingsTab {
             Self::Connections => "设备与连接",
             Self::Models => "模型与 Harness",
             Self::Mcp => "MCP 服务",
-            Self::Nodes => "远端节点 Nodes",
+            Self::Nodes => "远端节点",
             Self::Feishu => "飞书机器人",
             Self::MobileExport => "移动端共享",
             Self::About => "关于",

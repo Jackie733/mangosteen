@@ -741,7 +741,7 @@ impl Render for GpuTerminalView {
                                             "mgs-term-close-{}",
                                             tab.id
                                         )))
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label("×")
                                         .on_click(
@@ -754,7 +754,7 @@ impl Render for GpuTerminalView {
                             .when(!is_full, |row| {
                                 row.child(
                                     Button::new("mgs-term-new-tab")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label("+")
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -773,9 +773,9 @@ impl Render for GpuTerminalView {
                             })
                             .child(
                                 Button::new("mgs-term-search-toggle")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
-                                    .label("Find")
+                                    .label("查找")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.search_open = !this.search_open;
                                         if this.search_open {
@@ -787,18 +787,18 @@ impl Render for GpuTerminalView {
                             )
                             .child(
                                 Button::new("mgs-term-clear")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
-                                    .label("Clear")
+                                    .label("清屏")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.clear_active(cx);
                                     })),
                             )
                             .child(
                                 Button::new("mgs-term-restart")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
-                                    .label("Restart")
+                                    .label("重启")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.restart_active(cx);
                                     })),
@@ -840,7 +840,7 @@ impl Render for GpuTerminalView {
                                 .gap_1()
                                 .child(
                                     Button::new("mgs-term-search-prev")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label("Prev")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -849,7 +849,7 @@ impl Render for GpuTerminalView {
                                 )
                                 .child(
                                     Button::new("mgs-term-search-next")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label("Next")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -858,7 +858,7 @@ impl Render for GpuTerminalView {
                                 )
                                 .child(
                                     Button::new("mgs-term-search-close")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label("×")
                                         .on_click(cx.listener(|this, _, _, cx| {

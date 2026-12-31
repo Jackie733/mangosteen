@@ -677,6 +677,17 @@ async fn controller_zero_hop_task_turn_draft_diff_checks_delivery_lifecycle() {
     assert_eq!(reloaded_draft.plan_quotes.len(), 1);
     assert_eq!(reloaded_draft.diff_comments.len(), 1);
 
+    // Zero-hop local attachment staging via `upload_attachments`
+    let sample_upload = _tmp.path().join("notes.md");
+    std::fs::write(&sample_upload, "# Attachment test\n").expect("write temp attachment");
+    let staged_atts = controller
+        .upload_attachments(None, &[sample_upload])
+        .await
+        .expect("upload local attachment");
+    assert_eq!(staged_atts.len(), 1);
+    assert_eq!(staged_atts[0].name, "notes.md");
+    assert!(staged_atts[0].id.starts_with("ATT-"));
+
     controller.remember_last_model(
         None,
         &project_id,

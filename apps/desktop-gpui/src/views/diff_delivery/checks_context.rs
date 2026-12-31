@@ -320,7 +320,7 @@ impl Render for ChecksTabView {
                             .when(!self.model.is_task_closed && failed > 0, |row| {
                                 row.child(
                                     Button::new("checks-fix-all-btn")
-                                        .xsmall()
+                                        .small()
                                         .outline()
                                         .disabled(busy)
                                         .label("让 Agent 修复")
@@ -331,7 +331,7 @@ impl Render for ChecksTabView {
                             })
                             .child(
                                 Button::new("checks-run-btn")
-                                    .xsmall()
+                                    .small()
                                     .primary()
                                     .disabled(busy || self.task_id.is_none())
                                     .label(if self.model.is_running {
@@ -534,7 +534,7 @@ impl Render for ChecksTabView {
                                                                         "check-item-fix",
                                                                         ix,
                                                                     ))
-                                                                    .xsmall()
+                                                                    .small()
                                                                     .outline()
                                                                     .disabled(busy)
                                                                     .label("让 Agent 修复此项")
@@ -553,7 +553,7 @@ impl Render for ChecksTabView {
                                                         )
                                                         .child(
                                                             Button::new(("check-log-copy", ix))
-                                                                .xsmall()
+                                                                .small()
                                                                 .ghost()
                                                                 .label("复制日志")
                                                                 .on_click(cx.listener(
@@ -988,7 +988,7 @@ impl Render for ContextTabView {
                                             .gap_1()
                                             .child(
                                                 Button::new("ctx-review-select-all")
-                                                    .xsmall()
+                                                    .small()
                                                     .ghost()
                                                     .label("全选待修")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -998,7 +998,7 @@ impl Render for ContextTabView {
                                             )
                                             .child(
                                                 Button::new("ctx-review-fix-selected")
-                                                    .xsmall()
+                                                    .small()
                                                     .primary()
                                                     .disabled(
                                                         selected_count == 0
@@ -1052,7 +1052,7 @@ impl Render for ContextTabView {
                                                 .gap_1p5()
                                                 .child(
                                                     Button::new(("ctx-finding-sel", ix))
-                                                        .xsmall()
+                                                        .small()
                                                         .ghost()
                                                         .disabled(is_waived)
                                                         .label(if is_selected {
@@ -1101,7 +1101,7 @@ impl Render for ContextTabView {
                                                 .gap_1()
                                                 .child(
                                                     Button::new(("ctx-finding-waive", ix))
-                                                        .xsmall()
+                                                        .small()
                                                         .ghost()
                                                         .label(if is_waived {
                                                             "恢复"
@@ -1156,7 +1156,7 @@ impl Render for ContextTabView {
                                                 .when(!is_waived, |bar| {
                                                     bar.child(
                                                         Button::new(("ctx-finding-fix", ix))
-                                                            .xsmall()
+                                                            .small()
                                                             .outline()
                                                             .disabled(self.sending_review_fix)
                                                             .label("修复")

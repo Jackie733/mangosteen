@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -24,9 +25,9 @@ use crate::state::{
     ActiveView, DesktopAppController, DesktopUiSnapshot, SettingsSection, TaskFilter,
 };
 use crate::theme::ui_kit::{
-    IconSize, brand_mark, current_tokens, dark_specular_shadows, format_relative_time_zh, icon,
-    lucide, native_icon_button, native_list_row, navigator_canvas_bg, paper_card_shadows,
-    recessed_segment_item, recessed_segment_track, status_dot, status_pill,
+    IconSize, brand_mark, current_tokens, dark_specular_shadows, format_display_path,
+    format_relative_time_zh, icon, native_icon_button, native_list_row, navigator_canvas_bg,
+    paper_card_shadows, recessed_segment_item, recessed_segment_track, status_dot, status_pill,
 };
 use crate::theme::{DensityTokens, MangosteenThemeTokens, apply_mangosteen_theme};
 use crate::views::chat::ChatStageView;
@@ -76,6 +77,21 @@ pub struct MangosteenDesktopApp {
     on_rebind_hotkey: Option<HotkeyRebindCallback>,
     notification_toast: Option<(String, String)>,
 
+    // Smooth 220ms sidebar expand/collapse transition state
+    sidebar_anim_seq: u64,
+    sidebar_animating: bool,
+    sidebar_anim_from: f32,
+    sidebar_anim_to: f32,
+    _sidebar_anim_timer: Option<Task<()>>,
+
+    // Smooth 220ms right inspector panel expand/collapse transition state
+    right_panel_anim_seq: u64,
+    right_panel_animating: bool,
+    right_panel_anim_from: f32,
+    right_panel_anim_to: f32,
+    last_right_panel_visible: bool,
+    _right_panel_anim_timer: Option<Task<()>>,
+
     _subscriptions: Vec<Subscription>,
     _ui_watch_task: Task<()>,
     _client_events_task: Task<()>,
@@ -89,6 +105,14 @@ impl MangosteenDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Match Tauri React: launch directly into the New Task composer canvas on the
+        // default project (or 通用对话) instead of showing the legacy WorkspaceHome page.
+        let initial_snap = controller.ui_snapshot();
+        if initial_snap.navigation.active_view == ActiveView::WorkspaceHome
+            && initial_snap.navigation.selected_task_id.is_none()
+        {
+            controller.open_new_task();
+        }
         let snapshot = controller.ui_snapshot();
         let oob_flow = OobFlowState::from_snapshot(&snapshot.oob_state);
         let focus_handle = cx.focus_handle();
@@ -164,6 +188,10 @@ impl MangosteenDesktopApp {
                             && this.layout.active_modal == ShellModalKind::None
                         {
                             this.layout.open_modal(ShellModalKind::GlobalSearch);
+                        } else if !this.snapshot.navigation.search_dialog_open
+                            && this.layout.active_modal == ShellModalKind::GlobalSearch
+                        {
+                            this.layout.close_modal();
                         }
                         this.settings_canvas.update(cx, |view, cx| {
                             view.sync_section(this.snapshot.navigation.settings_section, cx);
@@ -242,6 +270,9 @@ impl MangosteenDesktopApp {
             }
         });
 
+        let layout = ShellLayoutCoordinator::new();
+        let initial_right_visible = layout.effective_right_panel_visible(&snapshot);
+
         let mut app = Self {
             controller,
             focus_handle,
@@ -259,9 +290,20 @@ impl MangosteenDesktopApp {
             collapsed_devices: HashSet::new(),
             collapsed_projects: HashSet::new(),
             oob_flow,
-            layout: ShellLayoutCoordinator::new(),
+            layout,
             on_rebind_hotkey,
             notification_toast: None,
+            sidebar_anim_seq: 0,
+            sidebar_animating: false,
+            sidebar_anim_from: 1.0,
+            sidebar_anim_to: 1.0,
+            _sidebar_anim_timer: None,
+            right_panel_anim_seq: 0,
+            right_panel_animating: false,
+            right_panel_anim_from: if initial_right_visible { 1.0 } else { 0.0 },
+            right_panel_anim_to: if initial_right_visible { 1.0 } else { 0.0 },
+            last_right_panel_visible: initial_right_visible,
+            _right_panel_anim_timer: None,
             _subscriptions: vec![sub_search],
             _ui_watch_task: ui_watch_task,
             _client_events_task: client_events_task,
@@ -288,9 +330,47 @@ impl MangosteenDesktopApp {
                 panel.set_sandbox_html(req.card.code, req.card.is_unclosed_streaming, cx);
             });
         }
-        if let Some(visible) = self
-            .layout
-            .next_right_panel_visibility_transition(&self.snapshot)
+        let target_visible = self.layout.effective_right_panel_visible(&self.snapshot);
+        if target_visible != self.last_right_panel_visible {
+            self.last_right_panel_visible = target_visible;
+            let duration_ms = current_tokens(cx).motion.panel_reveal_ms;
+            if duration_ms > 0 {
+                self.right_panel_anim_seq = self.right_panel_anim_seq.wrapping_add(1);
+                let seq = self.right_panel_anim_seq;
+                self.right_panel_anim_from = if target_visible { 0.0 } else { 1.0 };
+                self.right_panel_anim_to = if target_visible { 1.0 } else { 0.0 };
+                self.right_panel_animating = true;
+                // Keep native WebView hidden during slide transition so it never lags behind GPU layers.
+                self.right_panel
+                    .update(cx, |panel, cx| panel.set_panel_visible(false, cx));
+                self._right_panel_anim_timer = Some(cx.spawn(async move |this, cx| {
+                    smol::Timer::after(Duration::from_millis(duration_ms + 24)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.right_panel_anim_seq == seq {
+                            this.right_panel_animating = false;
+                            let final_vis = this
+                                .layout
+                                .effective_right_panel_visible(&this.snapshot);
+                            this.right_panel.update(cx, |panel, cx| {
+                                panel.set_panel_visible(final_vis, cx);
+                            });
+                            cx.notify();
+                        }
+                    });
+                }));
+                let _ = self
+                    .layout
+                    .next_right_panel_visibility_transition(&self.snapshot);
+                return;
+            } else {
+                self.right_panel_animating = false;
+                self._right_panel_anim_timer = None;
+            }
+        }
+        if !self.right_panel_animating
+            && let Some(visible) = self
+                .layout
+                .next_right_panel_visibility_transition(&self.snapshot)
         {
             self.right_panel
                 .update(cx, |panel, cx| panel.set_panel_visible(visible, cx));
@@ -423,7 +503,7 @@ impl MangosteenDesktopApp {
     ) {
         match action {
             GlobalQuickAction::NewTask => {
-                self.controller.select_task(None, None, None);
+                self.controller.open_new_task();
                 self.refresh_snapshot_and_visibility(cx);
             }
             GlobalQuickAction::OpenWorkspaceHome => {
@@ -442,10 +522,41 @@ impl MangosteenDesktopApp {
             GlobalQuickAction::ToggleTheme => self.toggle_theme(cx),
             GlobalQuickAction::ToggleSidebar => {
                 let open = !self.snapshot.navigation.sidebar_open;
-                self.controller.set_sidebar_open(open);
-                self.refresh_snapshot_and_visibility(cx);
+                self.set_sidebar_open_animated(open, cx);
             }
         }
+    }
+
+    fn set_sidebar_open_animated(&mut self, next_open: bool, cx: &mut Context<Self>) {
+        if self.snapshot.navigation.sidebar_open == next_open {
+            return;
+        }
+        let tokens = current_tokens(cx);
+        let duration_ms = tokens.motion.panel_reveal_ms;
+        self.controller.set_sidebar_open(next_open);
+        if duration_ms == 0 {
+            self.sidebar_animating = false;
+            self._sidebar_anim_timer = None;
+            self.refresh_snapshot_and_visibility(cx);
+            return;
+        }
+
+        self.sidebar_anim_seq = self.sidebar_anim_seq.wrapping_add(1);
+        let seq = self.sidebar_anim_seq;
+        self.sidebar_anim_from = if next_open { 0.0 } else { 1.0 };
+        self.sidebar_anim_to = if next_open { 1.0 } else { 0.0 };
+        self.sidebar_animating = true;
+
+        self._sidebar_anim_timer = Some(cx.spawn(async move |this, cx| {
+            smol::Timer::after(Duration::from_millis(duration_ms + 24)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sidebar_anim_seq == seq {
+                    this.sidebar_animating = false;
+                    cx.notify();
+                }
+            });
+        }));
+        self.refresh_snapshot_and_visibility(cx);
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -494,8 +605,7 @@ impl MangosteenDesktopApp {
                 }
                 "b" => {
                     let next = !self.snapshot.navigation.sidebar_open;
-                    self.controller.set_sidebar_open(next);
-                    self.refresh_snapshot_and_visibility(cx);
+                    self.set_sidebar_open_animated(next, cx);
                 }
                 "." => {
                     let next = !self.snapshot.navigation.right_panel_open;
@@ -507,7 +617,7 @@ impl MangosteenDesktopApp {
                     self.refresh_snapshot_and_visibility(cx);
                 }
                 "n" => {
-                    self.controller.select_task(None, None, None);
+                    self.controller.open_new_task();
                     self.refresh_snapshot_and_visibility(cx);
                 }
                 _ => {}
@@ -530,135 +640,119 @@ impl MangosteenDesktopApp {
         }
     }
 
-    /// Calm frameless titlebar used on Windows/Linux (always) and on macOS ONLY when the
-    /// full-height sidebar is collapsed (so traffic lights + expand control never collide with
-    /// the center stage header). Mirrors `AppTopBar.tsx` minimalism: zero duplicate controls.
+    /// Unified `40px` frameless top bar used:
+    /// - On macOS ONLY when the sidebar is collapsed: exact `40px` height matching the `40px`
+    ///   traffic-light container (`12 + 16 + 12`), ZERO logo/wordmark (consistent with expanded
+    ///   sidebar top), placing the expand/new-task/search buttons horizontally dead-center with
+    ///   the traffic lights.
+    /// - On Windows/Linux: calm `TitleBar` with native window controls on the right.
     fn render_collapsed_or_platform_titlebar(
         &self,
         sidebar_vm: &SidebarViewModel,
         tokens: &MangosteenThemeTokens,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let p = tokens.palette;
-        let is_dark = tokens.mode.is_dark();
         let sidebar_open = self.snapshot.navigation.sidebar_open;
         let (conn_dot, _) = self.tone_dot_and_halo(sidebar_vm.connection_pill.tone, tokens);
         let conn_degraded = matches!(
             sidebar_vm.connection_pill.tone,
             StatusTone::Warning | StatusTone::Danger
         );
-        let accent = p.accent.to_hsla();
-        let active_tint = p.active_tint(is_dark).to_hsla();
-        let text_primary = p.text_primary.to_hsla();
         let text_secondary = p.text_secondary.to_hsla();
         let surface_nav = navigator_canvas_bg(tokens);
 
-        TitleBar::new()
-            .bg(surface_nav)
-            .border_b_0()
+        let is_macos = cfg!(target_os = "macos");
+        let show_collapsed_controls = is_macos || !sidebar_open;
+        let left_controls = h_flex()
+            .gap_1()
+            .items_center()
             .child(
-                h_flex()
-                    .w_full()
-                    .h_full()
-                    .justify_between()
-                    .items_center()
-                    .pr_3()
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .id("tb-brand")
-                                    .h(px(26.0))
-                                    .px_1p5()
-                                    .gap_2()
-                                    .rounded(px(7.0))
-                                    .items_center()
-                                    .hover(move |s| s.bg(accent))
-                                    .active(move |s| s.bg(active_tint))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.controller.open_workspace_home();
-                                        this.refresh_snapshot_and_visibility(cx);
-                                    }))
-                                    .child(brand_mark(16.0, is_dark))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(text_primary)
-                                            .child("Mangosteen"),
-                                    ),
-                            )
-                            .child(
-                                native_icon_button("tb-sidebar-toggle", 26.0, false, tokens)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let next = !this.snapshot.navigation.sidebar_open;
-                                        this.controller.set_sidebar_open(next);
-                                        this.refresh_snapshot_and_visibility(cx);
-                                    }))
-                                    .child(icon(
-                                        if sidebar_open {
-                                            LucideIcon::PanelLeftClose
-                                        } else {
-                                            LucideIcon::PanelLeft
-                                        },
-                                        IconSize::Md,
-                                        text_secondary,
-                                    )),
-                            )
-                            .when(!sidebar_open, |row| {
-                                row.child(
-                                    native_icon_button("tb-quick-new-task", 26.0, false, tokens)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.controller.select_task(None, None, None);
-                                            this.refresh_snapshot_and_visibility(cx);
-                                        }))
-                                        .child(icon(
-                                            LucideIcon::SquarePen,
-                                            IconSize::Sm,
-                                            text_secondary,
-                                        )),
-                                )
-                            })
-                            .when(!cfg!(target_os = "macos") || !sidebar_open, |row| {
-                                row.child(
-                                    native_icon_button("tb-global-search", 26.0, false, tokens)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_global_search(window, cx);
-                                        }))
-                                        .child(icon(
-                                            LucideIcon::Search,
-                                            IconSize::Sm,
-                                            text_secondary,
-                                        )),
-                                )
-                            })
-                            .when(conn_degraded, |row| {
-                                let (pill_bg, pill_fg) =
-                                    if sidebar_vm.connection_pill.tone == StatusTone::Danger {
-                                        (p.danger.soft.to_hsla(), p.danger.text.to_hsla())
-                                    } else {
-                                        (p.warning.soft.to_hsla(), p.warning.text.to_hsla())
-                                    };
-                                row.child(
-                                    div()
-                                        .id("tb-connection-pill")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.controller
-                                                .open_settings(SettingsSection::Connections);
-                                            this.refresh_snapshot_and_visibility(cx);
-                                        }))
-                                        .child(status_pill(
-                                            sidebar_vm.connection_pill.label.clone(),
-                                            pill_bg,
-                                            pill_fg,
-                                            Some(conn_dot),
-                                        )),
-                                )
-                            }),
-                    ),
+                native_icon_button("tb-sidebar-toggle", 28.0, false, tokens)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = !this.snapshot.navigation.sidebar_open;
+                        this.set_sidebar_open_animated(next, cx);
+                    }))
+                    .child(icon(
+                        if show_collapsed_controls {
+                            LucideIcon::PanelLeft
+                        } else {
+                            LucideIcon::PanelLeftClose
+                        },
+                        IconSize::Md,
+                        text_secondary,
+                    )),
             )
+            .when(show_collapsed_controls, |row| {
+                row.child(
+                    native_icon_button("tb-quick-new-task", 28.0, false, tokens)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.controller.open_new_task();
+                            this.refresh_snapshot_and_visibility(cx);
+                        }))
+                        .child(icon(LucideIcon::SquarePen, IconSize::Sm, text_secondary)),
+                )
+            })
+            .when(!is_macos || show_collapsed_controls, |row| {
+                row.child(
+                    native_icon_button("tb-global-search", 28.0, false, tokens)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_global_search(window, cx);
+                        }))
+                        .child(icon(LucideIcon::Search, IconSize::Sm, text_secondary)),
+                )
+            })
+            .when(conn_degraded, |row| {
+                let (pill_bg, pill_fg) = if sidebar_vm.connection_pill.tone == StatusTone::Danger {
+                    (p.danger.soft.to_hsla(), p.danger.text.to_hsla())
+                } else {
+                    (p.warning.soft.to_hsla(), p.warning.text.to_hsla())
+                };
+                row.child(
+                    div()
+                        .id("tb-connection-pill")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.controller.open_settings(SettingsSection::Connections);
+                            this.refresh_snapshot_and_visibility(cx);
+                        }))
+                        .child(status_pill(
+                            sidebar_vm.connection_pill.label.clone(),
+                            pill_bg,
+                            pill_fg,
+                            Some(conn_dot),
+                        )),
+                )
+            });
+
+        if cfg!(target_os = "macos") {
+            // Exact 40px macOS bar matching traffic-light container (12 + 16 + 12 = 40px),
+            // zero logo, pixel-aligned with traffic lights.
+            h_flex()
+                .h(px(40.0))
+                .w_full()
+                .pl(px(80.0))
+                .pr_3()
+                .bg(surface_nav)
+                .items_center()
+                .window_control_area(WindowControlArea::Drag)
+                .child(left_controls)
+                .child(div().flex_1().h_full())
+                .into_any_element()
+        } else {
+            TitleBar::new()
+                .bg(surface_nav)
+                .border_b_0()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h_full()
+                        .justify_between()
+                        .items_center()
+                        .pr_3()
+                        .child(left_controls),
+                )
+                .into_any_element()
+        }
     }
 
     fn render_sidebar(
@@ -670,7 +764,6 @@ impl MangosteenDesktopApp {
         let p = tokens.palette;
         let is_dark = tokens.mode.is_dark();
         let sidebar_bg = navigator_canvas_bg(tokens);
-        let border_subtle = p.border.to_hsla();
         let text_primary = p.text_primary.to_hsla();
         let text_secondary = p.text_secondary.to_hsla();
         let text_tertiary = p.text_tertiary.to_hsla();
@@ -694,14 +787,14 @@ impl MangosteenDesktopApp {
             .size_full()
             .min_w(px(tokens.layout.sidebar_min_width))
             .bg(sidebar_bg)
-            // Apple HIG Unified Split Sidebar Top (48px aligned with TaskHeader horizon,
-            // traffic-light clearance on left, drag region across middle, quiet utility icons right)
+            // Apple HIG Unified Split Sidebar Top: exact 40px height matching macOS traffic-light
+            // container (12 + 16 + 12 = 40px), zero logo, dead-center aligned utility icons.
             .when(show_macos_unified_top, |col| {
                 col.child(
                     h_flex()
-                        .h(px(tokens.layout.quiet_header_height))
+                        .h(px(40.0))
                         .w_full()
-                        .pl(px(78.0))
+                        .pl(px(80.0))
                         .pr_2p5()
                         .items_center()
                         .justify_between()
@@ -712,7 +805,7 @@ impl MangosteenDesktopApp {
                                 .gap_0p5()
                                 .items_center()
                                 .child(
-                                    native_icon_button("sb-top-search", 26.0, false, tokens)
+                                    native_icon_button("sb-top-search", 28.0, false, tokens)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_global_search(window, cx);
                                         }))
@@ -723,9 +816,9 @@ impl MangosteenDesktopApp {
                                         )),
                                 )
                                 .child(
-                                    native_icon_button("sb-top-new-task", 26.0, false, tokens)
+                                    native_icon_button("sb-top-new-task", 28.0, false, tokens)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.controller.select_task(None, None, None);
+                                            this.controller.open_new_task();
                                             this.refresh_snapshot_and_visibility(cx);
                                         }))
                                         .child(icon(
@@ -735,10 +828,9 @@ impl MangosteenDesktopApp {
                                         )),
                                 )
                                 .child(
-                                    native_icon_button("sb-top-collapse", 26.0, false, tokens)
+                                    native_icon_button("sb-top-collapse", 28.0, false, tokens)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.controller.set_sidebar_open(false);
-                                            this.refresh_snapshot_and_visibility(cx);
+                                            this.set_sidebar_open_animated(false, cx);
                                         }))
                                         .child(icon(
                                             LucideIcon::PanelLeftClose,
@@ -749,17 +841,17 @@ impl MangosteenDesktopApp {
                         ),
                 )
             })
-            // Primary navigation stack: flush on vibrant navigator canvas (One Content Edge = 16px)
+            // Primary navigation stack (aligned 1:1 with Tauri React DesktopSidebar: 新建任务 + 自动化)
             .child(
                 v_flex()
-                    .px_2()
+                    .px_2p5()
                     .pt_1()
-                    .pb_2()
-                    .gap_0p5()
+                    .pb_3()
+                    .gap_1()
                     .child(
                         native_list_row("sb-new-task", row_h, is_new_task_canvas, tokens)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller.select_task(None, None, None);
+                                this.controller.open_new_task();
                                 this.refresh_snapshot_and_visibility(cx);
                             }))
                             .child(icon(
@@ -779,52 +871,6 @@ impl MangosteenDesktopApp {
                                     .text_color(text_primary)
                                     .child("新建任务"),
                             ),
-                    )
-                    .child(
-                        native_list_row(
-                            "sb-nav-home",
-                            row_h,
-                            active_view == ActiveView::WorkspaceHome,
-                            tokens,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.controller.open_workspace_home();
-                            this.refresh_snapshot_and_visibility(cx);
-                        }))
-                        .child(icon(
-                            LucideIcon::LayoutGrid,
-                            IconSize::Sm,
-                            if active_view == ActiveView::WorkspaceHome {
-                                brand_text
-                            } else {
-                                text_secondary
-                            },
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .font_weight(if active_view == ActiveView::WorkspaceHome {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(text_primary)
-                                .child("工作空间"),
-                        )
-                        .when(self.snapshot.badge_count > 0, |row| {
-                            row.child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .bg(p.warning.soft.to_hsla())
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.warning.text.to_hsla())
-                                    .child(format!("{}", self.snapshot.badge_count)),
-                            )
-                        }),
                     )
                     .child(
                         native_list_row(
@@ -857,7 +903,20 @@ impl MangosteenDesktopApp {
                                 })
                                 .text_color(text_primary)
                                 .child("自动化"),
-                        ),
+                        )
+                        .when(self.snapshot.badge_count > 0, |row| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(p.warning.soft.to_hsla())
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.warning.text.to_hsla())
+                                    .child(format!("{}", self.snapshot.badge_count)),
+                            )
+                        }),
                     )
                     .when(is_closed_filter, |col| {
                         col.child(
@@ -901,7 +960,7 @@ impl MangosteenDesktopApp {
             .child(
                 h_flex()
                     .px_3()
-                    .pt_1p5()
+                    .pt_2()
                     .pb_2()
                     .gap_2()
                     .justify_between()
@@ -1152,6 +1211,19 @@ impl MangosteenDesktopApp {
                                                                     IconSize::Xs,
                                                                     text_tertiary,
                                                                 ))
+                                                                .child(icon(
+                                                                    if is_gen {
+                                                                        LucideIcon::MessageSquare
+                                                                    } else {
+                                                                        LucideIcon::FolderGit2
+                                                                    },
+                                                                    IconSize::Xs,
+                                                                    if is_gen {
+                                                                        brand_text
+                                                                    } else {
+                                                                        text_tertiary
+                                                                    },
+                                                                ))
                                                                 .child(
                                                                     div()
                                                                         .text_size(px(11.5))
@@ -1285,13 +1357,11 @@ impl MangosteenDesktopApp {
                             .into_any_element(),
                     }),
             )
-            // Quiet Native Sidebar Footer: Settings + Archive + Theme + Live Connection Indicator
+            // Quiet Native Sidebar Footer (proximity-grouped, zero horizontal divider)
             .child(
                 h_flex()
                     .h(px(40.0))
                     .px_2p5()
-                    .border_t_1()
-                    .border_color(border_subtle)
                     .justify_between()
                     .items_center()
                     .child(
@@ -1431,10 +1501,10 @@ impl MangosteenDesktopApp {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(940.0))
+                    .max_w(px(980.0))
                     .mx_auto()
-                    .px_8()
-                    .py_8()
+                    .px_10()
+                    .py_10()
                     .gap_8()
                     // Editorial Hero Header
                     .child(
@@ -1444,15 +1514,16 @@ impl MangosteenDesktopApp {
                             .gap_4()
                             .child(
                                 h_flex()
-                                    .gap_3p5()
+                                    .gap_4()
                                     .items_center()
-                                    .child(brand_mark(34.0, is_dark))
+                                    .child(brand_mark(38.0, is_dark))
                                     .child(
                                         v_flex()
                                             .gap_1()
                                             .child(
                                                 div()
-                                                    .text_xl()
+                                                    .text_size(px(22.0))
+                                                    .line_height(px(28.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(text_primary)
                                                     .child("工作空间"),
@@ -1579,7 +1650,7 @@ impl MangosteenDesktopApp {
                                                 .when(self.oob_flow.phase != OobPhase::Ready, |r| {
                                                     r.child(
                                                         Button::new("oob-retry-btn")
-                                                            .xsmall()
+                                                            .small()
                                                             .primary()
                                                             .label("重新初始化本机服务")
                                                             .on_click(cx.listener(
@@ -1591,7 +1662,7 @@ impl MangosteenDesktopApp {
                                                 })
                                                 .child(
                                                     Button::new("oob-dismiss-btn")
-                                                        .xsmall()
+                                                        .small()
                                                         .ghost()
                                                         .label("知道了")
                                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1612,13 +1683,13 @@ impl MangosteenDesktopApp {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(lucide(
+                                    .child(icon(
                                         if is_local {
                                             LucideIcon::Laptop
                                         } else {
                                             LucideIcon::Server
                                         },
-                                        14.0,
+                                        IconSize::Sm,
                                         text_tertiary,
                                     ))
                                     .child(
@@ -1638,18 +1709,21 @@ impl MangosteenDesktopApp {
                             .child(
                                 h_flex()
                                     .flex_wrap()
-                                    .gap_3()
+                                    .gap_4()
                                     .children(source.projects.iter().map(|proj| {
                                         let pid = source.profile_id.clone();
                                         let proj_id = proj.id.clone();
+                                        let has_activity = proj.open_count > 0
+                                            || proj.running_count > 0
+                                            || proj.attention_count > 0;
                                         v_flex()
                                             .id(SharedString::from(format!(
                                                 "home-proj-{}-{}",
                                                 source.profile_id, proj.id
                                             )))
-                                            .w(px(278.0))
-                                            .p_4()
-                                            .rounded(px(12.0))
+                                            .w(px(296.0))
+                                            .p_5()
+                                            .rounded(px(14.0))
                                             .bg(card_bg)
                                             .border_1()
                                             .border_color(border)
@@ -1657,7 +1731,7 @@ impl MangosteenDesktopApp {
                                             .hover(move |s| {
                                                 s.bg(card_hover).border_color(border_strong)
                                             })
-                                            .gap_2p5()
+                                            .gap_3p5()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.controller.select_project(
                                                     Some(pid.clone()),
@@ -1667,24 +1741,28 @@ impl MangosteenDesktopApp {
                                             }))
                                             .child(
                                                 h_flex()
-                                                    .gap_2p5()
+                                                    .gap_3()
                                                     .items_center()
                                                     .child(
                                                         div()
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
-                                                            .size(px(30.0))
-                                                            .rounded_lg()
-                                                            .bg(icon_tile_bg)
+                                                            .size(px(36.0))
+                                                            .rounded(px(10.0))
+                                                            .bg(if proj.is_general {
+                                                                p.brand_soft.to_hsla()
+                                                            } else {
+                                                                icon_tile_bg
+                                                            })
                                                             .flex_shrink_0()
-                                                            .child(lucide(
+                                                            .child(icon(
                                                                 if proj.is_general {
                                                                     LucideIcon::MessageSquare
                                                                 } else {
                                                                     LucideIcon::FolderGit2
                                                                 },
-                                                                15.0,
+                                                                IconSize::Md,
                                                                 if proj.is_general {
                                                                     p.brand_text.to_hsla()
                                                                 } else {
@@ -1720,16 +1798,39 @@ impl MangosteenDesktopApp {
                                                                         "轻量多轮对话与草稿"
                                                                             .to_string()
                                                                     } else {
-                                                                        proj.root.clone()
+                                                                        format_display_path(
+                                                                            &proj.root,
+                                                                        )
                                                                     }),
                                                             ),
                                                     ),
                                             )
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(text_secondary)
-                                                    .child(format_project_counters(proj)),
+                                                h_flex()
+                                                    .pt_2()
+                                                    .border_t_1()
+                                                    .border_color(border)
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(if has_activity {
+                                                                text_secondary
+                                                            } else {
+                                                                text_tertiary
+                                                            })
+                                                            .child(if has_activity {
+                                                                format_project_counters(proj)
+                                                            } else {
+                                                                "暂无活跃任务".to_string()
+                                                            }),
+                                                    )
+                                                    .child(icon(
+                                                        LucideIcon::ChevronRight,
+                                                        IconSize::Xs,
+                                                        text_tertiary,
+                                                    )),
                                             )
                                     })),
                             )
@@ -1754,7 +1855,8 @@ impl Render for MangosteenDesktopApp {
         let border = p.border.to_hsla();
         let backdrop = p.backdrop.to_hsla();
         let sidebar_open = self.snapshot.navigation.sidebar_open;
-        let show_top_titlebar = !cfg!(target_os = "macos") || !sidebar_open;
+        let show_top_titlebar =
+            !cfg!(target_os = "macos") || (!sidebar_open && !self.sidebar_animating);
 
         let sidebar_vm = build_sidebar_model(
             &self.snapshot,
@@ -1786,8 +1888,40 @@ impl Render for MangosteenDesktopApp {
                 .into_any_element(),
         };
 
-        // Joined Paper Card wrapping CenterStage + draggable Split RightInspectorPanel
-        let paper_card_body: AnyElement = if show_right_panel {
+        // Joined Paper Card wrapping CenterStage + animated/draggable Split RightInspectorPanel
+        let paper_card_body: AnyElement = if self.right_panel_animating {
+            let from = self.right_panel_anim_from;
+            let to = self.right_panel_anim_to;
+            let target_w = 480.0_f32;
+            let duration_ms = tokens.motion.panel_reveal_ms.max(1);
+            let animated_inspector = div()
+                .h_full()
+                .overflow_hidden()
+                .flex_shrink_0()
+                .border_l_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .w(px(target_w))
+                        .h_full()
+                        .child(self.right_panel.clone()),
+                )
+                .with_animation(
+                    ("mgs-right-panel-reveal", self.right_panel_anim_seq),
+                    Animation::new(Duration::from_millis(duration_ms))
+                        .with_easing(ease_out_quint()),
+                    move |el, delta| {
+                        let t = (from + (to - from) * delta).clamp(0.0, 1.0);
+                        el.w(px(target_w * t)).opacity(t)
+                    },
+                );
+            h_flex()
+                .size_full()
+                .min_w_0()
+                .child(div().flex_1().min_w_0().h_full().child(center_el))
+                .child(animated_inspector)
+                .into_any_element()
+        } else if show_right_panel {
             h_resizable("mgs-paper-inspector-split")
                 .child(
                     resizable_panel()
@@ -1805,28 +1939,85 @@ impl Render for MangosteenDesktopApp {
             div().size_full().min_w_0().child(center_el).into_any_element()
         };
 
-        let paper_card_shell = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .pr_2()
-            .pb_2()
-            .when(!show_top_titlebar, |d| d.pt_2())
-            .when(!sidebar_open, |d| d.pl_2())
-            .child(
-                div()
-                    .size_full()
-                    .bg(paper_bg)
-                    .rounded(px(tokens.layout.paper_card_radius))
-                    .border_1()
-                    .border_color(border)
-                    .shadow(paper_card_shadows(is_dark))
-                    .overflow_hidden()
-                    .child(paper_card_body),
-            );
+        let paper_card_inner = div()
+            .size_full()
+            .bg(paper_bg)
+            .rounded(px(tokens.layout.paper_card_radius))
+            .border_1()
+            .border_color(border)
+            .shadow(paper_card_shadows(is_dark))
+            .overflow_hidden()
+            .child(paper_card_body);
 
-        let main_body: AnyElement = if sidebar_open {
+        let paper_card_shell: AnyElement = if self.sidebar_animating {
+            let from = self.sidebar_anim_from;
+            let to = self.sidebar_anim_to;
+            let duration_ms = tokens.motion.panel_reveal_ms.max(1);
+            let is_macos = cfg!(target_os = "macos");
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .pr_2()
+                .pb_2()
+                .child(paper_card_inner)
+                .with_animation(
+                    ("mgs-paper-inset-reveal", self.sidebar_anim_seq),
+                    Animation::new(Duration::from_millis(duration_ms))
+                        .with_easing(ease_out_quint()),
+                    move |el, delta| {
+                        let t = (from + (to - from) * delta).clamp(0.0, 1.0);
+                        let el = el.pl(px(8.0 * (1.0 - t)));
+                        if is_macos { el.pt(px(8.0 * t)) } else { el }
+                    },
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .pr_2()
+                .pb_2()
+                .when(!show_top_titlebar, |d| d.pt_2())
+                .when(!sidebar_open, |d| d.pl_2())
+                .child(paper_card_inner)
+                .into_any_element()
+        };
+
+        let main_body: AnyElement = if self.sidebar_animating {
+            let from = self.sidebar_anim_from;
+            let to = self.sidebar_anim_to;
+            let target_w = self.snapshot.navigation.sidebar_width;
+            let duration_ms = tokens.motion.panel_reveal_ms.max(1);
+            let animated_sidebar = div()
+                .h_full()
+                .overflow_hidden()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .w(px(target_w))
+                        .h_full()
+                        .child(self.render_sidebar(&sidebar_vm, &tokens, cx)),
+                )
+                .with_animation(
+                    ("mgs-sidebar-reveal", self.sidebar_anim_seq),
+                    Animation::new(Duration::from_millis(duration_ms))
+                        .with_easing(ease_out_quint()),
+                    move |el, delta| {
+                        let t = (from + (to - from) * delta).clamp(0.0, 1.0);
+                        el.w(px(target_w * t)).opacity(t)
+                    },
+                );
+            h_flex()
+                .size_full()
+                .min_h_0()
+                .child(animated_sidebar)
+                .child(paper_card_shell)
+                .into_any_element()
+        } else if sidebar_open {
             h_resizable("mgs-shell-sidebar-split")
+                .with_handle_appearance(std::rc::Rc::new(|_handle, _window, _cx| None))
                 .child(
                     resizable_panel()
                         .size(px(self.snapshot.navigation.sidebar_width))
@@ -1843,8 +2034,39 @@ impl Render for MangosteenDesktopApp {
                 )
                 .into_any_element()
         } else {
-            paper_card_shell.into_any_element()
+            paper_card_shell
         };
+
+        let animated_macos_top_bar: Option<AnyElement> =
+            if cfg!(target_os = "macos") && self.sidebar_animating {
+                let from = self.sidebar_anim_from;
+                let to = self.sidebar_anim_to;
+                let duration_ms = tokens.motion.panel_reveal_ms.max(1);
+                Some(
+                    div()
+                        .w_full()
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .child(self.render_collapsed_or_platform_titlebar(
+                            &sidebar_vm,
+                            &tokens,
+                            cx,
+                        ))
+                        .with_animation(
+                            ("mgs-topbar-reveal", self.sidebar_anim_seq),
+                            Animation::new(Duration::from_millis(duration_ms))
+                                .with_easing(ease_out_quint()),
+                            move |el, delta| {
+                                let t = (from + (to - from) * delta).clamp(0.0, 1.0);
+                                let inv = 1.0 - t;
+                                el.h(px(40.0 * inv)).opacity(inv)
+                            },
+                        )
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
 
         div()
             .relative()
@@ -1855,7 +2077,9 @@ impl Render for MangosteenDesktopApp {
             .child(
                 v_flex()
                     .size_full()
-                    // Calm TitleBar shown only on Windows/Linux or when macOS sidebar is collapsed
+                    // Calm TitleBar shown on Windows/Linux or when macOS sidebar is collapsed
+                    // (smoothly animated in lockstep during macOS sidebar expand/collapse)
+                    .when_some(animated_macos_top_bar, |col, bar| col.child(bar))
                     .when(show_top_titlebar, |col| {
                         col.child(self.render_collapsed_or_platform_titlebar(
                             &sidebar_vm,
@@ -1916,7 +2140,7 @@ impl Render for MangosteenDesktopApp {
                                     this.notification_toast = None;
                                     cx.notify();
                                 }))
-                                .child(lucide(LucideIcon::X, 13.0, p.text_tertiary.to_hsla())),
+                                .child(icon(LucideIcon::X, IconSize::Xs, p.text_tertiary.to_hsla())),
                         ),
                 )
             })

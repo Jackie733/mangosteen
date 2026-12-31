@@ -1130,6 +1130,69 @@ impl RemoteHttpWsTransport {
         }
         Ok(parsed)
     }
+
+    /// Uploads files via RFC 2046 `multipart/form-data` (used by `POST /api/uploads`).
+    pub async fn upload_multipart(
+        &self,
+        path: &str,
+        files: &[(String, Option<String>, Vec<u8>)],
+    ) -> TransportResult<Value> {
+        let boundary = format!("mgs-upload-{}", uuid::Uuid::new_v4().simple());
+        let mut body = Vec::new();
+        for (name, mime, bytes) in files {
+            let safe_name = name.replace(['"', '\r', '\n'], "_");
+            let ct = mime.as_deref().unwrap_or("application/octet-stream");
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            body.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(format!("Content-Type: {ct}\r\n\r\n").as_bytes());
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+        let scoped_path = enforce_scope_local_on_hub_path(path);
+        let url = format!("{}{}", self.base_url, scoped_path);
+        let mut req = self
+            .client
+            .post(&url)
+            .timeout(self.request_timeout)
+            .header(
+                CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body);
+        if let Some(origin) = compute_origin(&self.base_url) {
+            req = req.header(ORIGIN, origin);
+        }
+        if let Some(tok) = self.bearer_token() {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| TransportError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let resp_bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| TransportError::Network(e.to_string()))?;
+        let parsed = if resp_bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice::<Value>(&resp_bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&resp_bytes).into_owned()))
+        };
+        if !(200..300).contains(&status) {
+            return Err(extract_remote_error(status, &parsed));
+        }
+        Ok(parsed)
+    }
 }
 
 impl HubTransport for RemoteHttpWsTransport {

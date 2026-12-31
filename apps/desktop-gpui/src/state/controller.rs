@@ -55,10 +55,14 @@ use mgs_client::stream::{
 use mgs_client::transport::{
     HubTransport, RemoteHttpWsTransport, TransportError, TransportEvent, TransportResult,
 };
+use mgs_core::attachments::{StageUploadInput, stage_upload_in_hub};
 use mgs_core::node_export::{NodeExportConfigInput, write_node_export_config};
 use mgs_hub::channels::{FeishuSettingsUpdate, FeishuSettingsView};
 use mgs_hub::executor::HubExecutor;
 use mgs_protocol::runs::{PendingElicitationItem, RunTerminalStatus, RunTraceEvent, RunWorkerMode};
+use mgs_protocol::{
+    AttachmentMeta, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES, MAX_ATTACHMENTS_PER_ITEM,
+};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
@@ -1012,6 +1016,58 @@ impl DesktopAppController {
             ui.navigation.quickbar_open = false;
         }
         self.notify_ui_changed("open_workspace_home");
+    }
+
+    /// Resolves the target `(profile_id, project_id)` for a new task canvas, matching
+    /// `src/web/lib/quickNewTask.ts`: keeps the active project if valid, otherwise prefers
+    /// the first non-general project (local first), falling back to `GENERAL_WORKSPACE_ID`.
+    #[must_use]
+    pub fn resolve_default_new_task_target(&self) -> (String, String) {
+        let snap = self.ui_snapshot();
+        let local_pid = self.local_profile_id().to_string();
+
+        if let Some(cur_proj) = snap.navigation.selected_project_id.as_deref() {
+            let cur_pid = snap
+                .navigation
+                .selected_profile_id
+                .as_deref()
+                .unwrap_or(local_pid.as_str());
+            let valid = snap
+                .workspace
+                .sources
+                .iter()
+                .any(|s| s.profile_id == cur_pid && s.projects.iter().any(|p| p.id == cur_proj));
+            if valid || cur_proj == mgs_protocol::project::GENERAL_WORKSPACE_ID {
+                return (cur_pid.to_string(), cur_proj.to_string());
+            }
+        }
+
+        // Prefer first non-general project on local Hub, then any joined source.
+        if let Some(local_src) = snap
+            .workspace
+            .sources
+            .iter()
+            .find(|s| s.profile_id == local_pid)
+            && let Some(proj) = local_src.projects.iter().find(|p| !p.is_general)
+        {
+            return (local_pid, proj.id.clone());
+        }
+        for src in &snap.workspace.sources {
+            if let Some(proj) = src.projects.iter().find(|p| !p.is_general) {
+                return (src.profile_id.clone(), proj.id.clone());
+            }
+        }
+
+        (
+            local_pid,
+            mgs_protocol::project::GENERAL_WORKSPACE_ID.to_string(),
+        )
+    }
+
+    /// Navigates directly to the New Task composer canvas on the resolved default project.
+    pub fn open_new_task(&self) {
+        let (pid, proj_id) = self.resolve_default_new_task_target();
+        self.select_task(Some(pid), Some(proj_id), None);
     }
 
     pub fn open_settings(&self, section: SettingsSection) {
@@ -2377,6 +2433,98 @@ impl DesktopAppController {
         );
         self.request_json(profile_id, "POST", &path, Some(Value::Object(body)))
             .await
+    }
+
+    /// Reads local files from disk and stages them as task attachments on either the local
+    /// in-process Hub (zero network hop via `stage_upload_in_hub`) or a remote Hub via
+    /// `POST /api/uploads` multipart upload.
+    pub async fn upload_attachments(
+        &self,
+        profile_id: Option<&str>,
+        paths: &[PathBuf],
+    ) -> Result<Vec<AttachmentMeta>, String> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        if paths.len() > MAX_ATTACHMENTS_PER_ITEM {
+            return Err(format!(
+                "单次最多上传 {MAX_ATTACHMENTS_PER_ITEM} 个附件"
+            ));
+        }
+
+        let mut loaded: Vec<(String, Vec<u8>)> = Vec::with_capacity(paths.len());
+        let mut total_bytes: usize = 0;
+        for path in paths {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_string();
+            let meta = std::fs::metadata(path)
+                .map_err(|e| format!("无法读取附件 {name}：{e}"))?;
+            if !meta.is_file() {
+                return Err(format!("所选路径不是普通文件：{name}"));
+            }
+            let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+            if len > MAX_ATTACHMENT_BYTES {
+                return Err(format!(
+                    "附件 {name} 超过单文件大小上限（{} MB）",
+                    MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(len);
+            if total_bytes > MAX_ATTACHMENT_TOTAL_BYTES {
+                return Err(format!(
+                    "附件总大小超过上限（{} MB）",
+                    MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
+                ));
+            }
+            let bytes =
+                std::fs::read(path).map_err(|e| format!("读取附件 {name} 失败：{e}"))?;
+            loaded.push((name, bytes));
+        }
+
+        let pid = self.effective_profile_id(profile_id);
+        if self.is_local_profile(&pid) {
+            let hub_dir = self.inner.local_hub.hub_dir().to_path_buf();
+            let inputs: Vec<StageUploadInput> = loaded
+                .into_iter()
+                .map(|(name, bytes)| StageUploadInput { name, bytes })
+                .collect();
+            self.inner
+                .local_hub
+                .run_on_hub(async move {
+                    tokio::task::spawn_blocking(move || stage_upload_in_hub(&hub_dir, &inputs))
+                        .await
+                        .map_err(|e| format!("附件暂存任务异常：{e}"))?
+                        .map_err(|e| e.message)
+                })
+                .await?
+        } else {
+            let remote = self
+                .resolve_remote_transport(&pid)
+                .map_err(|e| e.to_string())?;
+            let multipart_files: Vec<(String, Option<String>, Vec<u8>)> = loaded
+                .into_iter()
+                .map(|(name, bytes)| (name, None, bytes))
+                .collect();
+            let val = self
+                .inner
+                .local_hub
+                .run_on_hub(async move {
+                    remote
+                        .upload_multipart("/api/uploads", &multipart_files)
+                        .await
+                })
+                .await?
+                .map_err(|e| e.to_string())?;
+            let atts = val
+                .get("attachments")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            serde_json::from_value::<Vec<AttachmentMeta>>(atts)
+                .map_err(|e| format!("解析远端上传结果失败：{e}"))
+        }
     }
 
     pub async fn steer_turn(
@@ -3935,7 +4083,7 @@ impl DesktopAppController {
                 self.emit_window_command("show");
             }
             TrayAction::NewTask => {
-                self.select_task(None, None, None);
+                self.open_new_task();
                 self.emit_window_command("show");
             }
             TrayAction::OpenConnections => {

@@ -20,7 +20,10 @@ use crate::theme::ui_kit::{
     IconSize, current_tokens, dark_specular_shadows, icon, native_list_row, recessed_segment_item,
     recessed_segment_track, settings_field_row, settings_group, settings_row, status_pill,
 };
-use crate::theme::{MangosteenThemeMode, MotionPreference, apply_mangosteen_theme};
+use crate::theme::{
+    MangosteenThemeMode, MotionPreference, apply_mangosteen_theme, model_vendor_icon,
+    resolve_model_vendor,
+};
 
 use super::viewmodel::{
     FeishuSettingsForm, GeneralSettingsForm, McpProbeOutcome, McpServerFormState, McpTransportKind,
@@ -864,8 +867,8 @@ impl SettingsCanvas {
                         "QuickBar 全局快捷键",
                         Some("例如 CommandOrControl+Shift+M，随时唤起快捷任务面板".into()),
                         div()
-                            .w(px(240.0))
-                            .child(Input::new(&self.shortcut_input).small())
+                            .w(px(260.0))
+                            .child(Input::new(&self.shortcut_input))
                             .into_any_element(),
                         &tokens,
                     ),
@@ -885,15 +888,13 @@ impl SettingsCanvas {
                     settings_field_row(
                         "Webhook URL",
                         None,
-                        Input::new(&self.webhook_url_input).small().into_any_element(),
+                        Input::new(&self.webhook_url_input).into_any_element(),
                         &tokens,
                     ),
                     settings_field_row(
                         "对外访问基地址（Public Base URL）",
                         Some("可选，用于在通知卡片中构造直达任务的链接".into()),
-                        Input::new(&self.public_base_url_input)
-                            .small()
-                            .into_any_element(),
+                        Input::new(&self.public_base_url_input).into_any_element(),
                         &tokens,
                     ),
                 ],
@@ -903,10 +904,9 @@ impl SettingsCanvas {
                 h_flex()
                     .justify_end()
                     .items_center()
-                    .gap_2()
+                    .gap_2p5()
                     .child(
                         Button::new("test-webhook-btn")
-                            .small()
                             .outline()
                             .disabled(self.busy)
                             .label("发送测试 Webhook")
@@ -916,7 +916,6 @@ impl SettingsCanvas {
                     )
                     .child(
                         Button::new("save-general-btn")
-                            .small()
                             .primary()
                             .disabled(self.busy)
                             .label("保存更改")
@@ -952,7 +951,6 @@ impl SettingsCanvas {
                     )
                     .child(
                         Button::new("settings-add-device-btn")
-                            .small()
                             .primary()
                             .label("+ 添加设备")
                             .on_click(cx.listener(|this, _, _, _| {
@@ -1053,7 +1051,7 @@ impl SettingsCanvas {
                                             "conn-expand-{}",
                                             p.id
                                         )))
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label(if expanded {
                                             "收起详情"
@@ -1075,7 +1073,7 @@ impl SettingsCanvas {
                                             "conn-edit-{}",
                                             p.id
                                         )))
-                                        .xsmall()
+                                        .small()
                                         .outline()
                                         .label("编辑")
                                         .on_click(
@@ -1093,7 +1091,7 @@ impl SettingsCanvas {
                                             "conn-mobile-{}",
                                             p.id
                                         )))
-                                        .xsmall()
+                                        .small()
                                         .outline()
                                         .label("手机共享")
                                         .on_click(
@@ -1112,7 +1110,7 @@ impl SettingsCanvas {
                                                 "conn-join-{}",
                                                 p.id
                                             )))
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .label(if joined {
                                                 "退出空间"
@@ -1144,7 +1142,7 @@ impl SettingsCanvas {
                                                 "conn-del-{}",
                                                 p.id
                                             )))
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .label("删除")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1189,7 +1187,7 @@ impl SettingsCanvas {
                                                 "conn-restart-{}",
                                                 p.id
                                             )))
-                                            .xsmall()
+                                            .small()
                                             .outline()
                                             .disabled(op_state.busy)
                                             .label(if is_local {
@@ -1222,7 +1220,7 @@ impl SettingsCanvas {
                                                     "conn-upgrade-{}",
                                                     p.id
                                                 )))
-                                                .xsmall()
+                                                .small()
                                                 .primary()
                                                 .disabled(op_state.busy)
                                                 .label("升级服务")
@@ -1254,7 +1252,7 @@ impl SettingsCanvas {
                                                     "conn-keepalive-{}",
                                                     p.id
                                                 )))
-                                                .xsmall()
+                                                .small()
                                                 .outline()
                                                 .label(if keepalive_on {
                                                     "关闭 WSL 保活"
@@ -1283,7 +1281,7 @@ impl SettingsCanvas {
                                                 "conn-rterm-on-{}",
                                                 p.id
                                             )))
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .label("允许远程终端")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1312,7 +1310,7 @@ impl SettingsCanvas {
                                                 "conn-rterm-off-{}",
                                                 p.id
                                             )))
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .label("关闭远程终端")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1395,7 +1393,6 @@ impl SettingsCanvas {
                             .gap_2()
                             .child(
                                 Button::new("models-refresh-btn")
-                                    .small()
                                     .outline()
                                     .disabled(self.busy)
                                     .label("重新探测 Harness")
@@ -1405,7 +1402,6 @@ impl SettingsCanvas {
                             )
                             .child(
                                 Button::new("models-save-btn")
-                                    .small()
                                     .primary()
                                     .disabled(self.busy || !self.state.models.dirty)
                                     .label("保存模型设置")
@@ -1465,13 +1461,21 @@ impl SettingsCanvas {
                         let hid_def = h_id.clone();
                         let mid_def = m.id.clone();
                         let is_default = h.default_model.as_deref() == Some(m.id.as_str());
+                        let is_dark = theme.is_dark();
+                        let vendor = resolve_model_vendor(Some(&h_id), &m.id, None);
                         h_flex()
                             .justify_between()
                             .items_center()
                             .py_1()
                             .border_t_1()
                             .border_color(border)
-                            .child(div().text_xs().child(format!("{} ({})", m.label, m.id)))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(model_vendor_icon(vendor, 15.0, is_dark, muted))
+                                    .child(div().text_xs().child(format!("{} ({})", m.label, m.id))),
+                            )
                             .child(
                                 h_flex()
                                     .gap_1()
@@ -1480,7 +1484,7 @@ impl SettingsCanvas {
                                             "model-def-{}-{}",
                                             h_id, m.id
                                         )))
-                                        .xsmall()
+                                        .small()
                                         .when(is_default, |b| b.primary())
                                         .when(!is_default, |b| b.ghost())
                                         .label(if is_default { "默认" } else { "设为默认" })
@@ -1499,7 +1503,7 @@ impl SettingsCanvas {
                                             "model-vis-{}-{}",
                                             h_id, m.id
                                         )))
-                                        .xsmall()
+                                        .small()
                                         .when(m.visible, |b| b.outline())
                                         .when(!m.visible, |b| b.ghost())
                                         .label(if m.visible { "显示" } else { "已隐藏" })
@@ -1538,7 +1542,6 @@ impl SettingsCanvas {
                     )
                     .child(
                         Button::new("mcp-new-btn")
-                            .small()
                             .primary()
                             .label(if self.state.mcp.form_open {
                                 "收起表单"
@@ -1571,7 +1574,7 @@ impl SettingsCanvas {
                                 .map(|(kind, label)| {
                                     let active = self.state.mcp.form.transport == kind;
                                     Button::new(SharedString::from(format!("mcp-t-{label}")))
-                                        .xsmall()
+                                        .small()
                                         .when(active, |b| b.primary())
                                         .when(!active, |b| b.outline())
                                         .label(label)
@@ -1582,20 +1585,19 @@ impl SettingsCanvas {
                                 }),
                             ),
                         )
-                        .child(Input::new(&self.mcp_id_input).small())
-                        .child(Input::new(&self.mcp_name_input).small())
+                        .child(Input::new(&self.mcp_id_input))
+                        .child(Input::new(&self.mcp_name_input))
                         .when(is_stdio, |f| {
-                            f.child(Input::new(&self.mcp_command_input).small())
-                                .child(Input::new(&self.mcp_args_input).small())
+                            f.child(Input::new(&self.mcp_command_input))
+                                .child(Input::new(&self.mcp_args_input))
                         })
                         .when(!is_stdio, |f| {
-                            f.child(Input::new(&self.mcp_url_input).small())
+                            f.child(Input::new(&self.mcp_url_input))
                         })
                         .child(Textarea::new(&self.mcp_kv_input))
                         .child(
                             h_flex().justify_end().gap_2().child(
                                 Button::new("mcp-save-btn")
-                                    .small()
                                     .primary()
                                     .disabled(self.busy)
                                     .label("保存 MCP 服务器")
@@ -1659,7 +1661,7 @@ impl SettingsCanvas {
                             .gap_1()
                             .child(
                                 Button::new(SharedString::from(format!("mcp-probe-{}", srv.id)))
-                                    .xsmall()
+                                    .small()
                                     .outline()
                                     .label("探测")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1668,7 +1670,7 @@ impl SettingsCanvas {
                             )
                             .child(
                                 Button::new(SharedString::from(format!("mcp-del-{}", srv.id)))
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .label("删除")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1704,14 +1706,9 @@ impl SettingsCanvas {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.node_name_input).small()),
-                            )
+                            .child(div().flex_1().child(Input::new(&self.node_name_input)))
                             .child(
                                 Button::new("node-create-token-btn")
-                                    .small()
                                     .primary()
                                     .disabled(self.busy)
                                     .label("生成接入令牌")
@@ -1768,7 +1765,7 @@ impl SettingsCanvas {
                     .when(!node.is_local, |row| {
                         row.child(
                             Button::new(SharedString::from(format!("node-del-{}", node.node_id)))
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label("移除")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1807,17 +1804,13 @@ impl SettingsCanvas {
             settings_field_row(
                 "App ID",
                 None,
-                Input::new(&self.feishu_app_id_input)
-                    .small()
-                    .into_any_element(),
+                Input::new(&self.feishu_app_id_input).into_any_element(),
                 &tokens,
             ),
             settings_field_row(
                 "用户 Open ID",
                 Some("格式如 ou_xxxxxxxx".into()),
-                Input::new(&self.feishu_open_id_input)
-                    .small()
-                    .into_any_element(),
+                Input::new(&self.feishu_open_id_input).into_any_element(),
                 &tokens,
             ),
             settings_field_row(
@@ -1827,17 +1820,13 @@ impl SettingsCanvas {
                 } else {
                     "尚未配置".into()
                 }),
-                Input::new(&self.feishu_secret_input)
-                    .small()
-                    .into_any_element(),
+                Input::new(&self.feishu_secret_input).into_any_element(),
                 &tokens,
             ),
             settings_field_row(
                 "默认目标项目 ID",
                 Some("留空默认路由至通用对话".into()),
-                Input::new(&self.feishu_project_input)
-                    .small()
-                    .into_any_element(),
+                Input::new(&self.feishu_project_input).into_any_element(),
                 &tokens,
             ),
         ];
@@ -1850,7 +1839,7 @@ impl SettingsCanvas {
                     focus.title, focus.project_id, focus.task_id
                 ))),
                 Button::new("feishu-clear-focus")
-                    .xsmall()
+                    .small()
                     .outline()
                     .label("清除聚焦")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1897,10 +1886,9 @@ impl SettingsCanvas {
             .child(
                 h_flex()
                     .justify_end()
-                    .gap_2()
+                    .gap_2p5()
                     .child(
                         Button::new("feishu-test-btn")
-                            .small()
                             .outline()
                             .disabled(self.busy)
                             .label("发送测试消息")
@@ -1910,7 +1898,6 @@ impl SettingsCanvas {
                     )
                     .child(
                         Button::new("feishu-save-btn")
-                            .small()
                             .primary()
                             .disabled(self.busy || ro)
                             .label("保存飞书配置")
@@ -1959,11 +1946,10 @@ impl SettingsCanvas {
                         .child(
                             div()
                                 .flex_1()
-                                .child(Input::new(&self.mobile_invite_label_input).small()),
+                                .child(Input::new(&self.mobile_invite_label_input)),
                         )
                         .child(
                             Button::new("mobile-create-invite-btn")
-                                .small()
                                 .primary()
                                 .disabled(self.busy)
                                 .label("生成配对 URI")
@@ -1990,14 +1976,9 @@ impl SettingsCanvas {
                         .child(
                             h_flex()
                                 .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&self.mobile_bark_input).small()),
-                                )
+                                .child(div().flex_1().child(Input::new(&self.mobile_bark_input)))
                                 .child(
                                     Button::new("mobile-bark-save-btn")
-                                        .small()
                                         .primary()
                                         .disabled(self.busy)
                                         .label("保存 Bark")
@@ -2007,7 +1988,6 @@ impl SettingsCanvas {
                                 )
                                 .child(
                                     Button::new("mobile-bark-test-btn")
-                                        .small()
                                         .outline()
                                         .disabled(self.busy)
                                         .label("测试推送")
@@ -2020,7 +2000,6 @@ impl SettingsCanvas {
                 .child(
                     h_flex().gap_2().child(
                         Button::new("mobile-open-dialog-btn")
-                            .small()
                             .outline()
                             .label("打开高级共享与 SAS 审批窗口")
                             .on_click(cx.listener(|this, _, _, _| {

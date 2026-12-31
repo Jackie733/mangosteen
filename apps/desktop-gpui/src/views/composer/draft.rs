@@ -19,6 +19,7 @@ pub struct ComposerAttachmentChip {
     pub id: String,
     pub name: String,
     pub mime_type: Option<String>,
+    #[serde(alias = "size")]
     pub size_bytes: Option<u64>,
     pub path: Option<String>,
 }

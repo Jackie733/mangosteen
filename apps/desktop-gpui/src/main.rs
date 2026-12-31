@@ -116,7 +116,7 @@ mod gui_app {
         // 4. Create platform-tuned GPUI Application (Linux X11 mode for `gpui-webview` compatibility).
         let app = create_gpui_application();
 
-        app.with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        app.with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
             gpui_kit::init(cx);
             apply_mangosteen_theme(initial_snap.theme_mode, initial_snap.motion_preference, cx);
             cx.set_global(DesktopStateGlobal::new(controller.as_ref().clone()));

@@ -19,6 +19,7 @@ use serde_json::json;
 use crate::state::{DesktopAppController, HubProfileView, SearchResultItem};
 use crate::theme::ui_kit::{
     IconSize, current_tokens, floating_shadows, icon, kbd_chip, native_list_row,
+    recessed_segment_item, recessed_segment_track,
 };
 
 use super::viewmodel::{
@@ -224,6 +225,8 @@ impl Render for GlobalSearchDialog {
                         )
                         .child(
                             div()
+                                .max_w(px(230.0))
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(text_tertiary)
                                 .truncate()
@@ -505,7 +508,7 @@ impl Render for AddDeviceDialog {
                     )
                     .child(
                         Button::new("add-device-close")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .disabled(self.logs.running)
                             .label("关闭")
@@ -514,23 +517,25 @@ impl Render for AddDeviceDialog {
                             })),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .children(AddDeviceTab::ALL.iter().copied().map(|tab| {
-                        let active = self.form.tab == tab;
-                        Button::new(SharedString::from(format!("add-dev-tab-{tab:?}")))
-                            .xsmall()
-                            .when(active, |b| b.primary())
-                            .when(!active, |b| b.outline())
-                            .label(tab.label())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.form.tab = tab;
-                                this.error = None;
-                                cx.notify();
-                            }))
-                    })),
-            )
+            .child({
+                let tokens = current_tokens(cx);
+                recessed_segment_track(&tokens).children(AddDeviceTab::ALL.iter().copied().map(
+                    |tab| {
+                        recessed_segment_item(
+                            SharedString::from(format!("add-dev-tab-{tab:?}")),
+                            tab.label(),
+                            self.form.tab == tab,
+                            &tokens,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.form.tab = tab;
+                            this.error = None;
+                            cx.notify();
+                        }))
+                    },
+                ))
+            })
             .when_some(self.error.clone(), |col, err| {
                 col.child(
                     div()
@@ -547,37 +552,37 @@ impl Render for AddDeviceDialog {
                 AddDeviceTab::Local => v_flex()
                     .gap_2()
                     .child(div().text_xs().text_color(muted).child("本机服务监听端口"))
-                    .child(Input::new(&self.local_port_input).small())
+                    .child(Input::new(&self.local_port_input))
                     .into_any_element(),
                 AddDeviceTab::Wsl => v_flex()
                     .gap_2()
                     .child(div().text_xs().text_color(muted).child("WSL2 发行版名称"))
-                    .child(Input::new(&self.wsl_distro_input).small())
+                    .child(Input::new(&self.wsl_distro_input))
                     .child(div().text_xs().text_color(muted).child("WSL 服务端口"))
-                    .child(Input::new(&self.wsl_port_input).small())
+                    .child(Input::new(&self.wsl_port_input))
                     .into_any_element(),
                 AddDeviceTab::Ssh => v_flex()
                     .gap_2()
                     .child(div().text_xs().text_color(muted).child("SSH 目标主机"))
-                    .child(Input::new(&self.ssh_target_input).small())
+                    .child(Input::new(&self.ssh_target_input))
                     .child(div().text_xs().text_color(muted).child("显示名称（可选）"))
-                    .child(Input::new(&self.ssh_name_input).small())
+                    .child(Input::new(&self.ssh_name_input))
                     .child(div().text_xs().text_color(muted).child("远端 Hub 端口"))
-                    .child(Input::new(&self.ssh_port_input).small())
+                    .child(Input::new(&self.ssh_port_input))
                     .into_any_element(),
                 AddDeviceTab::Manual => v_flex()
                     .gap_2()
                     .child(div().text_xs().text_color(muted).child("设备显示名称"))
-                    .child(Input::new(&self.manual_name_input).small())
+                    .child(Input::new(&self.manual_name_input))
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted)
                             .child("服务地址 (http:// 或 https://)"),
                     )
-                    .child(Input::new(&self.manual_url_input).small())
+                    .child(Input::new(&self.manual_url_input))
                     .child(div().text_xs().text_color(muted).child("访问密码（可选）"))
-                    .child(Input::new(&self.manual_password_input).small())
+                    .child(Input::new(&self.manual_password_input))
                     .into_any_element(),
             })
             .when(
@@ -625,7 +630,6 @@ impl Render for AddDeviceDialog {
                     .gap_2()
                     .child(
                         Button::new("add-device-cancel")
-                            .small()
                             .ghost()
                             .disabled(self.logs.running)
                             .label("取消")
@@ -635,7 +639,6 @@ impl Render for AddDeviceDialog {
                     )
                     .child(
                         Button::new("add-device-submit")
-                            .small()
                             .primary()
                             .disabled(self.logs.running)
                             .label(if self.logs.running {
@@ -778,7 +781,7 @@ impl Render for EditDeviceDialog {
                     )
                     .child(
                         Button::new("edit-dev-close")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("关闭")
                             .on_click(cx.listener(|_, _, _, cx| {
@@ -800,21 +803,21 @@ impl Render for EditDeviceDialog {
             })
             .child(
                 v_flex()
-                    .gap_1()
+                    .gap_1p5()
                     .child(div().text_xs().text_color(muted).child("设备名称"))
-                    .child(Input::new(&self.name_input).small()),
+                    .child(Input::new(&self.name_input)),
             )
             .child(
                 v_flex()
-                    .gap_1()
+                    .gap_1p5()
                     .child(div().text_xs().text_color(muted).child("服务地址"))
-                    .child(Input::new(&self.url_input).small()),
+                    .child(Input::new(&self.url_input)),
             )
             .child(
                 v_flex()
-                    .gap_1()
+                    .gap_1p5()
                     .child(div().text_xs().text_color(muted).child("访问密码"))
-                    .child(Input::new(&self.password_input).small()),
+                    .child(Input::new(&self.password_input)),
             )
             .child(
                 h_flex()
@@ -822,7 +825,7 @@ impl Render for EditDeviceDialog {
                     .items_center()
                     .child(
                         Button::new("edit-dev-join-toggle")
-                            .xsmall()
+                            .small()
                             .when(self.form.include_in_workspace, |b| b.primary())
                             .when(!self.form.include_in_workspace, |b| b.outline())
                             .label(if self.form.include_in_workspace {
@@ -840,7 +843,6 @@ impl Render for EditDeviceDialog {
                             .gap_2()
                             .child(
                                 Button::new("edit-dev-cancel")
-                                    .small()
                                     .ghost()
                                     .label("取消")
                                     .on_click(cx.listener(|_, _, _, cx| {
@@ -849,7 +851,6 @@ impl Render for EditDeviceDialog {
                             )
                             .child(
                                 Button::new("edit-dev-save")
-                                    .small()
                                     .primary()
                                     .disabled(self.busy)
                                     .label("保存更改")
@@ -1136,7 +1137,7 @@ impl Render for MobileExportDialog {
                     )
                     .child(
                         Button::new("mobile-dlg-close")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("关闭")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1145,32 +1146,36 @@ impl Render for MobileExportDialog {
                             })),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_1()
+            .child({
+                let tokens = current_tokens(cx);
+                recessed_segment_track(&tokens)
                     .child(
-                        Button::new("mobile-tab-pairing")
-                            .xsmall()
-                            .when(self.tab == MobileExportTab::Pairing, |b| b.primary())
-                            .when(self.tab != MobileExportTab::Pairing, |b| b.outline())
-                            .label("iOS 配对 & SAS 审批")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tab = MobileExportTab::Pairing;
-                                cx.notify();
-                            })),
+                        recessed_segment_item(
+                            "mobile-tab-pairing",
+                            "iOS 配对 & SAS 审批",
+                            self.tab == MobileExportTab::Pairing,
+                            &tokens,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tab = MobileExportTab::Pairing;
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        Button::new("mobile-tab-relay")
-                            .xsmall()
-                            .when(self.tab == MobileExportTab::OutboundRelay, |b| b.primary())
-                            .when(self.tab != MobileExportTab::OutboundRelay, |b| b.outline())
-                            .label("出站共享 / Relay")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tab = MobileExportTab::OutboundRelay;
-                                cx.notify();
-                            })),
-                    ),
-            )
+                        recessed_segment_item(
+                            "mobile-tab-relay",
+                            "出站共享 / Relay",
+                            self.tab == MobileExportTab::OutboundRelay,
+                            &tokens,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tab = MobileExportTab::OutboundRelay;
+                            cx.notify();
+                        })),
+                    )
+            })
             .when_some(self.feedback.clone(), |col, (msg, is_err)| {
                 col.child(
                     div()
@@ -1189,14 +1194,9 @@ impl Render for MobileExportDialog {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.invite_label_input).small()),
-                            )
+                            .child(div().flex_1().child(Input::new(&self.invite_label_input)))
                             .child(
                                 Button::new("mobile-dlg-invite-btn")
-                                    .small()
                                     .primary()
                                     .disabled(self.busy)
                                     .label("生成配对 URI")
@@ -1249,7 +1249,7 @@ impl Render for MobileExportDialog {
                                                     .gap_1()
                                                     .child(
                                                         Button::new(("sas-approve", ix))
-                                                            .xsmall()
+                                                            .small()
                                                             .primary()
                                                             .disabled(self.busy)
                                                             .label("批准")
@@ -1264,7 +1264,7 @@ impl Render for MobileExportDialog {
                                                     )
                                                     .child(
                                                         Button::new(("sas-reject", ix))
-                                                            .xsmall()
+                                                            .small()
                                                             .danger()
                                                             .disabled(self.busy)
                                                             .label("拒绝")
@@ -1333,7 +1333,7 @@ impl Render for MobileExportDialog {
                                                 )
                                                 .child(
                                                     Button::new(("mobile-revoke", ix))
-                                                        .xsmall()
+                                                        .small()
                                                         .danger()
                                                         .disabled(self.busy)
                                                         .label("吊销")
@@ -1354,20 +1354,19 @@ impl Render for MobileExportDialog {
                 MobileExportTab::OutboundRelay => v_flex()
                     .gap_2()
                     .child(div().text_xs().text_color(muted).child("入口 Hub 地址"))
-                    .child(Input::new(&self.relay_hub_url_input).small())
+                    .child(Input::new(&self.relay_hub_url_input))
                     .child(div().text_xs().text_color(muted).child("节点 ID"))
-                    .child(Input::new(&self.relay_node_id_input).small())
+                    .child(Input::new(&self.relay_node_id_input))
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted)
                             .child("节点令牌（绝不回显）"),
                     )
-                    .child(Input::new(&self.relay_token_input).small())
+                    .child(Input::new(&self.relay_token_input))
                     .child(
                         h_flex().justify_end().gap_2().child(
                             Button::new("mobile-dlg-reload-btn")
-                                .small()
                                 .primary()
                                 .disabled(self.busy)
                                 .label("校验并重载出站通道")

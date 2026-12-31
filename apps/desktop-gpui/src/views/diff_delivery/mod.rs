@@ -78,6 +78,7 @@ mod panel {
         terminal_view: Option<Entity<GpuTerminalView>>,
         terminal_binding_key: Option<String>,
         sandbox_view: Entity<SandboxPreviewView>,
+        sandbox_has_code: bool,
         active_modal: Option<ActiveModalEntity>,
         pending_dialog: Option<CodeDialogKind>,
         _ui_sync_task: Task<()>,
@@ -179,6 +180,7 @@ mod panel {
                 terminal_view: None,
                 terminal_binding_key: None,
                 sandbox_view,
+                sandbox_has_code: false,
                 active_modal: None,
                 pending_dialog: None,
                 _ui_sync_task: ui_sync_task,
@@ -226,6 +228,7 @@ mod panel {
 
         /// Loads HTML source into the Inspector's lazy `SandboxPreviewView` and switches to it.
         pub fn set_sandbox_html(&mut self, code: String, streaming: bool, cx: &mut Context<Self>) {
+            self.sandbox_has_code = !code.trim().is_empty();
             self.sandbox_view.update(cx, |view, cx| {
                 view.set_code(code, streaming, cx);
             });
@@ -287,7 +290,20 @@ mod panel {
             self.context_view
                 .update(cx, |v, cx| v.sync_from_navigation(cx));
 
-            if self.visibility.active_tab == RightPanelTab::Terminal {
+            let is_general = snap
+                .navigation
+                .selected_project_id
+                .as_deref()
+                .is_some_and(|pid| pid == GENERAL_WORKSPACE_ID);
+            if is_general
+                && matches!(
+                    self.visibility.active_tab,
+                    RightPanelTab::Diff | RightPanelTab::Checks | RightPanelTab::Terminal
+                )
+            {
+                self.visibility.set_active_tab(RightPanelTab::Context);
+            }
+            if !is_general && self.visibility.active_tab == RightPanelTab::Terminal {
                 self.ensure_terminal_bound(cx);
             }
             cx.notify();
@@ -314,14 +330,25 @@ mod panel {
                 return;
             }
 
-            // Resolve project root & worktree cwd from workspace snapshot for zero-hop Hub PTY bind.
+            // Resolve a valid, existing project root directory (never pass an empty string `""`
+            // from generalWorkspace to `canonical_root`, which triggers "项目路径无效").
             let project_root = snap
                 .workspace
                 .sources
                 .iter()
                 .flat_map(|s| s.projects.iter())
                 .find(|p| p.id == project_id)
-                .map(|p| PathBuf::from(&p.root))
+                .map(|p| PathBuf::from(p.root.trim()))
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+                .or_else(|| {
+                    if project_id == GENERAL_WORKSPACE_ID {
+                        let gw = self.controller.local_hub().hub_dir().join("general-workspace");
+                        let _ = std::fs::create_dir_all(&gw);
+                        gw.is_dir().then_some(gw)
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
             let worktree_cwd = snap
@@ -334,6 +361,8 @@ mod panel {
                         .get("worktree")
                         .and_then(|w| w.get("path"))
                         .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(PathBuf::from)
                 })
                 .filter(|p| p.is_dir())
@@ -487,11 +516,22 @@ mod panel {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.materialize_pending_modal(window, cx);
 
-            if !self.visibility.panel_visible {
-                return div().into_any_element();
-            }
+            let snap = self.controller.ui_snapshot();
+            let is_general = snap
+                .navigation
+                .selected_project_id
+                .as_deref()
+                .is_some_and(|pid| pid == GENERAL_WORKSPACE_ID);
 
-            let active_tab = self.visibility.active_tab;
+            let active_tab = if is_general
+                && matches!(
+                    self.visibility.active_tab,
+                    RightPanelTab::Diff | RightPanelTab::Checks | RightPanelTab::Terminal
+                ) {
+                RightPanelTab::Context
+            } else {
+                self.visibility.active_tab
+            };
             if active_tab == RightPanelTab::Terminal && self.terminal_view.is_none() {
                 self.ensure_terminal_bound(cx);
             }
@@ -508,13 +548,19 @@ mod panel {
             let text_tertiary = p.text_tertiary.to_hsla();
             let backdrop = p.backdrop.to_hsla();
 
-            let tabs = [
-                (RightPanelTab::Diff, "Diff", LucideIcon::FileDiff),
-                (RightPanelTab::Terminal, "终端", LucideIcon::Terminal),
-                (RightPanelTab::SandboxPreview, "预览", LucideIcon::Eye),
-                (RightPanelTab::Context, "审计", LucideIcon::Layers),
-                (RightPanelTab::Checks, "检查", LucideIcon::CircleCheck),
-            ];
+            // Match React `RightPanel.tsx` 1:1:
+            // - Code projects: 变更 -> 检查 -> 终端 -> 审计 (+ 预览 only when HTML artifact loaded)
+            // - General workspace (通用对话): 审计 (+ 预览 only when HTML artifact loaded)
+            let mut tabs: Vec<(RightPanelTab, &'static str, LucideIcon)> = Vec::new();
+            if !is_general {
+                tabs.push((RightPanelTab::Diff, "变更", LucideIcon::FileDiff));
+                tabs.push((RightPanelTab::Checks, "检查", LucideIcon::CircleCheck));
+                tabs.push((RightPanelTab::Terminal, "终端", LucideIcon::Terminal));
+            }
+            tabs.push((RightPanelTab::Context, "审计", LucideIcon::ClipboardList));
+            if self.sandbox_has_code || active_tab == RightPanelTab::SandboxPreview {
+                tabs.push((RightPanelTab::SandboxPreview, "预览", LucideIcon::Eye));
+            }
 
             div()
                 .relative()

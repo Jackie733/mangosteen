@@ -12,7 +12,10 @@ use gpui_kit::*;
 use serde_json::json;
 
 use crate::state::DesktopAppController;
-use crate::theme::ui_kit::{current_tokens, lucide, status_pill};
+use crate::theme::ui_kit::{
+    current_tokens, lucide, recessed_segment_item, recessed_segment_track, settings_field_row,
+    settings_group, settings_row, status_pill,
+};
 
 use super::viewmodel::{
     AutomationActionKind, AutomationFormState, AutomationRuleSummary, AutomationScheduleKind,
@@ -384,7 +387,6 @@ impl Render for AutomationView {
                                     .gap_2()
                                     .child(
                                         Button::new("auto-refresh-btn")
-                                            .small()
                                             .outline()
                                             .label("刷新")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -393,7 +395,6 @@ impl Render for AutomationView {
                                     )
                                     .child(
                                         Button::new("auto-new-btn")
-                                            .small()
                                             .primary()
                                             .label(if self.state.editor_open {
                                                 "收起编辑器"
@@ -433,77 +434,127 @@ impl Render for AutomationView {
                         )
                     })
                     .when(self.state.editor_open, |col| {
+                        let action_segment = recessed_segment_track(&tokens)
+                            .children(AutomationActionKind::ALL.iter().copied().map(|kind| {
+                                recessed_segment_item(
+                                    SharedString::from(format!("auto-act-{kind:?}")),
+                                    kind.label(),
+                                    action == kind,
+                                    &tokens,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.form.action_kind = kind;
+                                    cx.notify();
+                                }))
+                            }))
+                            .into_any_element();
+
+                        let schedule_segment = recessed_segment_track(&tokens)
+                            .children(AutomationScheduleKind::ALL.iter().copied().map(|kind| {
+                                recessed_segment_item(
+                                    SharedString::from(format!("auto-sch-{kind:?}")),
+                                    kind.label(),
+                                    sched == kind,
+                                    &tokens,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.form.schedule_kind = kind;
+                                    cx.notify();
+                                }))
+                            }))
+                            .into_any_element();
+
+                        let mut rows: Vec<AnyElement> = vec![
+                            settings_field_row(
+                                "规则名称",
+                                None,
+                                Input::new(&self.name_input).into_any_element(),
+                                &tokens,
+                            ),
+                            settings_row(
+                                "执行类型",
+                                Some("选择 Gitee 仓库巡检或定时 /ask 问答".into()),
+                                action_segment,
+                                &tokens,
+                            ),
+                            settings_row(
+                                "触发频率",
+                                Some("配置规则的运行计划".into()),
+                                schedule_segment,
+                                &tokens,
+                            ),
+                        ];
+
+                        if matches!(
+                            sched,
+                            AutomationScheduleKind::Daily | AutomationScheduleKind::Weekdays
+                        ) {
+                            rows.push(settings_field_row(
+                                "执行时间",
+                                Some("24 小时制 HH:MM，例如 09:00".into()),
+                                Input::new(&self.time_input).into_any_element(),
+                                &tokens,
+                            ));
+                        } else if sched == AutomationScheduleKind::Interval {
+                            rows.push(settings_field_row(
+                                "间隔小时数",
+                                Some("每 N 小时自动执行一次".into()),
+                                Input::new(&self.interval_input).into_any_element(),
+                                &tokens,
+                            ));
+                        } else if sched == AutomationScheduleKind::Cron {
+                            rows.push(settings_field_row(
+                                "Cron 表达式",
+                                Some("标准 5 段 Cron，例如 0 9 * * 1-5".into()),
+                                Input::new(&self.cron_input).into_any_element(),
+                                &tokens,
+                            ));
+                        }
+
+                        if action != AutomationActionKind::Ask {
+                            rows.push(settings_field_row(
+                                "Gitee 仓库列表",
+                                Some("多个仓库使用逗号分隔，如 org/repo1, org/repo2".into()),
+                                Input::new(&self.repos_input).into_any_element(),
+                                &tokens,
+                            ));
+                            rows.push(settings_field_row(
+                                "Gitee Access Token",
+                                Some("可选，私有仓库填写，保存后绝不回显".into()),
+                                Input::new(&self.gitee_token_input).into_any_element(),
+                                &tokens,
+                            ));
+                        } else {
+                            rows.push(settings_field_row(
+                                "目标项目 ID",
+                                None,
+                                Input::new(&self.ask_project_input).into_any_element(),
+                                &tokens,
+                            ));
+                            rows.push(settings_field_row(
+                                "目标任务 ID",
+                                None,
+                                Input::new(&self.ask_task_input).into_any_element(),
+                                &tokens,
+                            ));
+                            rows.push(settings_field_row(
+                                "只读 /ask 提示词",
+                                None,
+                                Textarea::new(&self.ask_prompt_input).into_any_element(),
+                                &tokens,
+                            ));
+                        }
+
+                        let group_title = if self.state.form.editing_id.is_some() {
+                            "编辑自动化规则"
+                        } else {
+                            "新建自动化规则"
+                        };
+
                         col.child(
                             v_flex()
-                                .p_5()
-                                .rounded_2xl()
-                                .bg(card_bg)
-                                .border_1()
-                                .border_color(border)
                                 .gap_3()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .child(if self.state.form.editing_id.is_some() {
-                                            "编辑自动化规则"
-                                        } else {
-                                            "新建自动化规则"
-                                        }),
-                                )
-                                .child(Input::new(&self.name_input).small())
-                                .child(h_flex().gap_1().children(
-                                    AutomationActionKind::ALL.iter().copied().map(|kind| {
-                                        let selected = action == kind;
-                                        Button::new(SharedString::from(format!("auto-act-{kind:?}")))
-                                            .xsmall()
-                                            .when(selected, |b| b.primary())
-                                            .when(!selected, |b| b.outline())
-                                            .label(kind.label())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state.form.action_kind = kind;
-                                                cx.notify();
-                                            }))
-                                    }),
-                                ))
-                                .child(h_flex().gap_1().children(
-                                    AutomationScheduleKind::ALL.iter().copied().map(|kind| {
-                                        let selected = sched == kind;
-                                        Button::new(SharedString::from(format!("auto-sch-{kind:?}")))
-                                            .xsmall()
-                                            .when(selected, |b| b.primary())
-                                            .when(!selected, |b| b.outline())
-                                            .label(kind.label())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state.form.schedule_kind = kind;
-                                                cx.notify();
-                                            }))
-                                    }),
-                                ))
-                                .when(
-                                    matches!(
-                                        sched,
-                                        AutomationScheduleKind::Daily
-                                            | AutomationScheduleKind::Weekdays
-                                    ),
-                                    |f| f.child(Input::new(&self.time_input).small()),
-                                )
-                                .when(sched == AutomationScheduleKind::Interval, |f| {
-                                    f.child(Input::new(&self.interval_input).small())
-                                })
-                                .when(sched == AutomationScheduleKind::Cron, |f| {
-                                    f.child(Input::new(&self.cron_input).small())
-                                })
-                                .when(action != AutomationActionKind::Ask, |f| {
-                                    f.child(Input::new(&self.repos_input).small())
-                                        .child(Input::new(&self.gitee_token_input).small())
-                                })
-                                .when(action == AutomationActionKind::Ask, |f| {
-                                    f.child(Input::new(&self.ask_project_input).small())
-                                        .child(Input::new(&self.ask_task_input).small())
-                                        .child(Textarea::new(&self.ask_prompt_input))
-                                })
+                                .child(settings_group(group_title, &tokens, rows))
                                 .when_some(self.state.preview_summary.clone(), |f, preview| {
                                     f.child(
                                         div()
@@ -518,10 +569,9 @@ impl Render for AutomationView {
                                 .child(
                                     h_flex()
                                         .justify_end()
-                                        .gap_2()
+                                        .gap_2p5()
                                         .child(
                                             Button::new("auto-preview-btn")
-                                                .small()
                                                 .outline()
                                                 .disabled(self.busy)
                                                 .label("试运行预览")
@@ -531,7 +581,6 @@ impl Render for AutomationView {
                                         )
                                         .child(
                                             Button::new("auto-save-btn")
-                                                .small()
                                                 .primary()
                                                 .disabled(self.busy)
                                                 .label("保存规则")
@@ -624,7 +673,7 @@ impl Render for AutomationView {
                                                     "auto-run-{}",
                                                     rule.id
                                                 )))
-                                                .xsmall()
+                                                .small()
                                                 .outline()
                                                 .disabled(self.busy || rule.running)
                                                 .label("立即运行")
@@ -637,7 +686,7 @@ impl Render for AutomationView {
                                                     "auto-edit-{}",
                                                     rule.id
                                                 )))
-                                                .xsmall()
+                                                .small()
                                                 .ghost()
                                                 .label("编辑")
                                                 .on_click(cx.listener(
@@ -655,7 +704,7 @@ impl Render for AutomationView {
                                                     "auto-tog-{}",
                                                     rule.id
                                                 )))
-                                                .xsmall()
+                                                .small()
                                                 .ghost()
                                                 .label(if rule.enabled { "暂停" } else { "启用" })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -671,7 +720,7 @@ impl Render for AutomationView {
                                                     "auto-del-{}",
                                                     rule.id
                                                 )))
-                                                .xsmall()
+                                                .small()
                                                 .ghost()
                                                 .label("删除")
                                                 .on_click(cx.listener(move |this, _, _, cx| {

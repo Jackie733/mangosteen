@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui_kit::assets::Assets;
+use gpui_kit::assets::AllAssets;
 use gpui_kit::driver::Session;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, HeadlessAppContext, WindowBounds, WindowOptions, px,
@@ -197,7 +197,12 @@ fn build_demo_executor(hub_dir: &Path) -> HubExecutor {
                 provider: Some("openai".to_string()),
                 tier: DiscoveredModelTier::Balanced,
                 source: DiscoveredModelSource::Builtin,
-                supported_efforts: Some(vec![ReasoningEffort::Medium, ReasoningEffort::High]),
+                supported_efforts: Some(vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ]),
                 default_effort: Some(ReasoningEffort::High),
                 intelligence: None,
                 cost: None,
@@ -208,6 +213,27 @@ fn build_demo_executor(hub_dir: &Path) -> HubExecutor {
                 effort_locked: None,
                 effort_variants: None,
             },
+            DiscoveredModel {
+                id: "deepseek-r1".to_string(),
+                label: Some("DeepSeek R1".to_string()),
+                provider: Some("deepseek".to_string()),
+                tier: DiscoveredModelTier::Balanced,
+                source: DiscoveredModelSource::Builtin,
+                supported_efforts: Some(vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                ]),
+                default_effort: Some(ReasoningEffort::High),
+                intelligence: None,
+                cost: None,
+                context_window: Some(128_000),
+                is_free: Some(false),
+                is_legacy: Some(false),
+                priority: Some(80),
+                effort_locked: None,
+                effort_variants: None,
+            },
         ],
         default_model: Some("claude-sonnet-4".to_string()),
         detected_at: 1_767_000_000_000,
@@ -215,7 +241,60 @@ fn build_demo_executor(hub_dir: &Path) -> HubExecutor {
         billing_mode: Some(RunBillingMode::Subscription),
         slash_commands: Some(Vec::new()),
     };
-    let harnesses_probe = vec![harness.clone()];
+    let agy_harness = HarnessInfo {
+        id: HarnessId::Agy,
+        label: "Antigravity".to_string(),
+        subscription: "pro".to_string(),
+        installed: true,
+        executable: Some("agy".to_string()),
+        models: vec![
+            DiscoveredModel {
+                id: "gemini-2.5-pro".to_string(),
+                label: Some("Gemini 2.5 Pro".to_string()),
+                provider: Some("google".to_string()),
+                tier: DiscoveredModelTier::Balanced,
+                source: DiscoveredModelSource::Builtin,
+                supported_efforts: Some(vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                ]),
+                default_effort: Some(ReasoningEffort::Medium),
+                intelligence: None,
+                cost: None,
+                context_window: Some(1_000_000),
+                is_free: Some(false),
+                is_legacy: Some(false),
+                priority: Some(100),
+                effort_locked: None,
+                effort_variants: None,
+            },
+            DiscoveredModel {
+                id: "qwen3-coder".to_string(),
+                label: Some("Qwen3 Coder".to_string()),
+                provider: Some("qwen".to_string()),
+                tier: DiscoveredModelTier::Fast,
+                source: DiscoveredModelSource::Builtin,
+                supported_efforts: Some(vec![ReasoningEffort::Low, ReasoningEffort::Medium]),
+                default_effort: Some(ReasoningEffort::Medium),
+                intelligence: None,
+                cost: None,
+                context_window: Some(256_000),
+                is_free: Some(false),
+                is_legacy: Some(false),
+                priority: Some(75),
+                effort_locked: None,
+                effort_variants: None,
+            },
+        ],
+        default_model: Some("gemini-2.5-pro".to_string()),
+        detected_at: 1_767_000_000_000,
+        note: None,
+        billing_mode: Some(RunBillingMode::Subscription),
+        slash_commands: Some(Vec::new()),
+    };
+    let all_harnesses = vec![harness, agy_harness];
+    let harnesses_probe = all_harnesses.clone();
     let hub_dir_prefs = hub_dir.to_path_buf();
     HubExecutor::new(HubExecutorOptions {
         get_hub_preferences: Some(Arc::new(move || {
@@ -226,7 +305,7 @@ fn build_demo_executor(hub_dir: &Path) -> HubExecutor {
                 observability: cfg.observability,
             }
         })),
-        initial_harnesses: Some(vec![harness]),
+        initial_harnesses: Some(all_harnesses),
         harness_probe: Some(Arc::new(move || {
             let list = harnesses_probe.clone();
             Box::pin(async move { list })
@@ -397,7 +476,7 @@ fn main() {
     // Boot real macOS Metal offscreen GPUI HeadlessAppContext
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
-        Arc::new(Assets),
+        Arc::new(AllAssets),
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(|cx| {
@@ -564,9 +643,88 @@ fn main() {
     controller.open_settings(SettingsSection::Channels);
     snap(&mut session, &mut cx, &out_dir, "10_settings_feishu_light.png");
 
-    // 11. Automations View — Plum Light
+    // 11. Automations View (with editor open to verify standard 32px controls) — Plum Light
     controller.open_automations();
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(30));
+        cx.run_until_parked();
+    }
+    // Click "新建自动化" button at top-right of the 860px centered column
+    let _ = cx.update(|cx| session.execute("click 1155 56", cx));
     snap(&mut session, &mut cx, &out_dir, "11_automations_light.png");
+
+    // 14. Sidebar Collapsed + Task Workspace — Plum Light
+    controller.select_task(
+        Some(controller.local_profile_id().to_string()),
+        Some(project_id.clone()),
+        Some(primary_task_id.clone()),
+    );
+    controller.set_right_panel_open(false);
+    controller.set_sidebar_open(false);
+    snap(&mut session, &mut cx, &out_dir, "14_sidebar_collapsed_light.png");
+    controller.set_sidebar_open(true);
+
+    // 15. Antigravity-style Model Picker Popover (with multicolor product logos + uploaded attachment chip) — Plum Light
+    let sample_att_path = tmp.path().join("design-spec.md");
+    std::fs::write(&sample_att_path, "# Mangosteen Composer Spec\n").unwrap();
+    if let Ok(uploaded) = rt.block_on(controller.upload_attachments(None, &[sample_att_path])) {
+        let mut draft = controller
+            .load_draft(
+                Some(controller.local_profile_id()),
+                &project_id,
+                &primary_task_id,
+            )
+            .unwrap_or_default();
+        draft.attachments = uploaded
+            .into_iter()
+            .filter_map(|m| serde_json::to_value(m).ok())
+            .collect();
+        let _ = controller.save_draft(
+            Some(controller.local_profile_id()),
+            &project_id,
+            &primary_task_id,
+            &draft,
+        );
+        // Trigger UI refresh so Composer hydrates the uploaded attachment chip
+        controller.set_right_panel_open(false);
+    }
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(30));
+        cx.run_until_parked();
+    }
+    // 15. Unified Model + Thinking Depth Picker Popover (Light)
+    let click_model_reply = cx.update(|cx| session.execute("click 555 812", cx));
+    println!("click composer-model-picker -> {click_model_reply:?}");
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "15_composer_model_picker_light.png",
+    );
+
+    // 16. Unified Model + Thinking Depth Picker Popover (Plum Dark), then verify click-outside dismiss!
+    controller.set_theme_mode(MangosteenThemeMode::Dark);
+    cx.update(|cx| apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx));
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "16_composer_model_picker_dark.png",
+    );
+    // Click outside the popup (in the chat reading stream area) -> must dismiss cleanly
+    let click_out_reply = cx.update(|cx| session.execute("click 900 300", cx));
+    println!("click outside popup -> {click_out_reply:?}");
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "17_composer_dismissed_dark.png",
+    );
+    let _ = controller.clear_draft(
+        Some(controller.local_profile_id()),
+        &project_id,
+        &primary_task_id,
+    );
 
     // 12. QuickBar Floating Window — Plum Dark
     controller.set_theme_mode(MangosteenThemeMode::Dark);

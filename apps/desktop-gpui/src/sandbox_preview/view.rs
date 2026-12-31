@@ -524,7 +524,7 @@ impl Render for SandboxPreviewView {
                                         "{}-viewport",
                                         self.slot_id
                                     )))
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .label(match self.viewport {
                                         SandboxViewportPreset::Desktop => "Desktop",
@@ -547,7 +547,7 @@ impl Render for SandboxPreviewView {
                                         "{}-reload",
                                         self.slot_id
                                     )))
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .label("Reload")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -560,7 +560,7 @@ impl Render for SandboxPreviewView {
                                     "{}-mode",
                                     self.slot_id
                                 )))
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label(match self.view_mode {
                                     SandboxViewMode::Preview => "Source",
@@ -590,7 +590,7 @@ impl Render for SandboxPreviewView {
                                     "{}-inspector",
                                     self.slot_id
                                 )))
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label("Inspector")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -603,7 +603,7 @@ impl Render for SandboxPreviewView {
                                     "{}-fullscreen",
                                     self.slot_id
                                 )))
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label(if self.display_mode == SandboxDisplayMode::Fullscreen {
                                     "Exit Fullscreen"
@@ -625,7 +625,7 @@ impl Render for SandboxPreviewView {
                                     "{}-copy",
                                     self.slot_id
                                 )))
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label("Copy HTML")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -638,7 +638,7 @@ impl Render for SandboxPreviewView {
                                         "{}-destroy",
                                         self.slot_id
                                     )))
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .label("Sleep")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -671,7 +671,7 @@ impl Render for SandboxPreviewView {
                                 "{}-fix-err",
                                 self.slot_id
                             )))
-                            .xsmall()
+                            .small()
                             .outline()
                             .label("Fill Fix Prompt")
                             .on_click(cx.listener(move |this, _, _, _| {
@@ -789,7 +789,7 @@ impl Render for SandboxPreviewView {
                                         "{}-apply-draft",
                                         self.slot_id
                                     )))
-                                    .xsmall()
+                                    .small()
                                     .outline()
                                     .label("Fill Composer")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -807,7 +807,7 @@ impl Render for SandboxPreviewView {
                                         "{}-dismiss-draft",
                                         self.slot_id
                                     )))
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .label("×")
                                     .on_click(cx.listener(|this, _, _, cx| {

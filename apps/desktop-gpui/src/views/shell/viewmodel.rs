@@ -649,7 +649,6 @@ pub enum GlobalQuickAction {
 impl GlobalQuickAction {
     pub const ALL: &'static [Self] = &[
         Self::NewTask,
-        Self::OpenWorkspaceHome,
         Self::OpenAddDevice,
         Self::OpenAutomations,
         Self::OpenSettings,

@@ -1,5 +1,12 @@
 //! Shared Mangosteen GPUI visual primitives crafted for Apple Studio Paper native feel.
 //!
+//! ## Unified Control Sizing Standard (enforced across all views & dialogs)
+//! - **Form Inputs (`Input` / `Textarea`)**: ALWAYS default `Size::Medium` (`32px`). Never `.small()`.
+//! - **Page / Modal Primary & Footer Buttons**: ALWAYS default `Size::Medium` (`32px`).
+//! - **Mode / Option Switchers**: ALWAYS `recessed_segment_track` + `recessed_segment_item` (`26px` pill).
+//! - **Inline Row & Narrow Inspector Toolbar Buttons**: `.small()` (`26–28px`) or `native_icon_button`.
+//! - **Banned**: `.xsmall()` (`20px`) is prohibited codebase-wide.
+//!
 //! Centralizes:
 //! - Native Mangosteen 6-aril Plum BrandMark SVG
 //! - Strict 3-step optical icon scale (`IconSize`: 12 / 14 / 16px)
@@ -19,23 +26,11 @@ use gpui_kit::*;
 
 use super::{MangosteenThemeGlobal, MangosteenThemeTokens};
 
-/// Embedded Mangosteen 6-aril Plum Light BrandMark SVG (`#7a2264`).
-const BRAND_MARK_LIGHT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <circle cx="256" cy="256" r="234" fill="#7a2264"/>
+/// Embedded Mangosteen 6-aril petals-only SVG mask (rendered inside a Plum circle so both
+/// the outer Plum disk and the 6 contrasting arils stay 100% razor-sharp in GPUI's monochrome
+/// SVG icon rasterizer).
+const BRAND_MARK_ARILS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <g fill="#ffffff">
-    <path d="M 256 228 C 249.74 228 248.16 219.42 242.96 210.41 Q 216.16 172.99 197.15 131.07 C 186.61 112.82 192.84 94.63 213.26 89.39 A 172 172 0 0 1 298.74 89.39 C 319.16 94.63 325.39 112.82 314.85 131.07 Q 295.84 172.99 269.04 210.41 C 263.84 219.42 262.26 228 256 228 Z"/>
-    <path d="M 256 228 C 249.74 228 248.16 219.42 242.96 210.41 Q 216.16 172.99 197.15 131.07 C 186.61 112.82 192.84 94.63 213.26 89.39 A 172 172 0 0 1 298.74 89.39 C 319.16 94.63 325.39 112.82 314.85 131.07 Q 295.84 172.99 269.04 210.41 C 263.84 219.42 262.26 228 256 228 Z" transform="rotate(60 256 256)"/>
-    <path d="M 256 228 C 249.74 228 248.16 219.42 242.96 210.41 Q 216.16 172.99 197.15 131.07 C 186.61 112.82 192.84 94.63 213.26 89.39 A 172 172 0 0 1 298.74 89.39 C 319.16 94.63 325.39 112.82 314.85 131.07 Q 295.84 172.99 269.04 210.41 C 263.84 219.42 262.26 228 256 228 Z" transform="rotate(120 256 256)"/>
-    <path d="M 256 228 C 249.74 228 248.16 219.42 242.96 210.41 Q 216.16 172.99 197.15 131.07 C 186.61 112.82 192.84 94.63 213.26 89.39 A 172 172 0 0 1 298.74 89.39 C 319.16 94.63 325.39 112.82 314.85 131.07 Q 295.84 172.99 269.04 210.41 C 263.84 219.42 262.26 228 256 228 Z" transform="rotate(180 256 256)"/>
-    <path d="M 256 228 C 249.74 228 248.16 219.42 242.96 210.41 Q 216.16 172.99 197.15 131.07 C 186.61 112.82 192.84 94.63 213.26 89.39 A 172 172 0 0 1 298.74 89.39 C 319.16 94.63 325.39 112.82 314.85 131.07 Q 295.84 172.99 269.04 210.41 C 263.84 219.42 262.26 228 256 228 Z" transform="rotate(240 256 256)"/>
-    <path d="M 256 228 C 249.74 228 248.16 219.42 242.96 210.41 Q 216.16 172.99 197.15 131.07 C 186.61 112.82 192.84 94.63 213.26 89.39 A 172 172 0 0 1 298.74 89.39 C 319.16 94.63 325.39 112.82 314.85 131.07 Q 295.84 172.99 269.04 210.41 C 263.84 219.42 262.26 228 256 228 Z" transform="rotate(300 256 256)"/>
-  </g>
-</svg>"##;
-
-/// Embedded Mangosteen 6-aril Plum Dark BrandMark SVG (`#df86cc` with `#141418` arils).
-const BRAND_MARK_DARK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <circle cx="256" cy="256" r="234" fill="#df86cc"/>
-  <g fill="#141418">
     <path d="M 256 228 C 249.74 228 248.16 219.42 242.96 210.41 Q 216.16 172.99 197.15 131.07 C 186.61 112.82 192.84 94.63 213.26 89.39 A 172 172 0 0 1 298.74 89.39 C 319.16 94.63 325.39 112.82 314.85 131.07 Q 295.84 172.99 269.04 210.41 C 263.84 219.42 262.26 228 256 228 Z"/>
     <path d="M 256 228 C 249.74 228 248.16 219.42 242.96 210.41 Q 216.16 172.99 197.15 131.07 C 186.61 112.82 192.84 94.63 213.26 89.39 A 172 172 0 0 1 298.74 89.39 C 319.16 94.63 325.39 112.82 314.85 131.07 Q 295.84 172.99 269.04 210.41 C 263.84 219.42 262.26 228 256 228 Z" transform="rotate(60 256 256)"/>
     <path d="M 256 228 C 249.74 228 248.16 219.42 242.96 210.41 Q 216.16 172.99 197.15 131.07 C 186.61 112.82 192.84 94.63 213.26 89.39 A 172 172 0 0 1 298.74 89.39 C 319.16 94.63 325.39 112.82 314.85 131.07 Q 295.84 172.99 269.04 210.41 C 263.84 219.42 262.26 228 256 228 Z" transform="rotate(120 256 256)"/>
@@ -94,18 +89,54 @@ pub fn navigator_canvas_bg(tokens: &MangosteenThemeTokens) -> Hsla {
     }
 }
 
-/// Renders the signature Mangosteen 6-aril plum emblem at `size_px`.
+/// Renders the signature two-tone Mangosteen 6-aril plum emblem at `size_px`.
 #[must_use]
 pub fn brand_mark(size_px: f32, is_dark: bool) -> AnyElement {
-    let data = if is_dark {
-        BRAND_MARK_DARK_SVG
+    let (disk_bg, aril_fg) = if is_dark {
+        (Hsla::from(rgba(0xdf86ccff)), Hsla::from(rgba(0x141418ff)))
     } else {
-        BRAND_MARK_LIGHT_SVG
+        (Hsla::from(rgba(0x7a2264ff)), Hsla::from(rgba(0xffffffff)))
     };
-    Icon::default()
-        .data(data)
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
         .size(px(size_px))
+        .rounded_full()
+        .flex_shrink_0()
+        .bg(disk_bg)
+        .shadow(vec![BoxShadow {
+            color: Hsla::from(rgba(0xffffff24)),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(0.0),
+            inset: true,
+        }])
+        .child(
+            Icon::default()
+                .data(BRAND_MARK_ARILS_SVG)
+                .size(px(size_px * 0.92))
+                .text_color(aril_fg),
+        )
         .into_any_element()
+}
+
+/// Formats a filesystem path cleanly for human reading (e.g. `…/parent/project` instead of raw
+/// `/private/var/folders/...` noise).
+#[must_use]
+pub fn format_display_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() <= 2 {
+        return trimmed.to_string();
+    }
+    format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
 }
 
 /// Renders a crisp Lucide vector icon at a strict optical `IconSize`.
@@ -371,19 +402,19 @@ pub fn native_icon_button(
         .active(move |s| s.bg(active_bg))
 }
 
-/// Recessed macOS segmented control track (concentric `8px` outer radius, `2px` inset padding).
+/// Recessed macOS segmented control track (concentric `8px` outer radius, `2.5px` inset padding).
 #[must_use]
 pub fn recessed_segment_track(tokens: &MangosteenThemeTokens) -> Div {
     let p = tokens.palette;
     h_flex()
-        .p(px(2.0))
+        .p(px(2.5))
         .gap(px(2.0))
-        .rounded(px(8.0))
+        .rounded(px(8.5))
         .bg(p.accent.to_hsla())
         .items_center()
 }
 
-/// Individual tab pill inside [`recessed_segment_track`] (`6px` concentric inner radius).
+/// Individual tab pill inside [`recessed_segment_track`] (`6px` concentric inner radius, `26px` height).
 #[must_use]
 pub fn recessed_segment_item(
     id: impl Into<ElementId>,
@@ -406,8 +437,8 @@ pub fn recessed_segment_item(
         .flex()
         .items_center()
         .justify_center()
-        .h(px(22.0))
-        .px_2p5()
+        .h(px(26.0))
+        .px_3()
         .rounded(px(6.0))
         .text_xs()
         .font_weight(if active {
@@ -420,7 +451,11 @@ pub fn recessed_segment_item(
         } else {
             transparent_black()
         })
-        .when(active, |d| d.shadow(segment_pill_shadows(is_dark)))
+        .when(active, |d| {
+            d.border_1()
+                .border_color(p.border.to_hsla())
+                .shadow(segment_pill_shadows(is_dark))
+        })
         .text_color(if active {
             p.text_primary.to_hsla()
         } else {

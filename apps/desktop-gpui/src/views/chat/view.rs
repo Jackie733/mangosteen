@@ -24,7 +24,9 @@ use crate::theme::ui_kit::{
     IconSize, approval_option_row, brand_mark, composer_card_shadows, floating_shadows, icon,
     lucide, native_icon_button, status_pill,
 };
-use crate::theme::{MangosteenThemeGlobal, MangosteenThemeTokens};
+use crate::theme::{
+    MangosteenThemeGlobal, MangosteenThemeTokens, model_vendor_icon, resolve_model_vendor,
+};
 
 use super::artifacts::{
     HtmlArtifactCard, extract_html_artifacts_from_markdown, set_active_inspector_artifact,
@@ -81,9 +83,11 @@ pub struct ChatStageView {
     ask_input: Entity<InputState>,
     elicitation_cards: Vec<ElicitationCardModel>,
     active_elicitation_idx: usize,
+    elicitation_attempted_submit: HashSet<String>,
     elicitation_inputs: HashMap<String, Entity<InputState>>,
     elicitation_custom_inputs: HashMap<String, Entity<InputState>>,
     header_menu_open: bool,
+    header_menu_dismissed_at: Option<std::time::Instant>,
     status_toast: Option<String>,
     _ui_watch_task: Task<()>,
     _detail_fetch_task: Option<Task<()>>,
@@ -173,9 +177,11 @@ impl ChatStageView {
             ask_input,
             elicitation_cards: Vec::new(),
             active_elicitation_idx: 0,
+            elicitation_attempted_submit: HashSet::new(),
             elicitation_inputs: HashMap::new(),
             elicitation_custom_inputs: HashMap::new(),
             header_menu_open: false,
+            header_menu_dismissed_at: None,
             status_toast: None,
             _ui_watch_task: ui_watch_task,
             _detail_fetch_task: None,
@@ -922,6 +928,10 @@ impl ChatStageView {
         if apply_recommended {
             let _ = card.apply_all_recommended();
         }
+        let eid = card.item.elicitation_id.clone();
+        if action == ElicitationAction::Accept {
+            self.elicitation_attempted_submit.insert(eid.clone());
+        }
         let req = match card.to_answer_request(profile_id, action) {
             Ok(req) => req,
             Err(validation) => {
@@ -932,7 +942,6 @@ impl ChatStageView {
         };
         card.submitting = true;
         card.last_submit_error = None;
-        let eid = card.item.elicitation_id.clone();
         let controller = Arc::clone(&self.controller);
         let (tx, rx) = smol::channel::bounded(1);
 
@@ -1041,12 +1050,30 @@ impl ChatStageView {
         let right_open = self.snapshot.navigation.right_panel_open;
         let has_signals =
             header.has_diff_changes() || header.checks_badge.is_some() || !header.is_closed;
+        // Avoid repeating "可交付" when the right-side signal capsule already highlights "交付".
+        let status_zh = match status_zh {
+            Some("可交付") if has_signals && !header.is_closed => None,
+            other => other,
+        };
+        let compact_branch = header.branch_badge.as_ref().map(|badge| {
+            if header.is_general {
+                "通用对话".to_string()
+            } else if right_open {
+                let left_part = badge.split(" → ").next().unwrap_or(badge.as_str());
+                left_part
+                    .strip_prefix("task/")
+                    .unwrap_or(left_part)
+                    .to_string()
+            } else {
+                badge.clone()
+            }
+        });
 
         h_flex()
             .id("mgs-chat-task-header")
             .h(px(header_h))
             .w_full()
-            .px_4()
+            .px_5()
             .gap_3()
             .items_center()
             .justify_between()
@@ -1054,14 +1081,14 @@ impl ChatStageView {
             .border_b_1()
             .border_color(p.border.to_hsla())
             .window_control_area(WindowControlArea::Drag)
-            // Left: Project breadcrumb / Inline-editable Title + compact Branch pill + non-idle Status pill
+            // Left: Project breadcrumb (hidden when right inspector narrows stage) + spacious Title + compact Branch pill
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .when(!header.is_general, |row| {
+                    .when(!header.is_general && !right_open, |row| {
                         row.when_some(header.project_name.clone(), |r, pname| {
                             r.child(
                                 div()
@@ -1078,17 +1105,16 @@ impl ChatStageView {
                     .child(if header.editing_title {
                         div()
                             .w(px(260.0))
-                            .child(Input::new(&self.title_input).small())
+                            .child(Input::new(&self.title_input))
                             .into_any_element()
                     } else {
                         div()
                             .id("chat-header-title-btn")
-                            .cursor_pointer()
                             .min_w_0()
                             .truncate()
                             .px_1p5()
                             .py_0p5()
-                            .rounded_md()
+                            .rounded(px(6.0))
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(text_primary)
@@ -1099,25 +1125,26 @@ impl ChatStageView {
                             .child(header.title.clone())
                             .into_any_element()
                     })
-                    .when_some(header.branch_badge.clone(), |row, badge| {
+                    .when_some(compact_branch, |row, badge| {
                         row.child(
                             h_flex()
-                                .max_w(px(180.0))
+                                .max_w(px(if right_open { 112.0 } else { 180.0 }))
                                 .px_2()
                                 .py_0p5()
                                 .gap_1()
                                 .items_center()
-                                .rounded_md()
+                                .flex_shrink_0()
+                                .rounded(px(6.0))
                                 .bg(p.surface_sunken.to_hsla())
                                 .border_1()
                                 .border_color(p.border.to_hsla())
-                                .child(lucide(
+                                .child(icon(
                                     if header.is_general {
                                         LucideIcon::MessageSquare
                                     } else {
                                         LucideIcon::GitBranch
                                     },
-                                    11.5,
+                                    IconSize::Xs,
                                     text_tertiary,
                                 ))
                                 .child(
@@ -1126,11 +1153,7 @@ impl ChatStageView {
                                         .truncate()
                                         .text_xs()
                                         .text_color(text_secondary)
-                                        .child(if header.is_general {
-                                            "通用对话".to_string()
-                                        } else {
-                                            badge
-                                        }),
+                                        .child(badge),
                                 ),
                         )
                     })
@@ -1323,25 +1346,19 @@ impl ChatStageView {
                                 .child(label)
                         }))
                     })
-                    .child(
-                        native_icon_button("chat-action-pin", 28.0, header.is_pinned, tokens)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_pin_task(cx);
-                            }))
-                            .child(icon(
-                                if header.is_pinned {
-                                    LucideIcon::PinOff
-                                } else {
-                                    LucideIcon::Pin
-                                },
-                                IconSize::Sm,
-                                if header.is_pinned {
-                                    p.brand_text.to_hsla()
-                                } else {
-                                    text_secondary
-                                },
-                            )),
-                    )
+                    .when(header.is_pinned, |row| {
+                        row.child(
+                            native_icon_button("chat-action-pin", 28.0, true, tokens)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_pin_task(cx);
+                                }))
+                                .child(icon(
+                                    LucideIcon::PinOff,
+                                    IconSize::Sm,
+                                    p.brand_text.to_hsla(),
+                                )),
+                        )
+                    })
                     .child(
                         native_icon_button(
                             "chat-header-overflow-btn",
@@ -1350,6 +1367,12 @@ impl ChatStageView {
                             tokens,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(at) = this.header_menu_dismissed_at.take()
+                                && at.elapsed() < std::time::Duration::from_millis(250)
+                            {
+                                cx.notify();
+                                return;
+                            }
                             this.header_menu_open = !this.header_menu_open;
                             cx.notify();
                         }))
@@ -1408,7 +1431,17 @@ impl ChatStageView {
             .bg(p.surface_floating.to_hsla())
             .border_1()
             .border_color(p.border_strong.to_hsla())
-            .shadow(floating_shadows(is_dark));
+            .shadow(floating_shadows(is_dark))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.header_menu_open {
+                    this.header_menu_open = false;
+                    this.header_menu_dismissed_at = Some(std::time::Instant::now());
+                    cx.notify();
+                }
+            }));
 
         if has_wt {
             menu = menu
@@ -1802,7 +1835,7 @@ impl ChatStageView {
                     )
                     .child(
                         Button::new("close-step-detail")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("关闭")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1946,7 +1979,7 @@ impl ChatStageView {
                     .gap_1p5()
                     .child(
                         Button::new(SharedString::from(format!("artifact-copy-{id}")))
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("复制源码")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1959,7 +1992,7 @@ impl ChatStageView {
                     )
                     .child(
                         Button::new(SharedString::from(format!("artifact-inspector-{id}")))
-                            .xsmall()
+                            .small()
                             .primary()
                             .label("在检查器预览")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2035,13 +2068,17 @@ impl ChatStageView {
             .w_full()
             .max_w(px(tokens.density.reading_column_width))
             .mx_auto()
-            .mb_2()
-            .p_4()
-            .gap_3()
-            .rounded_2xl()
+            .mb_3()
+            .p_5()
+            .gap_3p5()
+            .rounded(px(16.0))
             .bg(p.surface_raised.to_hsla())
             .border_1()
-            .border_color(border_color)
+            .border_color(if card.risk_tone == ApprovalRiskTone::Danger {
+                border_color
+            } else {
+                p.border_strong.to_hsla()
+            })
             .shadow(composer_card_shadows(tokens.mode.is_dark()));
 
         // Card header + pager + collapse (unified Chinese copy & calm status pill)
@@ -2129,7 +2166,7 @@ impl ChatStageView {
                         })
                         .child(
                             Button::new("elicitation-collapse")
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label(if card.collapsed { "展开" } else { "收起" })
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2182,7 +2219,7 @@ impl ChatStageView {
                             Button::new(SharedString::from(format!(
                                 "elicit-tab-{card_id}-{f_idx}"
                             )))
-                            .xsmall()
+                            .small()
                             .label(if answered {
                                 format!("{label} ✓")
                             } else {
@@ -2402,7 +2439,8 @@ impl ChatStageView {
                         field_box = field_box.child(custom_el);
                     }
 
-                    if let Some(err_msg) = field_err {
+                    let show_validation = self.elicitation_attempted_submit.contains(&card_id);
+                    if show_validation && let Some(err_msg) = field_err {
                         field_box = field_box.child(
                             div()
                                 .text_xs()
@@ -2434,7 +2472,6 @@ impl ChatStageView {
                     .gap_2()
                     .child(
                         Button::new("elicit-decline")
-                            .small()
                             .ghost()
                             .label("跳过")
                             .disabled(card.submitting)
@@ -2449,7 +2486,6 @@ impl ChatStageView {
                             .when(can_recommended, |row| {
                                 row.child(
                                     Button::new("elicit-recommended")
-                                        .small()
                                         .outline()
                                         .label("采纳推荐项")
                                         .disabled(card.submitting)
@@ -2465,7 +2501,6 @@ impl ChatStageView {
                             })
                             .child(
                                 Button::new("elicit-accept")
-                                    .small()
                                     .primary()
                                     .label(if card.submitting {
                                         "提交中…"
@@ -2533,6 +2568,13 @@ impl Render for ChatStageView {
             .relative()
             .size_full()
             .bg(p.surface_paper.to_hsla())
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.header_menu_open {
+                    this.header_menu_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(
                 v_flex()
                     .id("mgs-chat-stage")
@@ -2721,11 +2763,12 @@ impl Render for ChatStageView {
                                             .max_w(px(max_reading_w))
                                             .mx_auto()
                                             .px_8()
-                                            .py_4()
-                                            .gap_2p5();
+                                            .py_5()
+                                            .gap_3();
 
                                         // Quiet editorial header only for Assistant/Reviewer/System turns
                                         if !is_user {
+                                            let is_dark_row = tokens.mode.is_dark();
                                             col = col.child(
                                                 h_flex()
                                                     .justify_between()
@@ -2734,6 +2777,15 @@ impl Render for ChatStageView {
                                                         h_flex()
                                                             .items_center()
                                                             .gap_2()
+                                                            .when(
+                                                                role == TaskMessageRole::Assistant,
+                                                                |r| {
+                                                                    r.child(brand_mark(
+                                                                        16.0,
+                                                                        is_dark_row,
+                                                                    ))
+                                                                },
+                                                            )
                                                             .child(
                                                                 div()
                                                                     .text_xs()
@@ -2746,19 +2798,34 @@ impl Render for ChatStageView {
                                                                     .child(role_label),
                                                             )
                                                             .when_some(model_label, |r, ml| {
+                                                                let vendor = resolve_model_vendor(
+                                                                    None, &ml, None,
+                                                                );
                                                                 r.child(
-                                                                    div()
+                                                                    h_flex()
                                                                         .px_1p5()
                                                                         .py_0p5()
+                                                                        .gap_1()
+                                                                        .items_center()
                                                                         .rounded_md()
                                                                         .bg(p.surface_sunken
                                                                             .to_hsla())
-                                                                        .text_xs()
-                                                                        .text_color(
+                                                                        .child(model_vendor_icon(
+                                                                            vendor,
+                                                                            12.0,
+                                                                            is_dark_row,
                                                                             p.text_tertiary
                                                                                 .to_hsla(),
-                                                                        )
-                                                                        .child(ml),
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    p.text_tertiary
+                                                                                        .to_hsla(),
+                                                                                )
+                                                                                .child(ml),
+                                                                        ),
                                                                 )
                                                             })
                                                             .when(streaming, |r| {
@@ -2965,35 +3032,55 @@ impl Render for ChatStageView {
                                         }
 
                                         // Reading prose column (`720px` measure, 15px/24px):
-                                        // User turn sits in a calm recessed bubble; Assistant prose lands
+                                        // User turn sits in a calm right-weighted recessed pill; Assistant prose lands
                                         // directly on `--surface-paper` without bubble borders.
                                         if !raw_md.trim().is_empty() {
-                                            let prose_box = div()
-                                                .w_full()
-                                                .max_w(px(reading_col_w))
-                                                .text_size(px(tokens.typography.reading_font_size))
-                                                .line_height(px(
-                                                    tokens.typography.reading_line_height,
-                                                ))
-                                                .when(is_user, |d| {
-                                                    d.px_4()
-                                                        .py_3()
-                                                        .rounded(px(16.0))
-                                                        .bg(p.surface_sunken.to_hsla())
-                                                        .border_1()
-                                                        .border_color(p.border.to_hsla())
-                                                })
-                                                .child(
-                                                    TextView::new(&md_state)
-                                                        .selectable(true)
-                                                        .stream_fade(
-                                                            streaming
-                                                                && tokens
-                                                                    .motion
-                                                                    .allow_looping_animations,
+                                            if is_user {
+                                                col = col.child(
+                                                    h_flex().w_full().justify_end().child(
+                                                        div()
+                                                            .max_w(px(540.0))
+                                                            .px_4()
+                                                            .py_2p5()
+                                                            .rounded(px(16.0))
+                                                            .bg(p.surface_sunken.to_hsla())
+                                                            .border_1()
+                                                            .border_color(p.border.to_hsla())
+                                                            .text_size(px(
+                                                                tokens.typography.reading_font_size,
+                                                            ))
+                                                            .line_height(px(
+                                                                tokens.typography.reading_line_height,
+                                                            ))
+                                                            .child(
+                                                                TextView::new(&md_state)
+                                                                    .selectable(true),
+                                                            ),
+                                                    ),
+                                                );
+                                            } else {
+                                                col = col.child(
+                                                    div()
+                                                        .w_full()
+                                                        .max_w(px(reading_col_w))
+                                                        .text_size(px(
+                                                            tokens.typography.reading_font_size,
+                                                        ))
+                                                        .line_height(px(
+                                                            tokens.typography.reading_line_height,
+                                                        ))
+                                                        .child(
+                                                            TextView::new(&md_state)
+                                                                .selectable(true)
+                                                                .stream_fade(
+                                                                    streaming
+                                                                        && tokens
+                                                                            .motion
+                                                                            .allow_looping_animations,
+                                                                ),
                                                         ),
                                                 );
-                                            col = col.child(prose_box);
+                                            }
                                         }
 
                                         // Lightweight inline HTML artifact preview cards (0 WebViews inline!)
@@ -3111,7 +3198,7 @@ impl Render for ChatStageView {
                                                 .gap_1()
                                                 .child(
                                                     Button::new("selection-island-quote")
-                                                        .xsmall()
+                                                        .small()
                                                         .primary()
                                                         .label("引用到输入框")
                                                         .on_click(cx.listener(
@@ -3125,7 +3212,7 @@ impl Render for ChatStageView {
                                                 .when(!ask_mode, |r| {
                                                     r.child(
                                                         Button::new("selection-island-ask")
-                                                            .xsmall()
+                                                            .small()
                                                             .outline()
                                                             .label("追问")
                                                             .on_click(cx.listener(
@@ -3159,7 +3246,7 @@ impl Render for ChatStageView {
                                                 ),
                                         ),
                                 )
-                                .when(ask_mode, |c| c.child(Input::new(&self.ask_input).small())),
+                                .when(ask_mode, |c| c.child(Input::new(&self.ask_input))),
                         )
                     })
                     // 4. Optional expanded StepDetailPanel
@@ -3167,7 +3254,9 @@ impl Render for ChatStageView {
                     // 5. Pending ElicitationCard(s)
                     .when_some(elicitation_el, |col, card| col.child(card)),
             )
-            // Floating Header Overflow Menu
-            .when_some(overflow_menu_el, |root, menu| root.child(menu))
+            // Floating Header Overflow Menu (deferred overlay; closes on click-outside & Esc)
+            .when_some(overflow_menu_el, |root, menu| {
+                root.child(deferred(menu).with_priority(20))
+            })
     }
 }

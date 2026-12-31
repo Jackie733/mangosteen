@@ -312,7 +312,7 @@ impl Render for TaskDeliveryDialog {
                     )
                     .child(
                         Button::new("delivery-dlg-close")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .disabled(self.form.submitting)
                             .label("关闭")
@@ -344,7 +344,7 @@ impl Render for TaskDeliveryDialog {
                         .enumerate()
                         .map(|(ix, m)| {
                             Button::new(("delivery-mode-tab", ix))
-                                .xsmall()
+                                .small()
                                 .when_else(mode == m, |b| b.primary(), |b| b.ghost())
                                 .label(m.label())
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -407,7 +407,7 @@ impl Render for TaskDeliveryDialog {
                                 .child(div().text_xs().text_color(muted).child("合入策略："))
                                 .child(
                                     Button::new("delivery-strat-squash")
-                                        .xsmall()
+                                        .small()
                                         .when_else(
                                             self.form.strategy == DeliveryMergeStrategy::Squash,
                                             |b| b.primary(),
@@ -421,7 +421,7 @@ impl Render for TaskDeliveryDialog {
                                 )
                                 .child(
                                     Button::new("delivery-strat-merge")
-                                        .xsmall()
+                                        .small()
                                         .when_else(
                                             self.form.strategy == DeliveryMergeStrategy::Merge,
                                             |b| b.primary(),
@@ -454,7 +454,7 @@ impl Render for TaskDeliveryDialog {
                                             .child(div().text_xs().text_color(muted).child("标题"))
                                             .child(
                                                 Button::new("delivery-ai-suggest")
-                                                    .xsmall()
+                                                    .small()
                                                     .outline()
                                                     .disabled(busy)
                                                     .label(if self.form.suggesting {
@@ -502,7 +502,7 @@ impl Render for TaskDeliveryDialog {
                         |col| {
                             col.child(
                                 Button::new("delivery-toggle-push")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .label(format!(
                                         "{} 完成后自动推送到 origin",
@@ -522,7 +522,7 @@ impl Render for TaskDeliveryDialog {
                     .when(mode == DeliveryActionMode::Commit, |col| {
                         col.child(
                             Button::new("delivery-toggle-release-commit")
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label(format!(
                                     "{} 提交后释放本地 Worktree",
@@ -542,7 +542,7 @@ impl Render for TaskDeliveryDialog {
                     .when(mode == DeliveryActionMode::Pr, |col| {
                         col.child(
                             Button::new("delivery-toggle-release-pr")
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label(format!(
                                     "{} 推送后释放本地 Worktree",
@@ -613,7 +613,6 @@ impl Render for TaskDeliveryDialog {
                     .gap_2()
                     .child(
                         Button::new("delivery-cancel")
-                            .small()
                             .ghost()
                             .disabled(self.form.submitting)
                             .label("取消")
@@ -623,7 +622,6 @@ impl Render for TaskDeliveryDialog {
                     )
                     .child(
                         Button::new("delivery-submit")
-                            .small()
                             .primary()
                             .disabled(busy)
                             .label(if self.form.submitting {
@@ -886,7 +884,7 @@ impl Render for TaskRewindDialog {
                     )
                     .child(
                         Button::new("rewind-close")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("关闭")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -927,7 +925,7 @@ impl Render for TaskRewindDialog {
                                                     "[对话] "
                                                 };
                                                 Button::new(("rewind-cp-opt", ix))
-                                                    .xsmall()
+                                                    .small()
                                                     .disabled(self.form.submitting)
                                                     .when_else(
                                                         active,
@@ -985,7 +983,7 @@ impl Render for TaskRewindDialog {
                             .enumerate()
                             .map(|(ix, (m, label))| {
                                 Button::new(("rewind-mode", ix))
-                                    .xsmall()
+                                    .small()
                                     .disabled(m == TaskRewindMode::CodeOnly && !can_restore)
                                     .when_else(mode == m, |b| b.primary(), |b| b.outline())
                                     .label(label)
@@ -1063,7 +1061,6 @@ impl Render for TaskRewindDialog {
                     .justify_between()
                     .child(
                         Button::new("rewind-undo-backup")
-                            .small()
                             .outline()
                             .disabled(self.form.undoing || self.form.submitting)
                             .label(if self.form.undoing {
@@ -1080,7 +1077,6 @@ impl Render for TaskRewindDialog {
                             .gap_2()
                             .child(
                                 Button::new("rewind-cancel")
-                                    .small()
                                     .ghost()
                                     .label("取消")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1091,7 +1087,6 @@ impl Render for TaskRewindDialog {
                             )
                             .child(
                                 Button::new("rewind-confirm")
-                                    .small()
                                     .primary()
                                     .disabled(
                                         self.form.submitting
@@ -1316,7 +1311,7 @@ impl Render for TaskHandoffDialog {
                     )
                     .child(
                         Button::new("handoff-close")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("关闭")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1369,7 +1364,7 @@ impl Render for TaskHandoffDialog {
                                     .map(
                                         |(ix, (m, enabled))| {
                                             Button::new(("handoff-origin", ix))
-                                                .xsmall()
+                                                .small()
                                                 .disabled(!enabled)
                                                 .when_else(
                                                     origin == m,
@@ -1398,7 +1393,7 @@ impl Render for TaskHandoffDialog {
                             .when(self.form.has_plan, |row| {
                                 row.child(
                                     Button::new("handoff-copy-plan")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label(format!(
                                             "{} 携带 plan.md",
@@ -1412,7 +1407,7 @@ impl Render for TaskHandoffDialog {
                             })
                             .child(
                                 Button::new("handoff-run-now")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .label(format!(
                                         "{} 创建后立即执行",
@@ -1443,7 +1438,6 @@ impl Render for TaskHandoffDialog {
                     .gap_2()
                     .child(
                         Button::new("handoff-cancel")
-                            .small()
                             .ghost()
                             .label("取消")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1454,7 +1448,6 @@ impl Render for TaskHandoffDialog {
                     )
                     .child(
                         Button::new("handoff-submit")
-                            .small()
                             .primary()
                             .disabled(self.form.submitting || self.form.loading)
                             .label(if self.form.submitting {
@@ -1652,7 +1645,7 @@ impl Render for TaskPromoteDialog {
                     )
                     .child(
                         Button::new("promote-close")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("关闭")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1723,7 +1716,7 @@ impl Render for TaskPromoteDialog {
                                 |row| {
                                     row.child(
                                         Button::new("promote-wt-toggle")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .label(format!(
                                                 "{} 独立 Git Worktree",
@@ -1743,7 +1736,7 @@ impl Render for TaskPromoteDialog {
                             .when(!self.form.source_closed, |row| {
                                 row.child(
                                     Button::new("promote-close-src-toggle")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .disabled(self.form.close_source_blocked_reason().is_some())
                                         .label(format!(
@@ -1782,7 +1775,6 @@ impl Render for TaskPromoteDialog {
                     .gap_2()
                     .child(
                         Button::new("promote-cancel")
-                            .small()
                             .ghost()
                             .label("取消")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1793,7 +1785,6 @@ impl Render for TaskPromoteDialog {
                     )
                     .child(
                         Button::new("promote-submit")
-                            .small()
                             .primary()
                             .disabled(
                                 self.form.submitting || self.form.selected_project().is_none(),

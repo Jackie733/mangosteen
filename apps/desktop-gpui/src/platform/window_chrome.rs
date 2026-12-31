@@ -32,8 +32,11 @@ pub const fn default_main_window_spec() -> WindowChromeSpec {
         min_width: m.min_window_width,
         min_height: m.min_window_height,
         frameless: true,
-        macos_traffic_light_x: 16.0,
-        macos_traffic_light_y: 18.0,
+        // macOS close/min/zoom button frame height is 16px; y=12 gives an exact 40px titlebar
+        // container (12 + 16 + 12 = 40px, vertical center = 20px) with equal top/bottom padding
+        // and pixel-perfect alignment with our 40px expanded/collapsed sidebar top bar.
+        macos_traffic_light_x: 14.0,
+        macos_traffic_light_y: 12.0,
         corner_radius: m.paper_card_radius,
     }
 }

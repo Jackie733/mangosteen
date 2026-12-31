@@ -67,7 +67,7 @@ impl TaskDiffView {
         cx: &mut Context<Self>,
     ) -> Self {
         let diff_state =
-            cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_mode(DiffMode::Split));
+            cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_mode(DiffMode::Unified));
         let file_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("过滤变更文件…"));
 
@@ -82,15 +82,17 @@ impl TaskDiffView {
             },
         );
 
+        let mut model = TaskDiffViewModel::new();
+        model.view_mode = DiffViewMode::Unified;
         let mut view = Self {
             controller,
             profile_id: None,
             project_id: None,
             task_id: None,
-            model: TaskDiffViewModel::new(),
+            model,
             diff_state,
             file_filter_input,
-            file_tree_open: true,
+            file_tree_open: false,
             drafts: HashMap::new(),
             next_draft_seq: 1,
             parse_error: None,
@@ -131,6 +133,7 @@ impl TaskDiffView {
         self.task_id = next_task;
         self.drafts.clear();
         self.model = TaskDiffViewModel::new();
+        self.model.view_mode = DiffViewMode::Unified;
         self.parse_error = None;
         self.status_notice = None;
         self.diff_state
@@ -817,7 +820,7 @@ impl Render for TaskDiffView {
                                     .gap_1p5()
                                     .child(
                                         Button::new("diff-comments-clear")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .label("清空")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -826,7 +829,7 @@ impl Render for TaskDiffView {
                                     )
                                     .child(
                                         Button::new("diff-comments-send")
-                                            .xsmall()
+                                            .small()
                                             .primary()
                                             .disabled(self.model.sending_comments)
                                             .label(if self.model.sending_comments {
@@ -914,7 +917,7 @@ impl Render for TaskDiffView {
                                                     })
                                                     .child(
                                                         Button::new(("diff-tree-jump", ix))
-                                                            .xsmall()
+                                                            .small()
                                                             .ghost()
                                                             .label(format!(
                                                                 "[{status}] {short_name}"
@@ -962,7 +965,7 @@ impl Render for TaskDiffView {
                                                             })
                                                             .child(
                                                                 Button::new(("diff-tree-fold", ix))
-                                                                    .xsmall()
+                                                                    .small()
                                                                     .ghost()
                                                                     .label(if collapsed {
                                                                         "▸"
@@ -1073,7 +1076,7 @@ impl Render for TaskDiffView {
                                                         draft.id
                                                     )))
                                                     .primary()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("保存")
                                                     .on_click(move |_, _, cx| {
                                                         ent_save.update(cx, |this, cx| {
@@ -1087,7 +1090,7 @@ impl Render for TaskDiffView {
                                                         draft.id
                                                     )))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("取消")
                                                     .on_click(move |_, _, cx| {
                                                         ent_cancel.update(cx, |this, cx| {
@@ -1138,7 +1141,7 @@ impl Render for TaskDiffView {
                                                             "diff-ann-edit-{}",
                                                             comment.id
                                                         )))
-                                                        .xsmall()
+                                                        .small()
                                                         .ghost()
                                                         .label("编辑")
                                                         .on_click(move |_, window, cx| {
@@ -1154,7 +1157,7 @@ impl Render for TaskDiffView {
                                                             "diff-ann-del-{}",
                                                             comment.id
                                                         )))
-                                                        .xsmall()
+                                                        .small()
                                                         .ghost()
                                                         .label("删除")
                                                         .on_click(move |_, _, cx| {
