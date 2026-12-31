@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
@@ -14,6 +15,7 @@ use mgs_client::registry::ConnectionStatus;
 use serde_json::json;
 
 use crate::state::{DesktopAppController, SettingsSection};
+use crate::theme::ui_kit::{current_tokens, lucide};
 use crate::theme::{MangosteenThemeMode, MotionPreference, apply_mangosteen_theme};
 
 use super::viewmodel::{
@@ -2138,79 +2140,133 @@ impl SettingsCanvas {
 
 impl Render for SettingsCanvas {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let bg = theme.background;
-        let sidebar_bg = theme.sidebar;
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let primary = theme.primary;
-        let accent = theme.accent;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let bg = p.surface_paper.to_hsla();
+        let rail_bg = p.surface_sunken.to_hsla();
+        let border = p.border.to_hsla();
+        let text_primary = p.text_primary.to_hsla();
+        let text_secondary = p.text_secondary.to_hsla();
+        let text_tertiary = p.text_tertiary.to_hsla();
+        let brand = p.brand.to_hsla();
+        let brand_text = p.brand_text.to_hsla();
+        let accent = p.accent.to_hsla();
+
+        let tab_icon = |tab: SettingsTab| -> LucideIcon {
+            match tab {
+                SettingsTab::General => LucideIcon::SlidersHorizontal,
+                SettingsTab::Connections => LucideIcon::Server,
+                SettingsTab::Models => LucideIcon::Cpu,
+                SettingsTab::Mcp => LucideIcon::Plug,
+                SettingsTab::Nodes => LucideIcon::Network,
+                SettingsTab::Feishu => LucideIcon::MessageSquare,
+                SettingsTab::MobileExport => LucideIcon::Smartphone,
+                SettingsTab::About => LucideIcon::Info,
+            }
+        };
 
         h_flex()
             .size_full()
             .bg(bg)
-            // Settings section navigation rail
+            // Airy Settings Navigation Rail with Lucide icons
             .child(
                 v_flex()
-                    .w(px(210.0))
+                    .w(px(220.0))
                     .h_full()
-                    .bg(sidebar_bg)
+                    .bg(rail_bg)
                     .border_r_1()
                     .border_color(border)
                     .p_3()
                     .gap_1()
                     .child(
                         h_flex()
+                            .h(px(36.0))
+                            .px_1p5()
+                            .mb_1()
                             .justify_between()
                             .items_center()
-                            .pb_2()
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_primary)
                                     .child("设置"),
                             )
                             .child(
-                                Button::new("settings-close-btn")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("返回")
+                                h_flex()
+                                    .id("settings-close-btn")
+                                    .cursor_pointer()
+                                    .h(px(24.0))
+                                    .px_2()
+                                    .gap_1()
+                                    .rounded_md()
+                                    .items_center()
+                                    .hover(move |s| s.bg(accent))
                                     .on_click(cx.listener(|this, _, _, _| {
                                         this.emit_shell(SettingsShellRequest::CloseSettings);
-                                    })),
+                                    }))
+                                    .child(lucide(LucideIcon::ArrowLeft, 12.5, text_secondary))
+                                    .child(
+                                        div().text_xs().text_color(text_secondary).child("返回"),
+                                    ),
                             ),
                     )
                     .children(SettingsTab::ALL.iter().copied().map(|tab| {
                         let selected = self.state.active_tab == tab;
-                        div()
+                        h_flex()
                             .id(SharedString::from(format!("settings-tab-{tab:?}")))
                             .cursor_pointer()
                             .h(px(32.0))
                             .px_2()
-                            .rounded_md()
-                            .flex()
+                            .gap_2()
+                            .rounded_lg()
                             .items_center()
                             .bg(if selected {
                                 accent
                             } else {
                                 gpui_kit::transparent_black()
                             })
-                            .border_l_2()
-                            .border_color(if selected {
-                                primary
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .text_sm()
+                            .hover(move |s| s.bg(accent))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.state.select_tab(tab);
                                 this.refresh_async_tabs(cx);
                                 cx.notify();
                             }))
-                            .child(tab.label())
+                            .child(
+                                div()
+                                    .w(px(2.5))
+                                    .h(px(14.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(if selected {
+                                        brand
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    }),
+                            )
+                            .child(lucide(
+                                tab_icon(tab),
+                                14.0,
+                                if selected { brand_text } else { text_tertiary },
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(if selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if selected {
+                                        text_primary
+                                    } else {
+                                        text_secondary
+                                    })
+                                    .child(tab.label()),
+                            )
                     })),
             )
-            // Active settings panel content
+            // Centered Editorial Settings Content Column
             .child(
                 v_flex()
                     .id("settings-content-scroll")
@@ -2218,51 +2274,73 @@ impl Render for SettingsCanvas {
                     .min_w_0()
                     .h_full()
                     .overflow_y_scroll()
-                    .p_6()
-                    .gap_4()
                     .child(
                         v_flex()
-                            .gap_1()
+                            .w_full()
+                            .max_w(px(740.0))
+                            .mx_auto()
+                            .px_8()
+                            .py_7()
+                            .gap_5()
                             .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.state.active_tab.label()),
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(text_primary)
+                                            .child(self.state.active_tab.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(text_tertiary)
+                                            .child(self.state.active_tab.description()),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(self.state.active_tab.description()),
-                            ),
-                    )
-                    .when_some(self.state.feedback.clone(), |col, (msg, is_err)| {
-                        col.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(if is_err { theme.danger } else { theme.success })
-                                .text_xs()
-                                .text_color(if is_err { theme.danger } else { theme.success })
-                                .child(msg),
-                        )
-                    })
-                    .child(match self.state.active_tab {
-                        SettingsTab::General => self.render_general_tab(cx).into_any_element(),
-                        SettingsTab::Connections => {
-                            self.render_connections_tab(cx).into_any_element()
-                        }
-                        SettingsTab::Models => self.render_models_tab(cx).into_any_element(),
-                        SettingsTab::Mcp => self.render_mcp_tab(cx).into_any_element(),
-                        SettingsTab::Nodes => self.render_nodes_tab(cx).into_any_element(),
-                        SettingsTab::Feishu => self.render_feishu_tab(cx).into_any_element(),
-                        SettingsTab::MobileExport => {
-                            self.render_mobile_export_tab(cx).into_any_element()
-                        }
-                        SettingsTab::About => self.render_about_tab(cx).into_any_element(),
-                    }),
+                            .when_some(self.state.feedback.clone(), |col, (msg, is_err)| {
+                                col.child(
+                                    div()
+                                        .px_3p5()
+                                        .py_2()
+                                        .rounded_xl()
+                                        .bg(if is_err {
+                                            p.danger.soft.to_hsla()
+                                        } else {
+                                            p.success.soft.to_hsla()
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_err {
+                                            p.danger.text.to_hsla()
+                                        } else {
+                                            p.success.text.to_hsla()
+                                        })
+                                        .child(msg),
+                                )
+                            })
+                            .child(match self.state.active_tab {
+                                SettingsTab::General => {
+                                    self.render_general_tab(cx).into_any_element()
+                                }
+                                SettingsTab::Connections => {
+                                    self.render_connections_tab(cx).into_any_element()
+                                }
+                                SettingsTab::Models => {
+                                    self.render_models_tab(cx).into_any_element()
+                                }
+                                SettingsTab::Mcp => self.render_mcp_tab(cx).into_any_element(),
+                                SettingsTab::Nodes => self.render_nodes_tab(cx).into_any_element(),
+                                SettingsTab::Feishu => {
+                                    self.render_feishu_tab(cx).into_any_element()
+                                }
+                                SettingsTab::MobileExport => {
+                                    self.render_mobile_export_tab(cx).into_any_element()
+                                }
+                                SettingsTab::About => self.render_about_tab(cx).into_any_element(),
+                            }),
+                    ),
             )
     }
 }

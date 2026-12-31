@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
@@ -16,6 +17,7 @@ use mgs_client::registry::MobileExportStatus;
 use serde_json::json;
 
 use crate::state::{DesktopAppController, HubProfileView, SearchResultItem};
+use crate::theme::ui_kit::{current_tokens, floating_shadows, kbd_chip, lucide};
 
 use super::viewmodel::{
     AddDeviceFormState, AddDeviceTab, EditDeviceFormState, GlobalQuickAction, GlobalSearchEntry,
@@ -105,38 +107,45 @@ impl GlobalSearchDialog {
 
 impl Render for GlobalSearchDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let surface = theme.popover;
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let accent = theme.accent;
-        let primary = theme.primary;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let is_dark = tokens.mode.is_dark();
+        let surface = p.surface_floating.to_hsla();
+        let border = p.border.to_hsla();
+        let border_strong = p.border_strong.to_hsla();
+        let text_primary = p.text_primary.to_hsla();
+        let text_tertiary = p.text_tertiary.to_hsla();
+        let accent = p.accent.to_hsla();
+        let brand = p.brand.to_hsla();
+        let brand_text = p.brand_text.to_hsla();
 
         v_flex()
-            .w(px(560.0))
+            .w(px(580.0))
             .max_h(px(460.0))
             .bg(surface)
             .border_1()
-            .border_color(border)
-            .rounded_xl()
-            .shadow_lg()
+            .border_color(border_strong)
+            .rounded_2xl()
+            .shadow(floating_shadows(is_dark))
             .overflow_hidden()
             .child(
                 h_flex()
-                    .p_3()
-                    .gap_2()
+                    .px_3p5()
+                    .py_3()
+                    .gap_2p5()
                     .items_center()
                     .border_b_1()
                     .border_color(border)
+                    .child(lucide(LucideIcon::Search, 15.0, text_tertiary))
                     .child(div().flex_1().child(Input::new(&self.query_input).small()))
                     .child(
-                        Button::new("global-search-close")
-                            .xsmall()
-                            .ghost()
-                            .label("Esc")
+                        div()
+                            .id("global-search-close")
+                            .cursor_pointer()
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(GlobalSearchEvent::Close);
-                            })),
+                            }))
+                            .child(kbd_chip("Esc", &tokens)),
                     ),
             )
             .child(
@@ -145,30 +154,32 @@ impl Render for GlobalSearchDialog {
                     .flex_1()
                     .overflow_y_scroll()
                     .p_2()
-                    .gap_1()
+                    .gap_0p5()
                     .children(self.state.entries.iter().enumerate().map(|(idx, entry)| {
                         let selected = idx == self.state.selected_index;
                         let entry_clone = entry.clone();
-                        let (badge, title, subtitle) = match entry {
+                        let (icon_name, title, subtitle) = match entry {
                             GlobalSearchEntry::Result(item) => {
-                                let kind_lbl = match item.kind.as_str() {
-                                    "device" => "设备",
-                                    "project" => "项目",
-                                    _ => "任务",
+                                let icon = match item.kind.as_str() {
+                                    "device" => LucideIcon::Server,
+                                    "project" => LucideIcon::FolderGit2,
+                                    _ => LucideIcon::MessageSquare,
                                 };
-                                (kind_lbl, item.title.clone(), item.subtitle.clone())
+                                (icon, item.title.clone(), item.subtitle.clone())
                             }
-                            GlobalSearchEntry::Action(act) => {
-                                ("命令", act.label().to_string(), "快捷操作".to_string())
-                            }
+                            GlobalSearchEntry::Action(act) => (
+                                LucideIcon::Zap,
+                                act.label().to_string(),
+                                "快捷操作".to_string(),
+                            ),
                         };
 
                         h_flex()
                             .id(SharedString::from(format!("gsearch-row-{idx}")))
                             .cursor_pointer()
-                            .h(px(36.0))
-                            .px_2()
-                            .rounded_md()
+                            .h(px(38.0))
+                            .px_2p5()
+                            .rounded_lg()
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -177,12 +188,7 @@ impl Render for GlobalSearchDialog {
                             } else {
                                 gpui_kit::transparent_black()
                             })
-                            .border_l_2()
-                            .border_color(if selected {
-                                primary
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
+                            .hover(move |s| s.bg(accent))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.state.selected_index = idx;
                                 match entry_clone.clone() {
@@ -196,19 +202,46 @@ impl Render for GlobalSearchDialog {
                             }))
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .gap_2p5()
                                     .items_center()
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(primary)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(badge),
+                                            .w(px(2.5))
+                                            .h(px(14.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(if selected {
+                                                brand
+                                            } else {
+                                                gpui_kit::transparent_black()
+                                            }),
                                     )
-                                    .child(div().text_sm().truncate().child(title)),
+                                    .child(lucide(
+                                        icon_name,
+                                        14.0,
+                                        if selected { brand_text } else { text_tertiary },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(if selected {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(text_primary)
+                                            .truncate()
+                                            .child(title),
+                                    ),
                             )
-                            .child(div().text_xs().text_color(muted).truncate().child(subtitle))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(text_tertiary)
+                                    .truncate()
+                                    .child(subtitle),
+                            )
                     })),
             )
     }
@@ -446,14 +479,14 @@ impl Render for AddDeviceDialog {
 
         v_flex()
             .w(px(560.0))
-            .max_h(px(620.0))
+            .max_h(px(640.0))
             .bg(surface)
             .border_1()
             .border_color(border)
-            .rounded_xl()
-            .shadow_lg()
-            .p_4()
-            .gap_3()
+            .rounded_2xl()
+            .shadow(floating_shadows(theme.is_dark()))
+            .p_5()
+            .gap_3p5()
             .child(
                 h_flex()
                     .justify_between()
@@ -719,14 +752,14 @@ impl Render for EditDeviceDialog {
         let muted = theme.muted_foreground;
 
         v_flex()
-            .w(px(460.0))
+            .w(px(480.0))
             .bg(surface)
             .border_1()
             .border_color(border)
-            .rounded_xl()
-            .shadow_lg()
-            .p_4()
-            .gap_3()
+            .rounded_2xl()
+            .shadow(floating_shadows(theme.is_dark()))
+            .p_5()
+            .gap_3p5()
             .child(
                 h_flex()
                     .justify_between()
@@ -1077,14 +1110,14 @@ impl Render for MobileExportDialog {
 
         v_flex()
             .w(px(540.0))
-            .max_h(px(600.0))
+            .max_h(px(620.0))
             .bg(surface)
             .border_1()
             .border_color(border)
-            .rounded_xl()
-            .shadow_lg()
-            .p_4()
-            .gap_3()
+            .rounded_2xl()
+            .shadow(floating_shadows(theme.is_dark()))
+            .p_5()
+            .gap_3p5()
             .child(
                 h_flex()
                     .justify_between()

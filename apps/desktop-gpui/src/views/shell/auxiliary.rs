@@ -4,14 +4,16 @@
 
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::platform::default_quickbar_spec;
 use crate::state::{CreateTaskRequest, DesktopAppController};
+use crate::theme::ui_kit::{brand_mark, current_tokens, lucide, status_pill};
 
 use super::viewmodel::{
     QuickBarMode, QuickBarViewModel, QuickDispatchRunMode, StatusTone, build_tray_popover_model,
@@ -181,21 +183,23 @@ impl QuickBarWindow {
 
 impl Render for QuickBarWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let bg = theme.popover;
-        let card_bg = theme.secondary;
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let primary = theme.primary;
-        let accent = theme.accent;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let is_dark = tokens.mode.is_dark();
+        let bg = p.surface_floating.to_hsla();
+        let card_bg = p.surface_sunken.to_hsla();
+        let muted = p.text_secondary.to_hsla();
+        let tertiary = p.text_tertiary.to_hsla();
+        let primary = p.brand.to_hsla();
+        let accent = p.accent.to_hsla();
 
         v_flex()
             .size_full()
             .bg(bg)
             .border_1()
-            .border_color(border)
-            .rounded_xl()
-            .p_3()
+            .border_color(p.border_strong.to_hsla())
+            .rounded_2xl()
+            .p_4()
             .gap_3()
             .child(
                 h_flex()
@@ -205,25 +209,28 @@ impl Render for QuickBarWindow {
                         h_flex()
                             .gap_2()
                             .items_center()
+                            .child(brand_mark(18.0, is_dark))
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Mangosteen QuickBar"),
+                                    .text_color(p.text_primary.to_hsla())
+                                    .child("快速派发"),
                             )
-                            .child(div().text_xs().text_color(muted).child(format!(
-                                "{}/{} 设备在线",
+                            .child(div().text_xs().text_color(tertiary).child(format!(
+                                "{}/{} 在线",
                                 self.vm.online_source_count, self.vm.total_source_count
                             ))),
                     )
                     .child(
                         h_flex()
-                            .gap_1()
+                            .gap_1p5()
+                            .items_center()
                             .child(
                                 Button::new("qb-mode-dispatch")
                                     .xsmall()
                                     .when(self.vm.mode == QuickBarMode::Dispatch, |b| b.primary())
-                                    .when(self.vm.mode != QuickBarMode::Dispatch, |b| b.outline())
+                                    .when(self.vm.mode != QuickBarMode::Dispatch, |b| b.ghost())
                                     .label("派发任务")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.vm.mode = QuickBarMode::Dispatch;
@@ -234,7 +241,7 @@ impl Render for QuickBarWindow {
                                 Button::new("qb-mode-switch")
                                     .xsmall()
                                     .when(self.vm.mode == QuickBarMode::SwitchTask, |b| b.primary())
-                                    .when(self.vm.mode != QuickBarMode::SwitchTask, |b| b.outline())
+                                    .when(self.vm.mode != QuickBarMode::SwitchTask, |b| b.ghost())
                                     .label("切换任务")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.vm.mode = QuickBarMode::SwitchTask;
@@ -242,33 +249,38 @@ impl Render for QuickBarWindow {
                                     })),
                             )
                             .child(
-                                Button::new("qb-close")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("关闭")
+                                div()
+                                    .id("qb-close")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.0))
+                                    .rounded_md()
+                                    .hover(move |s| s.bg(accent))
                                     .on_click(cx.listener(|this, _, window, _| {
                                         this.controller.set_quickbar_open(false);
                                         window.remove_window();
-                                    })),
+                                    }))
+                                    .child(lucide(LucideIcon::X, 13.5, muted)),
                             ),
                     ),
             )
             .when_some(self.vm.status_banner.clone(), |col, (msg, tone)| {
-                let color = match tone {
-                    StatusTone::Danger => theme.danger,
-                    StatusTone::Warning => theme.warning,
-                    StatusTone::Success => theme.success,
-                    _ => theme.info,
+                let (b_bg, b_fg) = match tone {
+                    StatusTone::Danger => (p.danger.soft.to_hsla(), p.danger.text.to_hsla()),
+                    StatusTone::Warning => (p.warning.soft.to_hsla(), p.warning.text.to_hsla()),
+                    StatusTone::Success => (p.success.soft.to_hsla(), p.success.text.to_hsla()),
+                    _ => (p.info.soft.to_hsla(), p.info.text.to_hsla()),
                 };
                 col.child(
                     div()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(color)
+                        .px_3()
+                        .py_1p5()
+                        .rounded_lg()
+                        .bg(b_bg)
                         .text_xs()
-                        .text_color(color)
+                        .text_color(b_fg)
                         .child(msg),
                 )
             })
@@ -441,11 +453,15 @@ impl TrayPopoverWindow {
 
 impl Render for TrayPopoverWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let bg = theme.popover;
-        let card_bg = theme.secondary;
-        let border = theme.border;
-        let muted = theme.muted_foreground;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let is_dark = tokens.mode.is_dark();
+        let bg = p.surface_floating.to_hsla();
+        let card_bg = p.surface_sunken.to_hsla();
+        let border = p.border.to_hsla();
+        let accent = p.accent.to_hsla();
+        let muted = p.text_secondary.to_hsla();
+        let tertiary = p.text_tertiary.to_hsla();
 
         let snap = self.controller.ui_snapshot();
         let vm = build_tray_popover_model(&snap);
@@ -454,24 +470,39 @@ impl Render for TrayPopoverWindow {
             .size_full()
             .bg(bg)
             .border_1()
-            .border_color(border)
-            .rounded_xl()
-            .p_3()
+            .border_color(p.border_strong.to_hsla())
+            .rounded_2xl()
+            .p_4()
             .gap_3()
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Mangosteen · {} 待处理", vm.badge_count)),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(brand_mark(18.0, is_dark))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary.to_hsla())
+                                    .child("Mangosteen"),
+                            )
+                            .when(vm.badge_count > 0, |r| {
+                                r.child(status_pill(
+                                    format!("{} 待处理", vm.badge_count),
+                                    p.warning.soft.to_hsla(),
+                                    p.warning.text.to_hsla(),
+                                    Some(p.warning.raw.to_hsla()),
+                                ))
+                            }),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(muted)
+                            .text_color(tertiary)
                             .child(vm.connection_pill.label.clone()),
                     ),
             )
@@ -486,14 +517,14 @@ impl Render for TrayPopoverWindow {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(muted)
-                            .child(format!("待处理收件箱 ({})", vm.attention_items.len())),
+                            .text_color(tertiary)
+                            .child(format!("待处理 ({})", vm.attention_items.len())),
                     )
                     .when(vm.attention_items.is_empty(), |col| {
                         col.child(
                             div()
-                                .p_2()
-                                .rounded_md()
+                                .p_3()
+                                .rounded_xl()
                                 .bg(card_bg)
                                 .text_xs()
                                 .text_color(muted)
@@ -507,13 +538,13 @@ impl Render for TrayPopoverWindow {
                         h_flex()
                             .id(SharedString::from(format!("tray-att-{}", item.task_id)))
                             .cursor_pointer()
-                            .p_2()
-                            .rounded_md()
+                            .p_2p5()
+                            .rounded_xl()
                             .bg(card_bg)
-                            .border_1()
-                            .border_color(border)
+                            .hover(move |s| s.bg(accent))
                             .justify_between()
                             .items_center()
+                            .gap_2()
                             .on_click(cx.listener(move |this, _, window, _| {
                                 this.controller.select_task(
                                     Some(pid.clone()),
@@ -525,55 +556,78 @@ impl Render for TrayPopoverWindow {
                             .child(
                                 v_flex()
                                     .min_w_0()
-                                    .child(div().text_xs().truncate().child(item.title))
+                                    .flex_1()
+                                    .gap_0p5()
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(muted)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary.to_hsla())
+                                            .truncate()
+                                            .child(item.title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(tertiary)
                                             .truncate()
                                             .child(item.subtitle),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.warning)
-                                    .child(item.badge_label),
-                            )
+                            .child(status_pill(
+                                item.badge_label,
+                                p.warning.soft.to_hsla(),
+                                p.warning.text.to_hsla(),
+                                None,
+                            ))
                     }))
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(muted)
-                            .pt_1()
-                            .child(format!("设备状态 ({})", vm.devices.len())),
+                            .text_color(tertiary)
+                            .pt_1p5()
+                            .child(format!("设备 ({})", vm.devices.len())),
                     )
                     .children(vm.devices.into_iter().map(|dev| {
+                        let (s_bg, s_fg, s_dot) = match dev.tone {
+                            StatusTone::Success => (
+                                p.success.soft.to_hsla(),
+                                p.success.text.to_hsla(),
+                                Some(p.success.raw.to_hsla()),
+                            ),
+                            StatusTone::Danger => (
+                                p.danger.soft.to_hsla(),
+                                p.danger.text.to_hsla(),
+                                Some(p.danger.raw.to_hsla()),
+                            ),
+                            StatusTone::Warning => (
+                                p.warning.soft.to_hsla(),
+                                p.warning.text.to_hsla(),
+                                Some(p.warning.raw.to_hsla()),
+                            ),
+                            _ => (card_bg, tertiary, None),
+                        };
                         h_flex()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_lg()
                             .bg(card_bg)
                             .justify_between()
-                            .child(div().text_xs().child(dev.name))
+                            .items_center()
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(match dev.tone {
-                                        StatusTone::Success => theme.success,
-                                        StatusTone::Danger => theme.danger,
-                                        StatusTone::Warning => theme.warning,
-                                        _ => muted,
-                                    })
-                                    .child(dev.status_label),
+                                    .text_color(p.text_primary.to_hsla())
+                                    .child(dev.name),
                             )
+                            .child(status_pill(dev.status_label, s_bg, s_fg, s_dot))
                     })),
             )
             // Bottom quick action bar
             .child(
                 h_flex()
-                    .pt_2()
+                    .pt_2p5()
                     .border_t_1()
                     .border_color(border)
                     .justify_between()

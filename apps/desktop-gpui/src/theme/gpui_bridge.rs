@@ -84,7 +84,7 @@ pub fn apply_mangosteen_theme(
         theme.colors.sidebar_primary_foreground = p.brand_foreground.to_hsla();
 
         theme.colors.title_bar = p.surface_navigator.to_hsla();
-        theme.colors.title_bar_border = p.border.to_hsla();
+        theme.colors.title_bar_border = gpui_kit::transparent_black();
         theme.colors.status_bar = p.surface_navigator.to_hsla();
         theme.colors.status_bar_border = p.border.to_hsla();
 
@@ -96,11 +96,12 @@ pub fn apply_mangosteen_theme(
         theme.colors.accent = p.accent.to_hsla();
         theme.colors.accent_foreground = p.accent_foreground.to_hsla();
 
-        // Primary / Secondary / Muted
-        theme.colors.primary = p.brand.to_hsla();
-        theme.colors.primary_foreground = p.brand_foreground.to_hsla();
-        theme.colors.primary_hover = p.brand.mix_srgb(p.text_primary, 88.0).to_hsla();
-        theme.colors.primary_active = p.brand.mix_srgb(p.text_primary, 80.0).to_hsla();
+        // Primary actions use crisp monochrome ink (`--primary`), keeping Plum `--brand`
+        // surgical for BrandMark, active indicators, links, and focus rings (`docs/design/principles.md`).
+        theme.colors.primary = p.primary.to_hsla();
+        theme.colors.primary_foreground = p.primary_foreground.to_hsla();
+        theme.colors.primary_hover = p.primary.mix_srgb(p.surface_paper, 86.0).to_hsla();
+        theme.colors.primary_active = p.primary.mix_srgb(p.surface_paper, 78.0).to_hsla();
 
         theme.colors.secondary = p.secondary.to_hsla();
         theme.colors.secondary_foreground = p.secondary_foreground.to_hsla();

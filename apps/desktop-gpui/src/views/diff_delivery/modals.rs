@@ -16,6 +16,7 @@ use gpui_kit::*;
 use mgs_protocol::{CascadeSyncStatus, TaskRewindMode};
 
 use crate::state::DesktopAppController;
+use crate::theme::ui_kit::floating_shadows;
 
 use super::model::{
     DeliveryActionMode, DeliveryDialogForm, DeliveryMergeStrategy, HandoffDialogForm,
@@ -284,28 +285,28 @@ impl Render for TaskDeliveryDialog {
         let busy = self.form.submitting || self.form.suggesting;
 
         v_flex()
-            .w(px(540.0))
+            .w(px(560.0))
             .max_w_full()
-            .max_h(px(640.0))
-            .rounded_lg()
+            .max_h(px(660.0))
+            .rounded_2xl()
             .bg(bg)
             .border_1()
             .border_color(border)
-            .shadow_lg()
+            .shadow(floating_shadows(theme.is_dark()))
             .overflow_hidden()
             // Header
             .child(
                 h_flex()
                     .w_full()
-                    .px_4()
-                    .py_3()
+                    .px_5()
+                    .py_3p5()
                     .border_b_1()
                     .border_color(border)
                     .justify_between()
                     .items_center()
                     .child(
                         div()
-                            .text_sm()
+                            .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("任务交付 · {}", mode.label())),
                     )
@@ -860,27 +861,28 @@ impl Render for TaskRewindDialog {
         let can_restore = self.form.can_restore_code_or_plan();
 
         v_flex()
-            .w(px(500.0))
+            .w(px(520.0))
             .max_w_full()
-            .rounded_lg()
+            .rounded_2xl()
             .bg(bg)
             .border_1()
             .border_color(border)
-            .shadow_lg()
+            .shadow(floating_shadows(theme.is_dark()))
             .overflow_hidden()
             .child(
                 h_flex()
                     .w_full()
-                    .px_4()
-                    .py_3()
+                    .px_5()
+                    .py_3p5()
                     .border_b_1()
                     .border_color(border)
                     .justify_between()
+                    .items_center()
                     .child(
                         div()
-                            .text_sm()
+                            .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("任务回退 (Rewind)"),
+                            .child("回退检查点"),
                     )
                     .child(
                         Button::new("rewind-close")
@@ -1288,28 +1290,29 @@ impl Render for TaskHandoffDialog {
         let origin = self.form.origin_mode;
 
         v_flex()
-            .w(px(540.0))
+            .w(px(560.0))
             .max_w_full()
-            .max_h(px(640.0))
-            .rounded_lg()
+            .max_h(px(660.0))
+            .rounded_2xl()
             .bg(bg)
             .border_1()
             .border_color(border)
-            .shadow_lg()
+            .shadow(floating_shadows(theme.is_dark()))
             .overflow_hidden()
             .child(
                 h_flex()
                     .w_full()
-                    .px_4()
-                    .py_3()
+                    .px_5()
+                    .py_3p5()
                     .border_b_1()
                     .border_color(border)
                     .justify_between()
+                    .items_center()
                     .child(
                         div()
-                            .text_sm()
+                            .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("交接新任务 (Handoff)"),
+                            .child("交接至新任务"),
                     )
                     .child(
                         Button::new("handoff-close")
@@ -1624,27 +1627,28 @@ impl Render for TaskPromoteDialog {
         let selected_id = self.form.target_project_id.clone();
 
         v_flex()
-            .w(px(500.0))
+            .w(px(520.0))
             .max_w_full()
-            .rounded_lg()
+            .rounded_2xl()
             .bg(bg)
             .border_1()
             .border_color(border)
-            .shadow_lg()
+            .shadow(floating_shadows(theme.is_dark()))
             .overflow_hidden()
             .child(
                 h_flex()
                     .w_full()
-                    .px_4()
-                    .py_3()
+                    .px_5()
+                    .py_3p5()
                     .border_b_1()
                     .border_color(border)
                     .justify_between()
+                    .items_center()
                     .child(
                         div()
-                            .text_sm()
+                            .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("转入项目 (Promote)"),
+                            .child("转入代码项目"),
                     )
                     .child(
                         Button::new("promote-close")

@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
@@ -16,9 +17,12 @@ use gpui_kit::*;
 use mgs_client::editors::OpenInEditorRequest;
 use mgs_protocol::project::GENERAL_WORKSPACE_ID;
 use mgs_protocol::runs::{ElicitationAction, ElicitationFieldKind, PendingElicitationItem};
-use mgs_protocol::task::{TaskDetail, TaskMessageRole};
+use mgs_protocol::task::{TaskDerivedStatus, TaskDetail, TaskMessageRole};
 
 use crate::state::{DesktopAppController, DesktopUiSnapshot, RightPanelTab, UpdateTaskMetaRequest};
+use crate::theme::ui_kit::{
+    brand_mark, composer_card_shadows, floating_shadows, lucide, status_pill,
+};
 use crate::theme::{MangosteenThemeGlobal, MangosteenThemeTokens};
 
 use super::artifacts::{
@@ -78,6 +82,7 @@ pub struct ChatStageView {
     active_elicitation_idx: usize,
     elicitation_inputs: HashMap<String, Entity<InputState>>,
     elicitation_custom_inputs: HashMap<String, Entity<InputState>>,
+    header_menu_open: bool,
     status_toast: Option<String>,
     _ui_watch_task: Task<()>,
     _detail_fetch_task: Option<Task<()>>,
@@ -92,9 +97,9 @@ impl ChatStageView {
     ) -> Self {
         let snapshot = controller.ui_snapshot();
         let title_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Rename task title…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入新的任务标题…"));
         let ask_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Ask a follow-up on selection…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("针对选中片段追问…"));
         let scroller_state = cx.new(|cx| MessageScrollerState::new(0, cx));
 
         let sub_title = cx.subscribe_in(
@@ -169,6 +174,7 @@ impl ChatStageView {
             active_elicitation_idx: 0,
             elicitation_inputs: HashMap::new(),
             elicitation_custom_inputs: HashMap::new(),
+            header_menu_open: false,
             status_toast: None,
             _ui_watch_task: ui_watch_task,
             _detail_fetch_task: None,
@@ -233,6 +239,7 @@ impl ChatStageView {
             self.task_detail = None;
             self.detail_error = None;
             self.header_model = None;
+            self.header_menu_open = false;
             self.md_cache.clear();
             self.feed_rows.clear();
             self.expanded_worklog_blocks.clear();
@@ -980,19 +987,23 @@ impl ChatStageView {
     ) -> AnyElement {
         let p = tokens.palette;
         let header_h = tokens.layout.quiet_header_height;
+        let accent = p.accent.to_hsla();
+        let text_primary = p.text_primary.to_hsla();
+        let text_secondary = p.text_secondary.to_hsla();
+        let text_tertiary = p.text_tertiary.to_hsla();
 
         let Some(header) = &self.header_model else {
             let empty_msg = if self.loading_detail {
-                "Loading task…".to_string()
+                "正在加载任务…".to_string()
             } else if let Some(err) = &self.detail_error {
                 err.clone()
             } else {
-                "Select or start a task".to_string()
+                "新建任务".to_string()
             };
             return h_flex()
                 .h(px(header_h))
                 .w_full()
-                .px_4()
+                .px_5()
                 .items_center()
                 .justify_between()
                 .bg(p.surface_paper.to_hsla())
@@ -1001,210 +1012,302 @@ impl ChatStageView {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(p.text_secondary.to_hsla())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_secondary)
                         .child(empty_msg),
                 )
                 .into_any_element();
         };
 
         let (pill_bg, pill_fg) = self.status_pill_colors(header.status_tone, tokens);
+        let status_dot_color = match header.status_tone {
+            StatusPillTone::Brand => p.brand.to_hsla(),
+            StatusPillTone::Info => p.info.raw.to_hsla(),
+            StatusPillTone::Success => p.success.raw.to_hsla(),
+            StatusPillTone::Warning => p.warning.raw.to_hsla(),
+            StatusPillTone::Danger => p.danger.raw.to_hsla(),
+            StatusPillTone::Neutral => text_tertiary,
+        };
+        let status_zh = match header.derived_status {
+            TaskDerivedStatus::NeedsAttention => Some("待确认"),
+            TaskDerivedStatus::Running => Some("运行中"),
+            TaskDerivedStatus::ChecksFailed => Some("检查失败"),
+            TaskDerivedStatus::ReviewConcern => Some("审查建议"),
+            TaskDerivedStatus::ReadyToDeliver => Some("可交付"),
+            TaskDerivedStatus::Closed => Some("已关闭"),
+            TaskDerivedStatus::Idle => None,
+        };
         let right_open = self.snapshot.navigation.right_panel_open;
+        let has_signals =
+            header.has_diff_changes() || header.checks_badge.is_some() || !header.is_closed;
 
         h_flex()
             .id("mgs-chat-task-header")
             .h(px(header_h))
             .w_full()
             .px_4()
-            .gap_2()
+            .gap_3()
             .items_center()
             .justify_between()
             .bg(p.surface_paper.to_hsla())
             .border_b_1()
             .border_color(p.border.to_hsla())
-            // Left: Title + Branch badge + Derived Status pill + Model/Effort badge
+            // Left: Project breadcrumb / Inline-editable Title + compact Branch pill + non-idle Status pill
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .items_center()
                     .gap_2()
+                    .when(!header.is_general, |row| {
+                        row.when_some(header.project_name.clone(), |r, pname| {
+                            r.child(
+                                div()
+                                    .max_w(px(120.0))
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_tertiary)
+                                    .child(pname),
+                            )
+                            .child(div().text_xs().text_color(text_tertiary).child("/"))
+                        })
+                    })
                     .child(if header.editing_title {
                         div()
                             .w(px(260.0))
-                            .child(Input::new(&self.title_input))
+                            .child(Input::new(&self.title_input).small())
                             .into_any_element()
                     } else {
-                        Button::new("chat-header-title-btn")
-                            .xsmall()
-                            .ghost()
-                            .label(header.title.clone())
+                        div()
+                            .id("chat-header-title-btn")
+                            .cursor_pointer()
+                            .min_w_0()
+                            .truncate()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_md()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_primary)
+                            .hover(move |s| s.bg(accent))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.begin_inline_title_edit(window, cx);
                             }))
+                            .child(header.title.clone())
                             .into_any_element()
                     })
                     .when_some(header.branch_badge.clone(), |row, badge| {
                         row.child(
-                            div()
+                            h_flex()
+                                .max_w(px(180.0))
                                 .px_2()
                                 .py_0p5()
+                                .gap_1()
+                                .items_center()
                                 .rounded_md()
                                 .bg(p.surface_sunken.to_hsla())
                                 .border_1()
                                 .border_color(p.border.to_hsla())
-                                .text_xs()
-                                .text_color(p.text_secondary.to_hsla())
-                                .child(badge),
+                                .child(lucide(
+                                    if header.is_general {
+                                        LucideIcon::MessageSquare
+                                    } else {
+                                        LucideIcon::GitBranch
+                                    },
+                                    11.5,
+                                    text_tertiary,
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(text_secondary)
+                                        .child(if header.is_general {
+                                            "通用对话".to_string()
+                                        } else {
+                                            badge
+                                        }),
+                                ),
                         )
                     })
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(pill_bg)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pill_fg)
-                            .child(header.status_label),
-                    )
-                    .when_some(header.model_badge.as_ref(), |row, mb| {
-                        row.child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(p.surface_sunken.to_hsla())
-                                .text_xs()
-                                .text_color(p.text_tertiary.to_hsla())
-                                .child(mb.display_label()),
-                        )
+                    .when_some(status_zh, |row, label| {
+                        row.child(status_pill(label, pill_bg, pill_fg, Some(status_dot_color)))
                     }),
             )
-            // Right: Diff/Checks pills + Open-in Editor/Terminal/Folder + Quick Actions
+            // Right: Unified Recessed Signals Capsule + Pin + Overflow Menu + Inspector Toggle
             .child(
                 h_flex()
                     .items_center()
-                    .gap_1()
-                    .when(header.has_diff_changes(), |row| {
-                        let diff_label = format!("+{} -{}", header.additions, header.deletions);
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .when(has_signals, |row| {
+                        let paper = p.surface_paper.to_hsla();
                         row.child(
-                            Button::new("chat-header-diff-pill")
-                                .xsmall()
-                                .outline()
-                                .label(diff_label)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.set_right_panel_open(true);
-                                    this.controller.set_right_panel_tab(RightPanelTab::Diff);
-                                    cx.notify();
-                                })),
+                            h_flex()
+                                .h(px(28.0))
+                                .p_0p5()
+                                .gap_0p5()
+                                .items_center()
+                                .rounded_lg()
+                                .bg(p.surface_sunken.to_hsla())
+                                .border_1()
+                                .border_color(p.border.to_hsla())
+                                .when(header.has_diff_changes(), |cap| {
+                                    cap.child(
+                                        h_flex()
+                                            .id("chat-header-diff-pill")
+                                            .cursor_pointer()
+                                            .h(px(22.0))
+                                            .px_2()
+                                            .gap_1()
+                                            .items_center()
+                                            .rounded_md()
+                                            .hover(move |s| s.bg(paper))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.controller.set_right_panel_open(true);
+                                                this.controller
+                                                    .set_right_panel_tab(RightPanelTab::Diff);
+                                                cx.notify();
+                                            }))
+                                            .child(lucide(
+                                                LucideIcon::FileDiff,
+                                                12.0,
+                                                text_tertiary,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.success.text.to_hsla())
+                                                    .child(format!("+{}", header.additions)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.danger.text.to_hsla())
+                                                    .child(format!("−{}", header.deletions)),
+                                            ),
+                                    )
+                                })
+                                .when_some(header.checks_badge.as_ref(), |cap, chk| {
+                                    let chk_icon = if chk.all_passed {
+                                        LucideIcon::CircleCheck
+                                    } else {
+                                        LucideIcon::CircleX
+                                    };
+                                    let chk_color = if !chk.all_passed {
+                                        p.danger.text.to_hsla()
+                                    } else if chk.stale {
+                                        p.warning.text.to_hsla()
+                                    } else {
+                                        p.success.text.to_hsla()
+                                    };
+                                    let chk_label = if !chk.all_passed {
+                                        "检查失败".to_string()
+                                    } else if chk.stale {
+                                        "检查·过期".to_string()
+                                    } else if chk.partial {
+                                        format!(
+                                            "检查 {}/{}",
+                                            chk.verified_count, chk.total_applicable
+                                        )
+                                    } else {
+                                        "检查通过".to_string()
+                                    };
+                                    cap.child(
+                                        h_flex()
+                                            .id("chat-header-checks-pill")
+                                            .cursor_pointer()
+                                            .h(px(22.0))
+                                            .px_2()
+                                            .gap_1()
+                                            .items_center()
+                                            .rounded_md()
+                                            .hover(move |s| s.bg(paper))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.controller.set_right_panel_open(true);
+                                                this.controller
+                                                    .set_right_panel_tab(RightPanelTab::Checks);
+                                                cx.notify();
+                                            }))
+                                            .child(lucide(chk_icon, 12.0, chk_color))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(chk_color)
+                                                    .child(chk_label),
+                                            ),
+                                    )
+                                })
+                                .when(!header.is_closed, |cap| {
+                                    let is_gen = header.is_general;
+                                    let highlight = !is_gen
+                                        && (header.has_diff_changes()
+                                            || header.derived_status
+                                                == TaskDerivedStatus::ReadyToDeliver);
+                                    cap.child(
+                                        h_flex()
+                                            .id(if is_gen {
+                                                "chat-action-promote"
+                                            } else {
+                                                "chat-action-deliver"
+                                            })
+                                            .cursor_pointer()
+                                            .h(px(22.0))
+                                            .px_2()
+                                            .gap_1()
+                                            .items_center()
+                                            .rounded_md()
+                                            .bg(if highlight {
+                                                p.brand_soft.to_hsla()
+                                            } else {
+                                                gpui_kit::transparent_black()
+                                            })
+                                            .hover(move |s| s.bg(paper))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.controller.request_code_dialog(if is_gen {
+                                                    "promote"
+                                                } else {
+                                                    "deliver"
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if highlight {
+                                                        p.brand_text.to_hsla()
+                                                    } else {
+                                                        text_primary
+                                                    })
+                                                    .child(if is_gen { "转入项目" } else { "交付" }),
+                                            ),
+                                    )
+                                }),
                         )
-                    })
-                    .when_some(header.checks_badge.as_ref(), |row, chk| {
-                        row.child(
-                            Button::new("chat-header-checks-pill")
-                                .xsmall()
-                                .outline()
-                                .label(chk.label())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.set_right_panel_open(true);
-                                    this.controller.set_right_panel_tab(RightPanelTab::Checks);
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(
-                        header.worktree_path.is_some() && !header.is_general,
-                        |row| {
-                            row.child(
-                                Button::new("chat-open-editor")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Editor")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_worktree_in_editor(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("chat-open-terminal")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Terminal")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_worktree_in_terminal(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("chat-open-folder")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Folder")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.reveal_worktree_folder(cx);
-                                    })),
-                            )
-                        },
-                    )
-                    .child(
-                        Button::new("chat-action-pin")
-                            .xsmall()
-                            .ghost()
-                            .label(if header.is_pinned { "Unpin" } else { "Pin" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_pin_task(cx);
-                            })),
-                    )
-                    .when(!header.is_closed, |row| {
-                        row.child(
-                            Button::new("chat-action-rewind")
-                                .xsmall()
-                                .ghost()
-                                .label("Rewind")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.request_code_dialog("rewind");
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("chat-action-handoff")
-                                .xsmall()
-                                .ghost()
-                                .label("Handoff")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.request_code_dialog("handoff");
-                                    cx.notify();
-                                })),
-                        )
-                        .child(if header.is_general {
-                            Button::new("chat-action-promote")
-                                .xsmall()
-                                .outline()
-                                .label("Promote")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.request_code_dialog("promote");
-                                    cx.notify();
-                                }))
-                        } else {
-                            Button::new("chat-action-deliver")
-                                .xsmall()
-                                .primary()
-                                .label("Deliver")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.request_code_dialog("deliver");
-                                    cx.notify();
-                                }))
-                        })
                     })
                     .when(!header.promoted_to.is_empty(), |row| {
                         row.children(header.promoted_to.iter().enumerate().map(|(ix, rec)| {
                             let target_pid = rec.profile_id.clone();
                             let target_proj = rec.project_id.clone();
                             let target_tid = rec.task_id.clone();
-                            let label = format!("↗ {}: {}", rec.project_name, rec.task_title);
-                            Button::new(("chat-promoted-link", ix))
-                                .xsmall()
-                                .outline()
-                                .label(label)
+                            let label = format!("↗ {}", rec.project_name);
+                            h_flex()
+                                .id(("chat-promoted-link", ix))
+                                .cursor_pointer()
+                                .h(px(26.0))
+                                .px_2()
+                                .rounded_md()
+                                .bg(p.brand_soft.to_hsla())
+                                .items_center()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.brand_text.to_hsla())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let fallback_pid =
                                         this.snapshot.navigation.selected_profile_id.clone();
@@ -1215,33 +1318,267 @@ impl ChatStageView {
                                     );
                                     cx.notify();
                                 }))
+                                .child(label)
                         }))
                     })
                     .child(
-                        Button::new("chat-action-close-reopen")
-                            .xsmall()
-                            .ghost()
-                            .label(if header.is_closed { "Reopen" } else { "Close" })
+                        div()
+                            .id("chat-action-pin")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.0))
+                            .rounded_md()
+                            .bg(if header.is_pinned {
+                                p.brand_soft.to_hsla()
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(move |s| s.bg(accent))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_close_or_reopen(cx);
-                            })),
+                                this.toggle_pin_task(cx);
+                            }))
+                            .child(lucide(
+                                if header.is_pinned {
+                                    LucideIcon::PinOff
+                                } else {
+                                    LucideIcon::Pin
+                                },
+                                14.5,
+                                if header.is_pinned {
+                                    p.brand_text.to_hsla()
+                                } else {
+                                    text_secondary
+                                },
+                            )),
                     )
                     .child(
-                        Button::new("chat-toggle-inspector")
-                            .xsmall()
-                            .outline()
-                            .label(if right_open {
-                                "Hide Panel"
+                        div()
+                            .id("chat-header-overflow-btn")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.0))
+                            .rounded_md()
+                            .bg(if self.header_menu_open {
+                                accent
                             } else {
-                                "Inspector"
+                                gpui_kit::transparent_black()
                             })
+                            .hover(move |s| s.bg(accent))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.header_menu_open = !this.header_menu_open;
+                                cx.notify();
+                            }))
+                            .child(lucide(LucideIcon::Ellipsis, 15.0, text_secondary)),
+                    )
+                    .child(
+                        div()
+                            .id("chat-toggle-inspector")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.0))
+                            .rounded_md()
+                            .bg(if right_open {
+                                accent
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(move |s| s.bg(accent))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.controller.set_right_panel_open(!right_open);
                                 cx.notify();
-                            })),
+                            }))
+                            .child(lucide(
+                                if right_open {
+                                    LucideIcon::PanelRightClose
+                                } else {
+                                    LucideIcon::PanelRight
+                                },
+                                15.0,
+                                if right_open {
+                                    p.brand_text.to_hsla()
+                                } else {
+                                    text_secondary
+                                },
+                            )),
                     ),
             )
             .into_any_element()
+    }
+
+    fn render_header_overflow_menu(
+        &self,
+        tokens: &MangosteenThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.header_menu_open {
+            return None;
+        }
+        let header = self.header_model.as_ref()?;
+        let p = tokens.palette;
+        let is_dark = tokens.mode.is_dark();
+        let accent = p.accent.to_hsla();
+        let text_primary = p.text_primary.to_hsla();
+        let text_secondary = p.text_secondary.to_hsla();
+        let has_wt = header.worktree_path.is_some() && !header.is_general;
+        let is_closed = header.is_closed;
+
+        let mut menu = v_flex()
+            .id("chat-header-overflow-menu")
+            .absolute()
+            .top(px(tokens.layout.quiet_header_height + 4.0))
+            .right(px(16.0))
+            .w(px(208.0))
+            .p_1p5()
+            .gap_0p5()
+            .rounded_xl()
+            .bg(p.surface_floating.to_hsla())
+            .border_1()
+            .border_color(p.border_strong.to_hsla())
+            .shadow(floating_shadows(is_dark));
+
+        if has_wt {
+            menu = menu
+                .child(
+                    h_flex()
+                        .id("menu-open-editor")
+                        .cursor_pointer()
+                        .h(px(30.0))
+                        .px_2p5()
+                        .gap_2()
+                        .rounded_md()
+                        .items_center()
+                        .hover(move |s| s.bg(accent))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.header_menu_open = false;
+                            this.open_worktree_in_editor(cx);
+                        }))
+                        .child(lucide(LucideIcon::ExternalLink, 13.5, text_secondary))
+                        .child(div().text_xs().text_color(text_primary).child("在编辑器中打开")),
+                )
+                .child(
+                    h_flex()
+                        .id("menu-open-terminal")
+                        .cursor_pointer()
+                        .h(px(30.0))
+                        .px_2p5()
+                        .gap_2()
+                        .rounded_md()
+                        .items_center()
+                        .hover(move |s| s.bg(accent))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.header_menu_open = false;
+                            this.open_worktree_in_terminal(cx);
+                        }))
+                        .child(lucide(LucideIcon::Terminal, 13.5, text_secondary))
+                        .child(div().text_xs().text_color(text_primary).child("在终端中打开")),
+                )
+                .child(
+                    h_flex()
+                        .id("menu-open-folder")
+                        .cursor_pointer()
+                        .h(px(30.0))
+                        .px_2p5()
+                        .gap_2()
+                        .rounded_md()
+                        .items_center()
+                        .hover(move |s| s.bg(accent))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.header_menu_open = false;
+                            this.reveal_worktree_folder(cx);
+                        }))
+                        .child(lucide(LucideIcon::Folder, 13.5, text_secondary))
+                        .child(div().text_xs().text_color(text_primary).child("在访达中显示")),
+                )
+                .child(div().my_1().h(px(1.0)).w_full().bg(p.border.to_hsla()));
+        }
+
+        if !is_closed {
+            menu = menu
+                .child(
+                    h_flex()
+                        .id("menu-rewind")
+                        .cursor_pointer()
+                        .h(px(30.0))
+                        .px_2p5()
+                        .gap_2()
+                        .rounded_md()
+                        .items_center()
+                        .hover(move |s| s.bg(accent))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.header_menu_open = false;
+                            this.controller.request_code_dialog("rewind");
+                            cx.notify();
+                        }))
+                        .child(lucide(LucideIcon::RotateCcw, 13.5, text_secondary))
+                        .child(div().text_xs().text_color(text_primary).child("回退检查点")),
+                )
+                .child(
+                    h_flex()
+                        .id("menu-handoff")
+                        .cursor_pointer()
+                        .h(px(30.0))
+                        .px_2p5()
+                        .gap_2()
+                        .rounded_md()
+                        .items_center()
+                        .hover(move |s| s.bg(accent))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.header_menu_open = false;
+                            this.controller.request_code_dialog("handoff");
+                            cx.notify();
+                        }))
+                        .child(lucide(LucideIcon::Share2, 13.5, text_secondary))
+                        .child(div().text_xs().text_color(text_primary).child("交接至新任务")),
+                )
+                .child(div().my_1().h(px(1.0)).w_full().bg(p.border.to_hsla()));
+        }
+
+        menu = menu.child(
+            h_flex()
+                .id("menu-close-reopen")
+                .cursor_pointer()
+                .h(px(30.0))
+                .px_2p5()
+                .gap_2()
+                .rounded_md()
+                .items_center()
+                .hover(move |s| s.bg(accent))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.header_menu_open = false;
+                    this.toggle_close_or_reopen(cx);
+                }))
+                .child(lucide(
+                    if is_closed {
+                        LucideIcon::RotateCcw
+                    } else {
+                        LucideIcon::Archive
+                    },
+                    13.5,
+                    if is_closed {
+                        text_secondary
+                    } else {
+                        p.danger.text.to_hsla()
+                    },
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if is_closed {
+                            text_primary
+                        } else {
+                            p.danger.text.to_hsla()
+                        })
+                        .child(if is_closed { "重新打开任务" } else { "关闭任务" }),
+                ),
+        );
+
+        Some(menu.into_any_element())
     }
 
     fn render_worklog_step_row(
@@ -1252,39 +1589,43 @@ impl ChatStageView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = tokens.palette;
+        let accent = p.accent.to_hsla();
         let row_h = tokens.density.tool_summary_row_height;
         let status_dot = match step.status {
-            StepStatus::Running => p.info.solid.to_hsla(),
-            StepStatus::Done => p.success.solid.to_hsla(),
-            StepStatus::Error => p.danger.solid.to_hsla(),
+            StepStatus::Running => p.info.raw.to_hsla(),
+            StepStatus::Done => p.success.raw.to_hsla(),
+            StepStatus::Error => p.danger.raw.to_hsla(),
         };
         let detail_model = StepDetailModel::from_step(step, child_count);
         let step_id = step.id.clone();
 
         h_flex()
             .id(SharedString::from(format!("step-row-{step_id}")))
+            .cursor_pointer()
             .h(px(row_h))
             .w_full()
-            .px_2()
+            .px_2p5()
             .gap_2()
             .items_center()
             .justify_between()
             .rounded_md()
-            .bg(p.surface_sunken.to_hsla())
-            .border_1()
-            .border_color(p.border.to_hsla())
+            .hover(move |s| s.bg(accent))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected_step_detail = Some(detail_model.clone());
+                cx.notify();
+            }))
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .child(div().size(px(6.0)).rounded_full().bg(status_dot))
+                    .child(div().size(px(5.5)).rounded_full().flex_shrink_0().bg(status_dot))
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_secondary.to_hsla())
+                            .text_color(p.text_tertiary.to_hsla())
                             .child(get_step_category_label(step)),
                     )
                     .child(
@@ -1293,14 +1634,14 @@ impl ChatStageView {
                             .min_w_0()
                             .truncate()
                             .text_xs()
-                            .text_color(p.text_primary.to_hsla())
+                            .text_color(p.text_secondary.to_hsla())
                             .child(step.title.clone()),
                     ),
             )
             .child(
                 h_flex()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .when_some(format_duration_ms(step.duration_ms), |r, dur| {
                         r.child(
                             div()
@@ -1309,16 +1650,7 @@ impl ChatStageView {
                                 .child(dur),
                         )
                     })
-                    .child(
-                        Button::new(SharedString::from(format!("inspect-step-{step_id}")))
-                            .xsmall()
-                            .ghost()
-                            .label("Inspect")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_step_detail = Some(detail_model.clone());
-                                cx.notify();
-                            })),
-                    ),
+                    .child(lucide(LucideIcon::Eye, 12.5, p.text_tertiary.to_hsla())),
             )
             .into_any_element()
     }
@@ -1587,58 +1919,77 @@ impl ChatStageView {
 
         h_flex()
             .w_full()
-            .px_3()
-            .py_2()
-            .rounded_lg()
-            .bg(p.surface_sunken.to_hsla())
+            .px_3p5()
+            .py_2p5()
+            .rounded_xl()
+            .bg(p.surface_raised.to_hsla())
             .border_1()
             .border_color(p.border.to_hsla())
             .justify_between()
             .items_center()
             .gap_3()
             .child(
-                v_flex()
+                h_flex()
                     .min_w_0()
                     .flex_1()
-                    .gap_0p5()
+                    .items_center()
+                    .gap_2p5()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary.to_hsla())
-                            .child(card.title.clone()),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(30.0))
+                            .rounded_lg()
+                            .bg(p.brand_soft.to_hsla())
+                            .flex_shrink_0()
+                            .child(lucide(LucideIcon::Code, 14.5, p.brand_text.to_hsla())),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_secondary.to_hsla())
-                            .child(format!(
-                                "HTML Artifact · {} lines{} · 0 WebViews inline",
-                                card.line_count,
-                                if card.is_unclosed_streaming {
-                                    " (streaming…)"
-                                } else if card.needs_chart_js {
-                                    " · Chart.js"
-                                } else {
-                                    ""
-                                }
-                            )),
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary.to_hsla())
+                                    .truncate()
+                                    .child(card.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary.to_hsla())
+                                    .child(format!(
+                                        "交互预览 · {} 行{}",
+                                        card.line_count,
+                                        if card.is_unclosed_streaming {
+                                            " (生成中…)"
+                                        } else if card.needs_chart_js {
+                                            " · Chart.js"
+                                        } else {
+                                            ""
+                                        }
+                                    )),
+                            ),
                     ),
             )
             .child(
                 h_flex()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .child(
                         Button::new(SharedString::from(format!("artifact-copy-{id}")))
                             .xsmall()
                             .ghost()
-                            .label("Copy HTML")
+                            .label("复制源码")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     code_for_copy.clone(),
                                 ));
-                                this.status_toast = Some("Copied HTML artifact".to_string());
+                                this.status_toast = Some("已复制 HTML 源码".to_string());
                                 cx.notify();
                             })),
                     )
@@ -1646,7 +1997,7 @@ impl ChatStageView {
                         Button::new(SharedString::from(format!("artifact-inspector-{id}")))
                             .xsmall()
                             .primary()
-                            .label("Preview in Inspector")
+                            .label("在检查器预览")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_artifact_in_inspector(card_for_open.clone(), cx);
                             })),
@@ -1721,12 +2072,13 @@ impl ChatStageView {
             .max_w(px(tokens.density.reading_column_width))
             .mx_auto()
             .mb_2()
-            .p_3()
-            .gap_2()
-            .rounded_lg()
+            .p_4()
+            .gap_3()
+            .rounded_2xl()
             .bg(p.surface_raised.to_hsla())
             .border_1()
-            .border_color(border_color);
+            .border_color(border_color)
+            .shadow(composer_card_shadows(tokens.mode.is_dark()));
 
         // Card header + pager + collapse
         container = container.child(
@@ -2165,10 +2517,12 @@ impl Render for ChatStageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.theme_tokens(cx);
         let p = tokens.palette;
+        let is_dark = tokens.mode.is_dark();
         let max_reading_w = tokens.density.max_reading_width;
         let reading_col_w = tokens.density.reading_column_width;
 
         let header_el = self.render_task_header(&tokens, cx);
+        let overflow_menu_el = self.render_header_overflow_menu(&tokens, cx);
         let elicitation_el = self.render_elicitation_deck(&tokens, window, cx);
         let step_detail_el = self
             .selected_step_detail
@@ -2177,467 +2531,645 @@ impl Render for ChatStageView {
 
         let jump_pill_label = self.scroll_follow.jump_pill_label();
         let view_handle = cx.entity().clone();
-
-        // Snapshot minimal data needed for the virtualized MessageScroller callback.
         let row_count = self.feed_rows.len();
 
-        v_flex()
-            .id("mgs-chat-stage")
+        div()
+            .relative()
             .size_full()
             .bg(p.surface_paper.to_hsla())
-            // 1. TaskHeader bar
-            .child(header_el)
-            // Optional transient toast banner
-            .when_some(self.status_toast.clone(), |col, msg| {
-                col.child(
-                    h_flex()
-                        .w_full()
-                        .px_4()
-                        .py_1()
-                        .bg(p.surface_sunken.to_hsla())
-                        .border_b_1()
-                        .border_color(p.border.to_hsla())
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_secondary.to_hsla())
-                                .child(msg),
-                        )
-                        .child(
-                            Button::new("chat-dismiss-toast")
-                                .xsmall()
-                                .ghost()
-                                .label("Dismiss")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.status_toast = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            // 2. Center MessageFeed (60Hz streaming Markdown via MessageScroller + TextView)
             .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(if row_count == 0 {
-                        v_flex()
-                            .size_full()
-                            .items_center()
-                            .justify_center()
-                            .p_6()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary.to_hsla())
-                                    .child(if self.loaded_task_key.is_some() {
-                                        "Ready for your next turn"
-                                    } else {
-                                        "Start a new task or select one from the sidebar"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_secondary.to_hsla())
-                                    .child("Type below or use /plan, /review, /check, /ask, or @file mentions."),
-                            )
-                            .into_any_element()
-                    } else {
-                        MessageScroller::new(
-                            "mgs-message-feed-scroller",
-                            self.scroller_state.clone(),
-                            move |ix, _window, cx| {
-                                let tokens = MangosteenThemeGlobal::try_global(cx)
-                                    .map(|g| g.tokens.clone())
-                                    .unwrap_or_else(|| {
-                                        if cx.theme().is_dark() {
-                                            MangosteenThemeTokens::dark()
-                                        } else {
-                                            MangosteenThemeTokens::light()
-                                        }
-                                    });
-                                let p = tokens.palette;
-                                let (
-                                    row_key,
-                                    role,
-                                    model_label,
-                                    streaming,
-                                    blocks,
-                                    md_state,
-                                    raw_md,
-                                    artifacts,
-                                    expanded_set,
-                                ) = {
-                                    let view = view_handle.read(cx);
-                                    let Some(row) = view.feed_rows.get(ix) else {
-                                        return div().into_any_element();
-                                    };
-                                    (
-                                        row.key.clone(),
-                                        row.role,
-                                        row.model_label.clone(),
-                                        row.streaming,
-                                        row.blocks.clone(),
-                                        row.md_state.clone(),
-                                        row.markdown_text.clone(),
-                                        row.artifacts.clone(),
-                                        view.expanded_worklog_blocks.clone(),
-                                    )
-                                };
-
-                                let role_label = match role {
-                                    TaskMessageRole::User => "You",
-                                    TaskMessageRole::Assistant => "Assistant",
-                                    TaskMessageRole::Reviewer => "Reviewer",
-                                    TaskMessageRole::System => "System",
-                                };
-                                let is_user = role == TaskMessageRole::User;
-                                let vh_quote = view_handle.clone();
-                                let quote_text = raw_md.clone();
-
-                                let mut col = v_flex()
-                                    .w_full()
-                                    .max_w(px(max_reading_w))
-                                    .mx_auto()
-                                    .px_4()
-                                    .py_3()
-                                    .gap_2();
-
-                                // Message metadata row + quick Quote button (SelectionIsland helper)
-                                col = col.child(
-                                    h_flex()
-                                        .justify_between()
+                v_flex()
+                    .id("mgs-chat-stage")
+                    .size_full()
+                    // 1. Quiet 48px TaskHeader bar
+                    .child(header_el)
+                    // Optional transient toast banner
+                    .when_some(self.status_toast.clone(), |col, msg| {
+                        col.child(
+                            h_flex()
+                                .w_full()
+                                .px_5()
+                                .py_1p5()
+                                .bg(p.surface_sunken.to_hsla())
+                                .border_b_1()
+                                .border_color(p.border.to_hsla())
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary.to_hsla())
+                                        .child(msg),
+                                )
+                                .child(
+                                    div()
+                                        .id("chat-dismiss-toast")
+                                        .cursor_pointer()
+                                        .flex()
                                         .items_center()
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(if is_user {
-                                                            p.brand_text.to_hsla()
-                                                        } else {
-                                                            p.text_secondary.to_hsla()
-                                                        })
-                                                        .child(role_label),
-                                                )
-                                                .when_some(model_label, |r, ml| {
-                                                    r.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.text_tertiary.to_hsla())
-                                                            .child(ml),
-                                                    )
-                                                })
-                                                .when(streaming, |r| {
-                                                    r.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.info.text.to_hsla())
-                                                            .child("Streaming…"),
-                                                    )
-                                                }),
-                                        )
-                                        .when(!raw_md.trim().is_empty(), |r| {
-                                            r.child(
-                                                Button::new(SharedString::from(format!(
-                                                    "quote-msg-{row_key}"
-                                                )))
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Quote")
-                                                .on_click(move |_, _, cx| {
-                                                    let snippet =
-                                                        super::timeline::collapse_one_line(
-                                                            &quote_text,
-                                                            240,
-                                                        );
-                                                    vh_quote.update(cx, |this, cx| {
-                                                        let id = this
-                                                            .selection_island
-                                                            .identity
-                                                            .clone();
-                                                        this.selection_island
-                                                            .capture(id, &snippet);
-                                                        cx.notify();
-                                                    });
-                                                }),
+                                        .justify_center()
+                                        .size(px(20.0))
+                                        .rounded_md()
+                                        .hover(move |s| s.bg(p.accent.to_hsla()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.status_toast = None;
+                                            cx.notify();
+                                        }))
+                                        .child(lucide(
+                                            LucideIcon::X,
+                                            12.0,
+                                            p.text_tertiary.to_hsla(),
+                                        )),
+                                ),
+                        )
+                    })
+                    // 2. Center MessageFeed (60Hz streaming Markdown via MessageScroller + TextView)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(if row_count == 0 {
+                                v_flex()
+                                    .size_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .px_8()
+                                    .pb_10()
+                                    .gap_4()
+                                    .child(brand_mark(40.0, is_dark))
+                                    .child(
+                                        v_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary.to_hsla())
+                                                    .child(if self.loaded_task_key.is_some() {
+                                                        "准备就绪，输入你的下一步指令"
+                                                    } else {
+                                                        "在下方描述目标，开启异步任务"
+                                                    }),
                                             )
-                                        }),
-                                );
-
-                                // Compact 28px Worklog step summary blocks
-                                for blk in &blocks {
-                                    if let WorklogTimelineBlock::Steps {
-                                        id,
-                                        summary_line,
-                                        nodes,
-                                        running,
-                                        error_count,
-                                        ..
-                                    } = blk
-                                    {
-                                        let expanded = expanded_set.contains(id);
-                                        let blk_id = id.clone();
-                                        let vh_toggle = view_handle.clone();
-                                        let mut worklog_col = v_flex().w_full().gap_1().child(
-                                            h_flex()
-                                                .h(px(tokens.density.tool_summary_row_height))
-                                                .w_full()
-                                                .px_2()
-                                                .rounded_md()
-                                                .bg(p.surface_sunken.to_hsla())
-                                                .border_1()
-                                                .border_color(p.border.to_hsla())
-                                                .justify_between()
-                                                .items_center()
-                                                .child(
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_tertiary.to_hsla())
+                                                    .child(
+                                                        "独立 Git Worktree 隔离开发 · 透明检查与多模型协作",
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .pt_1()
+                                            .flex_wrap()
+                                            .justify_center()
+                                            .children(
+                                                [
+                                                    ("/plan", "先制定方案"),
+                                                    ("/review", "代码审查"),
+                                                    ("@file", "引用代码文件"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(cmd, desc)| {
                                                     h_flex()
+                                                        .px_2p5()
+                                                        .py_1()
+                                                        .gap_1p5()
+                                                        .rounded_full()
+                                                        .bg(p.surface_sunken.to_hsla())
+                                                        .border_1()
+                                                        .border_color(p.border.to_hsla())
                                                         .items_center()
-                                                        .gap_2()
                                                         .child(
                                                             div()
-                                                                .size(px(6.0))
-                                                                .rounded_full()
-                                                                .bg(if *error_count > 0 {
-                                                                    p.danger.solid.to_hsla()
-                                                                } else if *running {
-                                                                    p.info.solid.to_hsla()
-                                                                } else {
-                                                                    p.success.solid.to_hsla()
-                                                                }),
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(p.brand_text.to_hsla())
+                                                                .child(cmd),
                                                         )
                                                         .child(
                                                             div()
                                                                 .text_xs()
                                                                 .text_color(
-                                                                    p.text_secondary.to_hsla(),
+                                                                    p.text_tertiary.to_hsla(),
                                                                 )
-                                                                .child(summary_line.clone()),
-                                                        ),
-                                                )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "toggle-worklog-{id}"
-                                                    )))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label(if expanded { "Hide" } else { "Steps" })
-                                                    .on_click(move |_, _, cx| {
-                                                        vh_toggle.update(cx, |this, cx| {
-                                                            if !this
-                                                                .expanded_worklog_blocks
-                                                                .remove(&blk_id)
-                                                            {
-                                                                this.expanded_worklog_blocks
-                                                                    .insert(blk_id.clone());
-                                                            }
-                                                            cx.notify();
-                                                        });
-                                                    }),
-                                                ),
-                                        );
+                                                                .child(desc),
+                                                        )
+                                                }),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                MessageScroller::new(
+                                    "mgs-message-feed-scroller",
+                                    self.scroller_state.clone(),
+                                    move |ix, _window, cx| {
+                                        let tokens = MangosteenThemeGlobal::try_global(cx)
+                                            .map(|g| g.tokens.clone())
+                                            .unwrap_or_else(|| {
+                                                if cx.theme().is_dark() {
+                                                    MangosteenThemeTokens::dark()
+                                                } else {
+                                                    MangosteenThemeTokens::light()
+                                                }
+                                            });
+                                        let p = tokens.palette;
+                                        let accent = p.accent.to_hsla();
+                                        let (
+                                            row_key,
+                                            role,
+                                            model_label,
+                                            streaming,
+                                            blocks,
+                                            md_state,
+                                            raw_md,
+                                            artifacts,
+                                            expanded_set,
+                                        ) = {
+                                            let view = view_handle.read(cx);
+                                            let Some(row) = view.feed_rows.get(ix) else {
+                                                return div().into_any_element();
+                                            };
+                                            (
+                                                row.key.clone(),
+                                                row.role,
+                                                row.model_label.clone(),
+                                                row.streaming,
+                                                row.blocks.clone(),
+                                                row.md_state.clone(),
+                                                row.markdown_text.clone(),
+                                                row.artifacts.clone(),
+                                                view.expanded_worklog_blocks.clone(),
+                                            )
+                                        };
 
-                                        if expanded && !nodes.is_empty() {
-                                            let rendered_nodes: Vec<AnyElement> =
+                                        let is_user = role == TaskMessageRole::User;
+                                        let role_label = match role {
+                                            TaskMessageRole::User => "",
+                                            TaskMessageRole::Assistant => "Mangosteen",
+                                            TaskMessageRole::Reviewer => "代码审查",
+                                            TaskMessageRole::System => "系统",
+                                        };
+                                        let vh_quote = view_handle.clone();
+                                        let quote_text = raw_md.clone();
+
+                                        let mut col = v_flex()
+                                            .w_full()
+                                            .max_w(px(max_reading_w))
+                                            .mx_auto()
+                                            .px_8()
+                                            .py_4()
+                                            .gap_2p5();
+
+                                        // Quiet editorial header only for Assistant/Reviewer/System turns
+                                        if !is_user {
+                                            col = col.child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(
+                                                                        p.text_secondary.to_hsla(),
+                                                                    )
+                                                                    .child(role_label),
+                                                            )
+                                                            .when_some(model_label, |r, ml| {
+                                                                r.child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded_md()
+                                                                        .bg(p.surface_sunken
+                                                                            .to_hsla())
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            p.text_tertiary
+                                                                                .to_hsla(),
+                                                                        )
+                                                                        .child(ml),
+                                                                )
+                                                            })
+                                                            .when(streaming, |r| {
+                                                                r.child(status_pill(
+                                                                    "生成中",
+                                                                    p.info.soft.to_hsla(),
+                                                                    p.info.text.to_hsla(),
+                                                                    Some(p.info.raw.to_hsla()),
+                                                                ))
+                                                            }),
+                                                    )
+                                                    .when(!raw_md.trim().is_empty(), |r| {
+                                                        r.child(
+                                                            h_flex()
+                                                                .id(SharedString::from(format!(
+                                                                    "quote-msg-{row_key}"
+                                                                )))
+                                                                .cursor_pointer()
+                                                                .h(px(22.0))
+                                                                .px_1p5()
+                                                                .gap_1()
+                                                                .rounded_md()
+                                                                .items_center()
+                                                                .hover(move |s| s.bg(accent))
+                                                                .on_click(move |_, _, cx| {
+                                                                    let snippet =
+                                                                        super::timeline::collapse_one_line(
+                                                                            &quote_text,
+                                                                            240,
+                                                                        );
+                                                                    vh_quote.update(cx, |this, cx| {
+                                                                        let id = this
+                                                                            .selection_island
+                                                                            .identity
+                                                                            .clone();
+                                                                        this.selection_island
+                                                                            .capture(id, &snippet);
+                                                                        cx.notify();
+                                                                    });
+                                                                })
+                                                                .child(lucide(
+                                                                    LucideIcon::Quote,
+                                                                    11.5,
+                                                                    p.text_tertiary.to_hsla(),
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            p.text_tertiary
+                                                                                .to_hsla(),
+                                                                        )
+                                                                        .child("引用"),
+                                                                ),
+                                                        )
+                                                    }),
+                                            );
+                                        }
+
+                                        // Quiet 28px WorkLog disclosure rows (unobtrusive, zero visual noise)
+                                        for blk in &blocks {
+                                            if let WorklogTimelineBlock::Steps {
+                                                id,
+                                                summary_line,
+                                                nodes,
+                                                running,
+                                                error_count,
+                                                ..
+                                            } = blk
+                                            {
+                                                let expanded = expanded_set.contains(id);
+                                                let blk_id = id.clone();
+                                                let vh_toggle = view_handle.clone();
+                                                let dot_color = if *error_count > 0 {
+                                                    p.danger.raw.to_hsla()
+                                                } else if *running {
+                                                    p.info.raw.to_hsla()
+                                                } else {
+                                                    p.success.raw.to_hsla()
+                                                };
+                                                let mut worklog_col = v_flex().w_full().gap_1().child(
+                                                    h_flex()
+                                                        .id(SharedString::from(format!(
+                                                            "toggle-worklog-{id}"
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .h(px(tokens
+                                                            .density
+                                                            .tool_summary_row_height))
+                                                        .w_full()
+                                                        .px_2p5()
+                                                        .rounded_lg()
+                                                        .bg(p.surface_sunken.to_hsla())
+                                                        .hover(move |s| s.bg(accent))
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .on_click(move |_, _, cx| {
+                                                            vh_toggle.update(cx, |this, cx| {
+                                                                if !this
+                                                                    .expanded_worklog_blocks
+                                                                    .remove(&blk_id)
+                                                                {
+                                                                    this.expanded_worklog_blocks
+                                                                        .insert(blk_id.clone());
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .min_w_0()
+                                                                .child(lucide(
+                                                                    if expanded {
+                                                                        LucideIcon::ChevronDown
+                                                                    } else {
+                                                                        LucideIcon::ChevronRight
+                                                                    },
+                                                                    12.5,
+                                                                    p.text_tertiary.to_hsla(),
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .size(px(6.0))
+                                                                        .rounded_full()
+                                                                        .flex_shrink_0()
+                                                                        .bg(dot_color),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            p.text_secondary
+                                                                                .to_hsla(),
+                                                                        )
+                                                                        .truncate()
+                                                                        .child(
+                                                                            summary_line.clone(),
+                                                                        ),
+                                                                ),
+                                                        ),
+                                                );
+
+                                                if expanded && !nodes.is_empty() {
+                                                    let rendered_nodes: Vec<AnyElement> =
+                                                        view_handle.update(cx, |this, cx| {
+                                                            nodes
+                                                                .iter()
+                                                                .map(|n| {
+                                                                    this.render_timeline_node(
+                                                                        n, &tokens, cx,
+                                                                    )
+                                                                })
+                                                                .collect()
+                                                        });
+                                                    worklog_col = worklog_col.child(
+                                                        v_flex()
+                                                            .ml_3()
+                                                            .pl_2()
+                                                            .border_l_1()
+                                                            .border_color(p.border.to_hsla())
+                                                            .gap_0p5()
+                                                            .children(rendered_nodes),
+                                                    );
+                                                }
+                                                col = col.child(worklog_col);
+                                            } else if let WorklogTimelineBlock::Question {
+                                                title,
+                                                answer_summary,
+                                                ..
+                                            } = blk
+                                            {
+                                                col = col.child(
+                                                    v_flex()
+                                                        .px_3p5()
+                                                        .py_2p5()
+                                                        .rounded_xl()
+                                                        .bg(p.brand_soft.to_hsla())
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(p.brand_text.to_hsla())
+                                                                .child(title.clone()),
+                                                        )
+                                                        .when_some(
+                                                            answer_summary.clone(),
+                                                            |c, ans| {
+                                                                c.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            p.text_secondary
+                                                                                .to_hsla(),
+                                                                        )
+                                                                        .child(ans),
+                                                                )
+                                                            },
+                                                        ),
+                                                );
+                                            }
+                                        }
+
+                                        // Reading prose column (`720px` measure, 15px/24px):
+                                        // User turn sits in a calm recessed bubble; Assistant prose lands
+                                        // directly on `--surface-paper` without bubble borders.
+                                        if !raw_md.trim().is_empty() {
+                                            let prose_box = div()
+                                                .w_full()
+                                                .max_w(px(reading_col_w))
+                                                .text_size(px(tokens.typography.reading_font_size))
+                                                .line_height(px(
+                                                    tokens.typography.reading_line_height,
+                                                ))
+                                                .when(is_user, |d| {
+                                                    d.px_4()
+                                                        .py_3()
+                                                        .rounded_2xl()
+                                                        .bg(p.surface_sunken.to_hsla())
+                                                })
+                                                .child(
+                                                    TextView::new(&md_state)
+                                                        .selectable(true)
+                                                        .stream_fade(
+                                                            streaming
+                                                                && tokens
+                                                                    .motion
+                                                                    .allow_looping_animations,
+                                                        ),
+                                                );
+                                            col = col.child(prose_box);
+                                        }
+
+                                        // Lightweight inline HTML artifact preview cards (0 WebViews inline!)
+                                        if !artifacts.is_empty() {
+                                            let rendered_cards: Vec<AnyElement> =
                                                 view_handle.update(cx, |this, cx| {
-                                                    nodes
+                                                    artifacts
                                                         .iter()
-                                                        .map(|n| {
-                                                            this.render_timeline_node(n, &tokens, cx)
+                                                        .map(|card| {
+                                                            this.render_inline_artifact_card(
+                                                                card, &tokens, cx,
+                                                            )
                                                         })
                                                         .collect()
                                                 });
-                                            worklog_col = worklog_col.children(rendered_nodes);
+                                            col = col.children(rendered_cards);
                                         }
-                                        col = col.child(worklog_col);
-                                    } else if let WorklogTimelineBlock::Question {
-                                        title,
-                                        answer_summary,
-                                        ..
-                                    } = blk
-                                    {
-                                        col = col.child(
-                                            v_flex()
-                                                .px_3()
-                                                .py_2()
-                                                .rounded_md()
-                                                .bg(p.brand_soft.to_hsla())
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(p.brand_text.to_hsla())
-                                                        .child(title.clone()),
-                                                )
-                                                .when_some(answer_summary.clone(), |c, ans| {
-                                                    c.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.text_secondary.to_hsla())
-                                                            .child(ans),
-                                                    )
-                                                }),
-                                        );
-                                    }
-                                }
 
-                                // Reading prose column (`720px` reading measure, 15px/24px)
-                                if !raw_md.trim().is_empty() {
-                                    let prose_box = div()
-                                        .w_full()
-                                        .max_w(px(reading_col_w))
-                                        .text_size(px(tokens.typography.reading_font_size))
-                                        .line_height(px(tokens.typography.reading_line_height))
-                                        .when(is_user, |d| {
-                                            d.px_3()
-                                                .py_2()
-                                                .rounded_lg()
-                                                .bg(p.surface_sunken.to_hsla())
-                                        })
-                                        .child(
-                                            TextView::new(&md_state)
-                                                .selectable(true)
-                                                .stream_fade(
-                                                    streaming
-                                                        && tokens.motion.allow_looping_animations,
-                                                ),
-                                        );
-                                    col = col.child(prose_box);
-                                }
-
-                                // Lightweight inline HTML artifact preview cards (0 WebViews inline!)
-                                if !artifacts.is_empty() {
-                                    let rendered_cards: Vec<AnyElement> =
-                                        view_handle.update(cx, |this, cx| {
-                                            artifacts
-                                                .iter()
-                                                .map(|card| {
-                                                    this.render_inline_artifact_card(
-                                                        card, &tokens, cx,
-                                                    )
-                                                })
-                                                .collect()
-                                        });
-                                    col = col.children(rendered_cards);
-                                }
-
-                                col.into_any_element()
-                            },
-                        )
-                        .scrollbar(true)
-                        .jump_button(true)
-                        .with_jump_button_label("Jump to latest")
-                        .into_any_element()
-                    })
-                    // Explicit pinned "Jump to latest" pill overlay
-                    .when_some(jump_pill_label, |wrapper, label| {
-                        wrapper.child(
-                            div()
-                                .absolute()
-                                .bottom_3()
-                                .right_4()
-                                .child(
-                                    Button::new("chat-jump-to-latest-pill")
-                                        .small()
-                                        .primary()
-                                        .label(label)
+                                        col.into_any_element()
+                                    },
+                                )
+                                .scrollbar(true)
+                                .jump_button(true)
+                                .with_jump_button_label("回到底部")
+                                .into_any_element()
+                            })
+                            // Floating Jump-to-Latest pill overlay
+                            .when_some(jump_pill_label, |wrapper, label| {
+                                wrapper.child(
+                                    h_flex()
+                                        .id("chat-jump-to-latest-pill")
+                                        .cursor_pointer()
+                                        .absolute()
+                                        .bottom_4()
+                                        .right_6()
+                                        .h(px(30.0))
+                                        .px_3()
+                                        .gap_1p5()
+                                        .rounded_full()
+                                        .bg(p.surface_floating.to_hsla())
+                                        .border_1()
+                                        .border_color(p.border_strong.to_hsla())
+                                        .shadow(floating_shadows(is_dark))
+                                        .items_center()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.scroll_follow.jump_to_latest();
                                             this.scroller_state
                                                 .update(cx, |s, cx| s.scroll_to_end(cx));
                                             cx.notify();
-                                        })),
-                                ),
-                        )
-                    }),
-            )
-            // 3. Optional SelectionIsland floating quote/ask bar
-            .when(self.selection_island.is_visible(), |col| {
-                let snippet = self
-                    .selection_island
-                    .preview_snippet(72)
-                    .unwrap_or_default();
-                let ask_mode = self.selection_island.ask_mode;
-                col.child(
-                    v_flex()
-                        .w_full()
-                        .max_w(px(reading_col_w))
-                        .mx_auto()
-                        .mb_2()
-                        .p_2()
-                        .gap_1p5()
-                        .rounded_lg()
-                        .bg(p.surface_floating.to_hsla())
-                        .border_1()
-                        .border_color(p.brand.to_hsla())
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(p.text_secondary.to_hsla())
-                                        .child(format!("Selected: {snippet}")),
+                                        }))
+                                        .child(lucide(
+                                            LucideIcon::ArrowDown,
+                                            13.0,
+                                            p.text_primary.to_hsla(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_primary.to_hsla())
+                                                .child(label),
+                                        ),
                                 )
+                            }),
+                    )
+                    // 3. Optional SelectionIsland floating quote/ask bar
+                    .when(self.selection_island.is_visible(), |col| {
+                        let snippet = self
+                            .selection_island
+                            .preview_snippet(72)
+                            .unwrap_or_default();
+                        let ask_mode = self.selection_island.ask_mode;
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .max_w(px(reading_col_w))
+                                .mx_auto()
+                                .mb_2()
+                                .px_3p5()
+                                .py_2p5()
+                                .gap_2()
+                                .rounded_xl()
+                                .bg(p.surface_floating.to_hsla())
+                                .border_1()
+                                .border_color(p.brand.to_hsla())
+                                .shadow(composer_card_shadows(is_dark))
                                 .child(
                                     h_flex()
-                                        .gap_1()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
                                         .child(
-                                            Button::new("selection-island-quote")
-                                                .xsmall()
-                                                .primary()
-                                                .label("Quote to Composer")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.quote_selection_to_composer(window, cx);
-                                                })),
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(lucide(
+                                                    LucideIcon::Quote,
+                                                    12.5,
+                                                    p.brand_text.to_hsla(),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .text_color(p.text_secondary.to_hsla())
+                                                        .child(snippet),
+                                                ),
                                         )
-                                        .when(!ask_mode, |r| {
-                                            r.child(
-                                                Button::new("selection-island-ask")
-                                                    .xsmall()
-                                                    .outline()
-                                                    .label("Follow-up")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.selection_island.enter_ask_mode();
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        })
                                         .child(
-                                            Button::new("selection-island-dismiss")
-                                                .xsmall()
-                                                .ghost()
-                                                .label("×")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.selection_island.clear();
-                                                    cx.notify();
-                                                })),
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new("selection-island-quote")
+                                                        .xsmall()
+                                                        .primary()
+                                                        .label("引用到输入框")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.quote_selection_to_composer(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .when(!ask_mode, |r| {
+                                                    r.child(
+                                                        Button::new("selection-island-ask")
+                                                            .xsmall()
+                                                            .outline()
+                                                            .label("追问")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.selection_island
+                                                                        .enter_ask_mode();
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id("selection-island-dismiss")
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .size(px(22.0))
+                                                        .rounded_md()
+                                                        .hover(move |s| s.bg(p.accent.to_hsla()))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.selection_island.clear();
+                                                            cx.notify();
+                                                        }))
+                                                        .child(lucide(
+                                                            LucideIcon::X,
+                                                            12.5,
+                                                            p.text_tertiary.to_hsla(),
+                                                        )),
+                                                ),
                                         ),
-                                ),
+                                )
+                                .when(ask_mode, |c| c.child(Input::new(&self.ask_input).small())),
                         )
-                        .when(ask_mode, |c| c.child(Input::new(&self.ask_input))),
-                )
-            })
-            // 4. Optional expanded StepDetailPanel
-            .when_some(step_detail_el, |col, panel| col.child(panel))
-            // 5. Pending ElicitationCard(s)
-            .when_some(elicitation_el, |col, card| col.child(card))
+                    })
+                    // 4. Optional expanded StepDetailPanel
+                    .when_some(step_detail_el, |col, panel| col.child(panel))
+                    // 5. Pending ElicitationCard(s)
+                    .when_some(elicitation_el, |col, card| col.child(card)),
+            )
+            // Floating Header Overflow Menu
+            .when_some(overflow_menu_el, |root, menu| root.child(menu))
     }
 }

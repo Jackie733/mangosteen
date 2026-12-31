@@ -3,14 +3,16 @@
 
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::json;
 
 use crate::state::DesktopAppController;
+use crate::theme::ui_kit::{current_tokens, lucide, status_pill};
 
 use super::viewmodel::{
     AutomationActionKind, AutomationFormState, AutomationRuleSummary, AutomationScheduleKind,
@@ -330,11 +332,15 @@ impl AutomationView {
 
 impl Render for AutomationView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let bg = theme.background;
-        let card_bg = theme.secondary;
-        let border = theme.border;
-        let muted = theme.muted_foreground;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let bg = p.surface_paper.to_hsla();
+        let card_bg = p.surface_raised.to_hsla();
+        let sunken = p.surface_sunken.to_hsla();
+        let border = p.border.to_hsla();
+        let fg = p.text_primary.to_hsla();
+        let muted = p.text_secondary.to_hsla();
+        let tertiary = p.text_tertiary.to_hsla();
 
         let sched = self.state.form.schedule_kind;
         let action = self.state.form.action_kind;
@@ -344,304 +350,348 @@ impl Render for AutomationView {
             .size_full()
             .bg(bg)
             .overflow_y_scroll()
-            .p_6()
-            .gap_4()
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("定时任务与自动化"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("支持 Gitee 晨报/变更提醒与原对话只读 /ask 定时任务，支持试运行预览与手动触发。"),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("auto-refresh-btn")
-                                    .small()
-                                    .outline()
-                                    .label("刷新")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_rules(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("auto-new-btn")
-                                    .small()
-                                    .primary()
-                                    .label(if self.state.editor_open {
-                                        "收起编辑器"
-                                    } else {
-                                        "+ 新建自动化"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.editor_open = !this.state.editor_open;
-                                        if this.state.editor_open {
-                                            this.state.form = AutomationFormState::default();
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .when_some(self.feedback.clone(), |col, (msg, is_err)| {
-                col.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(if is_err { theme.danger } else { theme.success })
-                        .text_xs()
-                        .text_color(if is_err { theme.danger } else { theme.success })
-                        .child(msg),
-                )
-            })
-            .when(self.state.editor_open, |col| {
-                col.child(
-                    v_flex()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(card_bg)
-                        .border_1()
-                        .border_color(border)
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if self.state.form.editing_id.is_some() {
-                                    "编辑自动化规则"
-                                } else {
-                                    "新建自动化规则"
-                                }),
-                        )
-                        .child(Input::new(&self.name_input).small())
-                        .child(
-                            h_flex().gap_1().children(AutomationActionKind::ALL.iter().copied().map(
-                                |kind| {
-                                    let selected = action == kind;
-                                    Button::new(SharedString::from(format!("auto-act-{kind:?}")))
-                                        .xsmall()
-                                        .when(selected, |b| b.primary())
-                                        .when(!selected, |b| b.outline())
-                                        .label(kind.label())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.form.action_kind = kind;
-                                            cx.notify();
-                                        }))
-                                },
-                            )),
-                        )
-                        .child(
-                            h_flex().gap_1().children(
-                                AutomationScheduleKind::ALL.iter().copied().map(|kind| {
-                                    let selected = sched == kind;
-                                    Button::new(SharedString::from(format!("auto-sch-{kind:?}")))
-                                        .xsmall()
-                                        .when(selected, |b| b.primary())
-                                        .when(!selected, |b| b.outline())
-                                        .label(kind.label())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.form.schedule_kind = kind;
-                                            cx.notify();
-                                        }))
-                                }),
-                            ),
-                        )
-                        .when(
-                            matches!(
-                                sched,
-                                AutomationScheduleKind::Daily | AutomationScheduleKind::Weekdays
-                            ),
-                            |f| f.child(Input::new(&self.time_input).small()),
-                        )
-                        .when(sched == AutomationScheduleKind::Interval, |f| {
-                            f.child(Input::new(&self.interval_input).small())
-                        })
-                        .when(sched == AutomationScheduleKind::Cron, |f| {
-                            f.child(Input::new(&self.cron_input).small())
-                        })
-                        .when(action != AutomationActionKind::Ask, |f| {
-                            f.child(Input::new(&self.repos_input).small())
-                                .child(Input::new(&self.gitee_token_input).small())
-                        })
-                        .when(action == AutomationActionKind::Ask, |f| {
-                            f.child(Input::new(&self.ask_project_input).small())
-                                .child(Input::new(&self.ask_task_input).small())
-                                .child(Textarea::new(&self.ask_prompt_input))
-                        })
-                        .when_some(self.state.preview_summary.clone(), |f, preview| {
-                            f.child(
-                                div()
-                                    .p_2()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(border)
-                                    .text_xs()
-                                    .child(format!("预览结果：{preview}")),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    Button::new("auto-preview-btn")
-                                        .small()
-                                        .outline()
-                                        .disabled(self.busy)
-                                        .label("试运行预览")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.preview_current_form(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("auto-save-btn")
-                                        .small()
-                                        .primary()
-                                        .disabled(self.busy)
-                                        .label("保存规则")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_form(cx);
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            .when(self.state.rules.is_empty() && !self.state.loading, |col| {
-                col.child(
-                    div()
-                        .p_6()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(border)
-                        .text_xs()
-                        .text_color(muted)
-                        .child("暂无自动化规则，点击右上角「+ 新建自动化」创建 Gitee 晨报或定时 /ask 任务。"),
-                )
-            })
-            .children(self.state.rules.iter().map(|rule| {
-                let rule_clone = rule.clone();
-                let id_run = rule.id.clone();
-                let id_toggle = rule.id.clone();
-                let id_del = rule.id.clone();
-                let next_enabled = !rule.enabled;
-
                 v_flex()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
-                    .gap_2()
+                    .w_full()
+                    .max_w(px(860.0))
+                    .mx_auto()
+                    .px_8()
+                    .py_7()
+                    .gap_5()
                     .child(
                         h_flex()
                             .justify_between()
                             .items_center()
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
+                                v_flex()
+                                    .gap_1()
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_xl()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child(rule.name.clone()),
+                                            .text_color(fg)
+                                            .child("自动化"),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(if rule.enabled {
-                                                theme.success
-                                            } else {
-                                                muted
-                                            })
-                                            .child(if rule.enabled { "已启用" } else { "已暂停" }),
+                                            .text_color(tertiary)
+                                            .child("定时巡检 Gitee 仓库或向原对话发起只读 /ask 问答，异常集中汇总而不打扰任务流。"),
                                     ),
                             )
                             .child(
                                 h_flex()
-                                    .gap_1()
+                                    .gap_2()
                                     .child(
-                                        Button::new(SharedString::from(format!(
-                                            "auto-run-{}",
-                                            rule.id
-                                        )))
-                                        .xsmall()
-                                        .outline()
-                                        .disabled(self.busy || rule.running)
-                                        .label("立即运行")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.run_rule_now(id_run.clone(), cx);
-                                        })),
+                                        Button::new("auto-refresh-btn")
+                                            .small()
+                                            .outline()
+                                            .label("刷新")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_rules(cx);
+                                            })),
                                     )
                                     .child(
-                                        Button::new(SharedString::from(format!(
-                                            "auto-edit-{}",
-                                            rule.id
-                                        )))
-                                        .xsmall()
-                                        .ghost()
-                                        .label("编辑")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.load_rule_into_editor(&rule_clone, window, cx);
-                                        })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "auto-tog-{}",
-                                            rule.id
-                                        )))
-                                        .xsmall()
-                                        .ghost()
-                                        .label(if rule.enabled { "暂停" } else { "启用" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_rule_enabled(
-                                                id_toggle.clone(),
-                                                next_enabled,
-                                                cx,
-                                            );
-                                        })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "auto-del-{}",
-                                            rule.id
-                                        )))
-                                        .xsmall()
-                                        .ghost()
-                                        .label("删除")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_rule(id_del.clone(), cx);
-                                        })),
+                                        Button::new("auto-new-btn")
+                                            .small()
+                                            .primary()
+                                            .label(if self.state.editor_open {
+                                                "收起编辑器"
+                                            } else {
+                                                "新建自动化"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.editor_open = !this.state.editor_open;
+                                                if this.state.editor_open {
+                                                    this.state.form =
+                                                        AutomationFormState::default();
+                                                }
+                                                cx.notify();
+                                            })),
                                     ),
                             ),
                     )
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "{} · {}",
-                        rule.action_kind.label(),
-                        rule.schedule_summary
-                    )))
-                    .when_some(rule.last_run.clone(), |card, run| {
-                        card.child(div().text_xs().text_color(muted).child(format!(
-                            "上次运行 [{} / {}]：{}",
-                            run.trigger, run.status, run.summary
-                        )))
+                    .when_some(self.feedback.clone(), |col, (msg, is_err)| {
+                        col.child(
+                            div()
+                                .px_3p5()
+                                .py_2()
+                                .rounded_xl()
+                                .bg(if is_err {
+                                    p.danger.soft.to_hsla()
+                                } else {
+                                    p.success.soft.to_hsla()
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_err {
+                                    p.danger.text.to_hsla()
+                                } else {
+                                    p.success.text.to_hsla()
+                                })
+                                .child(msg),
+                        )
                     })
-            }))
+                    .when(self.state.editor_open, |col| {
+                        col.child(
+                            v_flex()
+                                .p_5()
+                                .rounded_2xl()
+                                .bg(card_bg)
+                                .border_1()
+                                .border_color(border)
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .child(if self.state.form.editing_id.is_some() {
+                                            "编辑自动化规则"
+                                        } else {
+                                            "新建自动化规则"
+                                        }),
+                                )
+                                .child(Input::new(&self.name_input).small())
+                                .child(h_flex().gap_1().children(
+                                    AutomationActionKind::ALL.iter().copied().map(|kind| {
+                                        let selected = action == kind;
+                                        Button::new(SharedString::from(format!("auto-act-{kind:?}")))
+                                            .xsmall()
+                                            .when(selected, |b| b.primary())
+                                            .when(!selected, |b| b.outline())
+                                            .label(kind.label())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.form.action_kind = kind;
+                                                cx.notify();
+                                            }))
+                                    }),
+                                ))
+                                .child(h_flex().gap_1().children(
+                                    AutomationScheduleKind::ALL.iter().copied().map(|kind| {
+                                        let selected = sched == kind;
+                                        Button::new(SharedString::from(format!("auto-sch-{kind:?}")))
+                                            .xsmall()
+                                            .when(selected, |b| b.primary())
+                                            .when(!selected, |b| b.outline())
+                                            .label(kind.label())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.form.schedule_kind = kind;
+                                                cx.notify();
+                                            }))
+                                    }),
+                                ))
+                                .when(
+                                    matches!(
+                                        sched,
+                                        AutomationScheduleKind::Daily
+                                            | AutomationScheduleKind::Weekdays
+                                    ),
+                                    |f| f.child(Input::new(&self.time_input).small()),
+                                )
+                                .when(sched == AutomationScheduleKind::Interval, |f| {
+                                    f.child(Input::new(&self.interval_input).small())
+                                })
+                                .when(sched == AutomationScheduleKind::Cron, |f| {
+                                    f.child(Input::new(&self.cron_input).small())
+                                })
+                                .when(action != AutomationActionKind::Ask, |f| {
+                                    f.child(Input::new(&self.repos_input).small())
+                                        .child(Input::new(&self.gitee_token_input).small())
+                                })
+                                .when(action == AutomationActionKind::Ask, |f| {
+                                    f.child(Input::new(&self.ask_project_input).small())
+                                        .child(Input::new(&self.ask_task_input).small())
+                                        .child(Textarea::new(&self.ask_prompt_input))
+                                })
+                                .when_some(self.state.preview_summary.clone(), |f, preview| {
+                                    f.child(
+                                        div()
+                                            .p_3()
+                                            .rounded_xl()
+                                            .bg(sunken)
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("预览结果：{preview}")),
+                                    )
+                                })
+                                .child(
+                                    h_flex()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("auto-preview-btn")
+                                                .small()
+                                                .outline()
+                                                .disabled(self.busy)
+                                                .label("试运行预览")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.preview_current_form(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("auto-save-btn")
+                                                .small()
+                                                .primary()
+                                                .disabled(self.busy)
+                                                .label("保存规则")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.submit_form(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(self.state.rules.is_empty() && !self.state.loading, |col| {
+                        col.child(
+                            v_flex()
+                                .py_12()
+                                .px_6()
+                                .rounded_2xl()
+                                .bg(sunken)
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .child(lucide(LucideIcon::Clock, 22.0, tertiary))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted)
+                                        .child("暂无自动化规则"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(tertiary)
+                                        .child("点击右上角「新建自动化」创建 Gitee 晨报或定时 /ask 巡检。"),
+                                ),
+                        )
+                    })
+                    .children(self.state.rules.iter().map(|rule| {
+                        let rule_clone = rule.clone();
+                        let id_run = rule.id.clone();
+                        let id_toggle = rule.id.clone();
+                        let id_del = rule.id.clone();
+                        let next_enabled = !rule.enabled;
+
+                        v_flex()
+                            .p_4()
+                            .rounded_xl()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border)
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                                    .child(rule.name.clone()),
+                                            )
+                                            .child(status_pill(
+                                                if rule.enabled { "已启用" } else { "已暂停" },
+                                                if rule.enabled {
+                                                    p.success.soft.to_hsla()
+                                                } else {
+                                                    sunken
+                                                },
+                                                if rule.enabled {
+                                                    p.success.text.to_hsla()
+                                                } else {
+                                                    tertiary
+                                                },
+                                                if rule.enabled {
+                                                    Some(p.success.raw.to_hsla())
+                                                } else {
+                                                    None
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "auto-run-{}",
+                                                    rule.id
+                                                )))
+                                                .xsmall()
+                                                .outline()
+                                                .disabled(self.busy || rule.running)
+                                                .label("立即运行")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.run_rule_now(id_run.clone(), cx);
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "auto-edit-{}",
+                                                    rule.id
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("编辑")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.load_rule_into_editor(
+                                                            &rule_clone,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "auto-tog-{}",
+                                                    rule.id
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label(if rule.enabled { "暂停" } else { "启用" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_rule_enabled(
+                                                        id_toggle.clone(),
+                                                        next_enabled,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "auto-del-{}",
+                                                    rule.id
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("删除")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.delete_rule(id_del.clone(), cx);
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(muted).child(format!(
+                                "{} · {}",
+                                rule.action_kind.label(),
+                                rule.schedule_summary
+                            )))
+                            .when_some(rule.last_run.clone(), |card, run| {
+                                card.child(div().text_xs().text_color(tertiary).child(format!(
+                                    "上次运行 [{} / {}]：{}",
+                                    run.trigger, run.status, run.summary
+                                )))
+                            })
+                    })),
+            )
     }
 }

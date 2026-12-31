@@ -9,15 +9,17 @@
 
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::{TextView, TextViewState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_protocol::{ReviewFindingDisposition, ReviewFindingSeverity, ReviewVerdict};
 use serde_json::json;
 
 use crate::state::{DesktopAppController, SendTurnRequest};
+use crate::theme::ui_kit::{current_tokens, lucide, status_pill};
 
 use super::model::{
     CheckBadgeStatus, ChecksTabViewModel, ContextTabViewModel, format_compact_tokens,
@@ -244,15 +246,17 @@ impl ChecksTabView {
 
 impl Render for ChecksTabView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let sunken = theme.secondary;
-        let muted = theme.muted_foreground;
-        let fg = theme.foreground;
-        let green = theme.green;
-        let red = theme.red;
-        let warning = theme.warning;
-        let info = theme.info;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let border = p.border.to_hsla();
+        let sunken = p.surface_sunken.to_hsla();
+        let raised = p.surface_raised.to_hsla();
+        let accent = p.accent.to_hsla();
+        let muted = p.text_secondary.to_hsla();
+        let tertiary = p.text_tertiary.to_hsla();
+        let fg = p.text_primary.to_hsla();
+        let red = p.danger.text.to_hsla();
+        let warning = p.warning.text.to_hsla();
 
         let rows = self.model.rows();
         let (passed, failed, total) = self.model.summary_counts();
@@ -263,8 +267,8 @@ impl Render for ChecksTabView {
             .id("mgs-checks-tab-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_3()
-            .gap_3()
+            .p_4()
+            .gap_3p5()
             // Top bar: summary + Run Checks + Fix Failing Checks
             .child(
                 h_flex()
@@ -281,14 +285,32 @@ impl Render for ChecksTabView {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("项目检查 (Checks)"),
+                                    .text_color(fg)
+                                    .child("项目检查"),
                             )
                             .when(total > 0, |row| {
-                                row.child(div().text_xs().text_color(muted).child(if failed > 0 {
-                                    format!("{failed} 失败 · {passed}/{total} 通过")
-                                } else {
-                                    format!("{passed}/{total} 通过")
-                                }))
+                                row.child(status_pill(
+                                    if failed > 0 {
+                                        format!("{failed} 失败 · {passed}/{total}")
+                                    } else {
+                                        format!("{passed}/{total} 通过")
+                                    },
+                                    if failed > 0 {
+                                        p.danger.soft.to_hsla()
+                                    } else {
+                                        p.success.soft.to_hsla()
+                                    },
+                                    if failed > 0 {
+                                        p.danger.text.to_hsla()
+                                    } else {
+                                        p.success.text.to_hsla()
+                                    },
+                                    Some(if failed > 0 {
+                                        p.danger.raw.to_hsla()
+                                    } else {
+                                        p.success.raw.to_hsla()
+                                    }),
+                                ))
                             }),
                     )
                     .child(
@@ -301,7 +323,7 @@ impl Render for ChecksTabView {
                                         .xsmall()
                                         .outline()
                                         .disabled(busy)
-                                        .label("让 Agent 修复失败项")
+                                        .label("让 Agent 修复")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.trigger_fix_failing_checks(None, cx);
                                         })),
@@ -315,7 +337,7 @@ impl Render for ChecksTabView {
                                     .label(if self.model.is_running {
                                         "运行中…"
                                     } else {
-                                        "运行 Checks"
+                                        "运行检查"
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trigger_run_checks(true, cx);
@@ -326,21 +348,25 @@ impl Render for ChecksTabView {
             // Stale / Base Drifted Banner
             .when(!self.model.is_task_closed && self.model.checks_stale, |col| {
                 col.child(
-                    div()
+                    h_flex()
                         .w_full()
                         .px_3()
                         .py_2()
-                        .rounded_md()
-                        .bg(sunken)
-                        .border_1()
-                        .border_color(warning)
-                        .text_xs()
-                        .text_color(warning)
-                        .child(if self.model.checks_base_drifted {
-                            "主干已推进，当前检查基于旧基线（建议同步后重新运行）"
-                        } else {
-                            "代码已有新改动，当前检查结果已过期"
-                        }),
+                        .gap_2()
+                        .items_center()
+                        .rounded_xl()
+                        .bg(p.warning.soft.to_hsla())
+                        .child(lucide(LucideIcon::TriangleAlert, 13.5, warning))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(warning)
+                                .child(if self.model.checks_base_drifted {
+                                    "主干已推进，当前检查基于旧基线，建议同步后重跑"
+                                } else {
+                                    "代码已有新改动，当前检查结果已过期"
+                                }),
+                        ),
                 )
             })
             // Notice / Error banner
@@ -354,18 +380,19 @@ impl Render for ChecksTabView {
             .child(if rows.is_empty() {
                 v_flex()
                     .w_full()
-                    .p_6()
-                    .rounded_md()
+                    .py_10()
+                    .px_6()
+                    .rounded_xl()
                     .bg(sunken)
-                    .border_1()
-                    .border_color(border)
                     .items_center()
                     .justify_center()
-                    .child(div().text_xs().text_color(muted).child(
+                    .gap_2()
+                    .child(lucide(LucideIcon::CircleCheck, 20.0, tertiary))
+                    .child(div().text_xs().text_color(tertiary).child(
                         if self.task_id.is_none() {
-                            "请选择任务以查看或运行项目 Checks"
+                            "请选择任务以查看或运行项目检查"
                         } else {
-                            "尚未配置或运行项目 Checks"
+                            "尚未配置或运行项目检查"
                         },
                     ))
                     .into_any_element()
@@ -375,13 +402,25 @@ impl Render for ChecksTabView {
                     .gap_2()
                     .children(rows.into_iter().enumerate().map(|(ix, item)| {
                         let is_open = expanded_id.as_deref() == Some(item.id.as_str());
-                        let badge_color = match item.status {
-                            CheckBadgeStatus::Passed => green,
-                            CheckBadgeStatus::Failed | CheckBadgeStatus::TimedOut => red,
-                            CheckBadgeStatus::Running => info,
+                        let (pill_bg, pill_fg, pill_dot) = match item.status {
+                            CheckBadgeStatus::Passed => (
+                                p.success.soft.to_hsla(),
+                                p.success.text.to_hsla(),
+                                Some(p.success.raw.to_hsla()),
+                            ),
+                            CheckBadgeStatus::Failed | CheckBadgeStatus::TimedOut => (
+                                p.danger.soft.to_hsla(),
+                                p.danger.text.to_hsla(),
+                                Some(p.danger.raw.to_hsla()),
+                            ),
+                            CheckBadgeStatus::Running => (
+                                p.info.soft.to_hsla(),
+                                p.info.text.to_hsla(),
+                                Some(p.info.raw.to_hsla()),
+                            ),
                             CheckBadgeStatus::Idle
                             | CheckBadgeStatus::Skipped
-                            | CheckBadgeStatus::Cancelled => muted,
+                            | CheckBadgeStatus::Cancelled => (sunken, tertiary, None),
                         };
                         let id_toggle = item.id.clone();
                         let id_fix = item.id.clone();
@@ -397,7 +436,8 @@ impl Render for ChecksTabView {
 
                         v_flex()
                             .w_full()
-                            .rounded_md()
+                            .rounded_xl()
+                            .bg(raised)
                             .border_1()
                             .border_color(border)
                             .overflow_hidden()
@@ -406,12 +446,12 @@ impl Render for ChecksTabView {
                                     .id(("mgs-check-row", ix))
                                     .w_full()
                                     .px_3()
-                                    .py_2()
-                                    .bg(sunken)
+                                    .py_2p5()
                                     .justify_between()
                                     .items_center()
                                     .gap_2()
                                     .cursor_pointer()
+                                    .hover(move |s| s.bg(accent))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.model.toggle_expanded(&id_toggle);
                                         cx.notify();
@@ -421,13 +461,12 @@ impl Render for ChecksTabView {
                                             .items_center()
                                             .gap_2()
                                             .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(badge_color)
-                                                    .child(format!("[{}]", item.status.label())),
-                                            )
+                                            .child(status_pill(
+                                                item.status.label(),
+                                                pill_bg,
+                                                pill_fg,
+                                                pill_dot,
+                                            ))
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -438,7 +477,8 @@ impl Render for ChecksTabView {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(muted)
+                                                    .text_color(tertiary)
+                                                    .truncate()
                                                     .child(item.command.clone()),
                                             ),
                                     )
@@ -446,14 +486,21 @@ impl Render for ChecksTabView {
                                         h_flex()
                                             .items_center()
                                             .gap_2()
+                                            .flex_shrink_0()
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(muted)
+                                                    .text_color(tertiary)
                                                     .child(duration_label),
                                             )
-                                            .child(div().text_xs().text_color(muted).child(
-                                                if is_open { "▾" } else { "▸" },
+                                            .child(lucide(
+                                                if is_open {
+                                                    LucideIcon::ChevronDown
+                                                } else {
+                                                    LucideIcon::ChevronRight
+                                                },
+                                                12.5,
+                                                tertiary,
                                             )),
                                     ),
                             )
@@ -735,14 +782,17 @@ impl ContextTabView {
 
 impl Render for ContextTabView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let sunken = theme.secondary;
-        let muted = theme.muted_foreground;
-        let fg = theme.foreground;
-        let green = theme.green;
-        let warning = theme.warning;
-        let red = theme.red;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let border = p.border.to_hsla();
+        let sunken = p.surface_sunken.to_hsla();
+        let raised = p.surface_raised.to_hsla();
+        let muted = p.text_secondary.to_hsla();
+        let tertiary = p.text_tertiary.to_hsla();
+        let fg = p.text_primary.to_hsla();
+        let green = p.success.text.to_hsla();
+        let warning = p.warning.text.to_hsla();
+        let red = p.danger.text.to_hsla();
 
         let tc = &self.model.token_cost;
         let effective_verdict = self.model.effective_review_verdict();
@@ -752,7 +802,7 @@ impl Render for ContextTabView {
             .id("mgs-context-tab-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_3()
+            .p_4()
             .gap_4()
             // Header + Refresh
             .child(
@@ -764,20 +814,23 @@ impl Render for ContextTabView {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("任务上下文 · Plan / Handoff / Review / Tokens"),
+                            .text_color(fg)
+                            .child("任务审计与上下文"),
                     )
                     .child(
-                        Button::new("ctx-refresh-btn")
-                            .xsmall()
-                            .outline()
-                            .label(if self.model.loading {
-                                "刷新中…"
-                            } else {
-                                "刷新"
-                            })
+                        div()
+                            .id("ctx-refresh-btn")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(26.0))
+                            .rounded_md()
+                            .hover(move |s| s.bg(p.accent.to_hsla()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh(cx);
-                            })),
+                            }))
+                            .child(lucide(LucideIcon::RefreshCw, 13.5, muted)),
                     ),
             )
             .when_some(self.status_notice.clone(), |col, msg| {
@@ -786,14 +839,14 @@ impl Render for ContextTabView {
             .when_some(self.model.error.clone(), |col, err| {
                 col.child(div().text_xs().text_color(red).child(err))
             })
-            // 1. Token & Cost Breakdown
+            // 1. Token & Cost Breakdown Card
             .child(
                 v_flex()
                     .w_full()
-                    .p_3()
-                    .gap_2()
-                    .rounded_md()
-                    .bg(sunken)
+                    .p_3p5()
+                    .gap_2p5()
+                    .rounded_xl()
+                    .bg(raised)
                     .border_1()
                     .border_color(border)
                     .child(
@@ -804,45 +857,61 @@ impl Render for ContextTabView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Token & 成本统计"),
+                                    .text_color(fg)
+                                    .child("上下文与用量"),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("估算费用: ${:.4}", tc.estimated_cost_usd)),
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tertiary)
+                                    .child(format!("${:.4}", tc.estimated_cost_usd)),
                             ),
                     )
                     .child(
                         h_flex()
                             .flex_wrap()
-                            .gap_3()
+                            .gap_2()
                             .text_xs()
-                            .text_color(fg)
-                            .child(format!("输入 {}", format_compact_tokens(tc.input_tokens)))
-                            .child(format!("输出 {}", format_compact_tokens(tc.output_tokens)))
-                            .child(format!("缓存 {}", format_compact_tokens(tc.cached_tokens)))
-                            .child(format!(
-                                "Prompt ~{} tok",
-                                format_compact_tokens(tc.prompt_est_tokens)
-                            ))
+                            .text_color(muted)
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(sunken)
+                                    .child(format!("输入 {}", format_compact_tokens(tc.input_tokens))),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(sunken)
+                                    .child(format!("输出 {}", format_compact_tokens(tc.output_tokens))),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(sunken)
+                                    .child(format!("缓存 {}", format_compact_tokens(tc.cached_tokens))),
+                            )
                             .when_some(tc.context_percent(), |row, pct| {
-                                row.child(
-                                    div()
-                                        .text_color(if pct >= 85 {
-                                            red
-                                        } else if pct >= 65 {
-                                            warning
-                                        } else {
-                                            green
-                                        })
-                                        .child(format!("上下文占用 {pct}%")),
-                                )
+                                let (pct_bg, pct_fg) = if pct >= 85 {
+                                    (p.danger.soft.to_hsla(), red)
+                                } else if pct >= 65 {
+                                    (p.warning.soft.to_hsla(), warning)
+                                } else {
+                                    (p.success.soft.to_hsla(), green)
+                                };
+                                row.child(status_pill(format!("上下文 {pct}%"), pct_bg, pct_fg, None))
                             }),
                     )
                     .when_some(self.model.handoff_mode.clone(), |card, mode| {
-                        card.child(div().text_xs().text_color(muted).child(format!(
-                            "续聊策略: {mode}{}",
+                        card.child(div().text_xs().text_color(tertiary).child(format!(
+                            "续聊策略：{mode}{}",
                             self.model
                                 .handoff_reason
                                 .as_deref()
@@ -853,26 +922,36 @@ impl Render for ContextTabView {
             )
             // 2. Review Report & Finding Disposition Toggles
             .when_some(self.model.review_report.clone(), |col, report| {
-                let verdict_color = match effective_verdict {
-                    Some(ReviewVerdict::Pass) => green,
-                    Some(ReviewVerdict::Concern) => warning,
-                    Some(ReviewVerdict::Block) => red,
-                    None => muted,
-                };
-                let verdict_label = match effective_verdict {
-                    Some(ReviewVerdict::Pass) => "通过",
-                    Some(ReviewVerdict::Concern) => "存在关注点",
-                    Some(ReviewVerdict::Block) => "建议修复",
-                    None => "未知",
+                let (verdict_bg, verdict_fg, verdict_dot, verdict_label) = match effective_verdict {
+                    Some(ReviewVerdict::Pass) => (
+                        p.success.soft.to_hsla(),
+                        green,
+                        Some(p.success.raw.to_hsla()),
+                        "通过",
+                    ),
+                    Some(ReviewVerdict::Concern) => (
+                        p.warning.soft.to_hsla(),
+                        warning,
+                        Some(p.warning.raw.to_hsla()),
+                        "审查建议",
+                    ),
+                    Some(ReviewVerdict::Block) => (
+                        p.danger.soft.to_hsla(),
+                        red,
+                        Some(p.danger.raw.to_hsla()),
+                        "建议修复",
+                    ),
+                    None => (sunken, tertiary, None, "未知"),
                 };
                 let findings = report.findings.unwrap_or_default();
 
                 col.child(
                     v_flex()
                         .w_full()
-                        .p_3()
-                        .gap_2()
-                        .rounded_md()
+                        .p_3p5()
+                        .gap_2p5()
+                        .rounded_xl()
+                        .bg(raised)
                         .border_1()
                         .border_color(border)
                         .child(
@@ -889,16 +968,16 @@ impl Render for ContextTabView {
                                             div()
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .child("代码审查报告"),
+                                                .text_color(fg)
+                                                .child("代码审查"),
                                         )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(verdict_color)
-                                                .child(format!("[{verdict_label}]")),
-                                        )
-                                        .child(div().text_xs().text_color(muted).child(format!(
+                                        .child(status_pill(
+                                            verdict_label,
+                                            verdict_bg,
+                                            verdict_fg,
+                                            verdict_dot,
+                                        ))
+                                        .child(div().text_xs().text_color(tertiary).child(format!(
                                             "{}/{}",
                                             report.reviewer_harness, report.reviewer_model
                                         ))),

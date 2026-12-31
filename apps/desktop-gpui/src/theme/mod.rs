@@ -5,6 +5,8 @@ pub mod tokens;
 
 #[cfg(feature = "gui")]
 pub mod gpui_bridge;
+#[cfg(feature = "gui")]
+pub mod ui_kit;
 
 pub use tokens::{
     DensityTokens, LayoutMetrics, MangosteenColorPalette, MangosteenThemeMode,

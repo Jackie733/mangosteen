@@ -35,8 +35,8 @@ mod panel {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
-    use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+    use gpui_kit::assets::IconName as LucideIcon;
+    use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
     use gpui_kit::prelude::FluentBuilder as _;
     use gpui_kit::*;
     use mgs_protocol::GENERAL_WORKSPACE_ID;
@@ -47,6 +47,7 @@ mod panel {
     };
     use crate::state::{ActiveView, DesktopAppController, RightPanelTab};
     use crate::terminal::GpuTerminalView;
+    use crate::theme::ui_kit::{current_tokens, lucide};
 
     use super::checks_context::{ChecksTabView, ContextTabView};
     use super::diff_view::TaskDiffView;
@@ -495,23 +496,29 @@ mod panel {
                 self.ensure_terminal_bound(cx);
             }
 
-            let theme = cx.theme();
-            let border = theme.border;
-            let bg = theme.background;
-            let tab_bar_bg = theme.tab_bar;
-            let backdrop = theme.overlay;
-
-            let snap = self.controller.ui_snapshot();
-            let has_task = snap.navigation.selected_task_id.is_some();
-            let is_general =
-                snap.navigation.selected_project_id.as_deref() == Some(GENERAL_WORKSPACE_ID);
+            let tokens = current_tokens(cx);
+            let p = tokens.palette;
+            let is_dark = tokens.mode.is_dark();
+            let border = p.border.to_hsla();
+            let bg = p.surface_paper.to_hsla();
+            let sunken = p.surface_sunken.to_hsla();
+            let active_pill_bg = if is_dark {
+                p.surface_raised.to_hsla()
+            } else {
+                p.surface_paper.to_hsla()
+            };
+            let accent = p.accent.to_hsla();
+            let text_primary = p.text_primary.to_hsla();
+            let text_secondary = p.text_secondary.to_hsla();
+            let text_tertiary = p.text_tertiary.to_hsla();
+            let backdrop = p.backdrop.to_hsla();
 
             let tabs = [
-                (RightPanelTab::Diff, "Diff"),
-                (RightPanelTab::Terminal, "Terminal"),
-                (RightPanelTab::SandboxPreview, "Sandbox"),
-                (RightPanelTab::Context, "Context"),
-                (RightPanelTab::Checks, "Checks"),
+                (RightPanelTab::Diff, "Diff", LucideIcon::FileDiff),
+                (RightPanelTab::Terminal, "终端", LucideIcon::Terminal),
+                (RightPanelTab::SandboxPreview, "预览", LucideIcon::Eye),
+                (RightPanelTab::Context, "审计", LucideIcon::Layers),
+                (RightPanelTab::Checks, "检查", LucideIcon::CircleCheck),
             ];
 
             div()
@@ -524,106 +531,95 @@ mod panel {
                     v_flex()
                         .size_full()
                         .min_h_0()
-                        // Inspector Tab Bar + Action Modal Triggers
+                        // Aligned 48px Inspector Header matching TaskHeader horizon
                         .child(
                             h_flex()
+                                .h(px(tokens.layout.quiet_header_height))
                                 .w_full()
-                                .px_2()
-                                .py_1p5()
-                                .bg(tab_bar_bg)
+                                .px_3()
+                                .bg(bg)
                                 .border_b_1()
                                 .border_color(border)
                                 .justify_between()
                                 .items_center()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(h_flex().items_center().gap_1().children(
-                                    tabs.into_iter().enumerate().map(|(ix, (tab, label))| {
-                                        Button::new(("mgs-inspector-tab", ix))
-                                            .xsmall()
-                                            .when_else(
-                                                active_tab == tab,
-                                                |b| b.primary(),
-                                                |b| b.ghost(),
-                                            )
-                                            .label(label)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_active_tab(tab, cx);
-                                            }))
-                                    }),
-                                ))
+                                .gap_2()
                                 .child(
                                     h_flex()
+                                        .p_0p5()
+                                        .gap_0p5()
+                                        .rounded_lg()
+                                        .bg(sunken)
+                                        .border_1()
+                                        .border_color(border)
                                         .items_center()
-                                        .gap_1()
-                                        .when(has_task && !is_general, |row| {
-                                            row.child(
-                                                Button::new("mgs-open-deliver")
-                                                    .xsmall()
-                                                    .outline()
-                                                    .label("交付")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.open_dialog(
-                                                            CodeDialogKind::Delivery(
-                                                                DeliveryActionMode::Merge,
-                                                            ),
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                        })
-                                        .when(has_task && is_general, |row| {
-                                            row.child(
-                                                Button::new("mgs-open-promote")
-                                                    .xsmall()
-                                                    .outline()
-                                                    .label("转入项目")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.open_dialog(
-                                                            CodeDialogKind::Promote,
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                        })
-                                        .when(has_task, |row| {
-                                            row.child(
-                                                Button::new("mgs-open-handoff")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label("交接")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.open_dialog(
-                                                            CodeDialogKind::Handoff,
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("mgs-open-rewind")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label("回退")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.open_dialog(
-                                                            CodeDialogKind::Rewind {
-                                                                message_id: None,
-                                                            },
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new("mgs-close-inspector")
-                                                .xsmall()
-                                                .ghost()
-                                                .label("×")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.controller.set_right_panel_open(false);
-                                                    this.set_panel_visible(false, cx);
-                                                })),
-                                        ),
+                                        .children(tabs.into_iter().enumerate().map(
+                                            |(ix, (tab, label, icon_name))| {
+                                                let active = active_tab == tab;
+                                                h_flex()
+                                                    .id(("mgs-inspector-tab", ix))
+                                                    .cursor_pointer()
+                                                    .h(px(24.0))
+                                                    .px_2()
+                                                    .gap_1()
+                                                    .rounded_md()
+                                                    .items_center()
+                                                    .bg(if active {
+                                                        active_pill_bg
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .hover(move |s| {
+                                                        if active {
+                                                            s
+                                                        } else {
+                                                            s.bg(accent)
+                                                        }
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_active_tab(tab, cx);
+                                                    }))
+                                                    .child(lucide(
+                                                        icon_name,
+                                                        12.5,
+                                                        if active {
+                                                            p.brand_text.to_hsla()
+                                                        } else {
+                                                            text_tertiary
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(if active {
+                                                                FontWeight::MEDIUM
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(if active {
+                                                                text_primary
+                                                            } else {
+                                                                text_secondary
+                                                            })
+                                                            .child(label),
+                                                    )
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("mgs-close-inspector")
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(26.0))
+                                        .rounded_md()
+                                        .hover(move |s| s.bg(accent))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.set_right_panel_open(false);
+                                            this.set_panel_visible(false, cx);
+                                        }))
+                                        .child(lucide(LucideIcon::X, 14.5, text_secondary)),
                                 ),
                         )
                         // Active Tab Body
@@ -642,11 +638,17 @@ mod panel {
                                             .size_full()
                                             .items_center()
                                             .justify_center()
+                                            .gap_2()
+                                            .child(lucide(
+                                                LucideIcon::Terminal,
+                                                22.0,
+                                                text_tertiary,
+                                            ))
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("请先选择一个任务以启动工作区终端"),
+                                                    .text_color(text_tertiary)
+                                                    .child("选择一个任务以启动工作区终端"),
                                             )
                                             .into_any_element()
                                     }

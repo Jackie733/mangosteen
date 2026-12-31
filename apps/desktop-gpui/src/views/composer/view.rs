@@ -12,9 +12,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_protocol::project::GENERAL_WORKSPACE_ID;
@@ -24,6 +25,7 @@ use serde_json::Value;
 use crate::state::{
     ConsultTaskRequest, CreateTaskRequest, DesktopAppController, DesktopUiSnapshot, SendTurnRequest,
 };
+use crate::theme::ui_kit::{composer_card_shadows, floating_shadows, lucide};
 use crate::theme::{MangosteenThemeGlobal, MangosteenThemeTokens};
 
 use super::branch_picker::{BranchSelectOutcome, BranchWorkspacePickerModel};
@@ -72,9 +74,9 @@ impl ComposerDockView {
     ) -> Self {
         let snapshot = controller.ui_snapshot();
         let textarea = cx.new(|cx| {
-            TextareaState::new(window, cx).rows(3).placeholder(
-                "Ask Mangosteen… (/ for commands & skills, @ for files, Cmd/Ctrl+Enter to send)",
-            )
+            TextareaState::new(window, cx)
+                .rows(3)
+                .placeholder("输入指令… (/ 命令与技能，@ 引用文件，⌘↵ 发送)")
         });
 
         let sub_textarea = cx.subscribe_in(
@@ -641,50 +643,61 @@ impl Render for ComposerDockView {
         }
         let tokens = self.theme_tokens(cx);
         let p = tokens.palette;
+        let is_dark = tokens.mode.is_dark();
         let reading_col_w = tokens.density.reading_column_width;
         let is_general = self.is_general_project();
         let is_new_task = self.is_new_task_mode();
         let can_send = !self.submitting && !self.model.is_empty();
+        let accent = p.accent.to_hsla();
+        let text_primary = p.text_primary.to_hsla();
+        let text_secondary = p.text_secondary.to_hsla();
+        let text_tertiary = p.text_tertiary.to_hsla();
 
         v_flex()
             .id("mgs-composer-dock")
             .w_full()
-            .px_4()
-            .pb_3()
+            .px_6()
+            .pb_4()
             .pt_2()
             .bg(p.surface_paper.to_hsla())
-            .border_t_1()
-            .border_color(p.border.to_hsla())
             .child(
                 v_flex()
                     .w_full()
                     .max_w(px(reading_col_w))
                     .mx_auto()
                     .gap_2()
-                    // 1. Slash command popup
+                    // 1. Slash command floating popup
                     .when_some(self.active_slash.clone(), |col, (_, entries)| {
                         let mut popup = v_flex()
                             .w_full()
                             .p_1p5()
-                            .gap_1()
-                            .rounded_lg()
+                            .gap_0p5()
+                            .rounded_xl()
                             .bg(p.surface_floating.to_hsla())
                             .border_1()
-                            .border_color(p.border_strong.to_hsla());
+                            .border_color(p.border_strong.to_hsla())
+                            .shadow(floating_shadows(is_dark));
                         for (i, entry) in entries.iter().take(8).enumerate() {
                             let e_clone = entry.clone();
                             popup = popup.child(
                                 h_flex()
+                                    .id(SharedString::from(format!("slash-item-{i}")))
+                                    .cursor_pointer()
                                     .w_full()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
+                                    .h(px(32.0))
+                                    .px_2p5()
+                                    .rounded_lg()
                                     .justify_between()
                                     .items_center()
+                                    .hover(move |s| s.bg(accent))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_slash_entry(&e_clone, window, cx);
+                                    }))
                                     .child(
                                         h_flex()
                                             .items_center()
                                             .gap_2()
+                                            .min_w_0()
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -695,68 +708,69 @@ impl Render for ComposerDockView {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(p.text_secondary.to_hsla())
+                                                    .text_color(text_secondary)
+                                                    .truncate()
                                                     .child(entry.description.clone()),
                                             ),
                                     )
+                                    .when_some(entry.badge.clone(), |row, badge| {
+                                        row.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .bg(p.surface_sunken.to_hsla())
+                                                .text_xs()
+                                                .text_color(text_tertiary)
+                                                .child(badge),
+                                        )
+                                    }),
+                            );
+                        }
+                        col.child(popup)
+                    })
+                    // 2. `@` file mention floating popup
+                    .when_some(self.active_mention.clone(), |col, (_, candidates)| {
+                        let mut popup = v_flex()
+                            .w_full()
+                            .p_1p5()
+                            .gap_0p5()
+                            .rounded_xl()
+                            .bg(p.surface_floating.to_hsla())
+                            .border_1()
+                            .border_color(p.border_strong.to_hsla())
+                            .shadow(floating_shadows(is_dark));
+                        for (i, cand) in candidates.iter().enumerate() {
+                            let path_clone = cand.path.clone();
+                            popup = popup.child(
+                                h_flex()
+                                    .id(SharedString::from(format!("mention-item-{i}")))
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .h(px(30.0))
+                                    .px_2p5()
+                                    .rounded_lg()
+                                    .gap_2()
+                                    .items_center()
+                                    .hover(move |s| s.bg(accent))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_file_mention(&path_clone, window, cx);
+                                    }))
+                                    .child(lucide(LucideIcon::FileCode, 13.0, text_tertiary))
                                     .child(
-                                        Button::new(SharedString::from(format!("slash-item-{i}")))
-                                            .xsmall()
-                                            .ghost()
-                                            .label(
-                                                entry.badge.clone().unwrap_or_else(|| "Use".into()),
-                                            )
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.select_slash_entry(&e_clone, window, cx);
-                                            })),
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(text_primary)
+                                            .child(cand.path.clone()),
                                     ),
                             );
                         }
                         col.child(popup)
                     })
-                    // 2. `@` file mention popup
-                    .when_some(self.active_mention.clone(), |col, (_, candidates)| {
-                        let mut popup = v_flex()
-                            .w_full()
-                            .p_1p5()
-                            .gap_1()
-                            .rounded_lg()
-                            .bg(p.surface_floating.to_hsla())
-                            .border_1()
-                            .border_color(p.border_strong.to_hsla());
-                        for (i, cand) in candidates.iter().enumerate() {
-                            let path_clone = cand.path.clone();
-                            popup =
-                                popup.child(
-                                    h_flex()
-                                        .w_full()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.text_primary.to_hsla())
-                                                .child(format!("@{}", cand.path)),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "mention-item-{i}"
-                                            )))
-                                            .xsmall()
-                                            .ghost()
-                                            .label("Insert")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.select_file_mention(&path_clone, window, cx);
-                                            })),
-                                        ),
-                                );
-                        }
-                        col.child(popup)
-                    })
-                    // 3. BranchWorkspacePicker inline drawer (when open)
+                    // 3. BranchWorkspacePicker floating drawer (when open)
                     .when(
                         self.branch_picker.open && is_new_task && !is_general,
                         |col| {
@@ -764,24 +778,28 @@ impl Render for ComposerDockView {
                             let active_mode = self.branch_picker.active_mode;
                             let mut picker_panel = v_flex()
                                 .w_full()
-                                .p_2p5()
-                                .gap_2()
-                                .rounded_lg()
+                                .p_3()
+                                .gap_2p5()
+                                .rounded_xl()
                                 .bg(p.surface_floating.to_hsla())
                                 .border_1()
                                 .border_color(p.border_strong.to_hsla())
+                                .shadow(floating_shadows(is_dark))
                                 .child(
                                     h_flex()
+                                        .p_0p5()
+                                        .rounded_lg()
+                                        .bg(p.surface_sunken.to_hsla())
                                         .gap_1()
                                         .child(
                                             Button::new("branch-mode-spawn")
                                                 .xsmall()
-                                                .label("Worktree (Spawn)")
+                                                .label("独立工作区")
                                                 .when(active_mode == TaskBranchMode::Spawn, |b| {
                                                     b.primary()
                                                 })
                                                 .when(active_mode != TaskBranchMode::Spawn, |b| {
-                                                    b.outline()
+                                                    b.ghost()
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     if let Some(sel) = this
@@ -808,12 +826,12 @@ impl Render for ComposerDockView {
                                         .child(
                                             Button::new("branch-mode-attach")
                                                 .xsmall()
-                                                .label("Attach Branch")
+                                                .label("续写分支")
                                                 .when(active_mode == TaskBranchMode::Attach, |b| {
                                                     b.primary()
                                                 })
                                                 .when(active_mode != TaskBranchMode::Attach, |b| {
-                                                    b.outline()
+                                                    b.ghost()
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     let _ = this
@@ -825,12 +843,12 @@ impl Render for ComposerDockView {
                                         .child(
                                             Button::new("branch-mode-maindir")
                                                 .xsmall()
-                                                .label("Main Dir")
+                                                .label("主目录直跑")
                                                 .when(active_mode == TaskBranchMode::MainDir, |b| {
                                                     b.primary()
                                                 })
                                                 .when(active_mode != TaskBranchMode::MainDir, |b| {
-                                                    b.outline()
+                                                    b.ghost()
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     let _ = this
@@ -841,7 +859,7 @@ impl Render for ComposerDockView {
                                         ),
                                 );
 
-                            let mut branch_list = v_flex().gap_1();
+                            let mut branch_list = v_flex().gap_0p5();
                             for (idx, item) in buckets
                                 .pinned_local
                                 .iter()
@@ -858,10 +876,15 @@ impl Render for ComposerDockView {
                                         opt.name.clone()
                                     };
                                 branch_list = branch_list.child(
-                                    Button::new(SharedString::from(format!("branch-opt-{idx}")))
-                                        .xsmall()
-                                        .ghost()
-                                        .label(label)
+                                    h_flex()
+                                        .id(SharedString::from(format!("branch-opt-{idx}")))
+                                        .cursor_pointer()
+                                        .h(px(28.0))
+                                        .px_2p5()
+                                        .gap_2()
+                                        .rounded_md()
+                                        .items_center()
+                                        .hover(move |s| s.bg(accent))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             match this.branch_picker.select_branch(&opt) {
                                                 BranchSelectOutcome::Selected {
@@ -890,33 +913,41 @@ impl Render for ComposerDockView {
                                                 }
                                             }
                                             cx.notify();
-                                        })),
+                                        }))
+                                        .child(lucide(LucideIcon::GitBranch, 12.5, text_tertiary))
+                                        .child(div().text_xs().text_color(text_primary).child(label)),
                                 );
                             }
                             picker_panel = picker_panel.child(branch_list);
                             col.child(picker_panel)
                         },
                     )
-                    // 4. Model picker drawer (when open)
+                    // 4. Model picker floating drawer (when open)
                     .when(
                         self.model_picker.open && !self.model_picker.options.is_empty(),
                         |col| {
                             let mut model_panel = v_flex()
                                 .w_full()
-                                .p_2()
-                                .gap_1()
-                                .rounded_lg()
+                                .p_1p5()
+                                .gap_0p5()
+                                .rounded_xl()
                                 .bg(p.surface_floating.to_hsla())
                                 .border_1()
-                                .border_color(p.border_strong.to_hsla());
+                                .border_color(p.border_strong.to_hsla())
+                                .shadow(floating_shadows(is_dark));
                             for (idx, opt) in self.model_picker.options.iter().take(12).enumerate()
                             {
                                 let opt_clone = opt.clone();
                                 model_panel = model_panel.child(
-                                    Button::new(SharedString::from(format!("model-opt-{idx}")))
-                                        .xsmall()
-                                        .ghost()
-                                        .label(format!("{} · {}", opt.harness, opt.display_name))
+                                    h_flex()
+                                        .id(SharedString::from(format!("model-opt-{idx}")))
+                                        .cursor_pointer()
+                                        .h(px(30.0))
+                                        .px_2p5()
+                                        .rounded_lg()
+                                        .justify_between()
+                                        .items_center()
+                                        .hover(move |s| s.bg(accent))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let choice =
                                                 this.model_picker.select_option(&opt_clone);
@@ -936,7 +967,30 @@ impl Render for ComposerDockView {
                                                 );
                                             }
                                             cx.notify();
-                                        })),
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(lucide(
+                                                    LucideIcon::Cpu,
+                                                    13.0,
+                                                    text_tertiary,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(text_primary)
+                                                        .child(opt.display_name.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(text_tertiary)
+                                                .child(opt.harness.clone()),
+                                        ),
                                 );
                             }
                             col.child(model_panel)
@@ -950,89 +1004,159 @@ impl Render for ComposerDockView {
                             || !self.model.paste_chips.is_empty()
                             || !self.model.plan_quotes.is_empty(),
                         |col| {
-                            let mut chips = h_flex().gap_1p5().flex_wrap().items_center();
+                            let mut chips = h_flex().gap_1p5().flex_wrap().items_center().px_1();
                             if let Some(sk) = self.model.skill_name.clone() {
                                 chips = chips.child(
-                                    Button::new("chip-skill")
-                                        .xsmall()
-                                        .outline()
-                                        .label(format!("Skill: /{sk} ×"))
+                                    h_flex()
+                                        .id("chip-skill")
+                                        .cursor_pointer()
+                                        .h(px(24.0))
+                                        .px_2()
+                                        .gap_1()
+                                        .rounded_full()
+                                        .bg(p.brand_soft.to_hsla())
+                                        .items_center()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.model.skill_name = None;
                                             this.persist_draft_now();
                                             cx.notify();
-                                        })),
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.brand_text.to_hsla())
+                                                .child(format!("/{sk}")),
+                                        )
+                                        .child(lucide(LucideIcon::X, 11.0, p.brand_text.to_hsla())),
                                 );
                             }
                             for (i, m) in self.model.mentions.iter().enumerate() {
                                 let path = m.path.clone();
                                 chips = chips.child(
-                                    Button::new(SharedString::from(format!("chip-mention-{i}")))
-                                        .xsmall()
-                                        .outline()
-                                        .label(format!("@{} ×", m.path))
+                                    h_flex()
+                                        .id(SharedString::from(format!("chip-mention-{i}")))
+                                        .cursor_pointer()
+                                        .h(px(24.0))
+                                        .px_2()
+                                        .gap_1()
+                                        .rounded_full()
+                                        .bg(p.surface_sunken.to_hsla())
+                                        .border_1()
+                                        .border_color(p.border.to_hsla())
+                                        .items_center()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.model.remove_mention(&path);
                                             this.persist_draft_now();
                                             cx.notify();
-                                        })),
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(text_secondary)
+                                                .child(format!("@{}", m.path)),
+                                        )
+                                        .child(lucide(LucideIcon::X, 11.0, text_tertiary)),
                                 );
                             }
                             for (i, att) in self.model.attachments.iter().enumerate() {
                                 let aid = att.id.clone();
                                 chips = chips.child(
-                                    Button::new(SharedString::from(format!("chip-att-{i}")))
-                                        .xsmall()
-                                        .outline()
-                                        .label(format!("📎 {} ×", att.name))
+                                    h_flex()
+                                        .id(SharedString::from(format!("chip-att-{i}")))
+                                        .cursor_pointer()
+                                        .h(px(24.0))
+                                        .px_2()
+                                        .gap_1()
+                                        .rounded_full()
+                                        .bg(p.surface_sunken.to_hsla())
+                                        .border_1()
+                                        .border_color(p.border.to_hsla())
+                                        .items_center()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.model.remove_attachment(&aid);
                                             this.persist_draft_now();
                                             cx.notify();
-                                        })),
+                                        }))
+                                        .child(lucide(LucideIcon::Paperclip, 11.0, text_tertiary))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(text_secondary)
+                                                .child(att.name.clone()),
+                                        )
+                                        .child(lucide(LucideIcon::X, 11.0, text_tertiary)),
                                 );
                             }
                             for (i, paste) in self.model.paste_chips.iter().enumerate() {
                                 let pid = paste.id.clone();
                                 chips = chips.child(
-                                    Button::new(SharedString::from(format!("chip-paste-{i}")))
-                                        .xsmall()
-                                        .outline()
-                                        .label(format!("{} ×", paste.label()))
+                                    h_flex()
+                                        .id(SharedString::from(format!("chip-paste-{i}")))
+                                        .cursor_pointer()
+                                        .h(px(24.0))
+                                        .px_2()
+                                        .gap_1()
+                                        .rounded_full()
+                                        .bg(p.surface_sunken.to_hsla())
+                                        .border_1()
+                                        .border_color(p.border.to_hsla())
+                                        .items_center()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.model.remove_paste_chip(&pid);
                                             cx.notify();
-                                        })),
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(text_secondary)
+                                                .child(paste.label()),
+                                        )
+                                        .child(lucide(LucideIcon::X, 11.0, text_tertiary)),
                                 );
                             }
                             for (i, q) in self.model.plan_quotes.iter().enumerate() {
                                 let qid = q.id.clone();
                                 let preview = crate::views::chat::collapse_one_line(&q.text, 36);
                                 chips = chips.child(
-                                    Button::new(SharedString::from(format!("chip-quote-{i}")))
-                                        .xsmall()
-                                        .outline()
-                                        .label(format!("Quote: {preview} ×"))
+                                    h_flex()
+                                        .id(SharedString::from(format!("chip-quote-{i}")))
+                                        .cursor_pointer()
+                                        .h(px(24.0))
+                                        .px_2()
+                                        .gap_1()
+                                        .rounded_full()
+                                        .bg(p.brand_soft.to_hsla())
+                                        .items_center()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.model.remove_plan_quote(&qid);
                                             this.persist_draft_now();
                                             cx.notify();
-                                        })),
+                                        }))
+                                        .child(lucide(LucideIcon::Quote, 11.0, p.brand_text.to_hsla()))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.brand_text.to_hsla())
+                                                .child(preview),
+                                        )
+                                        .child(lucide(LucideIcon::X, 11.0, p.brand_text.to_hsla())),
                                 );
                             }
                             col.child(chips)
                         },
                     )
-                    // 6. Main Composer surface: IME-ready multi-line Textarea + toolbar
+                    // 6. Elevated Floating Composer Card (`--surface-raised`, rounded-2xl, ambient shadow)
                     .child(
                         v_flex()
                             .w_full()
-                            .p_2()
-                            .gap_2()
-                            .rounded_lg()
-                            .bg(p.surface_sunken.to_hsla())
+                            .p_3()
+                            .gap_2p5()
+                            .rounded_2xl()
+                            .bg(p.surface_raised.to_hsla())
                             .border_1()
                             .border_color(p.input_border.to_hsla())
+                            .shadow(composer_card_shadows(is_dark))
                             .child(Textarea::new(&self.textarea))
                             .child(
                                 h_flex()
@@ -1041,7 +1165,7 @@ impl Render for ComposerDockView {
                                     .items_center()
                                     .flex_wrap()
                                     .gap_2()
-                                    // Left controls: BranchWorkspacePicker, Model + Effort, Plan/Execute toggle
+                                    // Left quiet control chips
                                     .child(
                                         h_flex()
                                             .items_center()
@@ -1049,38 +1173,96 @@ impl Render for ComposerDockView {
                                             .flex_wrap()
                                             .when(is_new_task && !is_general, |row| {
                                                 row.child(
-                                                    Button::new("composer-branch-picker")
-                                                        .xsmall()
-                                                        .outline()
-                                                        .label(self.branch_picker.trigger_label())
+                                                    h_flex()
+                                                        .id("composer-branch-picker")
+                                                        .cursor_pointer()
+                                                        .h(px(26.0))
+                                                        .px_2()
+                                                        .gap_1p5()
+                                                        .rounded_lg()
+                                                        .items_center()
+                                                        .bg(if self.branch_picker.open {
+                                                            accent
+                                                        } else {
+                                                            gpui_kit::transparent_black()
+                                                        })
+                                                        .hover(move |s| s.bg(accent))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.branch_picker.open =
                                                                 !this.branch_picker.open;
                                                             this.model_picker.open = false;
                                                             cx.notify();
-                                                        })),
+                                                        }))
+                                                        .child(lucide(
+                                                            LucideIcon::GitBranch,
+                                                            13.0,
+                                                            text_tertiary,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(text_secondary)
+                                                                .child(
+                                                                    self.branch_picker
+                                                                        .trigger_label(),
+                                                                ),
+                                                        ),
                                                 )
                                             })
                                             .child(
-                                                Button::new("composer-model-picker")
-                                                    .xsmall()
-                                                    .outline()
-                                                    .label(self.model_picker.model_button_label())
+                                                h_flex()
+                                                    .id("composer-model-picker")
+                                                    .cursor_pointer()
+                                                    .h(px(26.0))
+                                                    .px_2()
+                                                    .gap_1p5()
+                                                    .rounded_lg()
+                                                    .items_center()
+                                                    .bg(if self.model_picker.open {
+                                                        accent
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .hover(move |s| s.bg(accent))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.model_picker.open =
                                                             !this.model_picker.open;
                                                         this.branch_picker.open = false;
                                                         cx.notify();
-                                                    })),
+                                                    }))
+                                                    .child(lucide(
+                                                        LucideIcon::Cpu,
+                                                        13.0,
+                                                        text_tertiary,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(text_secondary)
+                                                            .child(
+                                                                self.model_picker
+                                                                    .model_button_label(),
+                                                            ),
+                                                    )
+                                                    .child(lucide(
+                                                        LucideIcon::ChevronDown,
+                                                        11.5,
+                                                        text_tertiary,
+                                                    )),
                                             )
                                             .when_some(
                                                 self.model_picker.effort_button_label(),
                                                 |row, effort| {
                                                     row.child(
-                                                        Button::new("composer-effort-cycle")
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .label(format!("Effort: {effort}"))
+                                                        h_flex()
+                                                            .id("composer-effort-cycle")
+                                                            .cursor_pointer()
+                                                            .h(px(26.0))
+                                                            .px_2()
+                                                            .gap_1()
+                                                            .rounded_lg()
+                                                            .items_center()
+                                                            .hover(move |s| s.bg(accent))
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| {
                                                                     if let Some(choice) = this
@@ -1094,106 +1276,205 @@ impl Render for ComposerDockView {
                                                                     {
                                                                         this.controller
                                                                             .remember_last_model(
-                                                                            this.snapshot
-                                                                                .navigation
-                                                                                .selected_profile_id
-                                                                                .as_deref(),
-                                                                            pid,
-                                                                            choice,
-                                                                        );
+                                                                                this.snapshot
+                                                                                    .navigation
+                                                                                    .selected_profile_id
+                                                                                    .as_deref(),
+                                                                                pid,
+                                                                                choice,
+                                                                            );
                                                                     }
                                                                     cx.notify();
                                                                 },
-                                                            )),
+                                                            ))
+                                                            .child(lucide(
+                                                                LucideIcon::Sparkles,
+                                                                12.5,
+                                                                text_tertiary,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(text_secondary)
+                                                                    .child(effort),
+                                                            ),
                                                     )
                                                 },
                                             )
-                                            .child(
-                                                Button::new("composer-mode-toggle")
-                                                    .xsmall()
-                                                    .label(self.model_picker.mode_label())
-                                                    .when(
-                                                        self.model_picker.interaction_mode
-                                                            == TaskInteractionMode::Plan,
-                                                        |b| b.primary(),
-                                                    )
-                                                    .when(
-                                                        self.model_picker.interaction_mode
-                                                            == TaskInteractionMode::Auto,
-                                                        |b| b.outline(),
-                                                    )
+                                            .child({
+                                                let is_plan = self.model_picker.interaction_mode
+                                                    == TaskInteractionMode::Plan;
+                                                h_flex()
+                                                    .id("composer-mode-toggle")
+                                                    .cursor_pointer()
+                                                    .h(px(26.0))
+                                                    .px_2()
+                                                    .gap_1()
+                                                    .rounded_lg()
+                                                    .items_center()
+                                                    .bg(if is_plan {
+                                                        p.brand_soft.to_hsla()
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .hover(move |s| s.bg(accent))
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.model_picker.toggle_interaction_mode();
+                                                        this.model_picker
+                                                            .toggle_interaction_mode();
                                                         cx.notify();
-                                                    })),
-                                            ),
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(if is_plan {
+                                                                FontWeight::MEDIUM
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(if is_plan {
+                                                                p.brand_text.to_hsla()
+                                                            } else {
+                                                                text_secondary
+                                                            })
+                                                            .child(if is_plan {
+                                                                "Plan 规划"
+                                                            } else {
+                                                                "自动执行"
+                                                            }),
+                                                    )
+                                            }),
                                     )
-                                    // Right controls: Live Steer / Queue / Stop Run or Send
+                                    // Right action cluster: circular monochrome Send OR Stop/Steer/Queue
                                     .child(
                                         h_flex()
                                             .items_center()
-                                            .gap_1()
+                                            .gap_1p5()
                                             .when(self.is_running, |row| {
-                                                row.child(
-                                                    Button::new("composer-stop-run")
-                                                        .xsmall()
-                                                        .danger()
-                                                        .label("Stop Run")
+                                                row.when(can_send, |r| {
+                                                    r.child(
+                                                        h_flex()
+                                                            .id("composer-queue-turn")
+                                                            .cursor_pointer()
+                                                            .h(px(28.0))
+                                                            .px_2p5()
+                                                            .gap_1()
+                                                            .rounded_full()
+                                                            .border_1()
+                                                            .border_color(p.border_strong.to_hsla())
+                                                            .items_center()
+                                                            .hover(move |s| s.bg(accent))
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.submit(
+                                                                        ComposerDispatchMode::Queue,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(lucide(
+                                                                LucideIcon::ListPlus,
+                                                                13.0,
+                                                                text_secondary,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(text_primary)
+                                                                    .child("排队"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .id("composer-steer-turn")
+                                                            .cursor_pointer()
+                                                            .h(px(28.0))
+                                                            .px_2p5()
+                                                            .gap_1()
+                                                            .rounded_full()
+                                                            .bg(p.primary.to_hsla())
+                                                            .items_center()
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.submit(
+                                                                        ComposerDispatchMode::Steer,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(lucide(
+                                                                LucideIcon::CornerDownRight,
+                                                                13.0,
+                                                                p.primary_foreground.to_hsla(),
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(
+                                                                        p.primary_foreground
+                                                                            .to_hsla(),
+                                                                    )
+                                                                    .child("插话"),
+                                                            ),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id("composer-stop-run")
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .size(px(30.0))
+                                                        .rounded_full()
+                                                        .bg(p.danger.solid.to_hsla())
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.stop_active_run(cx);
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new("composer-queue-turn")
-                                                        .xsmall()
-                                                        .outline()
-                                                        .label("Queue")
-                                                        .disabled(!can_send)
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.submit(
-                                                                    ComposerDispatchMode::Queue,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new("composer-steer-turn")
-                                                        .xsmall()
-                                                        .primary()
-                                                        .label("Steer")
-                                                        .disabled(!can_send)
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.submit(
-                                                                    ComposerDispatchMode::Steer,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
+                                                        }))
+                                                        .child(lucide(
+                                                            LucideIcon::Square,
+                                                            11.5,
+                                                            p.danger.on_solid.to_hsla(),
                                                         )),
                                                 )
                                             })
                                             .when(!self.is_running, |row| {
                                                 row.child(
-                                                    Button::new("composer-send")
-                                                        .small()
-                                                        .primary()
-                                                        .label(if self.submitting {
-                                                            "Sending…"
+                                                    div()
+                                                        .id("composer-send")
+                                                        .when(can_send, |d| d.cursor_pointer())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .size(px(30.0))
+                                                        .rounded_full()
+                                                        .bg(if can_send {
+                                                            p.primary.to_hsla()
                                                         } else {
-                                                            "Send"
+                                                            p.surface_sunken.to_hsla()
                                                         })
-                                                        .disabled(!can_send)
                                                         .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.submit(
-                                                                    ComposerDispatchMode::Normal,
-                                                                    window,
-                                                                    cx,
-                                                                );
+                                                            move |this, _, window, cx| {
+                                                                if can_send {
+                                                                    this.submit(
+                                                                        ComposerDispatchMode::Normal,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(lucide(
+                                                            LucideIcon::ArrowUp,
+                                                            15.0,
+                                                            if can_send {
+                                                                p.primary_foreground.to_hsla()
+                                                            } else {
+                                                                text_tertiary
                                                             },
                                                         )),
                                                 )
@@ -1205,6 +1486,7 @@ impl Render for ComposerDockView {
                     .when_some(self.notice.clone(), |col, msg| {
                         col.child(
                             div()
+                                .px_1()
                                 .text_xs()
                                 .text_color(p.warning.text.to_hsla())
                                 .child(msg),

@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
     Diff, DiffAnnotation, DiffFile, DiffHoverHighlight, DiffHunkSeparator, DiffLinePosition,
@@ -23,6 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::state::{DesktopAppController, SendTurnRequest};
+use crate::theme::ui_kit::{current_tokens, lucide};
 
 use super::model::{
     DiffLineKind, DiffScope, DiffViewMode, TaskDiffViewModel, format_diff_comments_prompt,
@@ -466,14 +468,24 @@ impl TaskDiffView {
 
 impl Render for TaskDiffView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let sunken = theme.secondary;
-        let muted = theme.muted_foreground;
-        let fg = theme.foreground;
-        let green = theme.green;
-        let red = theme.red;
-        let primary = theme.primary;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let is_dark = tokens.mode.is_dark();
+        let border = p.border.to_hsla();
+        let sunken = p.surface_sunken.to_hsla();
+        let paper = p.surface_paper.to_hsla();
+        let pill_active_bg = if is_dark {
+            p.surface_raised.to_hsla()
+        } else {
+            p.surface_paper.to_hsla()
+        };
+        let accent = p.accent.to_hsla();
+        let muted = p.text_secondary.to_hsla();
+        let tertiary = p.text_tertiary.to_hsla();
+        let fg = p.text_primary.to_hsla();
+        let green = p.success.text.to_hsla();
+        let red = p.danger.text.to_hsla();
+        let primary = p.brand.to_hsla();
 
         let entity = cx.entity().clone();
         let entity_for_add = entity.clone();
@@ -544,13 +556,15 @@ impl Render for TaskDiffView {
         v_flex()
             .size_full()
             .min_h_0()
-            // Top Toolbar: Scope Switcher + Stats + Mode/Collapse/Refresh Controls
+            .bg(paper)
+            // Calm Single-Row Diff Toolbar: Recessed Scope Pills + Stats + Icon Utilities
             .child(
                 h_flex()
                     .w_full()
+                    .min_h(px(40.0))
                     .px_3()
-                    .py_2()
-                    .bg(sunken)
+                    .py_1p5()
+                    .bg(paper)
                     .border_b_1()
                     .border_color(border)
                     .justify_between()
@@ -560,141 +574,254 @@ impl Render for TaskDiffView {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
                             .flex_wrap()
                             .child(
-                                Button::new("diff-scope-baseline")
-                                    .xsmall()
-                                    .when_else(
-                                        matches!(current_scope, DiffScope::BaselineRelative),
-                                        |b| b.primary(),
-                                        |b| b.ghost(),
+                                h_flex()
+                                    .p_0p5()
+                                    .gap_0p5()
+                                    .rounded_md()
+                                    .bg(sunken)
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id("diff-scope-baseline")
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(5.0))
+                                            .text_xs()
+                                            .font_weight(if matches!(
+                                                current_scope,
+                                                DiffScope::BaselineRelative
+                                            ) {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .bg(if matches!(
+                                                current_scope,
+                                                DiffScope::BaselineRelative
+                                            ) {
+                                                pill_active_bg
+                                            } else {
+                                                gpui_kit::transparent_black()
+                                            })
+                                            .text_color(if matches!(
+                                                current_scope,
+                                                DiffScope::BaselineRelative
+                                            ) {
+                                                fg
+                                            } else {
+                                                tertiary
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.model.set_scope(DiffScope::BaselineRelative);
+                                                this.refresh(cx);
+                                            }))
+                                            .child("基线"),
                                     )
-                                    .label("基线对比")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.model.set_scope(DiffScope::BaselineRelative);
-                                        this.refresh(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("diff-scope-working-tree")
-                                    .xsmall()
-                                    .when_else(
-                                        matches!(current_scope, DiffScope::WorkingTree),
-                                        |b| b.primary(),
-                                        |b| b.ghost(),
+                                    .child(
+                                        div()
+                                            .id("diff-scope-working-tree")
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(5.0))
+                                            .text_xs()
+                                            .font_weight(if matches!(
+                                                current_scope,
+                                                DiffScope::WorkingTree
+                                            ) {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .bg(if matches!(
+                                                current_scope,
+                                                DiffScope::WorkingTree
+                                            ) {
+                                                pill_active_bg
+                                            } else {
+                                                gpui_kit::transparent_black()
+                                            })
+                                            .text_color(if matches!(
+                                                current_scope,
+                                                DiffScope::WorkingTree
+                                            ) {
+                                                fg
+                                            } else {
+                                                tertiary
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.model.set_scope(DiffScope::WorkingTree);
+                                                this.refresh(cx);
+                                            }))
+                                            .child("工作区"),
                                     )
-                                    .label("工作区")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.model.set_scope(DiffScope::WorkingTree);
-                                        this.refresh(cx);
-                                    })),
+                                    .children(commits_preview.into_iter().enumerate().map(
+                                        |(idx, (hash, short_hash, subject))| {
+                                            let active = matches!(
+                                                &current_scope,
+                                                DiffScope::Commit { hash: h, .. } if h == &hash
+                                            );
+                                            let h_click = hash.clone();
+                                            let sh_click = short_hash.clone();
+                                            let subj_click = subject.clone();
+                                            div()
+                                                .id(("diff-scope-commit", idx))
+                                                .cursor_pointer()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(5.0))
+                                                .text_xs()
+                                                .bg(if active {
+                                                    pill_active_bg
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .text_color(if active { fg } else { tertiary })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.model.set_scope(DiffScope::Commit {
+                                                        hash: h_click.clone(),
+                                                        short_hash: sh_click.clone(),
+                                                        subject: subj_click.clone(),
+                                                    });
+                                                    this.refresh(cx);
+                                                }))
+                                                .child(short_hash)
+                                        },
+                                    )),
                             )
-                            .children(commits_preview.into_iter().enumerate().map(
-                                |(idx, (hash, short_hash, subject))| {
-                                    let active = matches!(
-                                        &current_scope,
-                                        DiffScope::Commit { hash: h, .. } if h == &hash
-                                    );
-                                    let h_click = hash.clone();
-                                    let sh_click = short_hash.clone();
-                                    let subj_click = subject.clone();
-                                    Button::new(("diff-scope-commit", idx))
-                                        .xsmall()
-                                        .when_else(active, |b| b.primary(), |b| b.ghost())
-                                        .label(short_hash)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.model.set_scope(DiffScope::Commit {
-                                                hash: h_click.clone(),
-                                                short_hash: sh_click.clone(),
-                                                subject: subj_click.clone(),
-                                            });
-                                            this.refresh(cx);
-                                        }))
-                                },
-                            ))
                             .child(
                                 h_flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .pl_2()
                                     .text_xs()
-                                    .text_color(muted)
+                                    .text_color(tertiary)
                                     .child(format!("{} 文件", self.model.stats.files_changed))
-                                    .child(
-                                        div()
-                                            .text_color(green)
-                                            .child(format!("+{}", self.model.stats.additions)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(red)
-                                            .child(format!("-{}", self.model.stats.deletions)),
-                                    ),
+                                    .when(self.model.stats.additions > 0, |r| {
+                                        r.child(
+                                            div()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(green)
+                                                .child(format!("+{}", self.model.stats.additions)),
+                                        )
+                                    })
+                                    .when(self.model.stats.deletions > 0, |r| {
+                                        r.child(
+                                            div()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(red)
+                                                .child(format!("−{}", self.model.stats.deletions)),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1()
-                            .flex_wrap()
+                            .gap_0p5()
                             .child(
-                                Button::new("diff-toggle-tree")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(if self.file_tree_open {
-                                        "隐藏文件树"
+                                div()
+                                    .id("diff-toggle-tree")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(26.0))
+                                    .rounded_md()
+                                    .bg(if self.file_tree_open {
+                                        accent
                                     } else {
-                                        "文件树"
+                                        gpui_kit::transparent_black()
                                     })
+                                    .hover(move |s| s.bg(accent))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.file_tree_open = !this.file_tree_open;
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child(lucide(
+                                        LucideIcon::PanelLeft,
+                                        14.0,
+                                        if self.file_tree_open {
+                                            p.brand_text.to_hsla()
+                                        } else {
+                                            muted
+                                        },
+                                    )),
                             )
                             .child(
-                                Button::new("diff-toggle-mode")
-                                    .xsmall()
-                                    .outline()
-                                    .label(match self.model.view_mode {
-                                        DiffViewMode::Split => "Split",
-                                        DiffViewMode::Unified => "Unified",
-                                    })
+                                h_flex()
+                                    .id("diff-toggle-mode")
+                                    .cursor_pointer()
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .gap_1()
+                                    .rounded_md()
+                                    .items_center()
+                                    .hover(move |s| s.bg(accent))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_mode(cx);
-                                    })),
+                                    }))
+                                    .child(lucide(LucideIcon::Columns2, 13.5, muted))
+                                    .child(
+                                        div().text_xs().text_color(muted).child(
+                                            match self.model.view_mode {
+                                                DiffViewMode::Split => "分栏",
+                                                DiffViewMode::Unified => "统一",
+                                            },
+                                        ),
+                                    ),
                             )
                             .child(
-                                Button::new("diff-collapse-all")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("全部折叠")
+                                div()
+                                    .id("diff-collapse-all")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(26.0))
+                                    .rounded_md()
+                                    .hover(move |s| s.bg(accent))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.model.collapse_all();
                                         this.diff_state.update(cx, |s, cx| {
                                             s.set_all_files_collapsed(true, cx);
                                         });
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child(lucide(LucideIcon::ChevronsDownUp, 13.5, muted)),
                             )
                             .child(
-                                Button::new("diff-expand-all")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("全部展开")
+                                div()
+                                    .id("diff-expand-all")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(26.0))
+                                    .rounded_md()
+                                    .hover(move |s| s.bg(accent))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.model.expand_all();
                                         this.diff_state.update(cx, |s, cx| {
                                             s.set_all_files_collapsed(false, cx);
                                         });
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child(lucide(LucideIcon::ChevronsUpDown, 13.5, muted)),
                             )
                             .child(
-                                Button::new("diff-add-top-comment")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("+ 批注")
+                                div()
+                                    .id("diff-add-top-comment")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(26.0))
+                                    .rounded_md()
+                                    .hover(move |s| s.bg(accent))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let pos = this
                                             .diff_state
@@ -712,20 +839,23 @@ impl Render for TaskDiffView {
                                         if let Some(pos) = pos {
                                             this.open_new_comment_draft(pos, window, cx);
                                         }
-                                    })),
+                                    }))
+                                    .child(lucide(LucideIcon::MessageSquarePlus, 13.5, muted)),
                             )
                             .child(
-                                Button::new("diff-live-refresh")
-                                    .xsmall()
-                                    .outline()
-                                    .label(if self.model.loading {
-                                        "刷新中…"
-                                    } else {
-                                        "刷新"
-                                    })
+                                div()
+                                    .id("diff-live-refresh")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(26.0))
+                                    .rounded_md()
+                                    .hover(move |s| s.bg(accent))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh(cx);
-                                    })),
+                                    }))
+                                    .child(lucide(LucideIcon::RefreshCw, 13.5, muted)),
                             ),
                     ),
             )
