@@ -17,7 +17,9 @@ use mgs_client::registry::MobileExportStatus;
 use serde_json::json;
 
 use crate::state::{DesktopAppController, HubProfileView, SearchResultItem};
-use crate::theme::ui_kit::{current_tokens, floating_shadows, kbd_chip, lucide};
+use crate::theme::ui_kit::{
+    IconSize, current_tokens, floating_shadows, icon, kbd_chip, native_list_row,
+};
 
 use super::viewmodel::{
     AddDeviceFormState, AddDeviceTab, EditDeviceFormState, GlobalQuickAction, GlobalSearchEntry,
@@ -115,33 +117,37 @@ impl Render for GlobalSearchDialog {
         let border_strong = p.border_strong.to_hsla();
         let text_primary = p.text_primary.to_hsla();
         let text_tertiary = p.text_tertiary.to_hsla();
-        let accent = p.accent.to_hsla();
-        let brand = p.brand.to_hsla();
         let brand_text = p.brand_text.to_hsla();
 
         v_flex()
-            .w(px(580.0))
-            .max_h(px(460.0))
+            .w(px(600.0))
+            .max_h(px(480.0))
             .bg(surface)
             .border_1()
             .border_color(border_strong)
-            .rounded_2xl()
+            .rounded(px(16.0))
             .shadow(floating_shadows(is_dark))
             .overflow_hidden()
+            // Spotlight-grade borderless search header (zero nested input box)
             .child(
                 h_flex()
-                    .px_3p5()
-                    .py_3()
+                    .h(px(48.0))
+                    .px_4()
                     .gap_2p5()
                     .items_center()
                     .border_b_1()
                     .border_color(border)
-                    .child(lucide(LucideIcon::Search, 15.0, text_tertiary))
-                    .child(div().flex_1().child(Input::new(&self.query_input).small()))
+                    .child(icon(LucideIcon::Search, IconSize::Md, text_tertiary))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.query_input)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
+                    )
                     .child(
                         div()
                             .id("global-search-close")
-                            .cursor_pointer()
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(GlobalSearchEvent::Close);
                             }))
@@ -160,12 +166,12 @@ impl Render for GlobalSearchDialog {
                         let entry_clone = entry.clone();
                         let (icon_name, title, subtitle) = match entry {
                             GlobalSearchEntry::Result(item) => {
-                                let icon = match item.kind.as_str() {
+                                let icon_kind = match item.kind.as_str() {
                                     "device" => LucideIcon::Server,
                                     "project" => LucideIcon::FolderGit2,
                                     _ => LucideIcon::MessageSquare,
                                 };
-                                (icon, item.title.clone(), item.subtitle.clone())
+                                (icon_kind, item.title.clone(), item.subtitle.clone())
                             }
                             GlobalSearchEntry::Action(act) => (
                                 LucideIcon::Zap,
@@ -174,75 +180,75 @@ impl Render for GlobalSearchDialog {
                             ),
                         };
 
-                        h_flex()
-                            .id(SharedString::from(format!("gsearch-row-{idx}")))
-                            .cursor_pointer()
-                            .h(px(38.0))
-                            .px_2p5()
-                            .rounded_lg()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .bg(if selected {
-                                accent
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(move |s| s.bg(accent))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.selected_index = idx;
-                                match entry_clone.clone() {
-                                    GlobalSearchEntry::Result(item) => {
-                                        cx.emit(GlobalSearchEvent::SelectResult(item))
-                                    }
-                                    GlobalSearchEntry::Action(act) => {
-                                        cx.emit(GlobalSearchEvent::RunAction(act))
-                                    }
+                        native_list_row(
+                            SharedString::from(format!("gsearch-row-{idx}")),
+                            36.0,
+                            selected,
+                            &tokens,
+                        )
+                        .justify_between()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.selected_index = idx;
+                            match entry_clone.clone() {
+                                GlobalSearchEntry::Result(item) => {
+                                    cx.emit(GlobalSearchEvent::SelectResult(item))
                                 }
-                            }))
-                            .child(
-                                h_flex()
-                                    .gap_2p5()
-                                    .items_center()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .w(px(2.5))
-                                            .h(px(14.0))
-                                            .rounded_full()
-                                            .flex_shrink_0()
-                                            .bg(if selected {
-                                                brand
-                                            } else {
-                                                gpui_kit::transparent_black()
-                                            }),
-                                    )
-                                    .child(lucide(
-                                        icon_name,
-                                        14.0,
-                                        if selected { brand_text } else { text_tertiary },
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(if selected {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(text_primary)
-                                            .truncate()
-                                            .child(title),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(text_tertiary)
-                                    .truncate()
-                                    .child(subtitle),
-                            )
+                                GlobalSearchEntry::Action(act) => {
+                                    cx.emit(GlobalSearchEvent::RunAction(act))
+                                }
+                            }
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .min_w_0()
+                                .flex_1()
+                                .child(icon(
+                                    icon_name,
+                                    IconSize::Sm,
+                                    if selected { brand_text } else { text_tertiary },
+                                ))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(if selected {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(text_primary)
+                                        .truncate()
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(text_tertiary)
+                                .truncate()
+                                .child(subtitle),
+                        )
                     })),
+            )
+            // Quiet keyboard navigation footer
+            .child(
+                h_flex()
+                    .h(px(34.0))
+                    .px_4()
+                    .bg(p.surface_sunken.to_hsla())
+                    .border_t_1()
+                    .border_color(border)
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(div().text_xs().text_color(text_tertiary).child("↵ 打开"))
+                            .child(div().text_xs().text_color(text_tertiary).child("Esc 关闭")),
+                    )
+                    .child(div().text_xs().text_color(text_tertiary).child("Mangosteen")),
             )
     }
 }

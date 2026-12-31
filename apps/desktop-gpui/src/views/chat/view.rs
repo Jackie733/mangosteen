@@ -21,7 +21,8 @@ use mgs_protocol::task::{TaskDerivedStatus, TaskDetail, TaskMessageRole};
 
 use crate::state::{DesktopAppController, DesktopUiSnapshot, RightPanelTab, UpdateTaskMetaRequest};
 use crate::theme::ui_kit::{
-    brand_mark, composer_card_shadows, floating_shadows, lucide, status_pill,
+    IconSize, approval_option_row, brand_mark, composer_card_shadows, floating_shadows, icon,
+    lucide, native_icon_button, status_pill,
 };
 use crate::theme::{MangosteenThemeGlobal, MangosteenThemeTokens};
 
@@ -539,7 +540,7 @@ impl ChatStageView {
             if !nodes.is_empty() {
                 blocks.push(WorklogTimelineBlock::Steps {
                     id: format!("live-steps-{}", run.id),
-                    summary_line: format!("Running · {} steps", nodes.len()),
+                    summary_line: format!("执行中 · {} 步", nodes.len()),
                     nodes,
                     running: true,
                     total_steps: traces.len().max(1),
@@ -1052,6 +1053,7 @@ impl ChatStageView {
             .bg(p.surface_paper.to_hsla())
             .border_b_1()
             .border_color(p.border.to_hsla())
+            .window_control_area(WindowControlArea::Drag)
             // Left: Project breadcrumb / Inline-editable Title + compact Branch pill + non-idle Status pill
             .child(
                 h_flex()
@@ -1322,30 +1324,17 @@ impl ChatStageView {
                         }))
                     })
                     .child(
-                        div()
-                            .id("chat-action-pin")
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(28.0))
-                            .rounded_md()
-                            .bg(if header.is_pinned {
-                                p.brand_soft.to_hsla()
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(move |s| s.bg(accent))
+                        native_icon_button("chat-action-pin", 28.0, header.is_pinned, tokens)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_pin_task(cx);
                             }))
-                            .child(lucide(
+                            .child(icon(
                                 if header.is_pinned {
                                     LucideIcon::PinOff
                                 } else {
                                     LucideIcon::Pin
                                 },
-                                14.5,
+                                IconSize::Sm,
                                 if header.is_pinned {
                                     p.brand_text.to_hsla()
                                 } else {
@@ -1354,52 +1343,31 @@ impl ChatStageView {
                             )),
                     )
                     .child(
-                        div()
-                            .id("chat-header-overflow-btn")
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(28.0))
-                            .rounded_md()
-                            .bg(if self.header_menu_open {
-                                accent
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(move |s| s.bg(accent))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.header_menu_open = !this.header_menu_open;
-                                cx.notify();
-                            }))
-                            .child(lucide(LucideIcon::Ellipsis, 15.0, text_secondary)),
+                        native_icon_button(
+                            "chat-header-overflow-btn",
+                            28.0,
+                            self.header_menu_open,
+                            tokens,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.header_menu_open = !this.header_menu_open;
+                            cx.notify();
+                        }))
+                        .child(icon(LucideIcon::Ellipsis, IconSize::Md, text_secondary)),
                     )
                     .child(
-                        div()
-                            .id("chat-toggle-inspector")
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(28.0))
-                            .rounded_md()
-                            .bg(if right_open {
-                                accent
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(move |s| s.bg(accent))
+                        native_icon_button("chat-toggle-inspector", 28.0, right_open, tokens)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.controller.set_right_panel_open(!right_open);
                                 cx.notify();
                             }))
-                            .child(lucide(
+                            .child(icon(
                                 if right_open {
                                     LucideIcon::PanelRightClose
                                 } else {
                                     LucideIcon::PanelRight
                                 },
-                                15.0,
+                                IconSize::Md,
                                 if right_open {
                                     p.brand_text.to_hsla()
                                 } else {
@@ -1703,23 +1671,21 @@ impl ChatStageView {
             } => h_flex()
                 .h(px(row_h))
                 .w_full()
-                .px_2()
+                .px_2p5()
                 .gap_2()
                 .items_center()
                 .justify_between()
-                .rounded_md()
+                .rounded(px(7.0))
                 .bg(p.surface_sunken.to_hsla())
-                .border_1()
-                .border_color(p.border.to_hsla())
                 .child(
                     div()
                         .text_xs()
                         .text_color(p.text_secondary.to_hsla())
                         .child(format!(
-                            "Explored {} items{}",
+                            "探索了 {} 项{}",
                             steps.len(),
                             if *thinking_count > 0 {
-                                format!(" · {thinking_count} thoughts")
+                                format!(" · {thinking_count} 次思考")
                             } else {
                                 String::new()
                             }
@@ -1743,19 +1709,17 @@ impl ChatStageView {
             } => h_flex()
                 .h(px(row_h))
                 .w_full()
-                .px_2()
+                .px_2p5()
                 .gap_2()
                 .items_center()
-                .rounded_md()
+                .rounded(px(7.0))
                 .bg(p.surface_sunken.to_hsla())
-                .border_1()
-                .border_color(p.border.to_hsla())
                 .child(
                     div()
                         .text_xs()
                         .text_color(p.text_secondary.to_hsla())
                         .child(format!(
-                            "Subagents ({spawned_count}): {completed_count} done · {running_count} running · {error_count} failed"
+                            "子 Agent（{spawned_count}）：{completed_count} 已完成 · {running_count} 运行中 · {error_count} 失败"
                         )),
                 )
                 .into_any_element(),
@@ -1840,7 +1804,7 @@ impl ChatStageView {
                         Button::new("close-step-detail")
                             .xsmall()
                             .ghost()
-                            .label("Close")
+                            .label("关闭")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.selected_step_detail = None;
                                 cx.notify();
@@ -1850,8 +1814,8 @@ impl ChatStageView {
             .when_some(detail.input_text.clone(), |col, input| {
                 col.child(
                     v_flex()
-                        .p_2()
-                        .rounded_md()
+                        .p_2p5()
+                        .rounded(px(8.0))
                         .bg(p.surface_sunken.to_hsla())
                         .gap_1()
                         .child(
@@ -1859,7 +1823,7 @@ impl ChatStageView {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_tertiary.to_hsla())
-                                .child("Input"),
+                                .child("输入"),
                         )
                         .child(
                             div()
@@ -1872,8 +1836,8 @@ impl ChatStageView {
             .when_some(detail.output_text.clone(), |col, output| {
                 col.child(
                     v_flex()
-                        .p_2()
-                        .rounded_md()
+                        .p_2p5()
+                        .rounded(px(8.0))
                         .bg(p.surface_sunken.to_hsla())
                         .gap_1()
                         .child(
@@ -1882,9 +1846,9 @@ impl ChatStageView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_tertiary.to_hsla())
                                 .child(if detail.output_truncated {
-                                    "Output (truncated)"
+                                    "输出（已截断）"
                                 } else {
-                                    "Output"
+                                    "输出"
                                 }),
                         )
                         .child(
@@ -1900,7 +1864,7 @@ impl ChatStageView {
                     div()
                         .text_xs()
                         .text_color(p.text_secondary.to_hsla())
-                        .child(format!("Files: {}", detail.files_touched.join(", "))),
+                        .child(format!("涉及文件：{}", detail.files_touched.join(", "))),
                 )
             })
             .into_any_element()
@@ -2036,11 +2000,11 @@ impl ChatStageView {
             ) {
                 let is_secret = f.secret == Some(true);
                 let ph = if is_secret {
-                    "Enter secret value…"
+                    "输入密钥内容…"
                 } else if f.kind == ElicitationFieldKind::Number {
-                    "Enter number…"
+                    "输入数值…"
                 } else {
-                    "Enter response…"
+                    "输入回复…"
                 };
                 Some(self.ensure_elicitation_input(&card_id, &f.key, is_secret, ph, window, cx))
             } else {
@@ -2058,7 +2022,7 @@ impl ChatStageView {
                     let ph = f
                         .custom_placeholder
                         .as_deref()
-                        .unwrap_or("Other (custom response)…");
+                        .unwrap_or("其他（自定义输入）…");
                     Some(self.ensure_elicitation_custom_input(
                         &card_id, &f.key, is_secret, ph, window, cx,
                     ))
@@ -2080,7 +2044,34 @@ impl ChatStageView {
             .border_color(border_color)
             .shadow(composer_card_shadows(tokens.mode.is_dark()));
 
-        // Card header + pager + collapse
+        // Card header + pager + collapse (unified Chinese copy & calm status pill)
+        let badge_bg = if card.risk_tone == ApprovalRiskTone::Danger {
+            p.danger.soft.to_hsla()
+        } else {
+            p.brand_soft.to_hsla()
+        };
+        let badge_fg = if card.risk_tone == ApprovalRiskTone::Danger {
+            p.danger.text.to_hsla()
+        } else {
+            p.brand_text.to_hsla()
+        };
+        let badge_dot = if card.risk_tone == ApprovalRiskTone::Danger {
+            p.danger.raw.to_hsla()
+        } else {
+            p.brand.to_hsla()
+        };
+        let badge_label = if card.is_url_mode() {
+            if total > 1 {
+                format!("授权确认 · {}/{total}", idx + 1)
+            } else {
+                "授权确认".to_string()
+            }
+        } else if total > 1 {
+            format!("待确认 · {}/{total}", idx + 1)
+        } else {
+            "待确认".to_string()
+        };
+
         container = container.child(
             h_flex()
                 .justify_between()
@@ -2090,35 +2081,13 @@ impl ChatStageView {
                     h_flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if card.risk_tone == ApprovalRiskTone::Danger {
-                                    p.danger.text.to_hsla()
-                                } else {
-                                    p.brand_text.to_hsla()
-                                })
-                                .child(if card.is_url_mode() {
-                                    "Authorization URL"
-                                } else {
-                                    "Agent Question"
-                                }),
-                        )
+                        .child(status_pill(badge_label, badge_bg, badge_fg, Some(badge_dot)))
                         .when_some(card.item.server_name.clone(), |r, srv| {
                             r.child(
                                 div()
                                     .text_xs()
                                     .text_color(p.text_tertiary.to_hsla())
                                     .child(srv),
-                            )
-                        })
-                        .when(total > 1, |r| {
-                            r.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_secondary.to_hsla())
-                                    .child(format!("{}/{total}", idx + 1)),
                             )
                         }),
                 )
@@ -2128,22 +2097,21 @@ impl ChatStageView {
                         .gap_1()
                         .when(total > 1, |r| {
                             r.child(
-                                Button::new("elicitation-prev")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Prev")
+                                native_icon_button("elicitation-prev", 24.0, false, tokens)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if this.active_elicitation_idx > 0 {
                                             this.active_elicitation_idx -= 1;
                                             cx.notify();
                                         }
-                                    })),
+                                    }))
+                                    .child(icon(
+                                        LucideIcon::ChevronLeft,
+                                        IconSize::Sm,
+                                        p.text_secondary.to_hsla(),
+                                    )),
                             )
                             .child(
-                                Button::new("elicitation-next")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Next")
+                                native_icon_button("elicitation-next", 24.0, false, tokens)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if this.active_elicitation_idx + 1
                                             < this.elicitation_cards.len()
@@ -2151,14 +2119,19 @@ impl ChatStageView {
                                             this.active_elicitation_idx += 1;
                                             cx.notify();
                                         }
-                                    })),
+                                    }))
+                                    .child(icon(
+                                        LucideIcon::ChevronRight,
+                                        IconSize::Sm,
+                                        p.text_secondary.to_hsla(),
+                                    )),
                             )
                         })
                         .child(
                             Button::new("elicitation-collapse")
                                 .xsmall()
                                 .ghost()
-                                .label(if card.collapsed { "Expand" } else { "Collapse" })
+                                .label(if card.collapsed { "展开" } else { "收起" })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(c) = this.elicitation_cards.get_mut(idx) {
                                         c.collapsed = !c.collapsed;
@@ -2264,7 +2237,7 @@ impl ChatStageView {
                     match field.kind {
                         ElicitationFieldKind::SingleSelect => {
                             if let Some(options) = &field.options {
-                                let mut opts_col = v_flex().gap_1();
+                                let mut opts_col = v_flex().gap_1p5();
                                 for (o_idx, opt) in options.iter().enumerate() {
                                     let opt_val = opt.value.clone();
                                     let fk = fkey.clone();
@@ -2273,33 +2246,32 @@ impl ChatStageView {
                                         Some(mgs_protocol::runs::ElicitationValue::String(s))
                                             if s == &opt.value
                                     );
-                                    let label = if opt.recommended == Some(true) {
-                                        format!("{} (Recommended)", opt.label)
-                                    } else {
-                                        opt.label.clone()
-                                    };
-                                    opts_col =
-                                        opts_col.child(
-                                            Button::new(SharedString::from(format!(
+                                    let hint = (o_idx < 9).then(|| format!("{}", o_idx + 1));
+                                    opts_col = opts_col.child(
+                                        approval_option_row(
+                                            SharedString::from(format!(
                                                 "elicit-opt-{card_id}-{fkey}-{o_idx}"
-                                            )))
-                                            .small()
-                                            .label(label)
-                                            .when(selected, |b| b.primary())
-                                            .when(!selected, |b| b.outline())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(c) = this.elicitation_cards.get_mut(idx)
+                                            )),
+                                            opt.label.clone(),
+                                            opt.description.clone().map(SharedString::from),
+                                            selected,
+                                            opt.recommended == Some(true),
+                                            hint,
+                                            false,
+                                            tokens,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(c) = this.elicitation_cards.get_mut(idx) {
+                                                c.set_single_select(&fk, opt_val.clone());
+                                                if let Some(next_i) =
+                                                    c.next_unanswered_field_index()
                                                 {
-                                                    c.set_single_select(&fk, opt_val.clone());
-                                                    if let Some(next_i) =
-                                                        c.next_unanswered_field_index()
-                                                    {
-                                                        c.select_field_index(next_i);
-                                                    }
-                                                    cx.notify();
+                                                    c.select_field_index(next_i);
                                                 }
-                                            })),
-                                        );
+                                                cx.notify();
+                                            }
+                                        })),
+                                    );
                                 }
                                 field_box = field_box.child(opts_col);
                             }
@@ -2312,34 +2284,32 @@ impl ChatStageView {
                                     }
                                     _ => &[],
                                 };
-                                let mut opts_col = v_flex().gap_1();
+                                let mut opts_col = v_flex().gap_1p5();
                                 for (o_idx, opt) in options.iter().enumerate() {
                                     let opt_val = opt.value.clone();
                                     let fk = fkey.clone();
                                     let checked = selected_arr.iter().any(|v| v == &opt.value);
-                                    let prefix = if checked { "[x] " } else { "[ ] " };
-                                    let suffix = if opt.recommended == Some(true) {
-                                        " (Recommended)"
-                                    } else {
-                                        ""
-                                    };
-                                    opts_col =
-                                        opts_col.child(
-                                            Button::new(SharedString::from(format!(
+                                    let hint = (o_idx < 9).then(|| format!("{}", o_idx + 1));
+                                    opts_col = opts_col.child(
+                                        approval_option_row(
+                                            SharedString::from(format!(
                                                 "elicit-mopt-{card_id}-{fkey}-{o_idx}"
-                                            )))
-                                            .small()
-                                            .label(format!("{prefix}{}{suffix}", opt.label))
-                                            .when(checked, |b| b.primary())
-                                            .when(!checked, |b| b.outline())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(c) = this.elicitation_cards.get_mut(idx)
-                                                {
-                                                    c.toggle_multi_select(&fk, &opt_val);
-                                                    cx.notify();
-                                                }
-                                            })),
-                                        );
+                                            )),
+                                            opt.label.clone(),
+                                            opt.description.clone().map(SharedString::from),
+                                            checked,
+                                            opt.recommended == Some(true),
+                                            hint,
+                                            true,
+                                            tokens,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(c) = this.elicitation_cards.get_mut(idx) {
+                                                c.toggle_multi_select(&fk, &opt_val);
+                                                cx.notify();
+                                            }
+                                        })),
+                                    );
                                 }
                                 field_box = field_box.child(opts_col);
                             }
@@ -2351,18 +2321,23 @@ impl ChatStageView {
                                 Some(mgs_protocol::runs::ElicitationValue::Bool(b)) => Some(b),
                                 _ => None,
                             };
-                            field_box =
-                                field_box.child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "elicit-bool-yes-{card_id}-{fkey}"
-                                            )))
-                                            .small()
-                                            .label("Yes")
-                                            .when(cur_bool == Some(true), |b| b.primary())
-                                            .when(cur_bool != Some(true), |b| b.outline())
+                            field_box = field_box.child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        div().flex_1().child(
+                                            approval_option_row(
+                                                SharedString::from(format!(
+                                                    "elicit-bool-yes-{card_id}-{fkey}"
+                                                )),
+                                                "是",
+                                                None,
+                                                cur_bool == Some(true),
+                                                false,
+                                                Some("1".to_string()),
+                                                false,
+                                                tokens,
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(c) = this.elicitation_cards.get_mut(idx)
                                                 {
@@ -2370,15 +2345,22 @@ impl ChatStageView {
                                                     cx.notify();
                                                 }
                                             })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "elicit-bool-no-{card_id}-{fkey}"
-                                            )))
-                                            .small()
-                                            .label("No")
-                                            .when(cur_bool == Some(false), |b| b.primary())
-                                            .when(cur_bool != Some(false), |b| b.outline())
+                                        ),
+                                    )
+                                    .child(
+                                        div().flex_1().child(
+                                            approval_option_row(
+                                                SharedString::from(format!(
+                                                    "elicit-bool-no-{card_id}-{fkey}"
+                                                )),
+                                                "否",
+                                                None,
+                                                cur_bool == Some(false),
+                                                false,
+                                                Some("2".to_string()),
+                                                false,
+                                                tokens,
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(c) = this.elicitation_cards.get_mut(idx)
                                                 {
@@ -2387,7 +2369,8 @@ impl ChatStageView {
                                                 }
                                             })),
                                         ),
-                                );
+                                    ),
+                            );
                         }
                         ElicitationFieldKind::Text | ElicitationFieldKind::Number => {
                             if let Some(input_entity) = active_input {
@@ -2440,54 +2423,67 @@ impl ChatStageView {
                 );
             }
 
-            // Action footer: Apply Recommended + Submit + Skip/Decline
+            // Action footer: Skip + Apply Recommended + Confirm Submit
             container = container.child(
                 h_flex()
-                    .justify_end()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(p.border.to_hsla())
+                    .justify_between()
                     .items_center()
                     .gap_2()
                     .child(
                         Button::new("elicit-decline")
                             .small()
                             .ghost()
-                            .label("Skip")
+                            .label("跳过")
                             .disabled(card.submitting)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.submit_elicitation(idx, ElicitationAction::Decline, false, cx);
                             })),
                     )
-                    .when(can_recommended, |row| {
-                        row.child(
-                            Button::new("elicit-recommended")
-                                .small()
-                                .outline()
-                                .label("Apply Recommended")
-                                .disabled(card.submitting)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.submit_elicitation(
-                                        idx,
-                                        ElicitationAction::Accept,
-                                        true,
-                                        cx,
-                                    );
-                                })),
-                        )
-                    })
                     .child(
-                        Button::new("elicit-accept")
-                            .small()
-                            .primary()
-                            .label(if card.submitting {
-                                "Submitting…"
-                            } else if card.is_url_mode() {
-                                "Continue"
-                            } else {
-                                "Submit"
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .when(can_recommended, |row| {
+                                row.child(
+                                    Button::new("elicit-recommended")
+                                        .small()
+                                        .outline()
+                                        .label("采纳推荐项")
+                                        .disabled(card.submitting)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.submit_elicitation(
+                                                idx,
+                                                ElicitationAction::Accept,
+                                                true,
+                                                cx,
+                                            );
+                                        })),
+                                )
                             })
-                            .disabled(card.submitting || !validation.ok)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.submit_elicitation(idx, ElicitationAction::Accept, false, cx);
-                            })),
+                            .child(
+                                Button::new("elicit-accept")
+                                    .small()
+                                    .primary()
+                                    .label(if card.submitting {
+                                        "提交中…"
+                                    } else if card.is_url_mode() {
+                                        "继续授权"
+                                    } else {
+                                        "确认提交"
+                                    })
+                                    .disabled(card.submitting || !validation.ok)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.submit_elicitation(
+                                            idx,
+                                            ElicitationAction::Accept,
+                                            false,
+                                            cx,
+                                        );
+                                    })),
+                            ),
                     ),
             );
         }
@@ -2982,8 +2978,10 @@ impl Render for ChatStageView {
                                                 .when(is_user, |d| {
                                                     d.px_4()
                                                         .py_3()
-                                                        .rounded_2xl()
+                                                        .rounded(px(16.0))
                                                         .bg(p.surface_sunken.to_hsla())
+                                                        .border_1()
+                                                        .border_color(p.border.to_hsla())
                                                 })
                                                 .child(
                                                     TextView::new(&md_state)

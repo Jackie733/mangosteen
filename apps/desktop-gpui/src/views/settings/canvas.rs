@@ -8,6 +8,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -15,7 +16,10 @@ use mgs_client::registry::ConnectionStatus;
 use serde_json::json;
 
 use crate::state::{DesktopAppController, SettingsSection};
-use crate::theme::ui_kit::{current_tokens, lucide};
+use crate::theme::ui_kit::{
+    IconSize, current_tokens, dark_specular_shadows, icon, native_list_row, recessed_segment_item,
+    recessed_segment_track, settings_field_row, settings_group, settings_row, status_pill,
+};
 use crate::theme::{MangosteenThemeMode, MotionPreference, apply_mangosteen_theme};
 
 use super::viewmodel::{
@@ -696,311 +700,242 @@ impl SettingsCanvas {
     }
 
     fn render_general_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let card_bg = theme.secondary;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let brand = p.brand.to_hsla();
+
+        let theme_segmented = recessed_segment_track(&tokens)
+            .children(
+                [
+                    (MangosteenThemeMode::Light, "浅色"),
+                    (MangosteenThemeMode::Dark, "深色"),
+                    (MangosteenThemeMode::System, "跟随系统"),
+                ]
+                .into_iter()
+                .map(|(mode, label)| {
+                    recessed_segment_item(
+                        SharedString::from(format!("theme-{label}")),
+                        label,
+                        self.state.general.theme_mode == mode,
+                        &tokens,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.general.theme_mode = mode;
+                        this.controller.set_theme_mode(mode);
+                        apply_mangosteen_theme(mode, this.state.general.motion_preference, cx);
+                        cx.notify();
+                    }))
+                }),
+            )
+            .into_any_element();
+
+        let reduced_motion = self.state.general.motion_preference == MotionPreference::Reduced;
+        let motion_switch = Switch::new("motion-reduced-switch")
+            .checked(reduced_motion)
+            .color(brand)
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                let pref = if *checked {
+                    MotionPreference::Reduced
+                } else {
+                    MotionPreference::Full
+                };
+                this.state.general.motion_preference = pref;
+                this.controller.set_motion_preference(pref);
+                apply_mangosteen_theme(this.state.general.theme_mode, pref, cx);
+                cx.notify();
+            }))
+            .into_any_element();
+
+        let lang_segmented = recessed_segment_track(&tokens)
+            .children(OUTPUT_LANGUAGE_OPTIONS.iter().map(|&(code, label)| {
+                recessed_segment_item(
+                    SharedString::from(format!("lang-{code}")),
+                    label,
+                    self.state.general.output_language == code,
+                    &tokens,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.general.output_language = code.to_string();
+                    cx.notify();
+                }))
+            }))
+            .into_any_element();
+
+        let default_device_controls = h_flex()
+            .gap_1()
+            .flex_wrap()
+            .child(
+                recessed_segment_track(&tokens)
+                    .child(
+                        recessed_segment_item(
+                            "default-gen-auto",
+                            "自动（优先本机）",
+                            self.state.general.default_general_profile_id.is_none(),
+                            &tokens,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.general.default_general_profile_id = None;
+                            cx.notify();
+                        })),
+                    )
+                    .children(self.controller.list_profiles().into_iter().enumerate().map(
+                        |(ix, prof)| {
+                            let pid = prof.id.clone();
+                            let selected = self.state.general.default_general_profile_id.as_deref()
+                                == Some(pid.as_str());
+                            recessed_segment_item(
+                                ("default-gen-prof", ix),
+                                prof.name,
+                                selected,
+                                &tokens,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.general.default_general_profile_id = Some(pid.clone());
+                                cx.notify();
+                            }))
+                        },
+                    )),
+            )
+            .into_any_element();
+
+        let notif_switch = Switch::new("toggle-notifications")
+            .checked(self.state.general.notifications_enabled)
+            .color(brand)
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                this.state.general.notifications_enabled = *checked;
+                cx.notify();
+            }))
+            .into_any_element();
+
+        let webhook_switch = Switch::new("toggle-webhook")
+            .checked(self.state.general.webhook_enabled)
+            .color(brand)
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                this.state.general.webhook_enabled = *checked;
+                cx.notify();
+            }))
+            .into_any_element();
 
         v_flex()
-            .gap_4()
-            .child(
-                v_flex()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("外观与减弱动效"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .w(px(110.0))
-                                    .child("主题外观"),
-                            )
-                            .children(
-                                [
-                                    (MangosteenThemeMode::Light, "Plum Light"),
-                                    (MangosteenThemeMode::Dark, "Plum Dark"),
-                                    (MangosteenThemeMode::System, "跟随系统"),
-                                ]
-                                .into_iter()
-                                .map(|(mode, label)| {
-                                    let selected = self.state.general.theme_mode == mode;
-                                    Button::new(SharedString::from(format!("theme-{label}")))
-                                        .xsmall()
-                                        .when(selected, |b| b.primary())
-                                        .when(!selected, |b| b.outline())
-                                        .label(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.general.theme_mode = mode;
-                                            this.controller.set_theme_mode(mode);
-                                            apply_mangosteen_theme(
-                                                mode,
-                                                this.state.general.motion_preference,
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        }))
-                                }),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .w(px(110.0))
-                                    .child("动效偏好"),
-                            )
-                            .children(
-                                [
-                                    (MotionPreference::Full, "完整动效"),
-                                    (MotionPreference::Reduced, "减弱动效 (0ms)"),
-                                ]
-                                .into_iter()
-                                .map(|(pref, label)| {
-                                    let selected = self.state.general.motion_preference == pref;
-                                    Button::new(SharedString::from(format!("motion-{label}")))
-                                        .xsmall()
-                                        .when(selected, |b| b.primary())
-                                        .when(!selected, |b| b.outline())
-                                        .label(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.general.motion_preference = pref;
-                                            this.controller.set_motion_preference(pref);
-                                            apply_mangosteen_theme(
-                                                this.state.general.theme_mode,
-                                                pref,
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        }))
-                                }),
-                            ),
+            .gap_5()
+            // Group 1: Appearance & Motion (Apple macOS Inset Grouped Preferences)
+            .child(settings_group(
+                "外观与材质",
+                &tokens,
+                vec![
+                    settings_row(
+                        "主题模式",
+                        Some("仅维护经 OKLab WCAG AA 校验的 Plum Light 与 Plum Dark".into()),
+                        theme_segmented,
+                        &tokens,
                     ),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
-                    .gap_3()
-                    .child(
+                    settings_row(
+                        "减弱动态效果",
+                        Some("将面板与浮层过渡归零为 0ms，停止流式呼吸动画".into()),
+                        motion_switch,
+                        &tokens,
+                    ),
+                ],
+            ))
+            // Group 2: Language, Notifications & Global Shortcut
+            .child(settings_group(
+                "桌面交互与偏好",
+                &tokens,
+                vec![
+                    settings_row(
+                        "Agent 输出语言",
+                        Some("作为默认偏好同步到所有已连接的本地与远端设备".into()),
+                        lang_segmented,
+                        &tokens,
+                    ),
+                    settings_row(
+                        "默认通用对话设备",
+                        Some("新建轻量通用对话时优先使用的 Hub 节点".into()),
+                        default_device_controls,
+                        &tokens,
+                    ),
+                    settings_row(
+                        "桌面通知",
+                        Some("当任务等待审批、检查失败或交付完成时提醒".into()),
+                        notif_switch,
+                        &tokens,
+                    ),
+                    settings_row(
+                        "QuickBar 全局快捷键",
+                        Some("例如 CommandOrControl+Shift+M，随时唤起快捷任务面板".into()),
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("语言、通知与全局快捷键"),
-                    )
+                            .w(px(240.0))
+                            .child(Input::new(&self.shortcut_input).small())
+                            .into_any_element(),
+                        &tokens,
+                    ),
+                ],
+            ))
+            // Group 3: Webhook Notifications
+            .child(settings_group(
+                "事件 Webhook 通知",
+                &tokens,
+                vec![
+                    settings_row(
+                        "启用 Webhook 推送",
+                        Some("向自定义 HTTP 接口发送任务完成与待确认事件".into()),
+                        webhook_switch,
+                        &tokens,
+                    ),
+                    settings_field_row(
+                        "Webhook URL",
+                        None,
+                        Input::new(&self.webhook_url_input).small().into_any_element(),
+                        &tokens,
+                    ),
+                    settings_field_row(
+                        "对外访问基地址（Public Base URL）",
+                        Some("可选，用于在通知卡片中构造直达任务的链接".into()),
+                        Input::new(&self.public_base_url_input)
+                            .small()
+                            .into_any_element(),
+                        &tokens,
+                    ),
+                ],
+            ))
+            // Calm right-aligned Action Footer
+            .child(
+                h_flex()
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .w(px(110.0))
-                                    .child("输出语言"),
-                            )
-                            .children(OUTPUT_LANGUAGE_OPTIONS.iter().map(|&(code, label)| {
-                                let selected = self.state.general.output_language == code;
-                                Button::new(SharedString::from(format!("lang-{code}")))
-                                    .xsmall()
-                                    .when(selected, |b| b.primary())
-                                    .when(!selected, |b| b.outline())
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.general.output_language = code.to_string();
-                                        cx.notify();
-                                    }))
+                        Button::new("test-webhook-btn")
+                            .small()
+                            .outline()
+                            .disabled(self.busy)
+                            .label("发送测试 Webhook")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.test_webhook(cx);
                             })),
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .w(px(110.0))
-                                    .child("默认通用对话设备"),
-                            )
-                            .child({
-                                let selected =
-                                    self.state.general.default_general_profile_id.is_none();
-                                Button::new("default-gen-auto")
-                                    .xsmall()
-                                    .when(selected, |b| b.primary())
-                                    .when(!selected, |b| b.outline())
-                                    .label("自动（优先本机）")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.general.default_general_profile_id = None;
-                                        cx.notify();
-                                    }))
-                            })
-                            .children(self.controller.list_profiles().into_iter().enumerate().map(
-                                |(ix, prof)| {
-                                    let pid = prof.id.clone();
-                                    let selected =
-                                        self.state.general.default_general_profile_id.as_deref()
-                                            == Some(pid.as_str());
-                                    Button::new(("default-gen-prof", ix))
-                                        .xsmall()
-                                        .when(selected, |b| b.primary())
-                                        .when(!selected, |b| b.outline())
-                                        .label(prof.name)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.general.default_general_profile_id =
-                                                Some(pid.clone());
-                                            cx.notify();
-                                        }))
-                                },
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .w(px(110.0))
-                                    .child("桌面通知"),
-                            )
-                            .child(
-                                Button::new("toggle-notifications")
-                                    .xsmall()
-                                    .when(self.state.general.notifications_enabled, |b| b.primary())
-                                    .when(!self.state.general.notifications_enabled, |b| {
-                                        b.outline()
-                                    })
-                                    .label(if self.state.general.notifications_enabled {
-                                        "已开启桌面通知"
-                                    } else {
-                                        "已静音"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.general.notifications_enabled =
-                                            !this.state.general.notifications_enabled;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("QuickBar 全局快捷键 (例如 CommandOrControl+Shift+M)"),
-                            )
-                            .child(Input::new(&self.shortcut_input).small()),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("事件 Webhook 通知"),
-                            )
-                            .child(
-                                Button::new("toggle-webhook")
-                                    .xsmall()
-                                    .when(self.state.general.webhook_enabled, |b| b.primary())
-                                    .when(!self.state.general.webhook_enabled, |b| b.outline())
-                                    .label(if self.state.general.webhook_enabled {
-                                        "已启用"
-                                    } else {
-                                        "未启用"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.general.webhook_enabled =
-                                            !this.state.general.webhook_enabled;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("Webhook URL"))
-                            .child(Input::new(&self.webhook_url_input).small()),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("对外访问基地址 Public Base URL（用于构造直达链接）"),
-                            )
-                            .child(Input::new(&self.public_base_url_input).small()),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("test-webhook-btn")
-                                    .small()
-                                    .outline()
-                                    .disabled(self.busy)
-                                    .label("发送测试 Webhook")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.test_webhook(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("save-general-btn")
-                                    .small()
-                                    .primary()
-                                    .disabled(self.busy)
-                                    .label("保存通用设置")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_general_settings(cx);
-                                    })),
-                            ),
+                        Button::new("save-general-btn")
+                            .small()
+                            .primary()
+                            .disabled(self.busy)
+                            .label("保存更改")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_general_settings(cx);
+                            })),
                     ),
             )
     }
 
     fn render_connections_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = current_tokens(cx);
+        let p_tok = tokens.palette;
+        let is_dark = tokens.mode.is_dark();
         let theme = cx.theme();
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let card_bg = theme.secondary;
+        let border = p_tok.border.to_hsla();
+        let muted = p_tok.text_tertiary.to_hsla();
+        let card_bg = p_tok.surface_raised.to_hsla();
+        let _spec = dark_specular_shadows(is_dark);
         let profiles = self.controller.list_profiles();
 
         v_flex()
@@ -1845,151 +1780,145 @@ impl SettingsCanvas {
     }
 
     fn render_feishu_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let card_bg = theme.secondary;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
         let ro = self.state.feishu.is_read_only();
 
-        v_flex().gap_3().child(
-            v_flex()
-                .p_4()
-                .rounded_lg()
-                .bg(card_bg)
-                .border_1()
-                .border_color(border)
-                .gap_3()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!(
-                                    "飞书长连接机器人 · {}",
-                                    self.state.feishu.state_label()
-                                )),
-                        )
-                        .child(
-                            Button::new("feishu-toggle-enabled")
-                                .xsmall()
-                                .disabled(ro)
-                                .when(self.state.feishu.enabled, |b| b.primary())
-                                .when(!self.state.feishu.enabled, |b| b.outline())
-                                .label(if self.state.feishu.enabled {
-                                    "已启用"
-                                } else {
-                                    "未启用"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.feishu.enabled = !this.state.feishu.enabled;
-                                    cx.notify();
-                                })),
-                        ),
+        let feishu_switch = Switch::new("feishu-toggle-enabled")
+            .checked(self.state.feishu.enabled)
+            .disabled(ro)
+            .color(p.brand.to_hsla())
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                this.state.feishu.enabled = *checked;
+                cx.notify();
+            }))
+            .into_any_element();
+
+        let mut rows = vec![
+            settings_row(
+                "启用飞书长连接机器人",
+                Some(SharedString::from(format!(
+                    "当前状态：{}",
+                    self.state.feishu.state_label()
+                ))),
+                feishu_switch,
+                &tokens,
+            ),
+            settings_field_row(
+                "App ID",
+                None,
+                Input::new(&self.feishu_app_id_input)
+                    .small()
+                    .into_any_element(),
+                &tokens,
+            ),
+            settings_field_row(
+                "用户 Open ID",
+                Some("格式如 ou_xxxxxxxx".into()),
+                Input::new(&self.feishu_open_id_input)
+                    .small()
+                    .into_any_element(),
+                &tokens,
+            ),
+            settings_field_row(
+                "App Secret",
+                Some(if self.state.feishu.secret_set {
+                    "已安全存储至系统钥匙串，留空保持不变（绝不回显）".into()
+                } else {
+                    "尚未配置".into()
+                }),
+                Input::new(&self.feishu_secret_input)
+                    .small()
+                    .into_any_element(),
+                &tokens,
+            ),
+            settings_field_row(
+                "默认目标项目 ID",
+                Some("留空默认路由至通用对话".into()),
+                Input::new(&self.feishu_project_input)
+                    .small()
+                    .into_any_element(),
+                &tokens,
+            ),
+        ];
+
+        if let Some(focus) = self.state.feishu.focus.clone() {
+            rows.push(settings_row(
+                "当前聚焦任务",
+                Some(SharedString::from(format!(
+                    "{} ({}/{})",
+                    focus.title, focus.project_id, focus.task_id
+                ))),
+                Button::new("feishu-clear-focus")
+                    .xsmall()
+                    .outline()
+                    .label("清除聚焦")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        match this.controller.clear_feishu_focus(None) {
+                            Ok(()) => {
+                                this.state.feishu.focus = None;
+                                this.set_feedback("已清除飞书任务聚焦", false, cx);
+                            }
+                            Err(err) => this.set_feedback(err, true, cx),
+                        }
+                    }))
+                    .into_any_element(),
+                &tokens,
+            ));
+        }
+
+        v_flex()
+            .gap_4()
+            .when(ro, |col| {
+                col.child(
+                    div()
+                        .px_3p5()
+                        .py_2()
+                        .rounded(px(10.0))
+                        .bg(p.warning.soft.to_hsla())
+                        .text_xs()
+                        .text_color(p.warning.text.to_hsla())
+                        .child("当前由环境变量接管飞书机器人配置，界面处于只读模式。"),
                 )
-                .when(ro, |col| {
-                    col.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.warning)
-                            .child("当前由 MANGOSTEEN_FEISHU_* 环境变量接管，配置处于只读模式。"),
+            })
+            .when_some(self.state.feishu.last_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .px_3p5()
+                        .py_2()
+                        .rounded(px(10.0))
+                        .bg(p.danger.soft.to_hsla())
+                        .text_xs()
+                        .text_color(p.danger.text.to_hsla())
+                        .child(err),
+                )
+            })
+            .child(settings_group("飞书接入凭据", &tokens, rows))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("feishu-test-btn")
+                            .small()
+                            .outline()
+                            .disabled(self.busy)
+                            .label("发送测试消息")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.test_feishu(cx);
+                            })),
                     )
-                })
-                .when_some(self.state.feishu.last_error.clone(), |col, err| {
-                    col.child(div().text_xs().text_color(theme.danger).child(err))
-                })
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(div().text_xs().text_color(muted).child("App ID"))
-                        .child(Input::new(&self.feishu_app_id_input).small()),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("用户 Open ID (ou_...)"),
-                        )
-                        .child(Input::new(&self.feishu_open_id_input).small()),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(div().text_xs().text_color(muted).child(
-                            if self.state.feishu.secret_set {
-                                "App Secret（已保存至系统钥匙串 / 0o600 文件，留空不修改）"
-                            } else {
-                                "App Secret（尚未配置）"
-                            },
-                        ))
-                        .child(Input::new(&self.feishu_secret_input).small()),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(div().text_xs().text_color(muted).child("默认目标项目 ID"))
-                        .child(Input::new(&self.feishu_project_input).small()),
-                )
-                .when_some(self.state.feishu.focus.clone(), |col, focus| {
-                    col.child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .p_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(border)
-                            .child(div().text_xs().child(format!(
-                                "当前聚焦任务：{} ({}/{})",
-                                focus.title, focus.project_id, focus.task_id
-                            )))
-                            .child(
-                                Button::new("feishu-clear-focus")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("清除聚焦")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        match this.controller.clear_feishu_focus(None) {
-                                            Ok(()) => {
-                                                this.state.feishu.focus = None;
-                                                this.set_feedback("已清除飞书任务聚焦", false, cx);
-                                            }
-                                            Err(err) => this.set_feedback(err, true, cx),
-                                        }
-                                    })),
-                            ),
-                    )
-                })
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("feishu-test-btn")
-                                .small()
-                                .outline()
-                                .disabled(self.busy)
-                                .label("发送测试消息")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.test_feishu(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("feishu-save-btn")
-                                .small()
-                                .primary()
-                                .disabled(self.busy || ro)
-                                .label("保存飞书配置")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.save_feishu(window, cx);
-                                })),
-                        ),
-                ),
-        )
+                    .child(
+                        Button::new("feishu-save-btn")
+                            .small()
+                            .primary()
+                            .disabled(self.busy || ro)
+                            .label("保存飞书配置")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_feishu(window, cx);
+                            })),
+                    ),
+            )
     }
 
     fn render_mobile_export_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2104,37 +2033,50 @@ impl SettingsCanvas {
     }
 
     fn render_about_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let card_bg = theme.secondary;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
 
-        v_flex()
-            .p_4()
-            .rounded_lg()
-            .bg(card_bg)
-            .border_1()
-            .border_color(border)
-            .gap_2()
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Mangosteen Desktop (Native GPUI)"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(format!("版本：v{}", env!("CARGO_PKG_VERSION"))),
-            )
-            .child(div().text_xs().text_color(muted).child(format!(
-                "本机内嵌 Hub Runtime ID：{}",
-                self.controller.local_runtime_id()
-            )))
-            .child(div().text_xs().text_color(muted).child(
-                "纯 Rust 零网络跳内嵌 Hub + SQLite WAL 缓存 + 120Hz GPU Terminal + 懒加载 HtmlSandboxPreview。",
-            ))
+        settings_group(
+            "关于 Mangosteen",
+            &tokens,
+            vec![
+                settings_row(
+                    "Mangosteen Desktop",
+                    Some("原生 Rust GPUI 桌面工作台 · Apple Studio Paper 视觉体系".into()),
+                    status_pill(
+                        format!("v{}", env!("CARGO_PKG_VERSION")),
+                        p.brand_soft.to_hsla(),
+                        p.brand_text.to_hsla(),
+                        None,
+                    ),
+                    &tokens,
+                ),
+                settings_row(
+                    "本机 Hub 运行时标识",
+                    Some("用于多设备工作区同步与移动端端到端配对".into()),
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.0))
+                        .bg(p.surface_sunken.to_hsla())
+                        .text_xs()
+                        .text_color(p.text_secondary.to_hsla())
+                        .child(self.controller.local_runtime_id().to_string())
+                        .into_any_element(),
+                    &tokens,
+                ),
+                settings_row(
+                    "渲染与架构特性",
+                    Some("零网络跳内嵌 Hub · SQLite WAL 缓存 · GPU 终端 · 懒加载沙盒预览".into()),
+                    div()
+                        .text_xs()
+                        .text_color(p.success.text.to_hsla())
+                        .child("原生加速")
+                        .into_any_element(),
+                    &tokens,
+                ),
+            ],
+        )
     }
 }
 
@@ -2148,7 +2090,6 @@ impl Render for SettingsCanvas {
         let text_primary = p.text_primary.to_hsla();
         let text_secondary = p.text_secondary.to_hsla();
         let text_tertiary = p.text_tertiary.to_hsla();
-        let brand = p.brand.to_hsla();
         let brand_text = p.brand_text.to_hsla();
         let accent = p.accent.to_hsla();
 
@@ -2168,20 +2109,20 @@ impl Render for SettingsCanvas {
         h_flex()
             .size_full()
             .bg(bg)
-            // Airy Settings Navigation Rail with Lucide icons
+            // Airy Settings Navigation Rail with Apple-style native list rows & 14px icons
             .child(
                 v_flex()
-                    .w(px(220.0))
+                    .w(px(224.0))
                     .h_full()
                     .bg(rail_bg)
                     .border_r_1()
                     .border_color(border)
                     .p_3()
-                    .gap_1()
+                    .gap_0p5()
                     .child(
                         h_flex()
                             .h(px(36.0))
-                            .px_1p5()
+                            .px_2()
                             .mb_1()
                             .justify_between()
                             .items_center()
@@ -2195,17 +2136,16 @@ impl Render for SettingsCanvas {
                             .child(
                                 h_flex()
                                     .id("settings-close-btn")
-                                    .cursor_pointer()
-                                    .h(px(24.0))
+                                    .h(px(26.0))
                                     .px_2()
                                     .gap_1()
-                                    .rounded_md()
+                                    .rounded(px(7.0))
                                     .items_center()
                                     .hover(move |s| s.bg(accent))
                                     .on_click(cx.listener(|this, _, _, _| {
                                         this.emit_shell(SettingsShellRequest::CloseSettings);
                                     }))
-                                    .child(lucide(LucideIcon::ArrowLeft, 12.5, text_secondary))
+                                    .child(icon(LucideIcon::ArrowLeft, IconSize::Xs, text_secondary))
                                     .child(
                                         div().text_xs().text_color(text_secondary).child("返回"),
                                     ),
@@ -2213,57 +2153,37 @@ impl Render for SettingsCanvas {
                     )
                     .children(SettingsTab::ALL.iter().copied().map(|tab| {
                         let selected = self.state.active_tab == tab;
-                        h_flex()
-                            .id(SharedString::from(format!("settings-tab-{tab:?}")))
-                            .cursor_pointer()
-                            .h(px(32.0))
-                            .px_2()
-                            .gap_2()
-                            .rounded_lg()
-                            .items_center()
-                            .bg(if selected {
-                                accent
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(move |s| s.bg(accent))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.select_tab(tab);
-                                this.refresh_async_tabs(cx);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .w(px(2.5))
-                                    .h(px(14.0))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(if selected {
-                                        brand
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    }),
-                            )
-                            .child(lucide(
-                                tab_icon(tab),
-                                14.0,
-                                if selected { brand_text } else { text_tertiary },
-                            ))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(if selected {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if selected {
-                                        text_primary
-                                    } else {
-                                        text_secondary
-                                    })
-                                    .child(tab.label()),
-                            )
+                        native_list_row(
+                            SharedString::from(format!("settings-tab-{tab:?}")),
+                            32.0,
+                            selected,
+                            &tokens,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.select_tab(tab);
+                            this.refresh_async_tabs(cx);
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            tab_icon(tab),
+                            IconSize::Sm,
+                            if selected { brand_text } else { text_tertiary },
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if selected {
+                                    text_primary
+                                } else {
+                                    text_secondary
+                                })
+                                .child(tab.label()),
+                        )
                     })),
             )
             // Centered Editorial Settings Content Column

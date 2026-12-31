@@ -24,7 +24,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::state::{DesktopAppController, SendTurnRequest};
-use crate::theme::ui_kit::{current_tokens, lucide};
+use crate::theme::ui_kit::{
+    current_tokens, lucide, recessed_segment_item, recessed_segment_track,
+};
 
 use super::model::{
     DiffLineKind, DiffScope, DiffViewMode, TaskDiffViewModel, format_diff_comments_prompt,
@@ -470,15 +472,9 @@ impl Render for TaskDiffView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = current_tokens(cx);
         let p = tokens.palette;
-        let is_dark = tokens.mode.is_dark();
         let border = p.border.to_hsla();
         let sunken = p.surface_sunken.to_hsla();
         let paper = p.surface_paper.to_hsla();
-        let pill_active_bg = if is_dark {
-            p.surface_raised.to_hsla()
-        } else {
-            p.surface_paper.to_hsla()
-        };
         let accent = p.accent.to_hsla();
         let muted = p.text_secondary.to_hsla();
         let tertiary = p.text_tertiary.to_hsla();
@@ -557,14 +553,14 @@ impl Render for TaskDiffView {
             .size_full()
             .min_h_0()
             .bg(paper)
-            // Calm Single-Row Diff Toolbar: Recessed Scope Pills + Stats + Icon Utilities
+            // Slim 36px Sunken Diff Sub-Toolbar (visually subordinate to the 48px Inspector Header)
             .child(
                 h_flex()
                     .w_full()
-                    .min_h(px(40.0))
+                    .min_h(px(36.0))
                     .px_3()
-                    .py_1p5()
-                    .bg(paper)
+                    .py_1()
+                    .bg(sunken)
                     .border_b_1()
                     .border_color(border)
                     .justify_between()
@@ -577,87 +573,30 @@ impl Render for TaskDiffView {
                             .gap_2()
                             .flex_wrap()
                             .child(
-                                h_flex()
-                                    .p_0p5()
-                                    .gap_0p5()
-                                    .rounded_md()
-                                    .bg(sunken)
-                                    .items_center()
+                                recessed_segment_track(&tokens)
                                     .child(
-                                        div()
-                                            .id("diff-scope-baseline")
-                                            .cursor_pointer()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(5.0))
-                                            .text_xs()
-                                            .font_weight(if matches!(
-                                                current_scope,
-                                                DiffScope::BaselineRelative
-                                            ) {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .bg(if matches!(
-                                                current_scope,
-                                                DiffScope::BaselineRelative
-                                            ) {
-                                                pill_active_bg
-                                            } else {
-                                                gpui_kit::transparent_black()
-                                            })
-                                            .text_color(if matches!(
-                                                current_scope,
-                                                DiffScope::BaselineRelative
-                                            ) {
-                                                fg
-                                            } else {
-                                                tertiary
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.model.set_scope(DiffScope::BaselineRelative);
-                                                this.refresh(cx);
-                                            }))
-                                            .child("基线"),
+                                        recessed_segment_item(
+                                            "diff-scope-baseline",
+                                            "基线",
+                                            matches!(current_scope, DiffScope::BaselineRelative),
+                                            &tokens,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.model.set_scope(DiffScope::BaselineRelative);
+                                            this.refresh(cx);
+                                        })),
                                     )
                                     .child(
-                                        div()
-                                            .id("diff-scope-working-tree")
-                                            .cursor_pointer()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(5.0))
-                                            .text_xs()
-                                            .font_weight(if matches!(
-                                                current_scope,
-                                                DiffScope::WorkingTree
-                                            ) {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .bg(if matches!(
-                                                current_scope,
-                                                DiffScope::WorkingTree
-                                            ) {
-                                                pill_active_bg
-                                            } else {
-                                                gpui_kit::transparent_black()
-                                            })
-                                            .text_color(if matches!(
-                                                current_scope,
-                                                DiffScope::WorkingTree
-                                            ) {
-                                                fg
-                                            } else {
-                                                tertiary
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.model.set_scope(DiffScope::WorkingTree);
-                                                this.refresh(cx);
-                                            }))
-                                            .child("工作区"),
+                                        recessed_segment_item(
+                                            "diff-scope-working-tree",
+                                            "工作区",
+                                            matches!(current_scope, DiffScope::WorkingTree),
+                                            &tokens,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.model.set_scope(DiffScope::WorkingTree);
+                                            this.refresh(cx);
+                                        })),
                                     )
                                     .children(commits_preview.into_iter().enumerate().map(
                                         |(idx, (hash, short_hash, subject))| {
@@ -668,28 +607,20 @@ impl Render for TaskDiffView {
                                             let h_click = hash.clone();
                                             let sh_click = short_hash.clone();
                                             let subj_click = subject.clone();
-                                            div()
-                                                .id(("diff-scope-commit", idx))
-                                                .cursor_pointer()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded(px(5.0))
-                                                .text_xs()
-                                                .bg(if active {
-                                                    pill_active_bg
-                                                } else {
-                                                    gpui_kit::transparent_black()
-                                                })
-                                                .text_color(if active { fg } else { tertiary })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.model.set_scope(DiffScope::Commit {
-                                                        hash: h_click.clone(),
-                                                        short_hash: sh_click.clone(),
-                                                        subject: subj_click.clone(),
-                                                    });
-                                                    this.refresh(cx);
-                                                }))
-                                                .child(short_hash)
+                                            recessed_segment_item(
+                                                ("diff-scope-commit", idx),
+                                                short_hash,
+                                                active,
+                                                &tokens,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.model.set_scope(DiffScope::Commit {
+                                                    hash: h_click.clone(),
+                                                    short_hash: sh_click.clone(),
+                                                    subject: subj_click.clone(),
+                                                });
+                                                this.refresh(cx);
+                                            }))
                                         },
                                     )),
                             )

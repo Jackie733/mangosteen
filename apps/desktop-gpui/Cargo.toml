@@ -23,12 +23,21 @@ gui = [
   "dep:global-hotkey",
   "dep:smol",
 ]
+ui-capture = [
+  "gui",
+  "gpui-kit?/driver",
+]
 tree-sitter = [
   "gpui-kit?/tree-sitter-rust",
   "gpui-kit?/tree-sitter-typescript",
   "gpui-kit?/tree-sitter-markdown",
   "gpui-kit?/tree-sitter-diff",
 ]
+
+[[example]]
+name = "capture_ui_showcase"
+path = "examples/capture_ui_showcase.rs"
+required-features = ["ui-capture"]
 
 [dependencies]
 # Internal workspace crates

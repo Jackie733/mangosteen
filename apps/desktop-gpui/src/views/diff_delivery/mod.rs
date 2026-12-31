@@ -47,7 +47,7 @@ mod panel {
     };
     use crate::state::{ActiveView, DesktopAppController, RightPanelTab};
     use crate::terminal::GpuTerminalView;
-    use crate::theme::ui_kit::{current_tokens, lucide};
+    use crate::theme::ui_kit::{IconSize, current_tokens, icon, native_icon_button};
 
     use super::checks_context::{ChecksTabView, ContextTabView};
     use super::diff_view::TaskDiffView;
@@ -501,13 +501,8 @@ mod panel {
             let is_dark = tokens.mode.is_dark();
             let border = p.border.to_hsla();
             let bg = p.surface_paper.to_hsla();
-            let sunken = p.surface_sunken.to_hsla();
-            let active_pill_bg = if is_dark {
-                p.surface_raised.to_hsla()
-            } else {
-                p.surface_paper.to_hsla()
-            };
             let accent = p.accent.to_hsla();
+            let active_tint = p.active_tint(is_dark).to_hsla();
             let text_primary = p.text_primary.to_hsla();
             let text_secondary = p.text_secondary.to_hsla();
             let text_tertiary = p.text_tertiary.to_hsla();
@@ -525,13 +520,12 @@ mod panel {
                 .relative()
                 .size_full()
                 .bg(bg)
-                .border_l_1()
-                .border_color(border)
                 .child(
                     v_flex()
                         .size_full()
                         .min_h_0()
-                        // Aligned 48px Inspector Header matching TaskHeader horizon
+                        // Aligned 48px Quiet Inspector Header matching TaskHeader horizon
+                        // (clean borderless Apple-style tabs — zero double-bordered segmented box)
                         .child(
                             h_flex()
                                 .h(px(tokens.layout.quiet_header_height))
@@ -545,42 +539,31 @@ mod panel {
                                 .gap_2()
                                 .child(
                                     h_flex()
-                                        .p_0p5()
                                         .gap_0p5()
-                                        .rounded_lg()
-                                        .bg(sunken)
-                                        .border_1()
-                                        .border_color(border)
                                         .items_center()
                                         .children(tabs.into_iter().enumerate().map(
                                             |(ix, (tab, label, icon_name))| {
                                                 let active = active_tab == tab;
                                                 h_flex()
                                                     .id(("mgs-inspector-tab", ix))
-                                                    .cursor_pointer()
-                                                    .h(px(24.0))
-                                                    .px_2()
-                                                    .gap_1()
-                                                    .rounded_md()
+                                                    .h(px(28.0))
+                                                    .px_2p5()
+                                                    .gap_1p5()
+                                                    .rounded(px(7.0))
                                                     .items_center()
                                                     .bg(if active {
-                                                        active_pill_bg
+                                                        accent
                                                     } else {
                                                         gpui_kit::transparent_black()
                                                     })
-                                                    .hover(move |s| {
-                                                        if active {
-                                                            s
-                                                        } else {
-                                                            s.bg(accent)
-                                                        }
-                                                    })
+                                                    .hover(move |s| s.bg(accent))
+                                                    .active(move |s| s.bg(active_tint))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.set_active_tab(tab, cx);
                                                     }))
-                                                    .child(lucide(
+                                                    .child(icon(
                                                         icon_name,
-                                                        12.5,
+                                                        IconSize::Xs,
                                                         if active {
                                                             p.brand_text.to_hsla()
                                                         } else {
@@ -606,20 +589,12 @@ mod panel {
                                         )),
                                 )
                                 .child(
-                                    div()
-                                        .id("mgs-close-inspector")
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(26.0))
-                                        .rounded_md()
-                                        .hover(move |s| s.bg(accent))
+                                    native_icon_button("mgs-close-inspector", 28.0, false, &tokens)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.controller.set_right_panel_open(false);
                                             this.set_panel_visible(false, cx);
                                         }))
-                                        .child(lucide(LucideIcon::X, 14.5, text_secondary)),
+                                        .child(icon(LucideIcon::X, IconSize::Sm, text_secondary)),
                                 ),
                         )
                         // Active Tab Body
@@ -639,9 +614,9 @@ mod panel {
                                             .items_center()
                                             .justify_center()
                                             .gap_2()
-                                            .child(lucide(
+                                            .child(icon(
                                                 LucideIcon::Terminal,
-                                                22.0,
+                                                IconSize::Md,
                                                 text_tertiary,
                                             ))
                                             .child(

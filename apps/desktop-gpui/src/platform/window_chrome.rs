@@ -32,8 +32,8 @@ pub const fn default_main_window_spec() -> WindowChromeSpec {
         min_width: m.min_window_width,
         min_height: m.min_window_height,
         frameless: true,
-        macos_traffic_light_x: 14.0,
-        macos_traffic_light_y: 22.0,
+        macos_traffic_light_x: 16.0,
+        macos_traffic_light_y: 18.0,
         corner_radius: m.paper_card_radius,
     }
 }
@@ -94,15 +94,35 @@ pub fn create_gpui_application() -> gpui_kit::Application {
     }
 }
 
-/// Constructs centered frameless `WindowOptions` for the Mangosteen main window with
-/// `gpui_kit::component::TitleBar::window_options()` (macOS traffic-light insets + Windows/Linux
-/// custom drag/controls chrome).
+/// Constructs centered frameless `WindowOptions` for the Mangosteen main window:
+/// - On macOS: enables native `WindowBackgroundAppearance::Blurred` (`NSVisualEffectView` vibrancy)
+///   and places the traffic lights cleanly inside the `48px` unified full-height sidebar header.
+/// - On Windows/Linux: uses `gpui_kit::component::TitleBar::window_options()` for custom chrome.
 #[cfg(feature = "gui")]
 pub fn main_window_options(cx: &gpui_kit::App) -> gpui_kit::WindowOptions {
     use gpui_kit::component::TitleBar;
-    use gpui_kit::{WindowBounds, WindowOptions, px, size};
+    use gpui_kit::{
+        TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions, point, px, size,
+    };
 
     let spec = default_main_window_spec();
+    let base = if cfg!(target_os = "macos") {
+        WindowOptions {
+            window_background: WindowBackgroundAppearance::Blurred,
+            titlebar: Some(TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: Some(point(
+                    px(spec.macos_traffic_light_x),
+                    px(spec.macos_traffic_light_y),
+                )),
+            }),
+            ..Default::default()
+        }
+    } else {
+        TitleBar::window_options()
+    };
+
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(
             None,
@@ -110,20 +130,21 @@ pub fn main_window_options(cx: &gpui_kit::App) -> gpui_kit::WindowOptions {
             cx,
         )),
         window_min_size: Some(size(px(spec.min_width), px(spec.min_height))),
-        ..TitleBar::window_options()
+        ..base
     }
 }
 
-/// Configures a macOS `NSWindow` for frameless rounded chrome with clean traffic-light spacing.
+/// Configures a macOS `NSWindow` for seamless transparent titlebar integration while allowing
+/// macOS to own native window corner rounding and drop shadows (Apple HIG T3).
 ///
 /// # Safety
 /// `raw_ns_window` must be a valid main-thread `NSWindow` pointer (or null, which is a no-op).
 #[cfg(target_os = "macos")]
 pub unsafe fn configure_macos_frameless_window(
     raw_ns_window: *mut std::ffi::c_void,
-    corner_radius: f64,
+    _corner_radius: f64,
 ) {
-    use objc2_app_kit::{NSColor, NSWindow, NSWindowTitleVisibility};
+    use objc2_app_kit::{NSWindow, NSWindowTitleVisibility};
 
     if raw_ns_window.is_null() {
         return;
@@ -132,15 +153,6 @@ pub unsafe fn configure_macos_frameless_window(
     ns_win.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     ns_win.setTitlebarAppearsTransparent(true);
     ns_win.setHasShadow(true);
-    ns_win.setBackgroundColor(Some(&NSColor::clearColor()));
-
-    if let Some(content_view) = ns_win.contentView() {
-        content_view.setWantsLayer(true);
-        if let Some(layer) = content_view.layer() {
-            layer.setCornerRadius(corner_radius);
-            layer.setMasksToBounds(true);
-        }
-    }
 }
 
 /// Configures a macOS floating auxiliary panel (QuickBar / Tray Popover) to float across spaces

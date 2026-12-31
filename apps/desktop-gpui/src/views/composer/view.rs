@@ -25,7 +25,9 @@ use serde_json::Value;
 use crate::state::{
     ConsultTaskRequest, CreateTaskRequest, DesktopAppController, DesktopUiSnapshot, SendTurnRequest,
 };
-use crate::theme::ui_kit::{composer_card_shadows, floating_shadows, lucide};
+use crate::theme::ui_kit::{
+    IconSize, composer_card_shadows, floating_shadows, icon, lucide, native_list_row,
+};
 use crate::theme::{MangosteenThemeGlobal, MangosteenThemeTokens};
 
 use super::branch_picker::{BranchSelectOutcome, BranchWorkspacePickerModel};
@@ -649,6 +651,7 @@ impl Render for ComposerDockView {
         let is_new_task = self.is_new_task_mode();
         let can_send = !self.submitting && !self.model.is_empty();
         let accent = p.accent.to_hsla();
+        let active_tint = p.active_tint(is_dark).to_hsla();
         let text_primary = p.text_primary.to_hsla();
         let text_secondary = p.text_secondary.to_hsla();
         let text_tertiary = p.text_tertiary.to_hsla();
@@ -672,7 +675,7 @@ impl Render for ComposerDockView {
                             .w_full()
                             .p_1p5()
                             .gap_0p5()
-                            .rounded_xl()
+                            .rounded(px(14.0))
                             .bg(p.surface_floating.to_hsla())
                             .border_1()
                             .border_color(p.border_strong.to_hsla())
@@ -680,19 +683,16 @@ impl Render for ComposerDockView {
                         for (i, entry) in entries.iter().take(8).enumerate() {
                             let e_clone = entry.clone();
                             popup = popup.child(
-                                h_flex()
-                                    .id(SharedString::from(format!("slash-item-{i}")))
-                                    .cursor_pointer()
-                                    .w_full()
-                                    .h(px(32.0))
-                                    .px_2p5()
-                                    .rounded_lg()
-                                    .justify_between()
-                                    .items_center()
-                                    .hover(move |s| s.bg(accent))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_slash_entry(&e_clone, window, cx);
-                                    }))
+                                native_list_row(
+                                    SharedString::from(format!("slash-item-{i}")),
+                                    32.0,
+                                    false,
+                                    &tokens,
+                                )
+                                .justify_between()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_slash_entry(&e_clone, window, cx);
+                                }))
                                     .child(
                                         h_flex()
                                             .items_center()
@@ -735,7 +735,7 @@ impl Render for ComposerDockView {
                             .w_full()
                             .p_1p5()
                             .gap_0p5()
-                            .rounded_xl()
+                            .rounded(px(14.0))
                             .bg(p.surface_floating.to_hsla())
                             .border_1()
                             .border_color(p.border_strong.to_hsla())
@@ -743,20 +743,16 @@ impl Render for ComposerDockView {
                         for (i, cand) in candidates.iter().enumerate() {
                             let path_clone = cand.path.clone();
                             popup = popup.child(
-                                h_flex()
-                                    .id(SharedString::from(format!("mention-item-{i}")))
-                                    .cursor_pointer()
-                                    .w_full()
-                                    .h(px(30.0))
-                                    .px_2p5()
-                                    .rounded_lg()
-                                    .gap_2()
-                                    .items_center()
-                                    .hover(move |s| s.bg(accent))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_file_mention(&path_clone, window, cx);
-                                    }))
-                                    .child(lucide(LucideIcon::FileCode, 13.0, text_tertiary))
+                                native_list_row(
+                                    SharedString::from(format!("mention-item-{i}")),
+                                    30.0,
+                                    false,
+                                    &tokens,
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_file_mention(&path_clone, window, cx);
+                                }))
+                                .child(icon(LucideIcon::FileCode, IconSize::Sm, text_tertiary))
                                     .child(
                                         div()
                                             .flex_1()
@@ -1146,18 +1142,27 @@ impl Render for ComposerDockView {
                             col.child(chips)
                         },
                     )
-                    // 6. Elevated Floating Composer Card (`--surface-raised`, rounded-2xl, ambient shadow)
+                    // 6. Elevated Floating Composer Card (`--surface-raised`, 16px concentric outer radius,
+                    //    zero inner Textarea border/box-in-box, crisp ambient+specular shadow)
                     .child(
                         v_flex()
                             .w_full()
-                            .p_3()
-                            .gap_2p5()
-                            .rounded_2xl()
+                            .px_3()
+                            .pt_2p5()
+                            .pb_2p5()
+                            .gap_2()
+                            .rounded(px(16.0))
                             .bg(p.surface_raised.to_hsla())
                             .border_1()
                             .border_color(p.input_border.to_hsla())
                             .shadow(composer_card_shadows(is_dark))
-                            .child(Textarea::new(&self.textarea))
+                            .child(
+                                div().w_full().px_1().child(
+                                    Textarea::new(&self.textarea)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                            )
                             .child(
                                 h_flex()
                                     .w_full()
@@ -1165,7 +1170,7 @@ impl Render for ComposerDockView {
                                     .items_center()
                                     .flex_wrap()
                                     .gap_2()
-                                    // Left quiet control chips
+                                    // Left quiet control chips (native macOS cursor + tactile active state)
                                     .child(
                                         h_flex()
                                             .items_center()
@@ -1175,11 +1180,10 @@ impl Render for ComposerDockView {
                                                 row.child(
                                                     h_flex()
                                                         .id("composer-branch-picker")
-                                                        .cursor_pointer()
-                                                        .h(px(26.0))
+                                                        .h(px(28.0))
                                                         .px_2()
                                                         .gap_1p5()
-                                                        .rounded_lg()
+                                                        .rounded(px(9.0))
                                                         .items_center()
                                                         .bg(if self.branch_picker.open {
                                                             accent
@@ -1187,15 +1191,16 @@ impl Render for ComposerDockView {
                                                             gpui_kit::transparent_black()
                                                         })
                                                         .hover(move |s| s.bg(accent))
+                                                        .active(move |s| s.bg(active_tint))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.branch_picker.open =
                                                                 !this.branch_picker.open;
                                                             this.model_picker.open = false;
                                                             cx.notify();
                                                         }))
-                                                        .child(lucide(
+                                                        .child(icon(
                                                             LucideIcon::GitBranch,
-                                                            13.0,
+                                                            IconSize::Sm,
                                                             text_tertiary,
                                                         ))
                                                         .child(
@@ -1212,11 +1217,10 @@ impl Render for ComposerDockView {
                                             .child(
                                                 h_flex()
                                                     .id("composer-model-picker")
-                                                    .cursor_pointer()
-                                                    .h(px(26.0))
+                                                    .h(px(28.0))
                                                     .px_2()
                                                     .gap_1p5()
-                                                    .rounded_lg()
+                                                    .rounded(px(9.0))
                                                     .items_center()
                                                     .bg(if self.model_picker.open {
                                                         accent
@@ -1224,29 +1228,31 @@ impl Render for ComposerDockView {
                                                         gpui_kit::transparent_black()
                                                     })
                                                     .hover(move |s| s.bg(accent))
+                                                    .active(move |s| s.bg(active_tint))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.model_picker.open =
                                                             !this.model_picker.open;
                                                         this.branch_picker.open = false;
                                                         cx.notify();
                                                     }))
-                                                    .child(lucide(
+                                                    .child(icon(
                                                         LucideIcon::Cpu,
-                                                        13.0,
+                                                        IconSize::Sm,
                                                         text_tertiary,
                                                     ))
                                                     .child(
                                                         div()
                                                             .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
                                                             .text_color(text_secondary)
                                                             .child(
                                                                 self.model_picker
                                                                     .model_button_label(),
                                                             ),
                                                     )
-                                                    .child(lucide(
+                                                    .child(icon(
                                                         LucideIcon::ChevronDown,
-                                                        11.5,
+                                                        IconSize::Xs,
                                                         text_tertiary,
                                                     )),
                                             )
@@ -1256,13 +1262,13 @@ impl Render for ComposerDockView {
                                                     row.child(
                                                         h_flex()
                                                             .id("composer-effort-cycle")
-                                                            .cursor_pointer()
-                                                            .h(px(26.0))
+                                                            .h(px(28.0))
                                                             .px_2()
                                                             .gap_1()
-                                                            .rounded_lg()
+                                                            .rounded(px(9.0))
                                                             .items_center()
                                                             .hover(move |s| s.bg(accent))
+                                                            .active(move |s| s.bg(active_tint))
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| {
                                                                     if let Some(choice) = this
@@ -1287,9 +1293,9 @@ impl Render for ComposerDockView {
                                                                     cx.notify();
                                                                 },
                                                             ))
-                                                            .child(lucide(
+                                                            .child(icon(
                                                                 LucideIcon::Sparkles,
-                                                                12.5,
+                                                                IconSize::Xs,
                                                                 text_tertiary,
                                                             ))
                                                             .child(
@@ -1306,11 +1312,10 @@ impl Render for ComposerDockView {
                                                     == TaskInteractionMode::Plan;
                                                 h_flex()
                                                     .id("composer-mode-toggle")
-                                                    .cursor_pointer()
-                                                    .h(px(26.0))
+                                                    .h(px(28.0))
                                                     .px_2()
                                                     .gap_1()
-                                                    .rounded_lg()
+                                                    .rounded(px(9.0))
                                                     .items_center()
                                                     .bg(if is_plan {
                                                         p.brand_soft.to_hsla()
@@ -1318,6 +1323,7 @@ impl Render for ComposerDockView {
                                                         gpui_kit::transparent_black()
                                                     })
                                                     .hover(move |s| s.bg(accent))
+                                                    .active(move |s| s.bg(active_tint))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.model_picker
                                                             .toggle_interaction_mode();

@@ -128,6 +128,16 @@ impl RgbaColor {
         }
     }
 
+    /// Returns a copy of this color with an explicit float alpha in `0.0..=1.0`.
+    #[must_use]
+    pub fn with_alpha(self, alpha: f32) -> Self {
+        let clamped = alpha.clamp(0.0, 1.0);
+        Self {
+            a: (clamped * 255.0).round() as u8,
+            ..self
+        }
+    }
+
     /// Equivalent to CSS `color-mix(in srgb, self <weight_pct>%, other)`.
     #[must_use]
     pub fn mix_srgb(self, other: Self, weight_pct: f32) -> Self {
@@ -470,6 +480,27 @@ impl MangosteenColorPalette {
             self.surface_raised,
             self.surface_floating,
         ]
+    }
+
+    /// Translucent navigator canvas tint tuned for macOS `WindowBackgroundAppearance::Blurred`
+    /// (`NSVisualEffectView` vibrancy). On non-macOS platforms, callers use opaque `surface_navigator`.
+    #[must_use]
+    pub fn surface_navigator_vibrant(&self, is_dark: bool) -> RgbaColor {
+        if is_dark {
+            self.surface_navigator.with_alpha(0.74)
+        } else {
+            self.surface_navigator.with_alpha(0.78)
+        }
+    }
+
+    /// Tactile active/pressed background tint (slightly deeper than neutral hover `accent`).
+    #[must_use]
+    pub fn active_tint(&self, is_dark: bool) -> RgbaColor {
+        if is_dark {
+            RgbaColor::from_hex_alpha(0xffffff, 0.105)
+        } else {
+            RgbaColor::from_hex_alpha(0x18181b, 0.095)
+        }
     }
 }
 

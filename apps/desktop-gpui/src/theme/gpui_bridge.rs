@@ -148,6 +148,8 @@ pub fn apply_mangosteen_theme(
         theme.mono_font_size = px(typo.mono_size);
         theme.radius = px(layout.control_radius);
         theme.radius_lg = px(layout.paper_card_radius);
+        theme.window_radius = px(layout.paper_card_radius);
+        theme.focus_ring = true;
 
         // Motion preference (`prefers-reduced-motion`)
         theme.motion.duration_instant = Duration::from_millis(m.instant_ms);
@@ -155,6 +157,8 @@ pub fn apply_mangosteen_theme(
         theme.motion.duration_normal = Duration::from_millis(m.panel_reveal_ms);
         theme.motion.duration_slow = Duration::from_millis(m.toast_success_ms);
     });
+
+    Theme::sync_scrollbar_appearance(cx);
 
     cx.set_global(MangosteenThemeGlobal {
         requested_mode: mode,
