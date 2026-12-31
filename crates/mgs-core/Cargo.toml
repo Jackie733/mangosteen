@@ -1,0 +1,27 @@
+[package]
+name = "mgs-core"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+dirs = "6"
+hex.workspace = true
+mgs-git.workspace = true
+mgs-protocol.workspace = true
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["full"] }
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"

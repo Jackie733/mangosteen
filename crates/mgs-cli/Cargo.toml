@@ -1,0 +1,50 @@
+[package]
+name = "mgs-cli"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "mgs_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mgs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+if-addrs = "0.13"
+mgs-core.workspace = true
+mgs-crypto.workspace = true
+mgs-git.workspace = true
+mgs-hub.workspace = true
+mgs-protocol.workspace = true
+mgs-server.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

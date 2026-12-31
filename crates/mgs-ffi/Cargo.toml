@@ -1,0 +1,42 @@
+[package]
+name = "mgs-ffi"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "mgs_ffi"
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = ["bindgen-cli"]
+bindgen-cli = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+[dependencies]
+mgs-client = { workspace = true, default-features = false }
+mgs-crypto = { workspace = true }
+mgs-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
+
+[dev-dependencies]
+base64 = { workspace = true }
+hex = { workspace = true }
+mgs-core = { workspace = true }
+mgs-hub = { workspace = true }
+mgs-relay = { workspace = true }
+mgs-server = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
