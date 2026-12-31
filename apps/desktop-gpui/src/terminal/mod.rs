@@ -1,10 +1,16 @@
 //! Embedded 120Hz GPU PTY terminal powered by `portable-pty`, `mgs-hub`, and `alacritty_terminal`.
 
+pub mod remote;
 pub mod session;
 #[cfg(feature = "gui")]
 pub mod view;
 pub mod vt;
 
+pub use remote::{
+    RemoteTerminalEndpoint, RemoteTerminalFrame, WsRemoteTerminalSink,
+    build_remote_terminal_ws_url, compute_terminal_origin, format_remote_terminal_error,
+    parse_remote_terminal_frame,
+};
 pub use session::{
     DirtyNotifier, MAX_TERMINALS_PER_TASK, RemoteTerminalSink, TerminalTabInfo, TerminalTabManager,
     TerminalTabStatus,

@@ -5,8 +5,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist/macos"
 APP_NAME="Mangosteen.app"
 APP_DIR="$DIST_DIR/$APP_NAME"
-VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$REPO_ROOT/apps/desktop-gpui/Cargo.toml" | head -n 1)"
-VERSION="${VERSION:-0.1.0}"
+CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$REPO_ROOT/apps/desktop-gpui/Cargo.toml" | head -n 1)"
+VERSION="${MANGOSTEEN_BUILD_VERSION:-${CARGO_VERSION:-1.4.0}}"
 ARCH="$(uname -m)"
 DMG_PATH="$DIST_DIR/Mangosteen-${VERSION}-${ARCH}.dmg"
 SKIP_BUILD=0
@@ -30,6 +30,9 @@ cd "$REPO_ROOT"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
   echo "==> [1/5] Building Release binaries (mangosteen-desktop, mgs, mgs-relay)..."
+  export MANGOSTEEN_BUILD_VERSION="${MANGOSTEEN_BUILD_VERSION:-$VERSION}"
+  export MANGOSTEEN_GIT_COMMIT="${MANGOSTEEN_GIT_COMMIT:-$(git rev-parse --short=12 HEAD 2>/dev/null || true)}"
+  export MANGOSTEEN_BUILD_TIME="${MANGOSTEEN_BUILD_TIME:-$(date -u +"%Y-%m-%dT%H:%M:%SZ")}"
   cargo build --release -p mgs-desktop --bin mangosteen-desktop -p mgs-cli --bin mgs -p mgs-relay --bin mgs-relay
 else
   echo "==> [1/5] Skipping cargo build (--skip-build)..."
@@ -37,7 +40,7 @@ fi
 
 echo "==> [2/5] Assembling macOS .app bundle at $APP_DIR..."
 rm -rf "$DIST_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/seed"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/seed" "$APP_DIR/Contents/Resources/vendor"
 
 cp "$REPO_ROOT/target/release/mangosteen-desktop" "$APP_DIR/Contents/MacOS/mangosteen-desktop"
 chmod +x "$APP_DIR/Contents/MacOS/mangosteen-desktop"
@@ -45,7 +48,9 @@ chmod +x "$APP_DIR/Contents/MacOS/mangosteen-desktop"
 cp "$REPO_ROOT/target/release/mgs" "$APP_DIR/Contents/Resources/seed/mgs-seed"
 chmod +x "$APP_DIR/Contents/Resources/seed/mgs-seed"
 
-cp "$REPO_ROOT/apps/desktop/src-tauri/icons/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"
+cp "$REPO_ROOT/apps/desktop-gpui/assets/icons/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"
+cp "$REPO_ROOT/apps/desktop-gpui/assets/vendor/chart.umd.min.js" "$APP_DIR/Contents/Resources/vendor/chart.umd.min.js"
+cp "$REPO_ROOT/apps/desktop-gpui/assets/vendor/mermaid.min.js" "$APP_DIR/Contents/Resources/vendor/mermaid.min.js"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

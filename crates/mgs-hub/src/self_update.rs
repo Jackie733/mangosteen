@@ -167,7 +167,10 @@ pub fn default_runtime_build_metadata() -> RuntimeBuildMetadata {
         InstallMode::Binary
     };
     RuntimeBuildMetadata {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: option_env!("MANGOSTEEN_BUILD_VERSION")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
+            .to_string(),
         commit: option_env!("MANGOSTEEN_GIT_COMMIT")
             .unwrap_or("")
             .to_string(),

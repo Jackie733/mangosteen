@@ -1,4 +1,4 @@
-name: Desktop Release (Windows & macOS)
+name: Desktop Release (Windows & macOS — Pure Rust GPUI)
 
 on:
   push:
@@ -34,158 +34,102 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   build-windows:
-    name: Build Windows (x64 NSIS / MSI)
+    name: Build Windows GPUI (x64 NSIS & Portable ZIP)
     timeout-minutes: 45
-    if: (github.event_name == 'push' && !endsWith(github.ref_name, '-macos') && !endsWith(github.ref_name, '-mac')) || inputs.platforms == 'both' || inputs.platforms == 'windows'
+    if: github.event_name == 'push' || inputs.platforms == 'both' || inputs.platforms == 'windows'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+          components: rustfmt, clippy
 
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: "apps/desktop/src-tauri -> target"
+          workspaces: ". -> target"
 
-      - name: Install workspace dependencies
-        run: bun install --frozen-lockfile
+      - name: Run headless desktop unit & parity tests
+        run: cargo test -p mgs-desktop --no-default-features
 
-      - name: Install desktop CLI dependencies
-        working-directory: apps/desktop
-        run: bun install
-
-      - name: Build bundled Windows Runtime seed binary (mgs-seed.exe)
+      - name: Build & package Windows GPUI installer + portable ZIP
         shell: pwsh
         run: |
-          bun run scripts/build-binary.ts --target bun-windows-x64 --outfile apps/desktop/src-tauri/resources/mgs-seed.exe
-          .\apps\desktop\src-tauri\resources\mgs-seed.exe --version
+          $tag = "${{ github.ref_name }}"
+          if ($tag -match '^desktop-v(.+)$') {
+            $env:MANGOSTEEN_BUILD_VERSION = $Matches[1]
+          }
+          $env:MANGOSTEEN_GIT_COMMIT = "${{ github.sha }}".Substring(0, 12)
+          pwsh -File scripts/package-windows-gpui.ps1 -RequireNsis
 
-      - name: Build desktop UI assets
-        working-directory: apps/desktop
-        run: bun run build:ui
-
-      - name: Run Rust unit & bridge tests
-        working-directory: apps/desktop/src-tauri
-        run: cargo test
-
-      - name: Cache Tauri Windows bundler tools (NSIS & WiX)
-        uses: actions/cache@v4
-        with:
-          path: ~\AppData\Local\tauri
-          key: ${{ runner.os }}-tauri-bundler-tools-v1-${{ hashFiles('apps/desktop/package.json') }}
-          restore-keys: |
-            ${{ runner.os }}-tauri-bundler-tools-v1-
-
-      - name: Pre-fetch WiX 3.14 binaries with retries
+      - name: Smoke test bundled Windows mgs binary
         shell: pwsh
         run: |
-          $wixDir = Join-Path $env:LOCALAPPDATA "tauri\WixTools314"
-          if (Test-Path (Join-Path $wixDir "candle.exe")) {
-            Write-Host "WiX 3.14 already present in $wixDir"
-            exit 0
-          }
-          $wixZip = Join-Path $env:TEMP "wix314-binaries.zip"
-          $wixUrl = "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip"
-          Write-Host "Pre-fetching WiX 3.14 into $wixDir ..."
-          & curl.exe -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o $wixZip $wixUrl
-          if ($LASTEXITCODE -eq 0 -and (Test-Path $wixZip)) {
-            New-Item -ItemType Directory -Force -Path $wixDir | Out-Null
-            Expand-Archive -Path $wixZip -DestinationPath $wixDir -Force
-            Remove-Item -Force $wixZip -ErrorAction SilentlyContinue
-            Write-Host "WiX 3.14 extracted successfully."
-          } else {
-            Write-Warning "WiX 3.14 pre-fetch failed (exit $LASTEXITCODE); falling back to tauri bundler."
-          }
+          .\dist\windows\mgs.exe --version
+          .\dist\windows\mgs-relay.exe --help
 
-      - name: Build Windows installers (NSIS & MSI)
-        working-directory: apps/desktop
-        shell: pwsh
-        run: |
-          $maxAttempts = 3
-          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-            bunx tauri build --bundles nsis,msi
-            if ($LASTEXITCODE -eq 0) {
-              exit 0
-            }
-            if ($attempt -lt $maxAttempts) {
-              Write-Warning "tauri build failed (exit $LASTEXITCODE); retrying ($attempt/$maxAttempts) in 10s..."
-              Start-Sleep -Seconds 10
-            }
-          }
-          exit $LASTEXITCODE
-
-      - name: Upload Windows installers
+      - name: Upload Windows desktop artifacts
         uses: actions/upload-artifact@v4
         with:
           name: mangosteen-desktop-windows-x64
           path: |
-            apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
-            apps/desktop/src-tauri/target/release/bundle/msi/*.msi
+            dist/windows/*.exe
+            dist/windows/*.zip
+            dist/windows/SHA256SUMS.txt
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS (Apple Silicon DMG)
+    name: Build macOS GPUI (Apple Silicon DMG)
     timeout-minutes: 45
-    if: (github.event_name == 'push' && !endsWith(github.ref_name, '-windows') && !endsWith(github.ref_name, '-win')) || inputs.platforms == 'both' || inputs.platforms == 'macos'
-    # Pin to macos-15 by default to avoid macos-latest (macos-26) capacity queue timeouts;
-    # overridable via workflow_dispatch macos_runner input if a specific pool is congested.
+    if: github.event_name == 'push' || inputs.platforms == 'both' || inputs.platforms == 'macos'
     runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
         with:
-          targets: aarch64-apple-darwin
+          toolchain: "1.101.0"
+          components: rustfmt, clippy
 
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: "apps/desktop/src-tauri -> target"
+          workspaces: ". -> target"
 
-      - name: Install workspace dependencies
-        run: bun install --frozen-lockfile
+      - name: Run headless desktop unit & parity tests
+        run: cargo test -p mgs-desktop --no-default-features
 
-      - name: Install desktop CLI dependencies
-        working-directory: apps/desktop
-        run: bun install
-
-      - name: Build bundled macOS Runtime seed binary (mgs-seed)
+      - name: Build & package macOS GPUI .app + DMG
         run: |
-          bun run scripts/build-binary.ts --target bun-darwin-arm64 --outfile apps/desktop/src-tauri/resources/mgs-seed
-          chmod +x apps/desktop/src-tauri/resources/mgs-seed
-          ./apps/desktop/src-tauri/resources/mgs-seed --version
+          if [[ "${GITHUB_REF_NAME}" =~ ^desktop-v(.+)$ ]]; then
+            export MANGOSTEEN_BUILD_VERSION="${BASH_REMATCH[1]}"
+          fi
+          export MANGOSTEEN_GIT_COMMIT="${GITHUB_SHA:0:12}"
+          ./scripts/package-macos-gpui.sh
 
-      - name: Build desktop UI assets
-        working-directory: apps/desktop
-        run: bun run build:ui
+      - name: Smoke test bundled macOS mgs binary
+        run: |
+          ./dist/macos/mgs --version
+          ./dist/macos/mgs-relay --help
 
-      - name: Run Rust unit & bridge tests
-        working-directory: apps/desktop/src-tauri
-        run: cargo test
-
-      - name: Build macOS DMG (Apple Silicon)
-        working-directory: apps/desktop
-        run: bunx tauri build --target aarch64-apple-darwin --bundles dmg
-
-      - name: Upload macOS DMG
+      - name: Upload macOS desktop artifacts
         uses: actions/upload-artifact@v4
         with:
           name: mangosteen-desktop-macos-arm64
           path: |
-            apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            dist/macos/*.dmg
+            dist/macos/SHA256SUMS.txt
           if-no-files-found: error
 
   publish-release:
@@ -202,7 +146,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download built installers
+      - name: Download built desktop packages
         uses: actions/download-artifact@v4
         with:
           path: dist-artifacts
@@ -218,5 +162,6 @@ jobs:
           name: "Mangosteen Desktop ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build #{0}', github.run_number) }}"
           files: |
             dist-artifacts/*.exe
-            dist-artifacts/*.msi
+            dist-artifacts/*.zip
             dist-artifacts/*.dmg
+            dist-artifacts/SHA256SUMS.txt

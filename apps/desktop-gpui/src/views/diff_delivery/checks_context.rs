@@ -1237,7 +1237,108 @@ impl Render for ContextTabView {
                             .into_any_element()
                     }),
             )
-            // 5. Touched Files
+            // 5. Runs History (newest first)
+            .when(!self.model.runs.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .w_full()
+                        .p_3()
+                        .gap_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("运行记录 ({})", self.model.runs.len())),
+                        )
+                        .children(self.model.runs.iter().take(20).map(|r| {
+                            let (badge_bg, badge_fg, badge_lbl) = match r.status.as_str() {
+                                "completed" | "succeeded" | "done" => {
+                                    (p.success.soft.to_hsla(), green, "完成")
+                                }
+                                "running" | "queued" => {
+                                    (p.info.soft.to_hsla(), p.info.text.to_hsla(), "运行中")
+                                }
+                                "cancelled" => (p.warning.soft.to_hsla(), warning, "已取消"),
+                                _ => (p.danger.soft.to_hsla(), red, "失败"),
+                            };
+                            let dur = r
+                                .duration_ms
+                                .map(|ms| {
+                                    if ms >= 60_000 {
+                                        format!("{}m{}s", ms / 60_000, (ms % 60_000) / 1000)
+                                    } else if ms >= 1000 {
+                                        format!("{:.1}s", ms as f64 / 1000.0)
+                                    } else {
+                                        format!("{ms}ms")
+                                    }
+                                })
+                                .unwrap_or_else(|| "—".to_string());
+                            let meta = format!(
+                                "{}{}{} · {}",
+                                r.harness,
+                                if r.model.is_empty() { "" } else { " / " },
+                                r.model,
+                                dur
+                            );
+                            v_flex()
+                                .w_full()
+                                .p_2()
+                                .gap_1()
+                                .rounded_md()
+                                .bg(sunken)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(status_pill(
+                                                    badge_lbl, badge_bg, badge_fg, None,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .text_xs()
+                                                        .text_color(fg)
+                                                        .truncate()
+                                                        .child(meta),
+                                                ),
+                                        )
+                                        .when(r.total_tokens > 0, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(tertiary)
+                                                    .child(format!(
+                                                        "{} tok",
+                                                        format_compact_tokens(r.total_tokens)
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .when_some(r.error.clone(), |item, err| {
+                                    item.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(red)
+                                            .truncate()
+                                            .child(err),
+                                    )
+                                })
+                        })),
+                )
+            })
+            // 6. Touched Files
             .when(!self.model.touched_files.is_empty(), |col| {
                 col.child(
                     v_flex()

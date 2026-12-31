@@ -1,6 +1,6 @@
 # Phase 5 Cutover Checklist — Mangosteen Unified Rust + GPUI (`apps/desktop-gpui`)
 
-> **Status**: Full 12-crate Rust workspace implemented and verified headless (`323/323` tests passing, `0` clippy warnings, `0` `rustfmt` diffs) on branch `feat/rust-unified`. Legacy `apps/desktop` (Tauri) and TypeScript sources remain intact until physical macOS + Windows + iOS QA passes below.
+> **Status**: Stage 1 (coexistence merge into `main`) and Stage 2 (self-contained GPUI icons & Chart.js/Mermaid assets, remote WebSocket PTY terminal, chat attachment/Mermaid previews, task recovery banner, Runs history, shortcut cheat sheet, startup `mgs-seed` sync, pure-Rust `release.yml`/`desktop-release.yml`/`Dockerfile.relay`, and Windows/macOS GPUI packaging scripts) are complete on `main`. Legacy `apps/desktop` (Tauri) and TypeScript sources remain intact for Stage 3 Cutover PR once physical macOS + Windows + iOS QA passes below.
 
 ---
 
@@ -118,9 +118,7 @@ Execute the cutover in a **dedicated, reviewable Cutover PR** once every box in 
    - Delete legacy Tauri app `apps/desktop/` (`src-tauri/`, `package.json`, Tauri UI build glue).
    - Rename `apps/desktop-gpui/` -> `apps/desktop/`.
    - Update root `Cargo.toml`: replace `"apps/desktop-gpui"` with `"apps/desktop"` in `[workspace.members]` and remove `exclude = ["apps/desktop/src-tauri"]`.
-   - Update `.github/workflows/rust-workspace.yml` (`paths` filter `apps/desktop/**`) and `.github/workflows/desktop-release.yml` to build & package `mangosteen-desktop` (macOS DMG/notarization, Windows NSIS/MSI) + `mgs` directly with Cargo instead of Bun/Tauri.
-   - Update `.github/workflows/release.yml` to build & publish Rust `mgs` release binaries (`<= 25 MB` target) instead of Bun `scripts/build-binary.ts`.
-   - Update `deploy/ecs/Dockerfile.relay` to build and run Rust `mgs-relay` instead of `services/relay/`.
+   - Update path references from `apps/desktop-gpui` -> `apps/desktop` in `.github/workflows/rust-workspace.yml`, `scripts/package-macos-gpui.sh`, `scripts/package-windows-gpui.ps1`, and `deploy/ecs/Dockerfile.relay` (note: `.github/workflows/desktop-release.yml`, `.github/workflows/release.yml`, and `deploy/ecs/Dockerfile.relay` are already migrated to pure Rust in Stage 2).
 2. **Switch iOS packages to `MangosteenCoreFFI.xcframework`**:
    - Wire `MangosteenCoreFFI.xcframework` into `apps/ios` and remove superseded Swift packages (`Packages/MangosteenCrypto`, `Packages/MangosteenProtocol`, `Packages/MangosteenStore`, and transport internals moved into `mgs-client`).
 3. **Retire legacy TypeScript & Bun stack** (only after black-box regression passes on Rust `mgs`):

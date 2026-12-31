@@ -931,3 +931,15 @@ fn header_selection_branch_picker_model_picker_and_composer_draft_parity() {
         .expect("effort updated");
     assert_eq!(chosen_eff.reasoning_effort.as_deref(), Some("xhigh"));
 }
+
+#[test]
+fn mermaid_fenced_blocks_extract_as_previewable_sandbox_artifacts() {
+    let md = "架构流转：\n```mermaid title=\"任务状态机\"\ngraph LR\n  Open --> Running --> Delivered\n```\n";
+    let cards = extract_html_artifacts_from_markdown(md, false);
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].is_mermaid());
+    assert_eq!(cards[0].title, "任务状态机");
+    assert!(cards[0].auto_previewable);
+    assert!(cards[0].code.contains("data-mgs-mermaid=\"1\""));
+    assert!(cards[0].code.contains("Open --> Running --> Delivered"));
+}

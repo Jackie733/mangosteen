@@ -1,11 +1,50 @@
-FROM oven/bun:1-slim
+# Multi-stage build for the pure-Rust Mangosteen blind E2EE relay (`mgs-relay`).
+# Build context must be the repository root (see `deploy/ecs/docker-compose.yml`).
 
-WORKDIR /app
-COPY services/relay/src/index.ts ./index.ts
+FROM rust:1.86-slim-bookworm AS builder
+
+WORKDIR /src
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    pkg-config \
+    libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install the pinned workspace toolchain from rust-toolchain.toml (edition 2024).
+COPY rust-toolchain.toml ./
+RUN rustup show
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY apps/desktop-gpui/Cargo.toml ./apps/desktop-gpui/Cargo.toml
+COPY experiments/gpui-poc/Cargo.toml ./experiments/gpui-poc/Cargo.toml
+
+# Provide minimal stub targets for non-relay workspace members so Cargo can resolve
+# the workspace manifest without copying unrelated desktop/PoC sources into the builder layer.
+RUN mkdir -p apps/desktop-gpui/src apps/desktop-gpui/examples experiments/gpui-poc/src \
+    && printf 'fn main() {}\n' > apps/desktop-gpui/src/main.rs \
+    && printf '\n' > apps/desktop-gpui/src/lib.rs \
+    && printf 'fn main() {}\n' > apps/desktop-gpui/examples/capture_ui_showcase.rs \
+    && printf 'fn main() {}\n' > experiments/gpui-poc/src/main.rs \
+    && printf '\n' > experiments/gpui-poc/src/lib.rs
+
+RUN cargo build --release -p mgs-relay --bin mgs-relay
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home mangosteen
+
+COPY --from=builder /src/target/release/mgs-relay /usr/local/bin/mgs-relay
+RUN chmod 0755 /usr/local/bin/mgs-relay
 
 ENV RELAY_HOST=0.0.0.0
 ENV RELAY_PORT=8787
 EXPOSE 8787
 
-USER bun
-CMD ["bun", "run", "/app/index.ts"]
+USER mangosteen
+ENTRYPOINT ["/usr/local/bin/mgs-relay"]

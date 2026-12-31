@@ -6284,7 +6284,7 @@ dependencies = [
 
 [[package]]
 name = "mgs-cli"
-version = "0.1.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -6388,7 +6388,7 @@ dependencies = [
 
 [[package]]
 name = "mgs-desktop"
-version = "0.1.0"
+version = "1.4.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -6419,6 +6419,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.27",
  "tokio",
+ "tokio-tungstenite 0.26.2",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
@@ -6469,7 +6470,7 @@ dependencies = [
 
 [[package]]
 name = "mgs-hub"
-version = "0.1.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -6515,7 +6516,7 @@ dependencies = [
 
 [[package]]
 name = "mgs-relay"
-version = "0.1.0"
+version = "1.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

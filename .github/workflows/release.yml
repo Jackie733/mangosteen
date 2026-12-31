@@ -1,4 +1,4 @@
-name: Hub & CLI Release (Standalone Binaries)
+name: Hub & CLI Release (Pure Rust Standalone Binaries)
 
 on:
   push:
@@ -18,94 +18,91 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   build-binaries:
     name: Build ${{ matrix.artifact }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             artifact: mgs-linux-x64
-            bun_target: bun-linux-x64
-            native_smoke: true
+            bin_name: mgs
+            is_windows: false
           - os: ubuntu-24.04-arm
             artifact: mgs-linux-arm64
-            bun_target: bun-linux-arm64
-            native_smoke: true
-          # Cross-compile darwin-arm64 on Linux to avoid GitHub-hosted macOS runner queue timeouts.
-          # Bun embeds an ad-hoc Mach-O LC_CODE_SIGNATURE automatically when targeting bun-darwin-arm64.
-          - os: ubuntu-latest
+            bin_name: mgs
+            is_windows: false
+          - os: macos-15
             artifact: mgs-darwin-arm64
-            bun_target: bun-darwin-arm64
-            native_smoke: false
+            bin_name: mgs
+            is_windows: false
           - os: windows-latest
             artifact: mgs-windows-x64.exe
-            bun_target: bun-windows-x64
-            native_smoke: true
+            bin_name: mgs.exe
             is_windows: true
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
 
-      - name: Run Windows native unit tests
+      - name: Build standalone Rust mgs binary (POSIX)
+        if: matrix.is_windows != true
+        run: |
+          if [[ "${GITHUB_REF_NAME}" =~ ^hub-v(.+)$ ]]; then
+            export MANGOSTEEN_BUILD_VERSION="${BASH_REMATCH[1]}"
+          fi
+          export MANGOSTEEN_GIT_COMMIT="${GITHUB_SHA:0:12}"
+          export MANGOSTEEN_BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          cargo build --release -p mgs-cli --bin mgs
+          mkdir -p dist
+          cp target/release/${{ matrix.bin_name }} dist/${{ matrix.artifact }}
+          chmod +x dist/${{ matrix.artifact }}
+          ls -lh dist/${{ matrix.artifact }}
+
+      - name: Build standalone Rust mgs binary (Windows)
         if: matrix.is_windows == true
         shell: pwsh
-        run: bun test tests/core/windows_native.test.ts
-
-      - name: Compile standalone mgs binary
-        run: bun run scripts/build-binary.ts --target ${{ matrix.bun_target }} --outfile dist/${{ matrix.artifact }}
-
-      - name: Smoke test binary (native POSIX)
-        if: matrix.native_smoke == true && matrix.is_windows != true
         run: |
-          chmod +x dist/${{ matrix.artifact }}
+          $tag = "${{ github.ref_name }}"
+          if ($tag -match '^hub-v(.+)$') {
+            $env:MANGOSTEEN_BUILD_VERSION = $Matches[1]
+          }
+          $env:MANGOSTEEN_GIT_COMMIT = "${{ github.sha }}".Substring(0, 12)
+          $env:MANGOSTEEN_BUILD_TIME = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          cargo build --release -p mgs-cli --bin mgs
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\${{ matrix.bin_name }} dist\${{ matrix.artifact }}
+          Get-Item dist\${{ matrix.artifact }} | Format-Table Name, Length
+
+      - name: Smoke test binary (POSIX)
+        if: matrix.is_windows != true
+        run: |
           ./dist/${{ matrix.artifact }} --help
           ./dist/${{ matrix.artifact }} --version
+          ./dist/${{ matrix.artifact }} version --json
 
-      - name: Smoke test binary (native Windows)
-        if: matrix.native_smoke == true && matrix.is_windows == true
+      - name: Smoke test binary (Windows)
+        if: matrix.is_windows == true
         shell: pwsh
         run: |
           .\dist\${{ matrix.artifact }} --help
           .\dist\${{ matrix.artifact }} --version
-
-      - name: Verify cross-compiled Mach-O binary & code signature
-        if: matrix.native_smoke == false
-        run: |
-          chmod +x dist/${{ matrix.artifact }}
-          FILE_INFO="$(file dist/${{ matrix.artifact }})"
-          echo "${FILE_INFO}"
-          echo "${FILE_INFO}" | grep -q "Mach-O 64-bit arm64 executable"
-          python3 -c '
-          import struct, sys
-          path = sys.argv[1]
-          with open(path, "rb") as f:
-              magic, _, _, _, ncmds, _, _, _ = struct.unpack("<IIIIIIII", f.read(32))
-              assert magic == 0xfeedfacf, f"unexpected Mach-O magic: 0x{magic:x}"
-              for _ in range(ncmds):
-                  pos = f.tell()
-                  cmd, cmdsize = struct.unpack("<II", f.read(8))
-                  if cmd == 0x1d:
-                      dataoff, datasize = struct.unpack("<II", f.read(8))
-                      f.seek(dataoff)
-                      sig_magic, sig_len, sig_cnt = struct.unpack(">III", f.read(12))
-                      assert sig_magic == 0xfade0cc0 and sig_len == datasize and sig_cnt >= 1, (
-                          f"invalid LC_CODE_SIGNATURE: magic=0x{sig_magic:x} len={sig_len} datasize={datasize} cnt={sig_cnt}"
-                      )
-                      print(f"Verified Mach-O LC_CODE_SIGNATURE (size={datasize}, blobs={sig_cnt})")
-                      sys.exit(0)
-                  f.seek(pos + cmdsize)
-          sys.exit("Missing LC_CODE_SIGNATURE in Mach-O binary")
-          ' "dist/${{ matrix.artifact }}"
+          .\dist\${{ matrix.artifact }} version --json
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
@@ -129,22 +126,64 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
       - name: Download built binaries
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Generate unified manifest.json
+      - name: Generate unified manifest.json (pure Python, zero Bun)
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "$GITHUB_REF" != refs/tags/* ]]; then
             TAG_NAME="hub-manual-${GITHUB_RUN_NUMBER}"
           fi
-          bun run scripts/build-binary.ts --manifest-only --repo "${GITHUB_REPOSITORY}" --tag "${TAG_NAME}"
+          python3 - "${GITHUB_REPOSITORY}" "${TAG_NAME}" "${GITHUB_SHA:0:12}" <<'PY'
+          import datetime, hashlib, json, os, re, sys
+
+          repo, tag, commit = sys.argv[1], sys.argv[2], sys.argv[3]
+          dist_dir = "dist"
+
+          version = ""
+          m = re.match(r"^hub-v(.+)$", tag)
+          if m:
+              version = m.group(1)
+          else:
+              with open("crates/mgs-cli/Cargo.toml", "r", encoding="utf-8") as f:
+                  cm = re.search(r'(?m)^version\s*=\s*"([^"]+)"', f.read())
+                  version = cm.group(1) if cm else "1.4.0"
+
+          binaries = {}
+          for name in sorted(os.listdir(dist_dir)):
+              full = os.path.join(dist_dir, name)
+              if not os.path.isfile(full) or not name.startswith("mgs-"):
+                  continue
+              h = hashlib.sha256()
+              with open(full, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              key = name[len("mgs-"):]
+              binaries[key] = {
+                  "file": name,
+                  "sha256": h.hexdigest(),
+                  "size": os.path.getsize(full),
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+              }
+
+          manifest = {
+              "schemaVersion": 1,
+              "version": version,
+              "commit": commit,
+              "buildTime": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "protocolVersion": 1,
+              "binaries": binaries,
+          }
+          out_path = os.path.join(dist_dir, "manifest.json")
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          print(f"Wrote {out_path} ({len(binaries)} binaries, version={version})")
+          PY
 
       - name: Publish draft release
         uses: softprops/action-gh-release@v2

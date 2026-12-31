@@ -1,6 +1,6 @@
 [package]
 name = "mgs-desktop"
-version = "0.1.0"
+version = "1.4.0"
 edition.workspace = true
 authors.workspace = true
 publish.workspace = true
@@ -93,6 +93,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["full"] }
+tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }

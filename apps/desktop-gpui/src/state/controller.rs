@@ -40,7 +40,8 @@ use mgs_client::profiles::{
 };
 use mgs_client::provisioner::{
     DesktopEnvironmentInfo, ProvisionResult, SshTunnelManager, WslKeepaliveStatus,
-    detect_environment, provision_local_mac_hub, provision_ssh_hub, provision_wsl_hub,
+    bundled_seed_binary_path, detect_environment, provision_local_mac_hub, provision_ssh_hub,
+    provision_wsl_hub, sync_local_bundled_seed_on_startup,
 };
 use mgs_client::registry::{
     ConnectionRegistry, ConnectionStatus, SourceOnlineUpdate, WorkspaceSnapshot,
@@ -82,6 +83,23 @@ use super::types::{
     SaveProfileInput, SearchResultItem, SendTurnRequest, SettingsSection, TaskFilter,
     UpdateTaskMetaRequest,
 };
+
+/// Resolves the app bundle resource directory containing optional `seed/mgs-seed` binaries:
+/// - macOS `.app`: `<exe>/../Resources`
+/// - Windows/Linux portable layout: `<exe_dir>` or `<exe_dir>/resources`
+fn resolve_bundled_resource_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    let mut candidates = Vec::new();
+    if let Some(contents_dir) = exe_dir.parent() {
+        candidates.push(contents_dir.join("Resources"));
+    }
+    candidates.push(exe_dir.to_path_buf());
+    candidates.push(exe_dir.join("resources"));
+    candidates
+        .into_iter()
+        .find(|dir| bundled_seed_binary_path(dir).is_some())
+}
 
 fn now_ms_i64() -> i64 {
     SystemTime::now()
@@ -328,6 +346,28 @@ impl DesktopAppController {
 
         if options.start_remote_watchers {
             controller.start_remote_joined_watchers();
+
+            // Synchronize desktop-bundled `mgs-seed` binary in the background so local CLI &
+            // WSL/SSH provisioning stay up to date after desktop app upgrades.
+            let res_dir = resolve_bundled_resource_dir();
+            if res_dir.is_some() {
+                let local_port = default_local_hub_port();
+                let bearer = controller.inner.secrets.load_hub_password(
+                    &controller.inner.config_dir,
+                    &controller.inner.local_profile_id,
+                );
+                controller.inner.local_hub.spawn_on_hub(async move {
+                    let synced = sync_local_bundled_seed_on_startup(
+                        res_dir.as_deref(),
+                        local_port,
+                        bearer.as_deref(),
+                    )
+                    .await;
+                    if synced {
+                        tracing::info!("Synchronized bundled mgs-seed runtime binary on launch");
+                    }
+                });
+            }
         }
 
         Ok(controller)
@@ -917,6 +957,78 @@ impl DesktopAppController {
 
     fn is_local_profile(&self, profile_id: &str) -> bool {
         profile_id == self.inner.local_profile_id
+    }
+
+    /// Returns `true` when `profile_id` (or the currently active profile if `None`) targets the
+    /// in-process zero-hop local Hub rather than a remote HTTP/WS Hub.
+    #[must_use]
+    pub fn is_local_profile_id(&self, profile_id: Option<&str>) -> bool {
+        let pid = self.effective_profile_id(profile_id);
+        self.is_local_profile(&pid)
+    }
+
+    /// Resolves the active base URL and bearer token needed to open a remote `/ws/terminal` stream.
+    pub fn resolve_remote_terminal_endpoint(
+        &self,
+        profile_id: &str,
+    ) -> Result<crate::terminal::RemoteTerminalEndpoint, String> {
+        let transport = self
+            .resolve_remote_transport(profile_id)
+            .map_err(|e| e.to_string())?;
+        Ok(crate::terminal::RemoteTerminalEndpoint {
+            profile_id: profile_id.to_string(),
+            base_url: transport.base_url().to_string(),
+            bearer_token: transport.bearer_token(),
+        })
+    }
+
+    /// Creates or reuses a PTY terminal session on a remote Hub device.
+    pub async fn create_remote_terminal(
+        &self,
+        profile_id: &str,
+        project_id: &str,
+        task_id: &str,
+        cols: usize,
+        rows: usize,
+        reuse_existing: bool,
+    ) -> Result<Value, String> {
+        let path = with_project_query(
+            &format!("/api/tasks/{}/terminals", encode_segment(task_id)),
+            project_id,
+        );
+        self.request_json(
+            Some(profile_id),
+            "POST",
+            &path,
+            Some(json!({
+                "cols": cols.max(20),
+                "rows": rows.max(8),
+                "reuseExisting": reuse_existing,
+            })),
+        )
+        .await
+    }
+
+    /// Closes a PTY terminal session on a remote Hub device.
+    pub async fn close_remote_terminal(
+        &self,
+        profile_id: &str,
+        project_id: &str,
+        task_id: &str,
+        term_id: &str,
+    ) -> Result<(), String> {
+        let path = with_project_query(
+            &format!(
+                "/api/tasks/{}/terminals/{}",
+                encode_segment(task_id),
+                encode_segment(term_id)
+            ),
+            project_id,
+        );
+        let _ = self
+            .request_json(Some(profile_id), "DELETE", &path, None)
+            .await?;
+        Ok(())
     }
 
     fn resolve_remote_transport(
@@ -1871,15 +1983,17 @@ impl DesktopAppController {
     }
 
     pub async fn detect_environment(&self) -> DesktopEnvironmentInfo {
+        let res_dir = resolve_bundled_resource_dir();
+        let bundled_available = res_dir.is_some();
         self.inner
             .local_hub
-            .run_on_hub(async move { detect_environment(None).await })
+            .run_on_hub(async move { detect_environment(res_dir.as_deref()).await })
             .await
             .unwrap_or_else(|_| DesktopEnvironmentInfo {
                 platform: std::env::consts::OS.to_string(),
                 arch: std::env::consts::ARCH.to_string(),
                 default_local_port: default_local_hub_port(),
-                bundled_seed_available: false,
+                bundled_seed_available: bundled_available,
                 local_hub_reachable: true,
                 local_hub_version: None,
                 local_mgs_path: None,
@@ -1892,9 +2006,12 @@ impl DesktopAppController {
     pub async fn provision_local_hub(&self, port: Option<u16>) -> Result<ProvisionResult, String> {
         let sink = self.inner.event_sink.clone().into_shared();
         let target_port = port.unwrap_or_else(default_local_hub_port);
+        let res_dir = resolve_bundled_resource_dir();
         self.inner
             .local_hub
-            .run_on_hub(async move { provision_local_mac_hub(&sink, None, target_port).await })
+            .run_on_hub(async move {
+                provision_local_mac_hub(&sink, res_dir.as_deref(), target_port).await
+            })
             .await?
     }
 

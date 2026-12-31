@@ -563,6 +563,7 @@ pub enum ShellModalKind {
     MobileExport {
         profile_id: String,
     },
+    ShortcutCheatSheet,
 }
 
 impl ShellModalKind {
@@ -642,6 +643,7 @@ pub enum GlobalQuickAction {
     OpenAddDevice,
     OpenAutomations,
     OpenSettings,
+    OpenShortcuts,
     ToggleTheme,
     ToggleSidebar,
 }
@@ -652,6 +654,7 @@ impl GlobalQuickAction {
         Self::OpenAddDevice,
         Self::OpenAutomations,
         Self::OpenSettings,
+        Self::OpenShortcuts,
         Self::ToggleTheme,
         Self::ToggleSidebar,
     ];
@@ -664,6 +667,7 @@ impl GlobalQuickAction {
             Self::OpenAddDevice => "连接新设备 (Local / WSL / SSH / HTTP)",
             Self::OpenAutomations => "打开定时任务 / Automations",
             Self::OpenSettings => "打开全局设置",
+            Self::OpenShortcuts => "快捷键速查 (⌘/ / Ctrl+/)",
             Self::ToggleTheme => "切换明暗主题",
             Self::ToggleSidebar => "折叠 / 展开侧边栏",
         }
@@ -677,6 +681,7 @@ impl GlobalQuickAction {
             Self::OpenAddDevice => "add device wsl ssh hub 添加 连接 设备",
             Self::OpenAutomations => "automation schedule cron gitee 定时 自动化",
             Self::OpenSettings => "settings config mcp feishu models 设置 配置",
+            Self::OpenShortcuts => "shortcuts keys help cheat sheet 快捷键 帮助 速查",
             Self::ToggleTheme => "theme dark light plum 主题 暗黑 浅色",
             Self::ToggleSidebar => "sidebar toggle 侧边栏",
         }

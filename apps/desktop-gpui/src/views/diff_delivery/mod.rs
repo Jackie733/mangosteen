@@ -43,7 +43,7 @@ mod panel {
 
     use crate::sandbox_preview::{
         ComposerFillMode, SandboxDisplayMode, SandboxPreviewConfig, SandboxPreviewView,
-        SandboxTheme, SandboxWidgetAction, load_local_chart_js,
+        SandboxTheme, SandboxWidgetAction, load_local_chart_js, load_local_mermaid_js,
     };
     use crate::state::{ActiveView, DesktopAppController, RightPanelTab};
     use crate::terminal::GpuTerminalView;
@@ -124,6 +124,7 @@ mod panel {
                         streaming: false,
                         max_preview_height: 760,
                         vendor_chart_js: load_local_chart_js(&chart_roots),
+                        vendor_mermaid_js: load_local_mermaid_js(&chart_roots),
                         display_mode: SandboxDisplayMode::Inspector,
                     },
                     Some(on_sandbox_action),
@@ -330,58 +331,72 @@ mod panel {
                 return;
             }
 
-            // Resolve a valid, existing project root directory (never pass an empty string `""`
-            // from generalWorkspace to `canonical_root`, which triggers "项目路径无效").
-            let project_root = snap
-                .workspace
-                .sources
-                .iter()
-                .flat_map(|s| s.projects.iter())
-                .find(|p| p.id == project_id)
-                .map(|p| PathBuf::from(p.root.trim()))
-                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-                .or_else(|| {
-                    if project_id == GENERAL_WORKSPACE_ID {
-                        let gw = self
-                            .controller
-                            .local_hub()
-                            .hub_dir()
-                            .join("general-workspace");
-                        let _ = std::fs::create_dir_all(&gw);
-                        gw.is_dir().then_some(gw)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let selected_profile = snap.navigation.selected_profile_id.clone();
+            let view = if self
+                .controller
+                .is_local_profile_id(selected_profile.as_deref())
+            {
+                // Resolve a valid, existing project root directory (never pass an empty string `""`
+                // from generalWorkspace to `canonical_root`, which triggers "项目路径无效").
+                let project_root = snap
+                    .workspace
+                    .sources
+                    .iter()
+                    .flat_map(|s| s.projects.iter())
+                    .find(|p| p.id == project_id)
+                    .map(|p| PathBuf::from(p.root.trim()))
+                    .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+                    .or_else(|| {
+                        if project_id == GENERAL_WORKSPACE_ID {
+                            let gw = self
+                                .controller
+                                .local_hub()
+                                .hub_dir()
+                                .join("general-workspace");
+                            let _ = std::fs::create_dir_all(&gw);
+                            gw.is_dir().then_some(gw)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                    });
 
-            let worktree_cwd = snap
-                .workspace
-                .tasks
-                .iter()
-                .find(|t| t.project_id == project_id && t.task_id == task_id)
-                .and_then(|t| {
-                    t.task
-                        .get("worktree")
-                        .and_then(|w| w.get("path"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                })
-                .filter(|p| p.is_dir())
-                .unwrap_or_else(|| project_root.clone());
+                let worktree_cwd = snap
+                    .workspace
+                    .tasks
+                    .iter()
+                    .find(|t| t.project_id == project_id && t.task_id == task_id)
+                    .and_then(|t| {
+                        t.task
+                            .get("worktree")
+                            .and_then(|w| w.get("path"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from)
+                    })
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| project_root.clone());
 
-            let hub_terminal_mgr = Arc::clone(self.controller.local_hub().terminal_manager());
-            let view = cx.new(|cx| {
-                GpuTerminalView::with_hub_manager(
-                    hub_terminal_mgr,
-                    project_root,
-                    task_id,
-                    worktree_cwd,
-                    cx,
-                )
-            });
+                let hub_terminal_mgr = Arc::clone(self.controller.local_hub().terminal_manager());
+                cx.new(|cx| {
+                    GpuTerminalView::with_hub_manager(
+                        hub_terminal_mgr,
+                        project_root,
+                        task_id,
+                        worktree_cwd,
+                        cx,
+                    )
+                })
+            } else {
+                let remote_pid = selected_profile.unwrap_or_else(|| "local".to_string());
+                let ctrl = Arc::clone(&self.controller);
+                cx.new(|cx| {
+                    GpuTerminalView::with_remote_device(ctrl, remote_pid, project_id, task_id, cx)
+                })
+            };
             self.terminal_view = Some(view);
             self.terminal_binding_key = Some(key);
         }

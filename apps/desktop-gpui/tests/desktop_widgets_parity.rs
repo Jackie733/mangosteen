@@ -352,6 +352,7 @@ fn sandbox_shell_doc_csp_vendor_detection_title_and_directive_stripping() {
             token: &token,
             theme: SandboxTheme::Dark,
             vendor_chart_js: Some("window.Chart=function(){};/*</script>*/"),
+            vendor_mermaid_js: None,
         },
     );
     assert!(inner.contains(SANDBOX_HTML_CSP));
@@ -367,6 +368,7 @@ fn sandbox_shell_doc_csp_vendor_detection_title_and_directive_stripping() {
             token: &token,
             theme: SandboxTheme::Dark,
             vendor_chart_js: Some("window.Chart=function(){};"),
+            vendor_mermaid_js: None,
         },
     );
     assert!(shell.contains(SANDBOX_OUTER_SHELL_CSP));
@@ -569,4 +571,83 @@ fn sandbox_slot_manager_enforces_4_slot_lru_with_pin_protection_and_zero_at_star
     assert!(shared.release("d"));
     assert!(shared.release("e"));
     assert_eq!(shared.active_count(), 0);
+}
+
+#[test]
+fn remote_terminal_ws_url_frame_parsing_and_error_formatting() {
+    use mgs_desktop::terminal::{
+        RemoteTerminalFrame, build_remote_terminal_ws_url, compute_terminal_origin,
+        format_remote_terminal_error, parse_remote_terminal_frame,
+    };
+
+    assert_eq!(
+        build_remote_terminal_ws_url("http://192.168.1.20:4318", "term-abc123", None).unwrap(),
+        "ws://192.168.1.20:4318/ws/terminal?termId=term-abc123"
+    );
+    assert_eq!(
+        build_remote_terminal_ws_url("https://hub.example.com", "term-xyz789", Some("node-2"))
+            .unwrap(),
+        "wss://hub.example.com/ws/terminal?termId=term-xyz789&node=node-2"
+    );
+    assert_eq!(
+        compute_terminal_origin("http://192.168.1.20:4318/api").as_deref(),
+        Some("http://192.168.1.20:4318")
+    );
+
+    assert_eq!(
+        parse_remote_terminal_frame(
+            r#"{"type":"replay","data":"hello\r\n","status":"running","exitCode":null}"#
+        ),
+        Some(RemoteTerminalFrame::Replay {
+            data: "hello\r\n".to_string(),
+            exited: false,
+            exit_code: None,
+        })
+    );
+    assert_eq!(
+        parse_remote_terminal_frame(r#"{"type":"output","data":"$ ls\r\n"}"#),
+        Some(RemoteTerminalFrame::Output("$ ls\r\n".to_string()))
+    );
+    assert_eq!(
+        parse_remote_terminal_frame(r#"{"type":"exit","exitCode":0}"#),
+        Some(RemoteTerminalFrame::Exit(Some(0)))
+    );
+    assert_eq!(
+        parse_remote_terminal_frame(r#"{"type":"error","message":"remote terminal disabled"}"#),
+        Some(RemoteTerminalFrame::Error(
+            "remote terminal disabled".to_string()
+        ))
+    );
+    assert!(format_remote_terminal_error("HTTP 403 Forbidden").contains("远程终端"));
+    assert!(format_remote_terminal_error("HTTP 401 Unauthorized").contains("访问密码"));
+}
+
+#[test]
+fn sandbox_bundled_chart_js_and_mermaid_document_generation() {
+    use mgs_desktop::sandbox_preview::{
+        build_mermaid_sandbox_html, detect_sandbox_vendor_needs, load_local_chart_js,
+    };
+
+    // Even with empty search roots, embedded Chart.js fallback is available offline.
+    let chart = load_local_chart_js(&[]).expect("embedded chart.umd.min.js fallback");
+    assert!(chart.len() > 10_000);
+
+    let mermaid_doc = build_mermaid_sandbox_html("graph TD;\n  A[Start] --> B[End];");
+    let needs = detect_sandbox_vendor_needs(&mermaid_doc);
+    assert!(needs.needs_mermaid_js);
+    assert!(!needs.needs_chart_js);
+
+    let rendered = build_sandboxed_html_doc(
+        &mermaid_doc,
+        SandboxDocOptions {
+            token: "tok-mermaid",
+            theme: SandboxTheme::Dark,
+            vendor_chart_js: None,
+            vendor_mermaid_js: Some(
+                "window.mermaid={initialize:function(){},render:function(){}};",
+            ),
+        },
+    );
+    assert!(rendered.contains("data-mgs-vendor=\"mermaid\""));
+    assert!(rendered.contains("data-mgs-mermaid=\"1\""));
 }

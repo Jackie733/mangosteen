@@ -18,6 +18,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_hub::terminal::{CreateTerminalOptions, TerminalManager};
 
+use crate::state::DesktopAppController;
+
+use super::remote::{WsRemoteTerminalSink, format_remote_terminal_error};
 use super::session::{MAX_TERMINALS_PER_TASK, TerminalTabManager, TerminalTabStatus};
 use super::vt::{
     DEFAULT_BG, DEFAULT_COLS, DEFAULT_CURSOR, DEFAULT_ROWS, GridPoint, Rgb8, SearchMatch,
@@ -38,6 +41,14 @@ struct HubSpawnContext {
     shell: Option<String>,
 }
 
+#[derive(Clone)]
+struct RemoteSpawnContext {
+    controller: Arc<DesktopAppController>,
+    profile_id: String,
+    project_id: String,
+    task_id: String,
+}
+
 struct TerminalPaintData {
     snapshot: TerminalSnapshot,
     selection: Option<SelectionRange>,
@@ -48,6 +59,7 @@ struct TerminalPaintData {
 pub struct GpuTerminalView {
     tabs: Arc<Mutex<TerminalTabManager>>,
     hub_ctx: Option<HubSpawnContext>,
+    remote_ctx: Option<RemoteSpawnContext>,
     fallback_cwd: Option<PathBuf>,
     focus_handle: FocusHandle,
     canvas_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
@@ -100,7 +112,7 @@ impl GpuTerminalView {
                 }
             };
 
-        Self::build_internal(manager, wake_rx, None, cwd, status_notice, cx)
+        Self::build_internal(manager, wake_rx, None, None, cwd, status_notice, cx)
     }
 
     /// Creates a GPU terminal view bound directly (zero-hop) to an in-process
@@ -146,10 +158,43 @@ impl GpuTerminalView {
             manager,
             wake_rx,
             Some(hub_ctx),
+            None,
             Some(cwd),
             status_notice,
             cx,
         )
+    }
+
+    /// Creates a GPU terminal view backed by a remote Hub device's `/ws/terminal` PTY stream.
+    pub fn with_remote_device(
+        controller: Arc<DesktopAppController>,
+        profile_id: String,
+        project_id: String,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (wake_tx, wake_rx) = smol::channel::bounded::<()>(1);
+        let notifier: super::session::DirtyNotifier = Arc::new(move || {
+            let _ = wake_tx.try_send(());
+        });
+        let manager = TerminalTabManager::with_dirty_notifier(notifier);
+        let remote_ctx = RemoteSpawnContext {
+            controller,
+            profile_id,
+            project_id,
+            task_id,
+        };
+        let mut view = Self::build_internal(
+            manager,
+            wake_rx,
+            None,
+            Some(remote_ctx),
+            None,
+            Some("正在连接远端设备终端…".to_string()),
+            cx,
+        );
+        view.spawn_remote_tab(true, cx);
+        view
     }
 
     /// Wraps a caller-configured `TerminalTabManager` (e.g., remote WS sessions) with a
@@ -159,13 +204,14 @@ impl GpuTerminalView {
         wake_rx: smol::channel::Receiver<()>,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build_internal(manager, wake_rx, None, None, None, cx)
+        Self::build_internal(manager, wake_rx, None, None, None, None, cx)
     }
 
     fn build_internal(
         manager: TerminalTabManager,
         wake_rx: smol::channel::Receiver<()>,
         hub_ctx: Option<HubSpawnContext>,
+        remote_ctx: Option<RemoteSpawnContext>,
         fallback_cwd: Option<PathBuf>,
         status_notice: Option<String>,
         cx: &mut Context<Self>,
@@ -186,6 +232,7 @@ impl GpuTerminalView {
         Self {
             tabs: Arc::new(Mutex::new(manager)),
             hub_ctx,
+            remote_ctx,
             fallback_cwd,
             focus_handle: cx.focus_handle(),
             canvas_bounds: Arc::new(Mutex::new(None)),
@@ -204,7 +251,131 @@ impl GpuTerminalView {
         Arc::clone(&self.tabs)
     }
 
+    fn spawn_remote_tab(&mut self, reuse_existing: bool, cx: &mut Context<Self>) {
+        let Some(rctx) = self.remote_ctx.clone() else {
+            return;
+        };
+        let (cols, rows) = self.current_grid_dims();
+        let tabs = Arc::clone(&self.tabs);
+        if let Ok(mgr) = tabs.lock()
+            && mgr.is_full()
+        {
+            self.status_notice = Some(format!(
+                "每个任务最多同时打开 {MAX_TERMINALS_PER_TASK} 个终端标签"
+            ));
+            cx.notify();
+            return;
+        }
+        self.status_notice = Some("正在连接远端设备终端…".to_string());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let ctrl = Arc::clone(&rctx.controller);
+            let pid = rctx.profile_id.clone();
+            let proj = rctx.project_id.clone();
+            let tid = rctx.task_id.clone();
+            let created = ctrl
+                .create_remote_terminal(&pid, &proj, &tid, cols, rows, reuse_existing)
+                .await;
+
+            let _ = this.update(cx, |this, cx| match created {
+                Ok(payload) => {
+                    let term_obj = payload.get("terminal").unwrap_or(&payload);
+                    let Some(term_id) = term_obj
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                    else {
+                        this.status_notice = Some("远端设备未返回有效的终端会话 ID".to_string());
+                        cx.notify();
+                        return;
+                    };
+                    let endpoint = match rctx
+                        .controller
+                        .resolve_remote_terminal_endpoint(&rctx.profile_id)
+                    {
+                        Ok(ep) => ep,
+                        Err(err) => {
+                            this.status_notice = Some(format_remote_terminal_error(&err));
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    let Some(rt_handle) = rctx.controller.local_hub().hub_runtime_handle() else {
+                        this.status_notice =
+                            Some("本机运行时未就绪，无法建立远端终端连接".to_string());
+                        cx.notify();
+                        return;
+                    };
+
+                    let tab_id = term_id.clone();
+                    let tab_index = this.tabs.lock().map(|m| m.tab_count() + 1).unwrap_or(1);
+                    let title = format!("Remote {tab_index}");
+
+                    let close_ctrl = Arc::clone(&rctx.controller);
+                    let close_pid = rctx.profile_id.clone();
+                    let close_proj = rctx.project_id.clone();
+                    let close_tid = rctx.task_id.clone();
+                    let close_term = term_id.clone();
+                    let on_close: Box<dyn FnOnce() + Send> = Box::new(move || {
+                        let hub = close_ctrl.local_hub().clone();
+                        hub.spawn_on_hub(async move {
+                            let _ = close_ctrl
+                                .close_remote_terminal(
+                                    &close_pid,
+                                    &close_proj,
+                                    &close_tid,
+                                    &close_term,
+                                )
+                                .await;
+                        });
+                    });
+
+                    match WsRemoteTerminalSink::connect(
+                        &rt_handle,
+                        endpoint,
+                        term_id,
+                        None,
+                        cols as u16,
+                        rows as u16,
+                        Arc::clone(&this.tabs),
+                        tab_id.clone(),
+                        Some(on_close),
+                    ) {
+                        Ok(sink) => {
+                            if let Ok(mut mgr) = this.tabs.lock() {
+                                if let Err(err) =
+                                    mgr.attach_remote_stream(Some(tab_id), title, cols, rows, sink)
+                                {
+                                    this.status_notice = Some(format!("挂载远端终端失败: {err}"));
+                                } else {
+                                    this.status_notice = None;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            this.status_notice =
+                                Some(format_remote_terminal_error(&err.to_string()));
+                        }
+                    }
+                    this.selection = None;
+                    this.refresh_search();
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.status_notice = Some(format_remote_terminal_error(&err));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn open_new_tab(&mut self, cx: &mut Context<Self>) {
+        if self.remote_ctx.is_some() {
+            self.spawn_remote_tab(false, cx);
+            return;
+        }
         let (cols, rows) = self.current_grid_dims();
         let res = if let Ok(mut mgr) = self.tabs.lock() {
             if mgr.is_full() {
@@ -275,6 +446,13 @@ impl GpuTerminalView {
             .ok()
             .and_then(|mgr| mgr.active_tab_id().map(str::to_string));
         if let Some(tab_id) = active_id {
+            if self.remote_ctx.is_some() {
+                if let Ok(mut mgr) = self.tabs.lock() {
+                    mgr.close_tab(&tab_id);
+                }
+                self.spawn_remote_tab(false, cx);
+                return;
+            }
             if let Ok(mut mgr) = self.tabs.lock() {
                 if let Err(err) = mgr.restart_tab(&tab_id) {
                     self.status_notice = Some(format!("Restart failed: {err}"));

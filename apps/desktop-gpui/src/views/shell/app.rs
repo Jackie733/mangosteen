@@ -25,9 +25,10 @@ use crate::state::{
     ActiveView, DesktopAppController, DesktopUiSnapshot, SettingsSection, TaskFilter,
 };
 use crate::theme::ui_kit::{
-    IconSize, brand_mark, current_tokens, dark_specular_shadows, format_display_path,
-    format_relative_time_zh, icon, native_icon_button, native_list_row, navigator_canvas_bg,
-    paper_card_shadows, recessed_segment_item, recessed_segment_track, status_dot, status_pill,
+    IconSize, brand_mark, current_tokens, dark_specular_shadows, floating_shadows,
+    format_display_path, format_relative_time_zh, icon, native_icon_button, native_list_row,
+    navigator_canvas_bg, paper_card_shadows, recessed_segment_item, recessed_segment_track,
+    status_dot, status_pill,
 };
 use crate::theme::{DensityTokens, MangosteenThemeTokens, apply_mangosteen_theme};
 use crate::views::chat::ChatStageView;
@@ -518,6 +519,11 @@ impl MangosteenDesktopApp {
                 self.controller.open_settings(SettingsSection::General);
                 self.refresh_snapshot_and_visibility(cx);
             }
+            GlobalQuickAction::OpenShortcuts => {
+                self.layout.open_modal(ShellModalKind::ShortcutCheatSheet);
+                self.sync_right_panel_visibility(cx);
+                cx.notify();
+            }
             GlobalQuickAction::ToggleTheme => self.toggle_theme(cx),
             GlobalQuickAction::ToggleSidebar => {
                 let open = !self.snapshot.navigation.sidebar_open;
@@ -611,6 +617,15 @@ impl MangosteenDesktopApp {
                     self.controller.set_right_panel_open(next);
                     self.refresh_snapshot_and_visibility(cx);
                 }
+                "/" => {
+                    if self.layout.active_modal == ShellModalKind::ShortcutCheatSheet {
+                        self.close_modal(cx);
+                    } else {
+                        self.layout.open_modal(ShellModalKind::ShortcutCheatSheet);
+                        self.sync_right_panel_visibility(cx);
+                        cx.notify();
+                    }
+                }
                 "," => {
                     self.controller.open_settings(SettingsSection::General);
                     self.refresh_snapshot_and_visibility(cx);
@@ -622,6 +637,117 @@ impl MangosteenDesktopApp {
                 _ => {}
             }
         }
+    }
+
+    fn render_shortcut_cheat_sheet(
+        &self,
+        tokens: &MangosteenThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = tokens.palette;
+        let is_macos = cfg!(target_os = "macos");
+        let mod_key = if is_macos { "⌘" } else { "Ctrl+" };
+        let quickbar_hotkey = crate::platform::tray::format_shortcut_for_os(
+            &self.controller.tray_menu_model().quick_bar_shortcut,
+            is_macos,
+        );
+
+        let shortcuts: Vec<(&str, String)> = vec![
+            ("全局搜索与快捷命令", format!("{mod_key}K")),
+            ("切换侧边栏", format!("{mod_key}B")),
+            ("切换右侧检查/变更面板", format!("{mod_key}.")),
+            ("全局呼出 QuickBar", quickbar_hotkey),
+            ("发送当前指令", format!("{mod_key}↵")),
+            ("换行（输入框内）", "Shift+↵".to_string()),
+            ("触发斜杠命令 / 技能", "/".to_string()),
+            ("引用工作区文件", "@".to_string()),
+            ("终端内搜索", format!("{mod_key}F")),
+            ("审批卡快捷选项", "1 – 9".to_string()),
+            ("打开 / 关闭快捷键速查", format!("{mod_key}/")),
+            ("关闭当前弹窗", "Esc".to_string()),
+        ];
+
+        v_flex()
+            .w(px(480.0))
+            .max_w(px(540.0))
+            .p_5()
+            .gap_4()
+            .rounded_xl()
+            .bg(p.surface_raised.to_hsla())
+            .border_1()
+            .border_color(p.border.to_hsla())
+            .shadow(floating_shadows(tokens.mode.is_dark()))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary.to_hsla())
+                                    .child("键盘快捷键速查"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary.to_hsla())
+                                    .child("随时按 Esc 关闭"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("shortcut-sheet-close")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(26.0))
+                            .rounded_md()
+                            .hover(move |s| s.bg(p.accent.to_hsla()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_modal(cx);
+                            }))
+                            .child(icon(LucideIcon::X, IconSize::Sm, p.text_tertiary.to_hsla())),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .children(shortcuts.into_iter().map(|(label, key)| {
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(p.surface_sunken.to_hsla())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_primary.to_hsla())
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(p.surface_raised.to_hsla())
+                                    .border_1()
+                                    .border_color(p.border.to_hsla())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.brand_text.to_hsla())
+                                    .child(key),
+                            )
+                    })),
+            )
+            .into_any_element()
     }
 
     fn tone_dot_and_halo(
@@ -2170,6 +2296,9 @@ impl Render for MangosteenDesktopApp {
                         .clone()
                         .map(IntoElement::into_any_element)
                         .unwrap_or_else(|| div().into_any_element()),
+                    ShellModalKind::ShortcutCheatSheet => {
+                        self.render_shortcut_cheat_sheet(&tokens, cx)
+                    }
                     ShellModalKind::None => div().into_any_element(),
                 };
                 root.child(

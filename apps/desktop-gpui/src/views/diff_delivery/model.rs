@@ -946,6 +946,22 @@ pub fn format_compact_tokens(tokens: u64) -> String {
     }
 }
 
+/// Compact summary of a single persisted run displayed in the Audit / Runs card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunHistoryItem {
+    pub id: String,
+    pub kind: String,
+    pub harness: String,
+    pub model: String,
+    pub status: String,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub duration_ms: Option<u64>,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub error: Option<String>,
+}
+
 /// Headless viewmodel for `ContextTab`.
 #[derive(Debug, Clone, Default)]
 pub struct ContextTabViewModel {
@@ -959,6 +975,7 @@ pub struct ContextTabViewModel {
     pub review_stale: bool,
     pub selected_finding_ids: HashSet<String>,
     pub touched_files: Vec<ChangedFile>,
+    pub runs: Vec<RunHistoryItem>,
     pub token_cost: TokenCostBreakdown,
     pub loading: bool,
     pub error: Option<String>,
@@ -993,14 +1010,17 @@ impl ContextTabViewModel {
             self.set_review_report(None);
         }
 
-        // Aggregate token & cost breakdown across task runs.
+        // Aggregate token & cost breakdown and structured run history across task runs.
         let mut tc = TokenCostBreakdown {
             prompt_est_tokens: self.token_cost.prompt_est_tokens,
             prompt_bytes: self.token_cost.prompt_bytes,
             ..TokenCostBreakdown::default()
         };
+        let mut run_items = Vec::new();
         if let Some(runs) = state.get("runs").and_then(Value::as_array) {
             for run in runs {
+                let mut run_tokens = 0u64;
+                let mut run_cost = 0.0f64;
                 if let Some(usage) = run.get("usage") {
                     let inp = usage
                         .get("inputTokens")
@@ -1024,6 +1044,8 @@ impl ContextTabViewModel {
                         .or_else(|| usage.get("estimatedCostUsd"))
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0);
+                    run_tokens = total;
+                    run_cost = cost;
                     tc.input_tokens += inp;
                     tc.output_tokens += out;
                     tc.cached_tokens += cached;
@@ -1038,8 +1060,56 @@ impl ContextTabViewModel {
                             Some(tc.peak_context_tokens.unwrap_or(0).max(peak));
                     }
                 }
+                let started_at = run.get("startedAt").and_then(Value::as_i64);
+                let finished_at = run.get("finishedAt").and_then(Value::as_i64);
+                let duration_ms = match (started_at, finished_at) {
+                    (Some(s), Some(f)) if f >= s => Some((f - s) as u64),
+                    _ => None,
+                };
+                run_items.push(RunHistoryItem {
+                    id: run
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    kind: run
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("turn")
+                        .to_string(),
+                    harness: run
+                        .get("harness")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    model: run
+                        .get("effectiveModel")
+                        .or_else(|| run.get("model"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    status: run
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    started_at,
+                    finished_at,
+                    duration_ms,
+                    total_tokens: run_tokens,
+                    estimated_cost_usd: run_cost,
+                    error: run
+                        .get("errorSummary")
+                        .or_else(|| run.get("error"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                });
             }
         }
+        run_items.reverse();
+        self.runs = run_items;
         self.token_cost = tc;
     }
 

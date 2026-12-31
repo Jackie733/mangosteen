@@ -102,6 +102,7 @@ pub enum SandboxViewMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SandboxVendorNeeds {
     pub needs_chart_js: bool,
+    pub needs_mermaid_js: bool,
     pub needs_utility_css: bool,
 }
 
@@ -160,6 +161,7 @@ pub struct SandboxDocOptions<'a> {
     pub token: &'a str,
     pub theme: SandboxTheme,
     pub vendor_chart_js: Option<&'a str>,
+    pub vendor_mermaid_js: Option<&'a str>,
 }
 
 /// Returns the platform-appropriate custom protocol origin:
@@ -198,12 +200,23 @@ pub fn is_html_file_path(file_path: &str) -> bool {
     lower.ends_with(".html") || lower.ends_with(".htm")
 }
 
-/// Detects whether raw HTML uses Chart.js or Tailwind-style utility classes.
+/// Detects whether raw HTML uses Chart.js, Mermaid, or Tailwind-style utility classes.
 pub fn detect_sandbox_vendor_needs(raw_html: &str) -> SandboxVendorNeeds {
     SandboxVendorNeeds {
         needs_chart_js: detects_chart_js(raw_html),
+        needs_mermaid_js: detects_mermaid_js(raw_html),
         needs_utility_css: detects_utility_css(raw_html),
     }
+}
+
+fn detects_mermaid_js(raw_html: &str) -> bool {
+    let lower = raw_html.to_ascii_lowercase();
+    lower.contains("data-mgs-mermaid")
+        || lower.contains("mermaid.min.js")
+        || lower.contains("mermaid.initialize")
+        || lower.contains("mermaid.render")
+        || lower.contains("class=\"mermaid\"")
+        || lower.contains("class='mermaid'")
 }
 
 fn detects_chart_js(raw_html: &str) -> bool {
@@ -776,6 +789,17 @@ pub fn build_sandboxed_html_doc(raw_html: &str, opts: SandboxDocOptions<'_>) -> 
         ));
     }
 
+    if let Some(mermaid_js) = opts
+        .vendor_mermaid_js
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let escaped_mermaid = escape_closing_script_tag(mermaid_js);
+        head_parts.push(format!(
+            "<script data-mgs-vendor=\"mermaid\">{escaped_mermaid}</script>"
+        ));
+    }
+
     format!(
         "<!doctype html>\n<html data-theme=\"{theme_str}\">\n<head>\n{}\n</head>\n<body>\n{cleaned}\n</body>\n</html>",
         head_parts.join("\n")
@@ -1006,14 +1030,60 @@ pub fn build_protocol_response(
     }
 }
 
-/// Attempts to locate and load a local offline `chart.umd.min.js` bundle from common candidate paths.
+/// Offline Chart.js bundle embedded directly into `mgs-desktop` so charts always render
+/// without network access or external `node_modules`.
+const BUNDLED_CHART_JS: &str = include_str!("../../assets/vendor/chart.umd.min.js");
+
+fn exe_vendor_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        roots.push(dir.to_path_buf());
+        if let Some(contents) = dir.parent() {
+            roots.push(contents.join("Resources"));
+        }
+    }
+    roots
+}
+
+/// Attempts to locate and load a local offline `chart.umd.min.js` bundle, falling back to the
+/// binary-embedded copy in `apps/desktop-gpui/assets/vendor/chart.umd.min.js`.
 pub fn load_local_chart_js(search_roots: &[PathBuf]) -> Option<String> {
     const RELATIVE_CANDIDATES: &[&str] = &[
         "vendor/chart.umd.min.js",
+        "assets/vendor/chart.umd.min.js",
+        "apps/desktop-gpui/assets/vendor/chart.umd.min.js",
         "dist/vendor/chart.umd.min.js",
         "node_modules/chart.js/dist/chart.umd.min.js",
     ];
-    for root in search_roots {
+    for root in search_roots.iter().chain(exe_vendor_search_roots().iter()) {
+        for rel in RELATIVE_CANDIDATES {
+            let candidate = root.join(rel);
+            if let Ok(content) = std::fs::read_to_string(&candidate)
+                && !content.trim().is_empty()
+            {
+                return Some(content);
+            }
+        }
+    }
+    if !BUNDLED_CHART_JS.trim().is_empty() {
+        Some(BUNDLED_CHART_JS.to_string())
+    } else {
+        None
+    }
+}
+
+/// Attempts to locate and load a local offline `mermaid.min.js` bundle from app bundle resources
+/// or workspace asset directories.
+pub fn load_local_mermaid_js(search_roots: &[PathBuf]) -> Option<String> {
+    const RELATIVE_CANDIDATES: &[&str] = &[
+        "vendor/mermaid.min.js",
+        "assets/vendor/mermaid.min.js",
+        "apps/desktop-gpui/assets/vendor/mermaid.min.js",
+        "dist/vendor/mermaid.min.js",
+    ];
+    for root in search_roots.iter().chain(exe_vendor_search_roots().iter()) {
         for rel in RELATIVE_CANDIDATES {
             let candidate = root.join(rel);
             if let Ok(content) = std::fs::read_to_string(&candidate)
@@ -1024,4 +1094,104 @@ pub fn load_local_chart_js(search_roots: &[PathBuf]) -> Option<String> {
         }
     }
     None
+}
+
+/// Builds a self-contained HTML preview document for a Mermaid diagram block that renders
+/// offline using the injected `mermaid.min.js` bundle and reacts live to theme updates.
+pub fn build_mermaid_sandbox_html(mermaid_source: &str) -> String {
+    let source_js = serialize_js_string(mermaid_source.trim());
+    format!(
+        r##"<!doctype html>
+<html>
+<head>
+<title>Mermaid 图表预览</title>
+<style>
+  html, body {{
+    margin: 0;
+    padding: 16px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: transparent;
+    color: #1f1a24;
+  }}
+  html[data-theme="dark"] body {{
+    color: #f3eff7;
+  }}
+  #diagram {{
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    overflow: auto;
+    min-height: 120px;
+  }}
+  #diagram svg {{
+    max-width: 100%;
+    height: auto;
+  }}
+  pre.fallback {{
+    padding: 12px;
+    border-radius: 8px;
+    background: rgba(128,128,128,0.12);
+    overflow-x: auto;
+    font-size: 12px;
+    line-height: 1.5;
+  }}
+  .err {{
+    color: #dc2626;
+    font-size: 12px;
+    margin-bottom: 8px;
+  }}
+</style>
+</head>
+<body data-mgs-mermaid="1">
+<div id="err" class="err" style="display:none;"></div>
+<div id="diagram"></div>
+<script>
+(function() {{
+  var SOURCE = {source_js};
+  var seq = 0;
+  function render(theme) {{
+    var container = document.getElementById("diagram");
+    var errEl = document.getElementById("err");
+    if (!window.mermaid || typeof window.mermaid.render !== "function") {{
+      errEl.style.display = "block";
+      errEl.textContent = "离线 Mermaid 引擎未加载，已回退展示源码。";
+      container.innerHTML = "";
+      var pre = document.createElement("pre");
+      pre.className = "fallback";
+      pre.textContent = SOURCE;
+      container.appendChild(pre);
+      return;
+    }}
+    errEl.style.display = "none";
+    window.mermaid.initialize({{
+      startOnLoad: false,
+      securityLevel: "strict",
+      theme: theme === "dark" ? "dark" : "default",
+    }});
+    var id = "mgs-mermaid-" + (++seq);
+    Promise.resolve(window.mermaid.render(id, SOURCE)).then(function(res) {{
+      container.innerHTML = (res && res.svg) ? res.svg : "";
+    }}).catch(function(e) {{
+      errEl.style.display = "block";
+      errEl.textContent = "Mermaid 渲染失败: " + (e && e.message ? e.message : String(e));
+      container.innerHTML = "";
+      var pre = document.createElement("pre");
+      pre.className = "fallback";
+      pre.textContent = SOURCE;
+      container.appendChild(pre);
+    }});
+  }}
+  var initialTheme = document.documentElement.getAttribute("data-theme") || "light";
+  render(initialTheme);
+  window.addEventListener("message", function(ev) {{
+    var d = ev && ev.data;
+    if (d && d.type === "mgs:theme" && (d.theme === "dark" || d.theme === "light")) {{
+      render(d.theme);
+    }}
+  }});
+}})();
+</script>
+</body>
+</html>"##
+    )
 }

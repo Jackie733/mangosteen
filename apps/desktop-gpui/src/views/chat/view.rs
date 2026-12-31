@@ -16,7 +16,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_client::editors::OpenInEditorRequest;
 use mgs_protocol::project::GENERAL_WORKSPACE_ID;
-use mgs_protocol::runs::{ElicitationAction, ElicitationFieldKind, PendingElicitationItem};
+use mgs_protocol::runs::{
+    ElicitationAction, ElicitationFieldKind, PendingElicitationItem, RunStatus,
+};
+use mgs_protocol::shared::AttachmentMeta;
 use mgs_protocol::task::{TaskDerivedStatus, TaskDetail, TaskMessageRole};
 
 use crate::state::{DesktopAppController, DesktopUiSnapshot, RightPanelTab, UpdateTaskMetaRequest};
@@ -50,6 +53,18 @@ struct FeedRowModel {
     markdown_text: String,
     md_state: Entity<TextViewState>,
     artifacts: Vec<HtmlArtifactCard>,
+    attachments: Vec<AttachmentMeta>,
+    mentions: Vec<String>,
+}
+
+fn format_att_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,6 +536,12 @@ impl ChatStageView {
                 remeasure_indices.push(next_rows.len());
             }
             let model_label = msg.effective_model.clone().or_else(|| msg.model.clone());
+            let attachments = msg.attachments.clone().unwrap_or_default();
+            let mentions = msg
+                .mentions
+                .as_ref()
+                .map(|list| list.iter().map(|m| m.path.clone()).collect())
+                .unwrap_or_default();
             next_rows.push(FeedRowModel {
                 key,
                 role: msg.role,
@@ -530,6 +551,8 @@ impl ChatStageView {
                 markdown_text,
                 md_state,
                 artifacts,
+                attachments,
+                mentions,
             });
         }
 
@@ -582,6 +605,8 @@ impl ChatStageView {
                 markdown_text,
                 md_state,
                 artifacts,
+                attachments: Vec::new(),
+                mentions: Vec::new(),
             });
         }
 
@@ -970,6 +995,147 @@ impl ChatStageView {
         .detach();
 
         cx.notify();
+    }
+
+    fn recovery_banner_reason(&self) -> Option<String> {
+        if self.header_model.as_ref().is_some_and(|h| h.is_running) {
+            return None;
+        }
+        let detail = self.task_detail.as_ref()?;
+        if let Some(reason) = detail
+            .state
+            .attention_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(reason.to_string());
+        }
+        if let Some(last_run) = detail.state.runs.last()
+            && matches!(last_run.status, RunStatus::Failed | RunStatus::Cancelled)
+        {
+            let err_msg = last_run
+                .error_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("上一轮执行中断或异常结束");
+            return Some(format!("上一轮执行未完成：{err_msg}"));
+        }
+        None
+    }
+
+    fn render_recovery_banner(
+        &self,
+        reason: &str,
+        tokens: &MangosteenThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = tokens.palette;
+        let reason_text = reason.to_string();
+
+        h_flex()
+            .w_full()
+            .px_5()
+            .py_2()
+            .bg(p.warning.soft.to_hsla())
+            .border_b_1()
+            .border_color(p.border.to_hsla())
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .items_center()
+                    .gap_2()
+                    .child(lucide(
+                        LucideIcon::TriangleAlert,
+                        14.0,
+                        p.warning.text.to_hsla(),
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.warning.text.to_hsla())
+                            .truncate()
+                            .child(reason_text),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("chat-recovery-retry")
+                            .xsmall()
+                            .primary()
+                            .label("重试上一轮")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let Some((pid, proj, tid)) = this.loaded_task_key.clone() else {
+                                    return;
+                                };
+                                let ctrl = Arc::clone(&this.controller);
+                                this.status_toast = Some("正在重试上一轮执行…".to_string());
+                                cx.notify();
+                                cx.spawn(async move |this, cx| {
+                                    let res = ctrl.retry_task(pid.as_deref(), &proj, &tid).await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        match res {
+                                            Ok(_) => {
+                                                this.status_toast =
+                                                    Some("已重新触发上一轮执行".to_string());
+                                                this.fetch_task_detail(pid, proj, tid, cx);
+                                            }
+                                            Err(err) => {
+                                                this.status_toast =
+                                                    Some(format!("重试失败：{err}"));
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            })),
+                    )
+                    .child(
+                        Button::new("chat-recovery-audit")
+                            .xsmall()
+                            .ghost()
+                            .label("查看审计")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.set_right_panel_open(true);
+                                this.controller.set_right_panel_tab(RightPanelTab::Context);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("chat-recovery-dismiss")
+                            .xsmall()
+                            .ghost()
+                            .label("忽略")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let Some((pid, proj, tid)) = this.loaded_task_key.clone() else {
+                                    return;
+                                };
+                                let ctrl = Arc::clone(&this.controller);
+                                cx.spawn(async move |this, cx| {
+                                    let _ =
+                                        ctrl.dismiss_attention(pid.as_deref(), &proj, &tid).await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.fetch_task_detail(pid, proj, tid, cx);
+                                    });
+                                })
+                                .detach();
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn status_pill_colors(
@@ -1993,7 +2159,12 @@ impl ChatStageView {
                             )
                             .child(div().text_xs().text_color(p.text_tertiary.to_hsla()).child(
                                 format!(
-                                    "交互预览 · {} 行{}",
+                                    "{} · {} 行{}",
+                                    if card.is_mermaid() {
+                                        "Mermaid 流程图"
+                                    } else {
+                                        "交互预览"
+                                    },
                                     card.line_count,
                                     if card.is_unclosed_streaming {
                                         " (生成中…)"
@@ -2628,6 +2799,10 @@ impl Render for ChatStageView {
                     .size_full()
                     // 1. Quiet 48px TaskHeader bar
                     .child(header_el)
+                    // Optional actionable Task Recovery Banner (interrupted/errored run or attention reason)
+                    .when_some(self.recovery_banner_reason(), |col, reason| {
+                        col.child(self.render_recovery_banner(&reason, &tokens, cx))
+                    })
                     // Optional transient toast banner
                     .when_some(self.status_toast.clone(), |col, msg| {
                         col.child(
@@ -2776,6 +2951,8 @@ impl Render for ChatStageView {
                                             md_state,
                                             raw_md,
                                             artifacts,
+                                            attachments,
+                                            mentions,
                                             expanded_set,
                                         ) = {
                                             let view = view_handle.read(cx);
@@ -2791,6 +2968,8 @@ impl Render for ChatStageView {
                                                 row.md_state.clone(),
                                                 row.markdown_text.clone(),
                                                 row.artifacts.clone(),
+                                                row.attachments.clone(),
+                                                row.mentions.clone(),
                                                 view.expanded_worklog_blocks.clone(),
                                             )
                                         };
@@ -3128,6 +3307,103 @@ impl Render for ChatStageView {
                                                         ),
                                                 );
                                             }
+                                        }
+
+                                        // Inline message attachments & `@file` mentions chips
+                                        if !attachments.is_empty() || !mentions.is_empty() {
+                                            let mut chip_row = h_flex().w_full().flex_wrap().gap_1p5();
+                                            if is_user {
+                                                chip_row = chip_row.justify_end();
+                                            }
+                                            for (att_ix, att) in attachments.iter().enumerate() {
+                                                let is_img = att.mime_type.starts_with("image/");
+                                                let att_name = att.name.clone();
+                                                let att_size = format_att_bytes(att.size);
+                                                let copy_name = att_name.clone();
+                                                let att_id = SharedString::from(format!(
+                                                    "msg-att-{row_key}-{att_ix}"
+                                                ));
+                                                chip_row = chip_row.child(
+                                                    h_flex()
+                                                        .id(att_id)
+                                                        .cursor_pointer()
+                                                        .px_2p5()
+                                                        .py_1()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .rounded_lg()
+                                                        .bg(p.surface_raised.to_hsla())
+                                                        .border_1()
+                                                        .border_color(p.border.to_hsla())
+                                                        .hover(move |s| s.bg(accent))
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    copy_name.clone(),
+                                                                ),
+                                                            );
+                                                        })
+                                                        .child(lucide(
+                                                            if is_img {
+                                                                LucideIcon::Image
+                                                            } else {
+                                                                LucideIcon::Paperclip
+                                                            },
+                                                            12.5,
+                                                            p.brand_text.to_hsla(),
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(p.text_primary.to_hsla())
+                                                                .max_w(px(200.0))
+                                                                .truncate()
+                                                                .child(att_name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.text_tertiary.to_hsla())
+                                                                .child(att_size),
+                                                        ),
+                                                );
+                                            }
+                                            for (m_ix, mention_path) in mentions.iter().enumerate() {
+                                                let copy_path = mention_path.clone();
+                                                let m_id = SharedString::from(format!(
+                                                    "msg-mention-{row_key}-{m_ix}"
+                                                ));
+                                                chip_row = chip_row.child(
+                                                    h_flex()
+                                                        .id(m_id)
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .rounded_md()
+                                                        .bg(p.surface_sunken.to_hsla())
+                                                        .border_1()
+                                                        .border_color(p.border.to_hsla())
+                                                        .hover(move |s| s.bg(accent))
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    copy_path.clone(),
+                                                                ),
+                                                            );
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(p.brand_text.to_hsla())
+                                                                .child(format!("@{mention_path}")),
+                                                        ),
+                                                );
+                                            }
+                                            col = col.child(chip_row);
                                         }
 
                                         // Lightweight inline HTML artifact preview cards (0 WebViews inline!)

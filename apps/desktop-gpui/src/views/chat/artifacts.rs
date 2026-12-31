@@ -9,9 +9,17 @@ use std::sync::{OnceLock, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::sandbox_preview::{
-    can_manually_preview_html, detect_sandbox_vendor_needs, extract_html_document_title,
-    is_html_language, is_previewable_html_document,
+    build_mermaid_sandbox_html, can_manually_preview_html, detect_sandbox_vendor_needs,
+    extract_html_document_title, is_html_language, is_previewable_html_document,
 };
+
+fn is_mermaid_language(lang: &str) -> bool {
+    lang.trim().eq_ignore_ascii_case("mermaid")
+}
+
+fn is_artifact_language(lang: &str) -> bool {
+    is_html_language(lang) || is_mermaid_language(lang)
+}
 
 /// Lightweight pure-Rust descriptor for an HTML artifact card extracted from a Markdown message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +35,13 @@ pub struct HtmlArtifactCard {
     pub needs_chart_js: bool,
     pub needs_utility_css: bool,
     pub is_unclosed_streaming: bool,
+}
+
+impl HtmlArtifactCard {
+    #[must_use]
+    pub fn is_mermaid(&self) -> bool {
+        is_mermaid_language(&self.language)
+    }
 }
 
 /// Global handoff slot holding the last HTML artifact sent from `ChatStageView` to the
@@ -118,10 +133,10 @@ pub fn extract_html_artifacts_from_markdown(
         }
     }
 
-    // Handle trailing unclosed HTML fence while streaming
+    // Handle trailing unclosed HTML/Mermaid fence while streaming
     if streaming
         && let Some((_ch, _len, lang, title_hint, body)) = in_fence
-        && is_html_language(&lang)
+        && is_artifact_language(&lang)
         && !body.trim().is_empty()
         && let Some(card) =
             build_artifact_card(card_index, &lang, title_hint.as_deref(), &body, true)
@@ -193,6 +208,32 @@ fn build_artifact_card(
     code: &str,
     is_unclosed_streaming: bool,
 ) -> Option<HtmlArtifactCard> {
+    if is_mermaid_language(lang) {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let line_count = trimmed.lines().count();
+        let title = title_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Mermaid 流程图 #{}", index + 1));
+        let wrapped_html = build_mermaid_sandbox_html(trimmed);
+        return Some(HtmlArtifactCard {
+            id: format!("mermaid-artifact-{index}-{}", fnv1a_short_hash(trimmed)),
+            title,
+            language: "mermaid".to_string(),
+            code: wrapped_html,
+            line_count,
+            auto_previewable: true,
+            manually_previewable: true,
+            needs_chart_js: false,
+            needs_utility_css: false,
+            is_unclosed_streaming,
+        });
+    }
+
     if !is_html_language(lang) {
         return None;
     }

@@ -40,6 +40,7 @@ pub struct SandboxPreviewConfig {
     pub streaming: bool,
     pub max_preview_height: u32,
     pub vendor_chart_js: Option<String>,
+    pub vendor_mermaid_js: Option<String>,
     pub display_mode: SandboxDisplayMode,
 }
 
@@ -52,6 +53,7 @@ impl Default for SandboxPreviewConfig {
             streaming: false,
             max_preview_height: 520,
             vendor_chart_js: None,
+            vendor_mermaid_js: None,
             display_mode: SandboxDisplayMode::Inline,
         }
     }
@@ -73,6 +75,7 @@ pub struct SandboxPreviewView {
     max_preview_height: u32,
     preview_height: u32,
     vendor_chart_js: Option<String>,
+    vendor_mermaid_js: Option<String>,
     display_mode: SandboxDisplayMode,
     view_mode: SandboxViewMode,
     viewport: SandboxViewportPreset,
@@ -122,12 +125,20 @@ impl SandboxPreviewView {
             SandboxTheme::Light
         };
 
+        let needs = detect_sandbox_vendor_needs(&config.code);
         let shell_html = build_sandboxed_shell_doc(
             &config.code,
             SandboxDocOptions {
                 token: &instance_token,
                 theme: initial_theme,
-                vendor_chart_js: config.vendor_chart_js.as_deref(),
+                vendor_chart_js: needs
+                    .needs_chart_js
+                    .then_some(config.vendor_chart_js.as_deref())
+                    .flatten(),
+                vendor_mermaid_js: needs
+                    .needs_mermaid_js
+                    .then_some(config.vendor_mermaid_js.as_deref())
+                    .flatten(),
             },
         );
         let protocol_state = Arc::new(Mutex::new(ProtocolDocumentState {
@@ -187,6 +198,7 @@ impl SandboxPreviewView {
             max_preview_height: config.max_preview_height.max(SANDBOX_MIN_HEIGHT),
             preview_height: SANDBOX_DEFAULT_HEIGHT,
             vendor_chart_js: config.vendor_chart_js,
+            vendor_mermaid_js: config.vendor_mermaid_js,
             display_mode: config.display_mode,
             view_mode: SandboxViewMode::Preview,
             viewport: SandboxViewportPreset::Desktop,
@@ -394,12 +406,18 @@ impl SandboxPreviewView {
         } else {
             None
         };
+        let mermaid_opt = if needs.needs_mermaid_js {
+            self.vendor_mermaid_js.as_deref()
+        } else {
+            None
+        };
         let shell_html = build_sandboxed_shell_doc(
             &self.code,
             SandboxDocOptions {
                 token: &self.instance_token,
                 theme,
                 vendor_chart_js: chart_opt,
+                vendor_mermaid_js: mermaid_opt,
             },
         );
         if let Ok(mut st) = self.protocol_state.lock() {
