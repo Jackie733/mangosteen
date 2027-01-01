@@ -134,6 +134,16 @@ impl ComposerDockModel {
             && self.diff_comments.is_empty()
     }
 
+    /// True when the composer carries actionable payload that `submit()` can dispatch.
+    #[must_use]
+    pub fn has_sendable_content(&self) -> bool {
+        !self.text.trim().is_empty()
+            || !self.attachments.is_empty()
+            || !self.paste_chips.is_empty()
+            || !self.plan_quotes.is_empty()
+            || !self.diff_comments.is_empty()
+    }
+
     pub fn add_mention(&mut self, mention: TaskFileMention) {
         if !self.mentions.iter().any(|m| m.path == mention.path) {
             self.mentions.push(mention);
@@ -156,6 +166,10 @@ impl ComposerDockModel {
 
     pub fn remove_plan_quote(&mut self, id: &str) {
         self.plan_quotes.retain(|q| q.id != id);
+    }
+
+    pub fn remove_diff_comment(&mut self, id: &str) {
+        self.diff_comments.retain(|c| c.id != id);
     }
 
     pub fn remove_paste_chip(&mut self, id: &str) {

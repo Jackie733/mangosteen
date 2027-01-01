@@ -686,6 +686,50 @@ fn main() {
         "10_settings_feishu_light.png",
     );
 
+    // 10b-10f. Remaining Settings tabs (Connections, Models Dark, MCP, Nodes, MobileExport)
+    controller.open_settings(SettingsSection::Connections);
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "18_settings_connections_light.png",
+    );
+
+    controller.set_theme_mode(MangosteenThemeMode::Dark);
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx);
+    });
+    controller.open_settings(SettingsSection::Models);
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "19_settings_models_dark.png",
+    );
+
+    controller.set_theme_mode(MangosteenThemeMode::Light);
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Light, MotionPreference::Reduced, cx);
+    });
+    controller.open_settings(SettingsSection::Mcp);
+    snap(&mut session, &mut cx, &out_dir, "20_settings_mcp_light.png");
+
+    controller.open_settings(SettingsSection::Nodes);
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "21_settings_nodes_light.png",
+    );
+
+    controller.open_settings(SettingsSection::MobileExport);
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "22_settings_mobile_light.png",
+    );
+
     // 11. Automations View (with editor open to verify standard 32px controls) — Plum Light
     controller.open_automations();
     for _ in 0..4 {
@@ -693,10 +737,95 @@ fn main() {
         cx.run_until_parked();
     }
     // Click "新建自动化" button at top-right of the 860px centered column
-    let _ = cx.update(|cx| session.execute("click 1155 56", cx));
+    let _ = cx.update(|cx| session.execute("click 1170 84", cx));
     snap(&mut session, &mut cx, &out_dir, "11_automations_light.png");
 
+    // 23. Inspector Terminal Tab — Plum Dark
+    controller.select_task(
+        Some(controller.local_profile_id().to_string()),
+        Some(project_id.clone()),
+        Some(primary_task_id.clone()),
+    );
+    controller.set_theme_mode(MangosteenThemeMode::Dark);
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx);
+    });
+    controller.set_right_panel_open(true);
+    controller.set_right_panel_tab(RightPanelTab::Terminal);
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "23_inspector_terminal_dark.png",
+    );
+
+    // 24. Delivery Root Overlay Modal — Plum Light
+    controller.set_theme_mode(MangosteenThemeMode::Light);
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Light, MotionPreference::Reduced, cx);
+    });
+    controller.set_right_panel_tab(RightPanelTab::Diff);
+    controller.request_code_dialog("deliver");
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(35));
+        cx.run_until_parked();
+    }
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "24_modal_delivery_light.png",
+    );
+    let _ = cx.update(|cx| session.execute("click 120 400", cx));
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(25));
+        cx.run_until_parked();
+    }
+
+    // 25. Rewind Root Overlay Modal — Plum Dark
+    controller.set_theme_mode(MangosteenThemeMode::Dark);
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx);
+    });
+    controller.request_code_dialog("rewind");
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(35));
+        cx.run_until_parked();
+    }
+    snap(&mut session, &mut cx, &out_dir, "25_modal_rewind_dark.png");
+    let _ = cx.update(|cx| session.execute("click 120 400", cx));
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(25));
+        cx.run_until_parked();
+    }
+
+    // 26. Handoff Root Overlay Modal — Plum Light
+    controller.set_theme_mode(MangosteenThemeMode::Light);
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Light, MotionPreference::Reduced, cx);
+    });
+    controller.request_code_dialog("handoff");
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(35));
+        cx.run_until_parked();
+    }
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "26_modal_handoff_light.png",
+    );
+    let _ = cx.update(|cx| session.execute("click 120 400", cx));
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(25));
+        cx.run_until_parked();
+    }
+
     // 14. Sidebar Collapsed + Task Workspace — Plum Light
+    controller.set_theme_mode(MangosteenThemeMode::Light);
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Light, MotionPreference::Reduced, cx);
+    });
     controller.select_task(
         Some(controller.local_profile_id().to_string()),
         Some(project_id.clone()),

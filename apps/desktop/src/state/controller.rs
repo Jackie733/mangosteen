@@ -214,6 +214,8 @@ struct DesktopUiStateInner {
     last_stream_flush_ms: i64,
 }
 
+type CachedRemoteTransport = (String, Option<String>, Arc<RemoteHttpWsTransport>);
+
 struct DesktopAppControllerInner {
     config_dir: PathBuf,
     local_profile_id: String,
@@ -226,7 +228,8 @@ struct DesktopAppControllerInner {
     stream_handle: CoalescedStreamHandle,
     event_sink: BroadcastEventSink,
     secrets: Arc<dyn SecretStore>,
-    remote_transports: Mutex<HashMap<String, Arc<RemoteHttpWsTransport>>>,
+    remote_transports: Mutex<HashMap<String, CachedRemoteTransport>>,
+    last_badge_pair: Mutex<(usize, usize)>,
     ui_state: RwLock<DesktopUiStateInner>,
     revision: AtomicU64,
     nav_revision: AtomicU64,
@@ -307,11 +310,31 @@ impl DesktopAppController {
         let (elicitation_watch_tx, _elicitation_watch_rx) = watch::channel(1u64);
         let (ui_broadcast_tx, _ui_broadcast_rx) = broadcast::channel(512);
 
+        let persisted_theme_mode = match cfg.theme_mode.as_deref() {
+            Some("light") => MangosteenThemeMode::Light,
+            Some("dark") => MangosteenThemeMode::Dark,
+            _ => MangosteenThemeMode::System,
+        };
+        let persisted_motion = match cfg.motion_preference.as_deref() {
+            Some("reduced") => MotionPreference::Reduced,
+            _ => MotionPreference::Full,
+        };
+        let persisted_sidebar_w = cfg
+            .sidebar_width
+            .map(|w| LayoutMetrics::MANGOSTEEN.clamp_sidebar_width(w as f32))
+            .unwrap_or(LayoutMetrics::MANGOSTEEN.sidebar_default_width);
+        let persisted_right_w = cfg
+            .right_panel_width
+            .map(|w| (w as f32).clamp(LayoutMetrics::MANGOSTEEN.right_panel_min_width, 880.0))
+            .unwrap_or(480.0);
+
         let initial_nav = NavigationState {
             selected_profile_id: cfg
                 .active_profile_id
                 .clone()
                 .or_else(|| Some(local_profile_id.clone())),
+            sidebar_width: persisted_sidebar_w,
+            right_panel_width: persisted_right_w,
             ..NavigationState::default()
         };
 
@@ -329,8 +352,11 @@ impl DesktopAppController {
                 event_sink,
                 secrets,
                 remote_transports: Mutex::new(HashMap::new()),
+                last_badge_pair: Mutex::new((0, 0)),
                 ui_state: RwLock::new(DesktopUiStateInner {
                     navigation: initial_nav,
+                    theme_mode: persisted_theme_mode,
+                    motion_preference: persisted_motion,
                     oob_state: OobStateSnapshot {
                         state: "ready".to_string(),
                         message: None,
@@ -658,11 +684,22 @@ impl DesktopAppController {
         let rev = self.inner.revision.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.inner.ui_watch_tx.send(rev);
 
+        let is_local_only = matches!(
+            reason_str.as_str(),
+            "draft_saved"
+                | "draft_cleared"
+                | "last_model"
+                | "last_branch"
+                | "preferred_editor"
+                | "close_to_tray"
+                | "default_model_target"
+        );
         let is_nav_only = matches!(
             reason_str.as_str(),
             "active_view"
                 | "open_workspace_home"
                 | "open_settings"
+                | "settings_section"
                 | "open_automations"
                 | "request_code_dialog"
                 | "select_profile"
@@ -671,16 +708,21 @@ impl DesktopAppController {
                 | "right_panel_open"
                 | "right_panel_tab"
                 | "toggle_right_panel_tab"
+                | "right_panel_width"
                 | "sidebar_open"
                 | "sidebar_width"
                 | "task_filter"
                 | "theme_mode"
                 | "motion_preference"
+                | "quick_bar_shortcut"
                 | "search_dialog"
                 | "quickbar"
                 | "deeplink_routed"
                 | "deeplink_notice_cleared"
                 | "oob_state"
+                | "diff_comment_added"
+                | "diff_comment_removed"
+                | "diff_comments_cleared"
         );
         let touches_elicitation = matches!(
             reason_str.as_str(),
@@ -692,7 +734,10 @@ impl DesktopAppController {
                 | "event_lagged"
         );
 
-        if is_nav_only {
+        if is_local_only {
+            // Pure local persistence (e.g. composer keystroke autosave): never wake
+            // nav or workspace/sidebar subscribers.
+        } else if is_nav_only {
             let nrev = self.inner.nav_revision.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = self.inner.nav_watch_tx.send(nrev);
         } else {
@@ -708,13 +753,15 @@ impl DesktopAppController {
             let _ = self.inner.elicitation_watch_tx.send(erev);
         }
 
-        let _ = self
-            .inner
-            .ui_broadcast_tx
-            .send(DesktopUiChange::StateUpdated {
-                revision: rev,
-                reason: reason_str,
-            });
+        if !is_local_only {
+            let _ = self
+                .inner
+                .ui_broadcast_tx
+                .send(DesktopUiChange::StateUpdated {
+                    revision: rev,
+                    reason: reason_str,
+                });
+        }
     }
 
     fn emit_window_command(&self, action: impl Into<String>) {
@@ -850,16 +897,12 @@ impl DesktopAppController {
                                     })
                                     .unwrap_or_default();
 
-                                if running_sig != last_running_sig {
+                                let running_changed = running_sig != last_running_sig;
+                                if running_changed {
                                     last_running_sig = running_sig;
-                                    let wrev = controller
-                                        .inner
-                                        .workspace_revision
-                                        .fetch_add(1, Ordering::SeqCst)
-                                        + 1;
-                                    let _ = controller.inner.workspace_watch_tx.send(wrev);
                                 }
-                                if elicitation_sig != last_elicitation_sig {
+                                let elicitation_changed = elicitation_sig != last_elicitation_sig;
+                                if elicitation_changed {
                                     last_elicitation_sig = elicitation_sig;
                                     let erev = controller
                                         .inner
@@ -867,6 +910,8 @@ impl DesktopAppController {
                                         .fetch_add(1, Ordering::SeqCst)
                                         + 1;
                                     let _ = controller.inner.elicitation_watch_tx.send(erev);
+                                }
+                                if running_changed || elicitation_changed {
                                     let wrev = controller
                                         .inner
                                         .workspace_revision
@@ -1097,10 +1142,28 @@ impl DesktopAppController {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let sources = self.inner.registry.build_joined_source_snapshots(&cfg);
-        self.inner.event_sink.emit_badge_count(
+        let next_badge = (
             compute_deduplicated_badge_count(&sources) as usize,
             compute_deduplicated_running_count(&sources),
         );
+        let badge_changed = {
+            let mut prev = self
+                .inner
+                .last_badge_pair
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *prev != next_badge {
+                *prev = next_badge;
+                true
+            } else {
+                false
+            }
+        };
+        if badge_changed {
+            self.inner
+                .event_sink
+                .emit_badge_count(next_badge.0, next_badge.1);
+        }
         self.notify_ui_changed("local_snapshot_refreshed");
         Ok(())
     }
@@ -1260,8 +1323,20 @@ impl DesktopAppController {
             .remote_transports
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let transport = Arc::new(RemoteHttpWsTransport::new(effective_url, bearer)?);
-        cache.insert(profile_id.to_string(), Arc::clone(&transport));
+        if let Some((cached_url, cached_bearer, cached_transport)) = cache.get(profile_id)
+            && *cached_url == effective_url
+            && *cached_bearer == bearer
+        {
+            return Ok(Arc::clone(cached_transport));
+        }
+        let transport = Arc::new(RemoteHttpWsTransport::new(
+            effective_url.clone(),
+            bearer.clone(),
+        )?);
+        cache.insert(
+            profile_id.to_string(),
+            (effective_url, bearer, Arc::clone(&transport)),
+        );
         Ok(transport)
     }
 
@@ -1430,6 +1505,21 @@ impl DesktopAppController {
         self.notify_ui_changed("open_automations");
     }
 
+    pub fn set_settings_section(&self, section: SettingsSection) {
+        {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if ui.navigation.settings_section == section {
+                return;
+            }
+            ui.navigation.settings_section = section;
+        }
+        self.notify_ui_changed("settings_section");
+    }
+
     pub fn request_code_dialog(&self, kind: &str) {
         {
             let mut ui = self
@@ -1437,7 +1527,6 @@ impl DesktopAppController {
                 .ui_state
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            ui.navigation.right_panel_open = true;
             ui.pending_code_dialog = Some(kind.to_string());
         }
         self.notify_ui_changed("request_code_dialog");
@@ -1569,15 +1658,50 @@ impl DesktopAppController {
 
     pub fn set_sidebar_width(&self, width: f32) {
         let clamped = LayoutMetrics::MANGOSTEEN.clamp_sidebar_width(width);
+        let rounded = clamped.round() as u32;
         {
             let mut ui = self
                 .inner
                 .ui_state
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
+            if (ui.navigation.sidebar_width - clamped).abs() < 0.5 {
+                return;
+            }
             ui.navigation.sidebar_width = clamped;
         }
+        {
+            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            if cfg.sidebar_width != Some(rounded) {
+                cfg.sidebar_width = Some(rounded);
+                let _ = save_config(&self.inner.config_dir, &cfg);
+            }
+        }
         self.notify_ui_changed("sidebar_width");
+    }
+
+    pub fn set_right_panel_width(&self, width: f32) {
+        let clamped = width.clamp(LayoutMetrics::MANGOSTEEN.right_panel_min_width, 880.0);
+        let rounded = clamped.round() as u32;
+        {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if (ui.navigation.right_panel_width - clamped).abs() < 0.5 {
+                return;
+            }
+            ui.navigation.right_panel_width = clamped;
+        }
+        {
+            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            if cfg.right_panel_width != Some(rounded) {
+                cfg.right_panel_width = Some(rounded);
+                let _ = save_config(&self.inner.config_dir, &cfg);
+            }
+        }
+        self.notify_ui_changed("right_panel_width");
     }
 
     pub fn set_task_filter(&self, filter: TaskFilter) {
@@ -1601,6 +1725,18 @@ impl DesktopAppController {
                 .unwrap_or_else(|e| e.into_inner());
             ui.theme_mode = mode;
         }
+        let persisted = match mode {
+            MangosteenThemeMode::System => "system",
+            MangosteenThemeMode::Light => "light",
+            MangosteenThemeMode::Dark => "dark",
+        };
+        {
+            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            if cfg.theme_mode.as_deref() != Some(persisted) {
+                cfg.theme_mode = Some(persisted.to_string());
+                let _ = save_config(&self.inner.config_dir, &cfg);
+            }
+        }
         self.notify_ui_changed("theme_mode");
     }
 
@@ -1613,7 +1749,81 @@ impl DesktopAppController {
                 .unwrap_or_else(|e| e.into_inner());
             ui.motion_preference = pref;
         }
+        let persisted = match pref {
+            MotionPreference::Full => "full",
+            MotionPreference::Reduced => "reduced",
+        };
+        {
+            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            if cfg.motion_preference.as_deref() != Some(persisted) {
+                cfg.motion_preference = Some(persisted.to_string());
+                let _ = save_config(&self.inner.config_dir, &cfg);
+            }
+        }
         self.notify_ui_changed("motion_preference");
+    }
+
+    pub fn set_quick_bar_shortcut(&self, shortcut: &str) -> Result<String, String> {
+        let trimmed = shortcut.trim();
+        if trimmed.is_empty() {
+            return Err("全局快捷键不能为空".to_string());
+        }
+        {
+            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            cfg.quick_bar_shortcut = trimmed.to_string();
+            save_config(&self.inner.config_dir, &cfg)?;
+        }
+        self.notify_ui_changed("quick_bar_shortcut");
+        Ok(trimmed.to_string())
+    }
+
+    #[must_use]
+    pub fn get_close_to_tray(&self) -> bool {
+        self.inner
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close_to_tray
+    }
+
+    pub fn set_close_to_tray(&self, enabled: bool) -> Result<(), String> {
+        {
+            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            cfg.close_to_tray = enabled;
+            save_config(&self.inner.config_dir, &cfg)?;
+        }
+        self.notify_ui_changed("close_to_tray");
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn get_default_model_target(&self) -> Option<(String, String)> {
+        let cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        match (&cfg.default_model_harness, &cfg.default_model_id) {
+            (Some(h), Some(m)) if !h.trim().is_empty() && !m.trim().is_empty() => {
+                Some((h.clone(), m.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set_default_model_target(&self, target: Option<(String, String)>) -> Result<(), String> {
+        {
+            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            match target {
+                Some((h, m)) if !h.trim().is_empty() && !m.trim().is_empty() => {
+                    cfg.default_model_harness = Some(h.trim().to_string());
+                    cfg.default_model_id = Some(m.trim().to_string());
+                }
+                _ => {
+                    cfg.default_model_harness = None;
+                    cfg.default_model_id = None;
+                }
+            }
+            save_config(&self.inner.config_dir, &cfg)?;
+        }
+        self.notify_ui_changed("default_model_target");
+        Ok(())
     }
 
     pub fn set_search_dialog_open(&self, open: bool) {
@@ -2145,6 +2355,20 @@ impl DesktopAppController {
             .secrets
             .delete_hub_password(&self.inner.config_dir, profile_id);
         let _ = self.inner.cache_store.wipe_runtime(&runtime_id);
+        {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if ui.navigation.selected_profile_id.as_deref() == Some(profile_id) {
+                ui.navigation.selected_profile_id = Some(self.inner.local_profile_id.clone());
+                ui.navigation.selected_project_id = None;
+                ui.navigation.selected_task_id = None;
+                ui.navigation.right_panel_open = false;
+                ui.navigation.selection_version += 1;
+            }
+        }
         self.notify_ui_changed("profile_deleted");
         Ok(self.list_profiles())
     }
@@ -2199,6 +2423,20 @@ impl DesktopAppController {
         if !self.is_local_profile(profile_id) {
             self.inner.registry.stop_profile_watcher(profile_id, true);
             self.inner.ssh_tunnel.stop_profile(profile_id);
+        }
+        {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if ui.navigation.selected_profile_id.as_deref() == Some(profile_id) {
+                ui.navigation.selected_profile_id = Some(self.inner.local_profile_id.clone());
+                ui.navigation.selected_project_id = None;
+                ui.navigation.selected_task_id = None;
+                ui.navigation.right_panel_open = false;
+                ui.navigation.selection_version += 1;
+            }
         }
         self.notify_ui_changed("profile_left");
         Ok(self.workspace_snapshot())
@@ -2665,6 +2903,18 @@ impl DesktopAppController {
         let res = self.request_json(profile_id, "DELETE", &path, None).await?;
         let _ = self.clear_draft(profile_id, project_id, task_id);
         self.clear_diff_comments(profile_id, project_id, task_id);
+        {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if ui.navigation.selected_task_id.as_deref() == Some(task_id) {
+                ui.navigation.selected_task_id = None;
+                ui.navigation.right_panel_open = false;
+                ui.navigation.selection_version += 1;
+            }
+        }
         let pid = self.effective_profile_id(profile_id);
         if self.is_local_profile(&pid) {
             let _ = self.refresh_local_snapshot().await;
@@ -3018,6 +3268,76 @@ impl DesktopAppController {
         res.map_err(|e| e.to_string())
     }
 
+    pub async fn get_task_diff_scoped(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+        scope: Option<&str>,
+        commit: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut base = format!("/api/tasks/{}/diff", encode_segment(task_id));
+        let mut sep = '?';
+        if let Some(s) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+            base.push(sep);
+            base.push_str("scope=");
+            base.push_str(&encode_query(s));
+            sep = '&';
+        }
+        if let Some(c) = commit.map(str::trim).filter(|s| !s.is_empty()) {
+            base.push(sep);
+            base.push_str("commit=");
+            base.push_str(&encode_query(c));
+        }
+        let path = with_project_query(&base, project_id);
+        self.request_json(profile_id, "GET", &path, None).await
+    }
+
+    pub async fn get_worktree_overlaps(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+    ) -> Result<Value, String> {
+        let path = with_project_query("/api/worktrees/overlaps", project_id);
+        self.request_json(profile_id, "GET", &path, None).await
+    }
+
+    pub async fn get_check_log(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+        check_id: &str,
+    ) -> Result<Value, String> {
+        let path = with_project_query(
+            &format!(
+                "/api/tasks/{}/checks/{}/log",
+                encode_segment(task_id),
+                encode_segment(check_id)
+            ),
+            project_id,
+        );
+        self.request_json(profile_id, "GET", &path, None).await
+    }
+
+    pub async fn get_task_run_trace(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+        run_id: &str,
+    ) -> Result<Value, String> {
+        let path = with_project_query(
+            &format!(
+                "/api/tasks/{}/runs/{}/trace",
+                encode_segment(task_id),
+                encode_segment(run_id)
+            ),
+            project_id,
+        );
+        self.request_json(profile_id, "GET", &path, None).await
+    }
+
     pub async fn get_task_diff_file(
         &self,
         profile_id: Option<&str>,
@@ -3239,13 +3559,19 @@ impl DesktopAppController {
             &format!("/api/tasks/{}/rewind", encode_segment(task_id)),
             project_id,
         );
-        self.request_json(
-            profile_id,
-            "POST",
-            &path,
-            Some(json!({ "messageId": req.message_id, "mode": req.mode })),
-        )
-        .await
+        let res = self
+            .request_json(
+                profile_id,
+                "POST",
+                &path,
+                Some(json!({ "messageId": req.message_id, "mode": req.mode })),
+            )
+            .await?;
+        let pid = self.effective_profile_id(profile_id);
+        if self.is_local_profile(&pid) {
+            let _ = self.refresh_local_snapshot().await;
+        }
+        Ok(res)
     }
 
     pub async fn undo_rewind(
@@ -3259,13 +3585,19 @@ impl DesktopAppController {
             &format!("/api/tasks/{}/rewind/undo", encode_segment(task_id)),
             project_id,
         );
-        self.request_json(
-            profile_id,
-            "POST",
-            &path,
-            Some(json!({ "backupId": backup_id })),
-        )
-        .await
+        let res = self
+            .request_json(
+                profile_id,
+                "POST",
+                &path,
+                Some(json!({ "backupId": backup_id })),
+            )
+            .await?;
+        let pid = self.effective_profile_id(profile_id);
+        if self.is_local_profile(&pid) {
+            let _ = self.refresh_local_snapshot().await;
+        }
+        Ok(res)
     }
 
     pub async fn preview_handoff(
@@ -3846,9 +4178,16 @@ impl DesktopAppController {
         let state = self
             .request_json(profile_id, "GET", "/api/hub/state?scope=local", None)
             .await?;
+        let default_target = self
+            .get_default_model_target()
+            .map(|(h, m)| json!({ "harness": h, "model": m }))
+            .unwrap_or(Value::Null);
         Ok(json!({
             "harnesses": state.get("harnesses").cloned().unwrap_or_else(|| json!([])),
             "modelVisibility": state.get("modelVisibility").cloned().unwrap_or(Value::Null),
+            "activeCooldowns": state.get("activeCooldowns").cloned().unwrap_or_else(|| json!([])),
+            "poolCooldowns": state.get("poolCooldowns").cloned().unwrap_or_else(|| json!([])),
+            "defaultTarget": default_target,
         }))
     }
 
@@ -4299,6 +4638,15 @@ impl DesktopAppController {
         .await
     }
 
+    pub async fn get_automation_history(
+        &self,
+        profile_id: Option<&str>,
+        rule_id: &str,
+    ) -> Result<Value, String> {
+        let path = format!("/api/hub/automations/{}/history", encode_segment(rule_id));
+        self.request_json(profile_id, "GET", &path, None).await
+    }
+
     // -------------------------------------------------------------------------
     // Deep-Link Routing, Tray/Hotkey/Single-Instance Handlers & OS Launchers
     // -------------------------------------------------------------------------
@@ -4399,7 +4747,11 @@ impl DesktopAppController {
 
     pub fn handle_tray_action(&self, action: TrayAction) {
         match action {
-            TrayAction::TrayClick | TrayAction::ShowWindow => {
+            TrayAction::TrayClick => {
+                // TrayClick toggles the floating TrayPopoverWindow directly in `main.rs`
+                // without pulling the main window forward.
+            }
+            TrayAction::ShowWindow => {
                 self.emit_window_command("show");
             }
             TrayAction::HideWindow => {
@@ -4414,7 +4766,6 @@ impl DesktopAppController {
             }
             TrayAction::OpenQuickBar => {
                 self.set_quickbar_open(true);
-                self.emit_window_command("show");
             }
             TrayAction::NewTask => {
                 self.open_new_task();
@@ -4425,8 +4776,36 @@ impl DesktopAppController {
                 self.emit_window_command("show");
             }
             TrayAction::SwitchProfile { profile_id } => {
-                self.select_profile(profile_id);
-                self.set_active_view(ActiveView::TaskWorkspace);
+                let changed = {
+                    let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+                    if cfg.profiles.iter().any(|p| p.id == profile_id) {
+                        cfg.active_profile_id = Some(profile_id.clone());
+                        let _ = save_config(&self.inner.config_dir, &cfg);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    {
+                        let mut ui = self
+                            .inner
+                            .ui_state
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let switched = ui.navigation.selected_profile_id.as_deref()
+                            != Some(profile_id.as_str());
+                        ui.navigation.selected_profile_id = Some(profile_id);
+                        if switched {
+                            ui.navigation.selected_project_id = None;
+                            ui.navigation.selected_task_id = None;
+                            ui.navigation.right_panel_open = false;
+                        }
+                        ui.navigation.active_view = ActiveView::TaskWorkspace;
+                        ui.navigation.selection_version += 1;
+                    }
+                    self.notify_ui_changed("select_profile");
+                }
                 self.emit_window_command("show");
             }
             TrayAction::QuitApp => {
@@ -4444,7 +4823,6 @@ impl DesktopAppController {
             .navigation
             .quickbar_open;
         self.set_quickbar_open(!was_open);
-        self.emit_window_command("show");
     }
 
     #[must_use]

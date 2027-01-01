@@ -19,14 +19,14 @@ use gpui_kit::component::diff::{
     DiffMode, DiffSide, DiffState,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::state::{DesktopAppController, SendTurnRequest};
 use crate::theme::ui_kit::{
-    IconSize, current_tokens, icon, native_icon_button, recessed_segment_item,
-    recessed_segment_track,
+    IconSize, InlineBannerTone, current_tokens, format_display_path, icon, inline_banner,
+    native_icon_button, recessed_segment_item, recessed_segment_track, status_pill,
 };
 
 use super::model::{
@@ -53,14 +53,17 @@ pub struct TaskDiffView {
     file_filter_input: Entity<InputState>,
     file_tree_open: bool,
     drafts: HashMap<String, ActiveCommentDraft>,
+    draft_subs: HashMap<String, Subscription>,
     cached_annotations: Vec<DiffAnnotation>,
     cached_annotations_sig: u64,
     next_draft_seq: usize,
     parse_error: Option<String>,
     status_notice: Option<String>,
+    syncing_worktree: bool,
     _filter_sub: Subscription,
     _load_task: Option<Task<()>>,
     _send_task: Option<Task<()>>,
+    _sync_task: Option<Task<()>>,
 }
 
 impl TaskDiffView {
@@ -97,14 +100,17 @@ impl TaskDiffView {
             file_filter_input,
             file_tree_open: false,
             drafts: HashMap::new(),
+            draft_subs: HashMap::new(),
             cached_annotations: Vec::new(),
             cached_annotations_sig: 0,
             next_draft_seq: 1,
             parse_error: None,
             status_notice: None,
+            syncing_worktree: false,
             _filter_sub: filter_sub,
             _load_task: None,
             _send_task: None,
+            _sync_task: None,
         };
         view.sync_from_navigation(cx);
         view
@@ -137,10 +143,13 @@ impl TaskDiffView {
         self.project_id = next_project;
         self.task_id = next_task;
         self.drafts.clear();
+        self.draft_subs.clear();
         self.model = TaskDiffViewModel::new();
         self.model.view_mode = DiffViewMode::Unified;
         self.parse_error = None;
         self.status_notice = None;
+        self.syncing_worktree = false;
+        self._sync_task = None;
         self.diff_state
             .update(cx, |state, cx| state.set_files(Vec::<DiffFile>::new(), cx));
 
@@ -160,7 +169,7 @@ impl TaskDiffView {
         &self.model
     }
 
-    /// Triggers an asynchronous diff fetch for the currently selected task.
+    /// Triggers an asynchronous scoped diff + sibling worktree overlap fetch for the selected task.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let (Some(project_id), Some(task_id)) = (self.project_id.clone(), self.task_id.clone())
         else {
@@ -168,6 +177,11 @@ impl TaskDiffView {
         };
         let profile_id = self.profile_id.clone();
         let controller = Arc::clone(&self.controller);
+        let (scope_str, commit_str) = match &self.model.scope {
+            DiffScope::BaselineRelative => (Some("baseline".to_string()), None),
+            DiffScope::WorkingTree => (Some("working_tree".to_string()), None),
+            DiffScope::Commit { hash, .. } => (Some("commit".to_string()), Some(hash.clone())),
+        };
 
         self.model.loading = true;
         self.model.error = None;
@@ -180,7 +194,68 @@ impl TaskDiffView {
             let tid = task_id.clone();
             let res = controller
                 .local_hub()
-                .run_on_hub(async move { ctrl.get_task_diff(pid.as_deref(), &proj, &tid).await })
+                .run_on_hub(async move {
+                    let diff = ctrl
+                        .get_task_diff_scoped(
+                            pid.as_deref(),
+                            &proj,
+                            &tid,
+                            scope_str.as_deref(),
+                            commit_str.as_deref(),
+                        )
+                        .await;
+                    let overlaps = ctrl.get_worktree_overlaps(pid.as_deref(), &proj).await.ok();
+                    (diff, overlaps)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.project_id.as_deref() != Some(project_id.as_str())
+                    || this.task_id.as_deref() != Some(task_id.as_str())
+                {
+                    return;
+                }
+                match res {
+                    Ok((Ok(val), overlaps_opt)) => {
+                        this.model.apply_diff_response(&val);
+                        if let Some(ov) = overlaps_opt {
+                            this.model.apply_overlaps_response(&ov, Some(&task_id));
+                        }
+                        this.rebuild_diff_files(cx);
+                    }
+                    Ok((Err(err), _)) | Err(err) => {
+                        this.model.loading = false;
+                        this.model.error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._load_task = Some(task);
+    }
+
+    fn trigger_sync_worktree(&mut self, cx: &mut Context<Self>) {
+        let (Some(project_id), Some(task_id)) = (self.project_id.clone(), self.task_id.clone())
+        else {
+            return;
+        };
+        if self.syncing_worktree {
+            return;
+        }
+        let profile_id = self.profile_id.clone();
+        let controller = Arc::clone(&self.controller);
+        self.syncing_worktree = true;
+        self.status_notice = Some("正在与主干同步…".to_string());
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let ctrl = Arc::clone(&controller);
+            let pid = profile_id.clone();
+            let proj = project_id.clone();
+            let tid = task_id.clone();
+            let res = controller
+                .local_hub()
+                .run_on_hub(async move { ctrl.sync_worktree(pid.as_deref(), &proj, &tid).await })
                 .await
                 .and_then(|inner| inner);
 
@@ -190,20 +265,20 @@ impl TaskDiffView {
                 {
                     return;
                 }
+                this.syncing_worktree = false;
                 match res {
-                    Ok(val) => {
-                        this.model.apply_diff_response(&val);
-                        this.rebuild_diff_files(cx);
+                    Ok(_) => {
+                        this.status_notice = Some("已完成主干同步".to_string());
+                        this.refresh(cx);
                     }
                     Err(err) => {
-                        this.model.loading = false;
-                        this.model.error = Some(err);
+                        this.status_notice = Some(format!("同步主干失败: {err}"));
+                        cx.notify();
                     }
                 }
-                cx.notify();
             });
         });
-        self._load_task = Some(task);
+        self._sync_task = Some(task);
     }
 
     fn rebuild_diff_files(&mut self, cx: &mut Context<Self>) {
@@ -251,8 +326,23 @@ impl TaskDiffView {
         let line = position.line() as u32;
         let is_old_side = matches!(position.side(), DiffSide::Original);
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(format!("在 {path}:{line} 添加行内审查批注…"))
+            InputState::new(window, cx)
+                .placeholder(format!("在 {path}:{line} 添加行内审查批注… (Enter 保存)"))
         });
+        let fh = input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+
+        let draft_id_enter = id.clone();
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, _state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_draft(&draft_id_enter, cx);
+                }
+            },
+        );
+        self.draft_subs.insert(id.clone(), sub);
         self.drafts.insert(
             id.clone(),
             ActiveCommentDraft {
@@ -284,13 +374,27 @@ impl TaskDiffView {
         };
         let initial_body = existing.body.clone();
         let input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("编辑行内审查批注…");
+            let mut st = InputState::new(window, cx).placeholder("编辑行内审查批注… (Enter 保存)");
             st.set_value(initial_body, window, cx);
             st
         });
+        let fh = input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+
+        let draft_id_enter = existing.id.clone();
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, _state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_draft(&draft_id_enter, cx);
+                }
+            },
+        );
         let existing_line = existing.effective_line();
         let existing_is_old = existing.is_old_side();
         self.model.editing_comment_id = Some(existing.id.clone());
+        self.draft_subs.insert(existing.id.clone(), sub);
         self.drafts.insert(
             existing.id.clone(),
             ActiveCommentDraft {
@@ -343,6 +447,9 @@ impl TaskDiffView {
                 }
             }
         } else {
+            let snippet =
+                self.model
+                    .extract_code_snippet(&draft.file_path, draft.line, draft.is_old_side);
             let controller_id =
                 if let (Some(project_id), Some(task_id)) = (&self.project_id, &self.task_id) {
                     let added = self.controller.add_diff_comment(
@@ -370,18 +477,20 @@ impl TaskDiffView {
                 line,
                 old_line,
                 kind,
-                String::new(),
+                snippet,
                 body,
                 now_ms,
             );
         }
 
         self.drafts.remove(draft_id);
+        self.draft_subs.remove(draft_id);
         cx.notify();
     }
 
     fn cancel_draft(&mut self, draft_id: &str, cx: &mut Context<Self>) {
         self.drafts.remove(draft_id);
+        self.draft_subs.remove(draft_id);
         if self.model.editing_comment_id.as_deref() == Some(draft_id) {
             self.model.editing_comment_id = None;
         }
@@ -390,6 +499,7 @@ impl TaskDiffView {
 
     fn delete_comment(&mut self, comment_id: &str, cx: &mut Context<Self>) {
         self.drafts.remove(comment_id);
+        self.draft_subs.remove(comment_id);
         self.model.delete_comment(comment_id);
         if let (Some(project_id), Some(task_id)) = (&self.project_id, &self.task_id) {
             self.controller.remove_diff_comment(
@@ -404,10 +514,42 @@ impl TaskDiffView {
 
     fn clear_all_comments(&mut self, cx: &mut Context<Self>) {
         self.drafts.clear();
+        self.draft_subs.clear();
         self.model.clear_comments();
         if let (Some(project_id), Some(task_id)) = (&self.project_id, &self.task_id) {
             self.controller
                 .clear_diff_comments(self.profile_id.as_deref(), project_id, task_id);
+        }
+        cx.notify();
+    }
+
+    fn insert_comments_to_composer(&mut self, cx: &mut Context<Self>) {
+        let (Some(project_id), Some(task_id)) =
+            (self.project_id.as_deref(), self.task_id.as_deref())
+        else {
+            return;
+        };
+        let prompt = format_diff_comments_prompt(&self.model.comments);
+        if prompt.is_empty() {
+            return;
+        }
+        let pid = self.profile_id.as_deref();
+        match self.controller.load_draft(pid, project_id, task_id) {
+            Ok(mut draft) => {
+                draft.text = if draft.text.trim().is_empty() {
+                    prompt
+                } else {
+                    format!("{}\n\n{prompt}", draft.text.trim_end())
+                };
+                if let Err(err) = self.controller.save_draft(pid, project_id, task_id, &draft) {
+                    self.status_notice = Some(format!("插入输入栏失败: {err}"));
+                } else {
+                    self.status_notice = Some("已将审查批注插入输入栏".to_string());
+                }
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("读取草稿失败: {err}"));
+            }
         }
         cx.notify();
     }
@@ -590,6 +732,35 @@ impl Render for TaskDiffView {
         let current_scope = self.model.scope.clone();
         let comment_count = self.model.comments.len();
         let has_files = !self.model.files.is_empty();
+        let behind_commits = self.model.behind_commits;
+        let binary_count = self.model.binary_files.len();
+        let overlap_banner = if self.model.overlaps.is_empty() {
+            None
+        } else {
+            let summary: Vec<String> = self
+                .model
+                .overlaps
+                .iter()
+                .take(3)
+                .map(|ov| {
+                    let title = if ov.task_title.trim().is_empty() {
+                        ov.task_id.as_str()
+                    } else {
+                        ov.task_title.as_str()
+                    };
+                    format!("「{title}」({} 文件)", ov.files.len())
+                })
+                .collect();
+            let extra = if self.model.overlaps.len() > 3 {
+                format!(" 等 {} 个并行任务", self.model.overlaps.len())
+            } else {
+                String::new()
+            };
+            Some(format!(
+                "并行冲突雷达：与 {}{extra} 修改了相同文件，合入前建议先同步或协调。",
+                summary.join("、")
+            ))
+        };
 
         v_flex()
             .size_full()
@@ -688,13 +859,37 @@ impl Render for TaskDiffView {
                                                 .text_color(red)
                                                 .child(format!("−{}", self.model.stats.deletions)),
                                         )
+                                    })
+                                    .when(binary_count > 0, |r| {
+                                        r.child(status_pill(
+                                            format!("{binary_count} 二进制"),
+                                            p.surface_raised.to_hsla(),
+                                            muted,
+                                            None,
+                                        ))
                                     }),
                             ),
                     )
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_0p5()
+                            .gap_1()
+                            .when(behind_commits > 0, |row| {
+                                row.child(
+                                    Button::new("diff-sync-main")
+                                        .small()
+                                        .outline()
+                                        .disabled(self.syncing_worktree)
+                                        .label(if self.syncing_worktree {
+                                            "同步中…".to_string()
+                                        } else {
+                                            format!("同步主干 (落后 {behind_commits})")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_sync_worktree(cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 native_icon_button(
                                     "diff-toggle-tree",
@@ -796,6 +991,34 @@ impl Render for TaskDiffView {
                             ),
                     ),
             )
+            // Conflict Radar Banner (Sibling Worktree File Overlaps)
+            .when_some(overlap_banner, |col, msg| {
+                col.child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(border)
+                        .child(inline_banner(InlineBannerTone::Warning, msg, &tokens)),
+                )
+            })
+            // Diff Truncation Warning Banner
+            .when(self.model.diff_truncated, |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(border)
+                        .child(inline_banner(
+                            InlineBannerTone::Warning,
+                            "当前 Diff 体积较大，仅展示了截断后的部分内容，可按文件或单次 Commit 范围查看。",
+                            &tokens,
+                        )),
+                )
+            })
             // Inline Review Comments Batch Action Bar
             .when(comment_count > 0 || self.status_notice.is_some(), |col| {
                 col.child(
@@ -808,6 +1031,7 @@ impl Render for TaskDiffView {
                         .border_color(border)
                         .justify_between()
                         .items_center()
+                        .flex_wrap()
                         .gap_2()
                         .child(
                             div().text_xs().text_color(fg).child(
@@ -831,6 +1055,16 @@ impl Render for TaskDiffView {
                                             })),
                                     )
                                     .child(
+                                        Button::new("diff-comments-insert")
+                                            .small()
+                                            .outline()
+                                            .disabled(self.model.sending_comments)
+                                            .label("插入输入栏")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.insert_comments_to_composer(cx);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("diff-comments-send")
                                             .small()
                                             .primary()
@@ -838,7 +1072,7 @@ impl Render for TaskDiffView {
                                             .label(if self.model.sending_comments {
                                                 "发送中…"
                                             } else {
-                                                "发送审查批注给 Agent"
+                                                "一键修复"
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.send_comments_to_agent(cx);
@@ -859,13 +1093,10 @@ impl Render for TaskDiffView {
                         div()
                             .w_full()
                             .px_3()
-                            .py_2()
-                            .bg(sunken)
+                            .py_1p5()
                             .border_b_1()
                             .border_color(border)
-                            .text_xs()
-                            .text_color(red)
-                            .child(err),
+                            .child(inline_banner(InlineBannerTone::Danger, err, &tokens)),
                     )
                 },
             )
@@ -878,7 +1109,7 @@ impl Render for TaskDiffView {
                     .when(self.file_tree_open && has_files, |row| {
                         row.child(
                             v_flex()
-                                .w(px(210.0))
+                                .w(px(220.0))
                                 .h_full()
                                 .border_r_1()
                                 .border_color(border)
@@ -889,68 +1120,96 @@ impl Render for TaskDiffView {
                                         .id("mgs-diff-file-tree")
                                         .flex_1()
                                         .overflow_y_scroll()
-                                        .px_1()
+                                        .px_1p5()
                                         .pb_2()
                                         .gap_0p5()
                                         .children(filtered_files.into_iter().enumerate().map(
                                             |(ix, (path, status, adds, dels, collapsed))| {
                                                 let is_sel = self.model.selected_file.as_deref()
                                                     == Some(path.as_str());
-                                                let short_name = path
-                                                    .rsplit('/')
-                                                    .next()
-                                                    .unwrap_or(&path)
-                                                    .to_string();
+                                                let (parent_dir, file_name) =
+                                                    match path.rsplit_once('/') {
+                                                        Some((dir, name)) => (
+                                                            Some(format_display_path(dir)),
+                                                            name.to_string(),
+                                                        ),
+                                                        None => (None, path.clone()),
+                                                    };
                                                 let jump_path = path.clone();
                                                 let fold_path = path.clone();
 
                                                 h_flex()
+                                                    .id(("diff-tree-row", ix))
                                                     .w_full()
                                                     .items_center()
                                                     .justify_between()
                                                     .gap_1()
-                                                    .px_1p5()
+                                                    .px_2()
                                                     .py_1()
-                                                    .rounded_sm()
+                                                    .rounded(px(tokens.radius.sm))
+                                                    .bg(if is_sel {
+                                                        accent
+                                                    } else {
+                                                        transparent_black()
+                                                    })
                                                     .border_1()
                                                     .border_color(if is_sel {
                                                         primary
                                                     } else {
                                                         transparent_black()
                                                     })
-                                                    .child(
-                                                        Button::new(("diff-tree-jump", ix))
-                                                            .small()
-                                                            .ghost()
-                                                            .label(format!(
-                                                                "[{status}] {short_name}"
-                                                            ))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.model.selected_file =
-                                                                        Some(jump_path.clone());
-                                                                    this.diff_state.update(
-                                                                        cx,
-                                                                        |s, cx| {
-                                                                            s.set_file_collapsed(
-                                                                                &jump_path,
-                                                                                false,
-                                                                                cx,
-                                                                            );
-                                                                            s.scroll_to_file(
-                                                                                &jump_path,
-                                                                                cx,
-                                                                            );
-                                                                        },
+                                                    .hover(move |s| s.bg(accent))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.model.selected_file =
+                                                                Some(jump_path.clone());
+                                                            this.diff_state.update(
+                                                                cx,
+                                                                |s, cx| {
+                                                                    s.set_file_collapsed(
+                                                                        &jump_path, false, cx,
                                                                     );
-                                                                    cx.notify();
+                                                                    s.scroll_to_file(
+                                                                        &jump_path, cx,
+                                                                    );
                                                                 },
-                                                            )),
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(if is_sel {
+                                                                        FontWeight::SEMIBOLD
+                                                                    } else {
+                                                                        FontWeight::MEDIUM
+                                                                    })
+                                                                    .text_color(fg)
+                                                                    .truncate()
+                                                                    .child(format!(
+                                                                        "[{status}] {file_name}"
+                                                                    )),
+                                                            )
+                                                            .when_some(parent_dir, |col, dir| {
+                                                                col.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(tertiary)
+                                                                        .truncate()
+                                                                        .child(dir),
+                                                                )
+                                                            }),
                                                     )
                                                     .child(
                                                         h_flex()
                                                             .items_center()
                                                             .gap_1()
+                                                            .flex_shrink_0()
                                                             .text_xs()
                                                             .when(adds > 0, |r| {
                                                                 r.child(
@@ -967,35 +1226,42 @@ impl Render for TaskDiffView {
                                                                 )
                                                             })
                                                             .child(
-                                                                Button::new(("diff-tree-fold", ix))
-                                                                    .small()
-                                                                    .ghost()
-                                                                    .label(if collapsed {
-                                                                        "▸"
-                                                                    } else {
-                                                                        "▾"
-                                                                    })
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            let next = this
-                                                                                .model
-                                                                                .toggle_file_collapsed(
+                                                                native_icon_button(
+                                                                    ("diff-tree-fold", ix),
+                                                                    20.0,
+                                                                    false,
+                                                                    &tokens,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        let next = this
+                                                                            .model
+                                                                            .toggle_file_collapsed(
+                                                                                &fold_path,
+                                                                            );
+                                                                        this.diff_state.update(
+                                                                            cx,
+                                                                            |s, cx| {
+                                                                                s.set_file_collapsed(
                                                                                     &fold_path,
-                                                                                );
-                                                                            this.diff_state
-                                                                                .update(
+                                                                                    next,
                                                                                     cx,
-                                                                                    |s, cx| {
-                                                                                        s.set_file_collapsed(
-                                                                                            &fold_path,
-                                                                                            next,
-                                                                                            cx,
-                                                                                        );
-                                                                                    },
                                                                                 );
-                                                                            cx.notify();
-                                                                        },
-                                                                    )),
+                                                                            },
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(icon(
+                                                                    if collapsed {
+                                                                        LucideIcon::ChevronRight
+                                                                    } else {
+                                                                        LucideIcon::ChevronDown
+                                                                    },
+                                                                    IconSize::Xs,
+                                                                    tertiary,
+                                                                )),
                                                             ),
                                                     )
                                             },
@@ -1038,7 +1304,13 @@ impl Render for TaskDiffView {
                                 });
                             })
                             .render_annotation(move |annotation, _window, cx| {
-                                let theme = cx.theme();
+                                let ann_tokens = current_tokens(cx);
+                                let ap = ann_tokens.palette;
+                                let ann_bg = ap.surface_raised.to_hsla();
+                                let ann_border = ap.border.to_hsla();
+                                let ann_brand = ap.brand.to_hsla();
+                                let ann_fg = ap.text_primary.to_hsla();
+                                let ann_muted = ap.text_secondary.to_hsla();
                                 let ann_id = annotation.id();
 
                                 // 1. Active draft (new or editing an existing comment)
@@ -1047,8 +1319,10 @@ impl Render for TaskDiffView {
                                 }) {
                                     let save_id = draft.id.clone();
                                     let cancel_id = draft.id.clone();
+                                    let esc_cancel_id = draft.id.clone();
                                     let ent_save = entity_for_render.clone();
                                     let ent_cancel = entity_for_render.clone();
+                                    let ent_esc = entity_for_render.clone();
                                     let location = format!(
                                         "{}:{} ({})",
                                         draft.file_path,
@@ -1057,21 +1331,45 @@ impl Render for TaskDiffView {
                                     );
                                     return v_flex()
                                         .w_full()
-                                        .p_2()
+                                        .p_2p5()
                                         .gap_2()
-                                        .bg(theme.secondary)
+                                        .bg(ann_bg)
                                         .border_t_1()
                                         .border_b_1()
-                                        .border_color(theme.border)
+                                        .border_l_2()
+                                        .border_color(ann_border)
+                                        .on_key_down(move |ev: &KeyDownEvent, _window, cx| {
+                                            if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                                                let id = esc_cancel_id.clone();
+                                                ent_esc.update(cx, |this, cx| {
+                                                    this.cancel_draft(&id, cx);
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        })
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(format!("行内批注 · {location}")),
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .w(px(3.0))
+                                                        .h(px(12.0))
+                                                        .rounded_full()
+                                                        .bg(ann_brand),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(ann_muted)
+                                                        .child(format!("行内批注 · {location}")),
+                                                ),
                                         )
                                         .child(
                                             h_flex()
                                                 .gap_2()
+                                                .items_center()
                                                 .child(div().flex_1().child(Input::new(&draft.input)))
                                                 .child(
                                                     Button::new(SharedString::from(format!(
@@ -1119,22 +1417,34 @@ impl Render for TaskDiffView {
 
                                 v_flex()
                                     .w_full()
-                                    .p_2()
+                                    .p_2p5()
                                     .gap_1p5()
-                                    .bg(theme.secondary)
+                                    .bg(ann_bg)
                                     .border_t_1()
                                     .border_b_1()
-                                    .border_color(theme.border)
+                                    .border_color(ann_border)
                                     .child(
                                         h_flex()
                                             .justify_between()
                                             .items_center()
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(comment.format_location()),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .w(px(3.0))
+                                                            .h(px(12.0))
+                                                            .rounded_full()
+                                                            .bg(ann_brand),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(ann_muted)
+                                                            .child(comment.format_location()),
+                                                    ),
                                             )
                                             .child(
                                                 h_flex()
@@ -1174,7 +1484,7 @@ impl Render for TaskDiffView {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(theme.foreground)
+                                            .text_color(ann_fg)
                                             .child(comment.body.clone()),
                                     )
                                     .into_any_element()

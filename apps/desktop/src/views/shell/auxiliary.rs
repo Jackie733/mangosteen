@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -77,9 +77,11 @@ impl QuickBarWindow {
         vm.sync_from_snapshot(&controller.ui_snapshot());
 
         let prompt_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            let st = TextareaState::new(window, cx)
                 .rows(4)
-                .placeholder("输入要跨设备派发的任务指令…（需先明确选择目标项目）")
+                .placeholder("输入要跨设备派发的任务指令…（⌘↵ / Ctrl+Enter 派发，Esc 关闭）");
+            st.focus(window, cx);
+            st
         });
         let switch_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("按标题、项目或设备筛选任务…"));
@@ -138,6 +140,50 @@ impl QuickBarWindow {
         }
     }
 
+    fn handle_capture_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let primary_mod = if cfg!(target_os = "macos") {
+            ev.keystroke.modifiers.platform
+        } else {
+            ev.keystroke.modifiers.control
+        };
+
+        if ev.keystroke.key == "escape" {
+            cx.stop_propagation();
+            self.controller.set_quickbar_open(false);
+            window.remove_window();
+            return;
+        }
+        if primary_mod && ev.keystroke.key == "enter" && self.vm.mode == QuickBarMode::Dispatch {
+            cx.stop_propagation();
+            self.dispatch(window, cx);
+            return;
+        }
+        if self.vm.mode == QuickBarMode::SwitchTask
+            && !ev.keystroke.modifiers.platform
+            && !ev.keystroke.modifiers.control
+            && !ev.keystroke.modifiers.alt
+        {
+            match ev.keystroke.key.as_str() {
+                "up" => {
+                    self.vm.move_task_up();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "down" => {
+                    self.vm.move_task_down();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn dispatch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -189,6 +235,7 @@ impl Render for QuickBarWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = current_tokens(cx);
         let p = tokens.palette;
+        let r = tokens.radius;
         let is_dark = tokens.mode.is_dark();
         let bg = p.surface_floating.to_hsla();
         let card_bg = p.surface_sunken.to_hsla();
@@ -203,9 +250,10 @@ impl Render for QuickBarWindow {
             .bg(bg)
             .border_1()
             .border_color(p.border_strong.to_hsla())
-            .rounded(px(16.0))
-            .p_5()
-            .gap_3p5()
+            .rounded(px(r.panel))
+            .p_4()
+            .gap_3()
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .child(
                 h_flex()
                     .justify_between()
@@ -241,8 +289,10 @@ impl Render for QuickBarWindow {
                                             &tokens,
                                         )
                                         .on_click(
-                                            cx.listener(|this, _, _, cx| {
+                                            cx.listener(|this, _, window, cx| {
                                                 this.vm.mode = QuickBarMode::Dispatch;
+                                                this.prompt_input
+                                                    .update(cx, |s, cx| s.focus(window, cx));
                                                 cx.notify();
                                             }),
                                         ),
@@ -255,8 +305,10 @@ impl Render for QuickBarWindow {
                                             &tokens,
                                         )
                                         .on_click(
-                                            cx.listener(|this, _, _, cx| {
+                                            cx.listener(|this, _, window, cx| {
                                                 this.vm.mode = QuickBarMode::SwitchTask;
+                                                this.switch_input
+                                                    .update(cx, |s, cx| s.focus(window, cx));
                                                 cx.notify();
                                             }),
                                         ),
@@ -283,7 +335,7 @@ impl Render for QuickBarWindow {
                     div()
                         .px_3()
                         .py_1p5()
-                        .rounded(px(8.0))
+                        .rounded(px(r.control))
                         .bg(b_bg)
                         .text_xs()
                         .text_color(b_fg)
@@ -297,83 +349,104 @@ impl Render for QuickBarWindow {
                     .child(
                         v_flex()
                             .gap_1p5()
-                            .child(div().text_xs().text_color(tertiary).child("选择目标项目"))
-                            .child(h_flex().flex_wrap().gap_1p5().children(
-                                self.vm.projects.iter().take(12).map(|opt| {
-                                    let selected = self.vm.selected_project_key.as_deref()
-                                        == Some(opt.key.as_str());
-                                    let key = opt.key.clone();
-                                    let enabled = opt.is_dispatchable();
-                                    let multi_device = self.vm.total_source_count > 1;
-                                    let label = if multi_device {
-                                        format!("{} · {}", opt.project_name, opt.profile_name)
-                                    } else {
-                                        opt.project_name.clone()
-                                    };
-                                    h_flex()
-                                        .id(SharedString::from(format!("qb-proj-{}", opt.key)))
-                                        .h(px(28.0))
-                                        .px_2p5()
-                                        .gap_1p5()
-                                        .rounded(px(8.0))
-                                        .items_center()
-                                        .bg(if selected {
-                                            p.brand_soft.to_hsla()
-                                        } else {
-                                            card_bg
-                                        })
-                                        .border_1()
-                                        .border_color(if selected {
-                                            p.brand.to_hsla()
-                                        } else {
-                                            border
-                                        })
-                                        .when(enabled && !selected, move |d| {
-                                            d.hover(move |s| s.bg(accent))
-                                                .active(move |s| s.bg(active_tint))
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if enabled
-                                                && let Err(err) =
-                                                    this.vm.select_project(key.clone())
-                                            {
-                                                this.vm.status_banner =
-                                                    Some((err, StatusTone::Warning));
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(icon(
-                                            if opt.is_general {
-                                                LucideIcon::MessageSquare
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(tertiary)
+                                    .child(format!("选择目标项目 ({})", self.vm.projects.len())),
+                            )
+                            .child(
+                                div()
+                                    .id("qb-proj-scroll")
+                                    .max_h(px(108.0))
+                                    .overflow_y_scroll()
+                                    .child(h_flex().flex_wrap().gap_1p5().children(
+                                        self.vm.projects.iter().map(|opt| {
+                                            let selected = self.vm.selected_project_key.as_deref()
+                                                == Some(opt.key.as_str());
+                                            let key = opt.key.clone();
+                                            let enabled = opt.is_dispatchable();
+                                            let multi_device = self.vm.total_source_count > 1;
+                                            let label = if multi_device {
+                                                format!(
+                                                    "{} · {}",
+                                                    opt.project_name, opt.profile_name
+                                                )
                                             } else {
-                                                LucideIcon::FolderGit2
-                                            },
-                                            IconSize::Xs,
-                                            if selected {
-                                                p.brand_text.to_hsla()
-                                            } else {
-                                                tertiary
-                                            },
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(if selected {
-                                                    FontWeight::MEDIUM
+                                                opt.project_name.clone()
+                                            };
+                                            h_flex()
+                                                .id(SharedString::from(format!(
+                                                    "qb-proj-{}",
+                                                    opt.key
+                                                )))
+                                                .h(px(28.0))
+                                                .max_w(px(240.0))
+                                                .px_2p5()
+                                                .gap_1p5()
+                                                .rounded(px(r.control))
+                                                .items_center()
+                                                .bg(if selected {
+                                                    p.brand_soft.to_hsla()
                                                 } else {
-                                                    FontWeight::NORMAL
+                                                    card_bg
                                                 })
-                                                .text_color(if selected {
-                                                    p.brand_text.to_hsla()
-                                                } else if enabled {
-                                                    p.text_primary.to_hsla()
+                                                .border_1()
+                                                .border_color(if selected {
+                                                    p.brand.to_hsla()
                                                 } else {
-                                                    tertiary
+                                                    border
                                                 })
-                                                .child(label),
-                                        )
-                                }),
-                            )),
+                                                .when(enabled && !selected, move |d| {
+                                                    d.hover(move |s| s.bg(accent))
+                                                        .active(move |s| s.bg(active_tint))
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if enabled
+                                                        && let Err(err) =
+                                                            this.vm.select_project(key.clone())
+                                                    {
+                                                        this.vm.status_banner =
+                                                            Some((err, StatusTone::Warning));
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(
+                                                    if opt.is_general {
+                                                        LucideIcon::MessageSquare
+                                                    } else {
+                                                        LucideIcon::FolderGit2
+                                                    },
+                                                    IconSize::Xs,
+                                                    if selected {
+                                                        p.brand_text.to_hsla()
+                                                    } else {
+                                                        tertiary
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .font_weight(if selected {
+                                                            FontWeight::MEDIUM
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if selected {
+                                                            p.brand_text.to_hsla()
+                                                        } else if enabled {
+                                                            p.text_primary.to_hsla()
+                                                        } else {
+                                                            tertiary
+                                                        })
+                                                        .truncate()
+                                                        .child(label),
+                                                )
+                                        }),
+                                    )),
+                            ),
                     )
                     // Borderless Composer-style prompt well
                     .child(
@@ -381,7 +454,7 @@ impl Render for QuickBarWindow {
                             .flex_1()
                             .min_h(px(110.0))
                             .p_3()
-                            .rounded(px(12.0))
+                            .rounded(px(r.panel))
                             .bg(card_bg)
                             .border_1()
                             .border_color(border)
@@ -451,6 +524,15 @@ impl Render for QuickBarWindow {
                             .flex_1()
                             .overflow_y_scroll()
                             .gap_1()
+                            .when(self.vm.filtered_tasks.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .p_3()
+                                        .text_xs()
+                                        .text_color(tertiary)
+                                        .child("未找到匹配任务"),
+                                )
+                            })
                             .children(self.vm.filtered_tasks.iter().enumerate().map(|(i, row)| {
                                 let selected = i == self.vm.selected_task_index;
                                 let pid = row.profile_id.clone();
@@ -472,12 +554,26 @@ impl Render for QuickBarWindow {
                                     this.controller.set_quickbar_open(false);
                                     window.remove_window();
                                 }))
-                                .child(div().text_sm().truncate().child(row.title.clone()))
                                 .child(
-                                    div().text_xs().text_color(muted).child(format!(
-                                        "{} · {}",
-                                        row.profile_name, row.project_name
-                                    )),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(tokens.typography.sm_size))
+                                        .text_color(p.text_primary.to_hsla())
+                                        .truncate()
+                                        .child(row.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(px(180.0))
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · {}",
+                                            row.profile_name, row.project_name
+                                        )),
                                 )
                             })),
                     )
@@ -492,6 +588,7 @@ impl Render for QuickBarWindow {
 
 pub struct TrayPopoverWindow {
     controller: Arc<DesktopAppController>,
+    focus_handle: FocusHandle,
     cached_vm: super::viewmodel::TrayPopoverViewModel,
     _watch_task: Task<()>,
 }
@@ -500,6 +597,7 @@ impl TrayPopoverWindow {
     pub fn new(controller: Arc<DesktopAppController>, cx: &mut Context<Self>) -> Self {
         let initial_snap = controller.ui_snapshot();
         let cached_vm = build_tray_popover_model(&initial_snap);
+        let focus_handle = cx.focus_handle();
         let watch_ctrl = Arc::clone(&controller);
         // Domain-isolated subscription: NEVER wake TrayPopover on 60Hz stream text deltas!
         let mut rx = controller.subscribe_workspace_changes();
@@ -520,6 +618,7 @@ impl TrayPopoverWindow {
         });
         Self {
             controller,
+            focus_handle,
             cached_vm,
             _watch_task: watch_task,
         }
@@ -530,6 +629,7 @@ impl Render for TrayPopoverWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = current_tokens(cx);
         let p = tokens.palette;
+        let r = tokens.radius;
         let is_dark = tokens.mode.is_dark();
         let bg = p.surface_floating.to_hsla();
         let card_bg = p.surface_sunken.to_hsla();
@@ -545,13 +645,21 @@ impl Render for TrayPopoverWindow {
             .bg(bg)
             .border_1()
             .border_color(p.border_strong.to_hsla())
-            .rounded_2xl()
+            .rounded(px(r.panel))
             .p_4()
             .gap_3()
+            .track_focus(&self.focus_handle)
+            .on_key_down(|ev, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    window.remove_window();
+                }
+            })
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .gap_2()
                     .child(
                         h_flex()
                             .gap_2()
@@ -564,8 +672,8 @@ impl Render for TrayPopoverWindow {
                                     .text_color(p.text_primary.to_hsla())
                                     .child("Mangosteen"),
                             )
-                            .when(vm.badge_count > 0, |r| {
-                                r.child(status_pill(
+                            .when(vm.badge_count > 0, |row| {
+                                row.child(status_pill(
                                     format!("{} 待处理", vm.badge_count),
                                     p.warning.soft.to_hsla(),
                                     p.warning.text.to_hsla(),
@@ -574,13 +682,25 @@ impl Render for TrayPopoverWindow {
                             }),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(tertiary)
-                            .child(vm.connection_pill.label.clone()),
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(tertiary)
+                                    .child(vm.connection_pill.label.clone()),
+                            )
+                            .child(
+                                native_icon_button("tray-pop-close", 24.0, false, &tokens)
+                                    .on_click(|_, window, _| {
+                                        window.remove_window();
+                                    })
+                                    .child(icon(LucideIcon::X, IconSize::Xs, tertiary)),
+                            ),
                     ),
             )
-            // Compact inbox attention list
+            // Compact inbox attention & running list
             .child(
                 v_flex()
                     .id("tray-inbox-scroll")
@@ -598,7 +718,7 @@ impl Render for TrayPopoverWindow {
                         col.child(
                             div()
                                 .p_3()
-                                .rounded_xl()
+                                .rounded(px(r.card))
                                 .bg(card_bg)
                                 .text_xs()
                                 .text_color(muted)
@@ -609,11 +729,21 @@ impl Render for TrayPopoverWindow {
                         let pid = item.profile_id.clone();
                         let proj = item.project_id.clone();
                         let tid = item.task_id.clone();
+                        let (pill_bg, pill_fg) = match item.tone {
+                            StatusTone::Danger => {
+                                (p.danger.soft.to_hsla(), p.danger.text.to_hsla())
+                            }
+                            StatusTone::Info => (p.info.soft.to_hsla(), p.info.text.to_hsla()),
+                            StatusTone::Success => {
+                                (p.success.soft.to_hsla(), p.success.text.to_hsla())
+                            }
+                            _ => (p.warning.soft.to_hsla(), p.warning.text.to_hsla()),
+                        };
                         h_flex()
                             .id(SharedString::from(format!("tray-att-{}", item.task_id)))
                             .px_3()
                             .py_2p5()
-                            .rounded(px(10.0))
+                            .rounded(px(r.card))
                             .bg(p.surface_raised.to_hsla())
                             .border_1()
                             .border_color(border)
@@ -651,13 +781,56 @@ impl Render for TrayPopoverWindow {
                                             .child(item.subtitle),
                                     ),
                             )
-                            .child(status_pill(
-                                item.badge_label,
-                                p.warning.soft.to_hsla(),
-                                p.warning.text.to_hsla(),
-                                None,
-                            ))
+                            .child(status_pill(item.badge_label, pill_bg, pill_fg, None))
                     }))
+                    .when(!vm.running_items.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tertiary)
+                                .pt_1p5()
+                                .child(format!("运行中 ({})", vm.running_items.len())),
+                        )
+                        .children(vm.running_items.iter().cloned().map(|item| {
+                            let pid = item.profile_id.clone();
+                            let proj = item.project_id.clone();
+                            let tid = item.task_id.clone();
+                            h_flex()
+                                .id(SharedString::from(format!("tray-run-{}", item.task_id)))
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(r.control))
+                                .bg(card_bg)
+                                .hover(move |s| s.bg(accent))
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .on_click(cx.listener(move |this, _, window, _| {
+                                    this.controller.select_task(
+                                        Some(pid.clone()),
+                                        Some(proj.clone()),
+                                        Some(tid.clone()),
+                                    );
+                                    window.remove_window();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(p.text_primary.to_hsla())
+                                        .truncate()
+                                        .child(item.title),
+                                )
+                                .child(status_pill(
+                                    item.badge_label,
+                                    p.info.soft.to_hsla(),
+                                    p.info.text.to_hsla(),
+                                    Some(p.info.raw.to_hsla()),
+                                ))
+                        }))
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -688,20 +861,24 @@ impl Render for TrayPopoverWindow {
                         h_flex()
                             .px_2p5()
                             .py_1p5()
-                            .rounded_lg()
+                            .rounded(px(r.control))
                             .bg(card_bg)
                             .justify_between()
                             .items_center()
+                            .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(p.text_primary.to_hsla())
+                                    .truncate()
                                     .child(dev.name),
                             )
                             .child(status_pill(dev.status_label, s_bg, s_fg, s_dot))
                     })),
             )
-            // Bottom quick action bar
+            // Bottom quick action bar (Size::Medium per ui_kit.rs standard)
             .child(
                 h_flex()
                     .pt_2p5()
@@ -711,24 +888,21 @@ impl Render for TrayPopoverWindow {
                     .items_center()
                     .child(
                         Button::new("tray-open-main")
-                            .small()
                             .primary()
                             .label("打开主窗口")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.controller.return_to_workspace();
+                                this.controller.handle_tray_action(
+                                    crate::platform::tray::TrayAction::ShowWindow,
+                                );
                                 cx.activate(true);
                                 window.remove_window();
                             })),
                     )
-                    .child(
-                        Button::new("tray-quit-app")
-                            .small()
-                            .ghost()
-                            .label("退出")
-                            .on_click(|_, _, cx| {
-                                cx.quit();
-                            }),
-                    ),
+                    .child(Button::new("tray-quit-app").ghost().label("退出").on_click(
+                        |_, _, cx| {
+                            cx.quit();
+                        },
+                    )),
             )
     }
 }

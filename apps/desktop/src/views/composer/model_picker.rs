@@ -355,6 +355,16 @@ impl ModelEffortPickerState {
         groups
     }
 
+    /// Returns filtered model options flattened in exact visual group display order
+    /// for keyboard Up/Down/Enter navigation.
+    #[must_use]
+    pub fn flat_filtered_options(&self, query: &str) -> Vec<ModelPickerOption> {
+        self.grouped_filtered_options(query)
+            .into_iter()
+            .flat_map(|(_, _, items)| items)
+            .collect()
+    }
+
     /// Toggles between Plan (`TaskInteractionMode::Plan`) and Execute (`TaskInteractionMode::Auto`).
     pub fn toggle_interaction_mode(&mut self) -> TaskInteractionMode {
         self.interaction_mode = match self.interaction_mode {

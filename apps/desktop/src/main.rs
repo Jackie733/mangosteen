@@ -139,6 +139,7 @@ mod gui_app {
             let main_spec = default_main_window_spec();
             let main_win_handle: Rc<RefCell<Option<AnyWindowHandle>>> = Rc::new(RefCell::new(None));
             let main_win_store = Rc::clone(&main_win_handle);
+            let init_rebind_cb = hotkey_rebind_cb.clone();
 
             gpui_kit::open_window(main_opts, cx, move |window, cx| {
                 #[cfg(target_os = "macos")]
@@ -147,9 +148,16 @@ mod gui_app {
                 let _ = main_spec;
 
                 *main_win_store.borrow_mut() = Some(window.window_handle());
-                cx.new(|cx| {
-                    MangosteenDesktopApp::new(main_ctrl, Some(hotkey_rebind_cb), window, cx)
-                })
+                let app_ctrl_for_appearance = Arc::clone(&main_ctrl);
+                window
+                    .observe_window_appearance(move |_window, cx| {
+                        let snap = app_ctrl_for_appearance.ui_snapshot();
+                        if snap.theme_mode == mgs_desktop::theme::MangosteenThemeMode::System {
+                            apply_mangosteen_theme(snap.theme_mode, snap.motion_preference, cx);
+                        }
+                    })
+                    .detach();
+                cx.new(|cx| MangosteenDesktopApp::new(main_ctrl, Some(init_rebind_cb), window, cx))
             })
             .detach_and_log_err(cx);
 
@@ -186,13 +194,17 @@ mod gui_app {
             })
             .detach();
 
-            // Native System Tray actions -> TrayPopoverWindow / QuickBarWindow / Main / Quit.
+            // Native System Tray actions -> TrayPopoverWindow / QuickBarWindow / Main / Hide / Quit.
             let tray_ctrl = Arc::clone(&controller);
             let tray_qb = Rc::clone(&quickbar_handle);
             let tray_pop = Rc::clone(&tray_popover_handle);
+            let tray_main_win = Rc::clone(&main_win_handle);
+            let tray_rebind_cb = hotkey_rebind_cb.clone();
             cx.spawn(async move |cx| {
                 while let Some(action) = tray_rx.recv().await {
                     let is_quit = matches!(action, TrayAction::QuitApp);
+                    let is_hide = matches!(action, TrayAction::HideWindow);
+                    let is_toggle = matches!(action, TrayAction::ToggleWindow);
                     let is_tray_click = matches!(action, TrayAction::TrayClick);
                     let is_quickbar = matches!(action, TrayAction::OpenQuickBar);
 
@@ -201,15 +213,21 @@ mod gui_app {
                     let ctrl_clone = Arc::clone(&tray_ctrl);
                     let qb_slot = Rc::clone(&tray_qb);
                     let pop_slot = Rc::clone(&tray_pop);
+                    let main_slot = Rc::clone(&tray_main_win);
+                    let rebind_clone = tray_rebind_cb.clone();
                     cx.update(|cx| {
                         if is_quit {
                             cx.quit();
+                        } else if is_hide {
+                            hide_main_window(&main_slot, cx);
+                        } else if is_toggle {
+                            toggle_main_window(ctrl_clone, rebind_clone, &main_slot, cx);
                         } else if is_tray_click {
                             toggle_tray_popover_window(ctrl_clone, &pop_slot, cx);
                         } else if is_quickbar {
                             toggle_quickbar_window(ctrl_clone, &qb_slot, cx);
                         } else {
-                            cx.activate(true);
+                            ensure_main_window_visible(ctrl_clone, rebind_clone, &main_slot, cx);
                         }
                     });
                 }
@@ -218,39 +236,77 @@ mod gui_app {
 
             // Single-instance secondary launch deep-link activations.
             let si_ctrl = Arc::clone(&controller);
+            let si_main_win = Rc::clone(&main_win_handle);
+            let si_rebind_cb = hotkey_rebind_cb.clone();
             cx.spawn(async move |cx| {
                 while let Some(activation) = activations_rx.recv().await {
                     let _ = si_ctrl.handle_single_instance_activation(activation);
+                    let ctrl_clone = Arc::clone(&si_ctrl);
+                    let main_slot = Rc::clone(&si_main_win);
+                    let rebind_clone = si_rebind_cb.clone();
                     cx.update(|cx| {
-                        cx.activate(true);
+                        ensure_main_window_visible(ctrl_clone, rebind_clone, &main_slot, cx);
                     });
                 }
             })
             .detach();
 
             // Keep system tray menu & badge tooltip synchronized with controller UI updates.
+            // Uses `loop` + `RecvError::Lagged` recovery so 60Hz bursts can never terminate the pump.
             let badge_ctrl = Arc::clone(&controller);
             let tray_for_sync = Rc::clone(&tray_mgr);
+            let cmd_main_win = Rc::clone(&main_win_handle);
+            let cmd_rebind_cb = hotkey_rebind_cb.clone();
             let mut ui_events_rx = controller.subscribe_ui_events();
+            let mut last_tray_model = initial_tray_model;
             cx.spawn(async move |cx| {
-                while let Ok(ev) = ui_events_rx.recv().await {
-                    match ev {
-                        DesktopUiChange::StateUpdated { .. } => {
+                loop {
+                    match ui_events_rx.recv().await {
+                        Ok(DesktopUiChange::StateUpdated { .. }) => {
                             let model = badge_ctrl.tray_menu_model();
-                            cx.update(|_cx| {
-                                if let Some(mgr) = tray_for_sync.borrow().as_ref() {
-                                    let _ = mgr.update_menu(&model);
-                                }
-                            });
+                            if model != last_tray_model {
+                                last_tray_model = model.clone();
+                                cx.update(|_cx| {
+                                    if let Some(mgr) = tray_for_sync.borrow().as_ref() {
+                                        let _ = mgr.update_menu(&model);
+                                    }
+                                });
+                            }
                         }
-                        DesktopUiChange::WindowCommand { action } => {
+                        Ok(DesktopUiChange::WindowCommand { action }) => {
+                            let ctrl_clone = Arc::clone(&badge_ctrl);
+                            let main_slot = Rc::clone(&cmd_main_win);
+                            let rebind_clone = cmd_rebind_cb.clone();
                             cx.update(|cx| match action.as_str() {
-                                "show" | "focus" => cx.activate(true),
+                                "show" | "focus" => {
+                                    ensure_main_window_visible(
+                                        ctrl_clone,
+                                        rebind_clone,
+                                        &main_slot,
+                                        cx,
+                                    );
+                                }
+                                "hide" => hide_main_window(&main_slot, cx),
+                                "toggle" => {
+                                    toggle_main_window(ctrl_clone, rebind_clone, &main_slot, cx);
+                                }
                                 "quit" => cx.quit(),
                                 _ => {}
                             });
                         }
-                        DesktopUiChange::StreamBatch { .. } => {}
+                        Ok(DesktopUiChange::StreamBatch { .. }) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let model = badge_ctrl.tray_menu_model();
+                            if model != last_tray_model {
+                                last_tray_model = model.clone();
+                                cx.update(|_cx| {
+                                    if let Some(mgr) = tray_for_sync.borrow().as_ref() {
+                                        let _ = mgr.update_menu(&model);
+                                    }
+                                });
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             })
@@ -333,6 +389,79 @@ mod gui_app {
         })
         .detach_and_log_err(cx);
         cx.activate(true);
+    }
+
+    fn ensure_main_window_visible(
+        controller: Arc<DesktopAppController>,
+        rebind_cb: HotkeyRebindCallback,
+        slot: &Rc<RefCell<Option<AnyWindowHandle>>>,
+        cx: &mut App,
+    ) {
+        if let Some(existing) = *slot.borrow()
+            && existing
+                .update(cx, |_, window, _| {
+                    window.activate_window();
+                })
+                .is_ok()
+        {
+            cx.activate(true);
+            return;
+        }
+        let main_opts = main_window_options(cx);
+        let main_spec = default_main_window_spec();
+        let slot_store = Rc::clone(slot);
+        let app_ctrl_for_appearance = Arc::clone(&controller);
+        gpui_kit::open_window(main_opts, cx, move |window, cx| {
+            #[cfg(target_os = "macos")]
+            apply_macos_frameless_hook(f64::from(main_spec.corner_radius));
+            #[cfg(not(target_os = "macos"))]
+            let _ = main_spec;
+            *slot_store.borrow_mut() = Some(window.window_handle());
+            window
+                .observe_window_appearance(move |_window, cx| {
+                    let snap = app_ctrl_for_appearance.ui_snapshot();
+                    if snap.theme_mode == mgs_desktop::theme::MangosteenThemeMode::System {
+                        apply_mangosteen_theme(snap.theme_mode, snap.motion_preference, cx);
+                    }
+                })
+                .detach();
+            cx.new(|cx| MangosteenDesktopApp::new(controller, Some(rebind_cb), window, cx))
+        })
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    }
+
+    fn hide_main_window(slot: &Rc<RefCell<Option<AnyWindowHandle>>>, cx: &mut App) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = slot;
+            cx.hide();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(existing) = *slot.borrow() {
+                let _ = existing.update(cx, |_, window, _| {
+                    window.minimize_window();
+                });
+            }
+        }
+    }
+
+    fn toggle_main_window(
+        controller: Arc<DesktopAppController>,
+        rebind_cb: HotkeyRebindCallback,
+        slot: &Rc<RefCell<Option<AnyWindowHandle>>>,
+        cx: &mut App,
+    ) {
+        let is_active = slot
+            .borrow()
+            .and_then(|h| h.update(cx, |_, window, _| window.is_window_active()).ok())
+            .unwrap_or(false);
+        if is_active {
+            hide_main_window(slot, cx);
+        } else {
+            ensure_main_window_visible(controller, rebind_cb, slot, cx);
+        }
     }
 }
 

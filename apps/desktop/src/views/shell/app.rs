@@ -9,10 +9,12 @@
 //!   whenever collapsed, navigating away from `TaskWorkspace`, or opening any overlay dialog!
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,8 +25,9 @@ use crate::state::{
     ActiveView, DesktopAppController, DesktopUiSnapshot, RightPanelTab, SettingsSection,
 };
 use crate::theme::ui_kit::{
-    IconSize, brand_mark_themed, current_tokens, empty_state, floating_shadows, icon, kbd_chip,
-    modal_dialog_shell, native_icon_button, navigator_canvas_bg, paper_card_shadows, status_pill,
+    IconSize, InlineBannerTone, brand_mark_themed, current_tokens, empty_state, floating_shadows,
+    icon, inline_banner, kbd_chip, modal_dialog_shell_with_header_action, native_icon_button,
+    navigator_canvas_bg, paper_card_shadows, status_pill,
 };
 use crate::theme::{MangosteenThemeTokens, apply_mangosteen_theme};
 use crate::views::chat::ChatStageView;
@@ -45,6 +48,18 @@ use super::viewmodel::{
 
 /// Callback invoked when the user updates the global QuickBar shortcut from Settings.
 pub type HotkeyRebindCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+const TOAST_AUTO_DISMISS_SECS: u64 = 5;
+
+fn deeplink_notice_title(kind: &str) -> String {
+    match kind {
+        "offline" => "目标设备离线".to_string(),
+        "unknown_runtime" => "未找到目标运行节点".to_string(),
+        "ambiguous" => "深链匹配到多个节点".to_string(),
+        "identity_mismatch" => "节点身份不匹配".to_string(),
+        _ => "深链跳转提示".to_string(),
+    }
+}
 
 pub struct MangosteenDesktopApp {
     controller: Arc<DesktopAppController>,
@@ -72,8 +87,12 @@ pub struct MangosteenDesktopApp {
     oob_flow: OobFlowState,
     layout: ShellLayoutCoordinator,
     on_rebind_hotkey: Option<HotkeyRebindCallback>,
-    notification_toast: Option<(String, String)>,
+    last_inspector_overlay_active: bool,
+    toast_seq: u64,
+    notification_toast: Option<(u64, String, String)>,
+    _toast_dismiss_task: Option<Task<()>>,
 
+    _modal_sub: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
     _nav_watch_task: Task<()>,
     _ws_watch_task: Task<()>,
@@ -107,6 +126,17 @@ impl MangosteenDesktopApp {
         let composer_dock = cx.new(|cx| ComposerDockView::new(Arc::clone(&controller), window, cx));
         let right_panel =
             cx.new(|cx| RightInspectorPanel::new(Arc::clone(&controller), window, cx));
+
+        // Wake the root shell only when RightInspectorPanel's root-level overlay state is
+        // active or transitions off (keeps normal inspector refreshes zero-overhead).
+        let sub_right_panel = cx.observe(&right_panel, |this, panel, cx| {
+            let active = panel.read(cx).has_active_overlay();
+            let was_active = this.last_inspector_overlay_active;
+            this.last_inspector_overlay_active = active;
+            if active || was_active {
+                cx.notify();
+            }
+        });
 
         let sub_sidebar = cx.subscribe_in(
             &sidebar_view,
@@ -244,8 +274,7 @@ impl MangosteenDesktopApp {
                     Ok(ClientEvent::Notification { title, body, .. }) => {
                         let alive = this
                             .update(cx, |this, cx| {
-                                this.notification_toast = Some((title, body));
-                                cx.notify();
+                                this.show_notification_toast(title, body, cx);
                             })
                             .is_ok();
                         if !alive {
@@ -292,24 +321,65 @@ impl MangosteenDesktopApp {
             oob_flow,
             layout,
             on_rebind_hotkey,
+            last_inspector_overlay_active: false,
+            toast_seq: 0,
             notification_toast: None,
-            _subscriptions: vec![sub_sidebar, sub_search],
+            _toast_dismiss_task: None,
+            _modal_sub: None,
+            _subscriptions: vec![sub_sidebar, sub_search, sub_right_panel],
             _nav_watch_task: nav_watch_task,
             _ws_watch_task: ws_watch_task,
             _client_events_task: client_events_task,
             _settings_req_task: settings_req_task,
         };
+        if let Some(notice) = app.controller.take_deeplink_notice() {
+            app.show_notification_toast(deeplink_notice_title(&notice.kind), notice.message, cx);
+        }
         app.sync_right_panel_visibility(cx);
         app
+    }
+
+    fn show_notification_toast(&mut self, title: String, body: String, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.notification_toast = Some((seq, title, body));
+        self.sync_right_panel_visibility(cx);
+        self._toast_dismiss_task = Some(cx.spawn(async move |this, cx| {
+            smol::Timer::after(Duration::from_secs(TOAST_AUTO_DISMISS_SECS)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .notification_toast
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| *id == seq)
+                {
+                    this.dismiss_notification_toast(cx);
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn dismiss_notification_toast(&mut self, cx: &mut Context<Self>) {
+        self.notification_toast = None;
+        self._toast_dismiss_task = None;
+        self.sync_right_panel_visibility(cx);
+        cx.notify();
     }
 
     fn apply_snapshot_update(&mut self, next: DesktopUiSnapshot, cx: &mut Context<Self>) {
         self.connection_pill = compute_connection_pill(&next.workspace.sources);
         self.snapshot = next;
         self.oob_flow.sync_from_snapshot(&self.snapshot.oob_state);
+        if self.snapshot.pending_deeplink_notice.is_some()
+            && let Some(notice) = self.controller.take_deeplink_notice()
+        {
+            self.show_notification_toast(deeplink_notice_title(&notice.kind), notice.message, cx);
+        }
         if self.snapshot.navigation.search_dialog_open
             && self.layout.active_modal == ShellModalKind::None
         {
+            self.global_search
+                .update(cx, |dlg, cx| dlg.refresh_entries(cx));
             self.layout.open_modal(ShellModalKind::GlobalSearch);
         } else if !self.snapshot.navigation.search_dialog_open
             && self.layout.active_modal == ShellModalKind::GlobalSearch
@@ -332,17 +402,23 @@ impl MangosteenDesktopApp {
 
     /// Strict native WebView z-order guard: consumes any queued Chat -> Inspector HTML artifact
     /// handoff and propagates visibility into `RightInspectorPanel` whenever collapsed,
-    /// navigating away from `TaskWorkspace`, or opening any overlay dialog.
+    /// navigating away from `TaskWorkspace`, opening any overlay dialog, or showing a toast.
     fn sync_right_panel_visibility(&mut self, cx: &mut Context<Self>) {
         if let Some(req) = crate::views::chat::active_inspector_artifact() {
             crate::views::chat::clear_active_inspector_artifact();
             self.right_panel.update(cx, |panel, cx| {
-                panel.set_sandbox_html(req.card.code, req.card.is_unclosed_streaming, cx);
+                panel.set_sandbox_html_with_title(
+                    req.card.code,
+                    Some(req.card.title),
+                    req.card.is_unclosed_streaming,
+                    cx,
+                );
             });
         }
+        let toast_blocking = self.notification_toast.is_some();
         if let Some(visible) = self
             .layout
-            .next_right_panel_visibility_transition(&self.snapshot)
+            .next_right_panel_visibility_transition_with_overlay(&self.snapshot, toast_blocking)
         {
             self.right_panel
                 .update(cx, |panel, cx| panel.set_panel_visible(visible, cx));
@@ -369,8 +445,10 @@ impl MangosteenDesktopApp {
                 .detach();
             }
         });
-        self._subscriptions.push(sub);
+        self._modal_sub = Some(sub);
         self.add_device_dialog = Some(dlg);
+        self.edit_device_dialog = None;
+        self.mobile_export_dialog = None;
         self.layout.open_modal(ShellModalKind::AddDevice);
         self.sync_right_panel_visibility(cx);
         cx.notify();
@@ -392,8 +470,10 @@ impl MangosteenDesktopApp {
             EditDeviceEvent::Close => this.close_modal(cx),
             EditDeviceEvent::Saved => this.refresh_snapshot_and_visibility(cx),
         });
-        self._subscriptions.push(sub);
+        self._modal_sub = Some(sub);
+        self.add_device_dialog = None;
         self.edit_device_dialog = Some(dlg);
+        self.mobile_export_dialog = None;
         self.layout
             .open_modal(ShellModalKind::EditDevice { profile_id });
         self.sync_right_panel_visibility(cx);
@@ -426,7 +506,9 @@ impl MangosteenDesktopApp {
         let sub = cx.subscribe(&dlg, |this, _, ev: &MobileExportEvent, cx| match ev {
             MobileExportEvent::Close => this.close_modal(cx),
         });
-        self._subscriptions.push(sub);
+        self._modal_sub = Some(sub);
+        self.add_device_dialog = None;
+        self.edit_device_dialog = None;
         self.mobile_export_dialog = Some(dlg);
         self.layout
             .open_modal(ShellModalKind::MobileExport { profile_id });
@@ -436,6 +518,7 @@ impl MangosteenDesktopApp {
 
     fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.layout.close_modal();
+        self._modal_sub = None;
         self.add_device_dialog = None;
         self.edit_device_dialog = None;
         self.mobile_export_dialog = None;
@@ -443,6 +526,14 @@ impl MangosteenDesktopApp {
             self.controller.set_search_dialog_open(false);
         }
         self.refresh_snapshot_and_visibility(cx);
+    }
+
+    fn is_add_device_running(&self, cx: &App) -> bool {
+        matches!(self.layout.active_modal, ShellModalKind::AddDevice)
+            && self
+                .add_device_dialog
+                .as_ref()
+                .is_some_and(|dlg| dlg.read(cx).is_running())
     }
 
     fn handle_settings_request(
@@ -545,83 +636,118 @@ impl MangosteenDesktopApp {
             ev.keystroke.modifiers.control
         };
 
-        if ev.keystroke.key == "escape" && self.layout.active_modal.is_open() {
-            self.close_modal(cx);
-            return;
+        let shell_modal_open = self.layout.active_modal.is_open();
+        let inspector_overlay_open = self.right_panel.read(cx).has_active_overlay();
+
+        if ev.keystroke.key == "escape" {
+            if shell_modal_open {
+                if !self.is_add_device_running(cx) {
+                    self.close_modal(cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if inspector_overlay_open {
+                self.right_panel
+                    .update(cx, |panel, cx| panel.dismiss_active_overlay(cx));
+                self.last_inspector_overlay_active = self.right_panel.read(cx).has_active_overlay();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            let viewport_w: f32 = window.viewport_size().width.into();
+            let show_right_panel = self.layout.effective_right_panel_visible(&self.snapshot);
+            let disposition = resolve_narrow_panel_mode(
+                viewport_w,
+                self.snapshot.navigation.sidebar_open,
+                show_right_panel,
+            );
+            if disposition.show_overlay_right_panel {
+                self.controller.set_right_panel_open(false);
+                self.refresh_snapshot_and_visibility(cx);
+                cx.stop_propagation();
+                return;
+            }
         }
+
         if primary_mod && !ev.keystroke.modifiers.shift && !ev.keystroke.modifiers.alt {
             match ev.keystroke.key.as_str() {
                 "k" => {
                     if self.layout.active_modal == ShellModalKind::GlobalSearch {
                         self.close_modal(cx);
-                    } else {
+                        cx.stop_propagation();
+                    } else if !shell_modal_open && !inspector_overlay_open {
                         self.open_global_search(window, cx);
+                        cx.stop_propagation();
                     }
                 }
+                _ if shell_modal_open || inspector_overlay_open => {}
                 "b" => {
                     let next = !self.snapshot.navigation.sidebar_open;
                     self.set_sidebar_open_instant(next, cx);
+                    cx.stop_propagation();
                 }
                 "." => {
                     let next = !self.snapshot.navigation.right_panel_open;
                     self.controller.set_right_panel_open(next);
                     self.refresh_snapshot_and_visibility(cx);
+                    cx.stop_propagation();
                 }
                 "1" => {
                     self.controller.set_right_panel_open(true);
                     self.controller.set_right_panel_tab(RightPanelTab::Diff);
                     self.refresh_snapshot_and_visibility(cx);
+                    cx.stop_propagation();
                 }
                 "2" => {
                     self.controller.set_right_panel_open(true);
                     self.controller.set_right_panel_tab(RightPanelTab::Checks);
                     self.refresh_snapshot_and_visibility(cx);
+                    cx.stop_propagation();
                 }
                 "3" => {
                     self.controller.set_right_panel_open(true);
                     self.controller.set_right_panel_tab(RightPanelTab::Terminal);
                     self.refresh_snapshot_and_visibility(cx);
+                    cx.stop_propagation();
                 }
                 "4" => {
                     self.controller.set_right_panel_open(true);
                     self.controller.set_right_panel_tab(RightPanelTab::Context);
                     self.refresh_snapshot_and_visibility(cx);
+                    cx.stop_propagation();
                 }
                 "5" => {
                     self.controller.set_right_panel_open(true);
                     self.controller
                         .set_right_panel_tab(RightPanelTab::SandboxPreview);
                     self.refresh_snapshot_and_visibility(cx);
-                }
-                "/" => {
-                    if self.layout.active_modal == ShellModalKind::ShortcutCheatSheet {
-                        self.close_modal(cx);
-                    } else {
-                        self.layout.open_modal(ShellModalKind::ShortcutCheatSheet);
-                        self.sync_right_panel_visibility(cx);
-                        cx.notify();
-                    }
+                    cx.stop_propagation();
                 }
                 "," => {
                     self.controller.open_settings(SettingsSection::General);
                     self.refresh_snapshot_and_visibility(cx);
+                    cx.stop_propagation();
                 }
                 "n" => {
                     self.controller.open_new_task();
                     self.refresh_snapshot_and_visibility(cx);
+                    cx.stop_propagation();
                 }
                 _ => {}
             }
         } else if primary_mod
             && ev.keystroke.modifiers.shift
             && !ev.keystroke.modifiers.alt
-            && ev.keystroke.key == "/"
+            && matches!(ev.keystroke.key.as_str(), "/" | "?")
         {
             if self.layout.active_modal == ShellModalKind::ShortcutCheatSheet {
                 self.close_modal(cx);
-            } else {
+                cx.stop_propagation();
+            } else if !shell_modal_open && !inspector_overlay_open {
                 self.layout.open_modal(ShellModalKind::ShortcutCheatSheet);
                 self.sync_right_panel_visibility(cx);
+                cx.stop_propagation();
                 cx.notify();
             }
         }
@@ -635,6 +761,7 @@ impl MangosteenDesktopApp {
         let p = tokens.palette;
         let is_macos = cfg!(target_os = "macos");
         let mod_key = if is_macos { "⌘" } else { "Ctrl+" };
+        let shift_slash = if is_macos { "⌘⇧/" } else { "Ctrl+Shift+/" };
         let quickbar_hotkey = crate::platform::tray::format_shortcut_for_os(
             &self.controller.tray_menu_model().quick_bar_shortcut,
             is_macos,
@@ -643,16 +770,18 @@ impl MangosteenDesktopApp {
         let shortcuts: Vec<(&str, String)> = vec![
             ("全局搜索与快捷命令", format!("{mod_key}K")),
             ("新建任务", format!("{mod_key}N")),
+            ("打开全局设置", format!("{mod_key},")),
             ("切换侧边栏", format!("{mod_key}B")),
             ("切换右侧检查器", format!("{mod_key}.")),
             (
                 "切换检查器页签（变更/检查/终端/审计/预览）",
                 format!("{mod_key}1 – 5"),
             ),
+            ("键盘快捷键速查", shift_slash.to_string()),
             ("全局呼出 QuickBar", quickbar_hotkey),
             ("发送当前指令", format!("{mod_key}↵")),
             ("斜杠命令 / 引用文件", "/ · @".to_string()),
-            ("审批卡快捷选项", "1 – 9".to_string()),
+            ("审批卡快捷选项（非输入焦点）", "1 – 9".to_string()),
             ("关闭当前浮层", "Esc".to_string()),
         ];
 
@@ -677,20 +806,22 @@ impl MangosteenDesktopApp {
             }))
             .into_any_element();
 
-        let footer = native_icon_button("shortcut-sheet-close", 28.0, false, tokens)
+        let header_close = native_icon_button("shortcut-sheet-close", 28.0, false, tokens)
+            .tooltip(|window, cx| Tooltip::new("关闭 (Esc)").build(window, cx))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_modal(cx);
             }))
             .child(icon(LucideIcon::X, IconSize::Sm, p.text_tertiary.to_hsla()))
             .into_any_element();
 
-        modal_dialog_shell(
+        modal_dialog_shell_with_header_action(
             "mgs-shortcut-cheat-sheet",
             480.0,
             "键盘快捷键",
             None,
+            Some(header_close),
             body,
-            Some(footer),
+            None,
             tokens,
         )
         .into_any_element()
@@ -738,12 +869,22 @@ impl MangosteenDesktopApp {
         let surface_nav = navigator_canvas_bg(tokens);
 
         let is_macos = cfg!(target_os = "macos");
+        let mod_key = if is_macos { "⌘" } else { "Ctrl+" };
         let show_collapsed_controls = is_macos || !sidebar_open;
+        let toggle_tip: SharedString = if sidebar_open {
+            format!("折叠侧边栏 ({mod_key}B)").into()
+        } else {
+            format!("展开侧边栏 ({mod_key}B)").into()
+        };
+        let new_task_tip: SharedString = format!("新建任务 ({mod_key}N)").into();
+        let search_tip: SharedString = format!("全局搜索 ({mod_key}K)").into();
+
         let left_controls = h_flex()
             .gap_1()
             .items_center()
             .child(
                 native_icon_button("tb-sidebar-toggle", 28.0, false, tokens)
+                    .tooltip(move |window, cx| Tooltip::new(toggle_tip.clone()).build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let next = !this.snapshot.navigation.sidebar_open;
                         this.set_sidebar_open_instant(next, cx);
@@ -754,13 +895,16 @@ impl MangosteenDesktopApp {
                         } else {
                             LucideIcon::PanelLeftClose
                         },
-                        IconSize::Md,
+                        IconSize::Sm,
                         text_secondary,
                     )),
             )
             .when(show_collapsed_controls, |row| {
                 row.child(
                     native_icon_button("tb-quick-new-task", 28.0, false, tokens)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(new_task_tip.clone()).build(window, cx)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.controller.open_new_task();
                             this.refresh_snapshot_and_visibility(cx);
@@ -771,6 +915,9 @@ impl MangosteenDesktopApp {
             .when(!is_macos || show_collapsed_controls, |row| {
                 row.child(
                     native_icon_button("tb-global-search", 28.0, false, tokens)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(search_tip.clone()).build(window, cx)
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_global_search(window, cx);
                         }))
@@ -786,6 +933,7 @@ impl MangosteenDesktopApp {
                 row.child(
                     div()
                         .id("tb-connection-pill")
+                        .tooltip(|window, cx| Tooltip::new("查看设备连接状态").build(window, cx))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.controller.open_settings(SettingsSection::Connections);
                             this.refresh_snapshot_and_visibility(cx);
@@ -801,7 +949,8 @@ impl MangosteenDesktopApp {
 
         if cfg!(target_os = "macos") {
             // Exact 40px macOS bar matching traffic-light container (12 + 16 + 12 = 40px),
-            // zero logo, pixel-aligned with traffic lights.
+            // zero logo, pixel-aligned with traffic lights. Isolate Drag to the empty spacer
+            // so interactive buttons are never swallowed by window dragging.
             h_flex()
                 .h(px(40.0))
                 .w_full()
@@ -809,9 +958,13 @@ impl MangosteenDesktopApp {
                 .pr_3()
                 .bg(surface_nav)
                 .items_center()
-                .window_control_area(WindowControlArea::Drag)
                 .child(left_controls)
-                .child(div().flex_1().h_full())
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
                 .into_any_element()
         } else {
             TitleBar::new()
@@ -837,28 +990,62 @@ impl MangosteenDesktopApp {
         tokens: &MangosteenThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = match self.oob_flow.phase {
-            OobPhase::Bootstrapping => "正在启动本机 Hub 服务…",
-            OobPhase::Error => self
+        if self.oob_flow.phase == OobPhase::Error {
+            let err_msg = self
                 .oob_flow
                 .message
                 .as_deref()
-                .unwrap_or("本机 Hub 初始化异常"),
+                .unwrap_or("本机 Hub 初始化异常，请检查端口占用或重试启动。");
+            let action = v_flex()
+                .w(px(420.0))
+                .max_w_full()
+                .gap_3()
+                .items_center()
+                .child(inline_banner(
+                    InlineBannerTone::Danger,
+                    err_msg.to_string(),
+                    tokens,
+                ))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Button::new("oob-retry-btn")
+                                .primary()
+                                .label("重试启动本机 Hub")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.retry_local_oob(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("oob-connections-btn")
+                                .ghost()
+                                .label("管理连接设备")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.controller.open_settings(SettingsSection::Connections);
+                                    this.refresh_snapshot_and_visibility(cx);
+                                })),
+                        ),
+                )
+                .into_any_element();
+            return empty_state(
+                brand_mark_themed(36.0, tokens),
+                "本机 Hub 启动失败".to_string(),
+                Some(action),
+                tokens,
+            );
+        }
+
+        let title = match self.oob_flow.phase {
+            OobPhase::Bootstrapping => "正在启动本机 Hub 服务…",
             _ => "正在准备本机工作区…",
         };
-        let action = (self.oob_flow.phase == OobPhase::Error).then(|| {
-            Button::new("oob-retry-btn")
-                .primary()
-                .label("重试启动本机 Hub")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.retry_local_oob(cx);
-                }))
-                .into_any_element()
-        });
         empty_state(
             brand_mark_themed(36.0, tokens),
             title.to_string(),
-            action,
+            None,
             tokens,
         )
     }
@@ -886,6 +1073,9 @@ impl Render for MangosteenDesktopApp {
         let disposition = resolve_narrow_panel_mode(viewport_w, sidebar_open, show_right_panel);
         let show_top_titlebar = !cfg!(target_os = "macos") || !disposition.show_inline_sidebar;
         let route = resolve_center_stage(&self.snapshot);
+        let inspector_overlay = self
+            .right_panel
+            .update(cx, |panel, cx| panel.render_root_overlay(window, cx));
 
         let center_el: AnyElement = if self.oob_flow.phase != OobPhase::Ready
             && !matches!(route, CenterStageRoute::Settings)
@@ -913,7 +1103,13 @@ impl Render for MangosteenDesktopApp {
         // Joined Paper Card wrapping CenterStage + Split RightInspectorPanel (or Overlay Drawer on
         // narrow windows 920-1199px to guarantee CenterStage >= 420px).
         let paper_card_body: AnyElement = if disposition.show_inline_right_panel {
+            let right_resize_ctrl = Arc::clone(&self.controller);
             h_resizable("mgs-paper-inspector-split")
+                .on_resize(move |state, _window, cx| {
+                    if let Some(&width) = state.read(cx).sizes().get(1) {
+                        right_resize_ctrl.set_right_panel_width(f32::from(width));
+                    }
+                })
                 .child(
                     resizable_panel()
                         .size_range(px(tokens.layout.center_stage_min_width)..px(f32::INFINITY))
@@ -921,13 +1117,20 @@ impl Render for MangosteenDesktopApp {
                 )
                 .child(
                     resizable_panel()
-                        .size(px(480.0))
+                        .size(px(self.snapshot.navigation.right_panel_width))
                         .size_range(px(tokens.layout.right_panel_min_width)..px(880.0))
                         .child(div().size_full().min_w_0().child(self.right_panel.clone())),
                 )
                 .into_any_element()
         } else if disposition.show_overlay_right_panel {
-            let drawer_w = (viewport_w - 280.0).clamp(tokens.layout.right_panel_min_width, 520.0);
+            let available_w = if disposition.show_inline_sidebar {
+                (viewport_w - self.snapshot.navigation.sidebar_width - 16.0).max(320.0)
+            } else {
+                (viewport_w - 16.0).max(320.0)
+            };
+            let min_w = tokens.layout.right_panel_min_width.min(available_w);
+            let max_w = 520.0_f32.min(available_w).max(min_w);
+            let drawer_w = (available_w - 36.0).clamp(min_w, max_w);
             div()
                 .relative()
                 .size_full()
@@ -993,8 +1196,14 @@ impl Render for MangosteenDesktopApp {
             .into_any_element();
 
         let main_body: AnyElement = if disposition.show_inline_sidebar {
+            let sidebar_resize_ctrl = Arc::clone(&self.controller);
             h_resizable("mgs-shell-sidebar-split")
                 .with_handle_appearance(std::rc::Rc::new(|_handle, _window, _cx| None))
+                .on_resize(move |state, _window, cx| {
+                    if let Some(&width) = state.read(cx).sizes().first() {
+                        sidebar_resize_ctrl.set_sidebar_width(f32::from(width));
+                    }
+                })
                 .child(
                     resizable_panel()
                         .size(px(self.snapshot.navigation.sidebar_width))
@@ -1028,58 +1237,10 @@ impl Render for MangosteenDesktopApp {
                     })
                     .child(div().flex_1().min_h_0().w_full().child(main_body)),
             )
-            // Floating toast overlay (cross-task alerts/failures only, zero layout jump)
-            .when_some(self.notification_toast.clone(), |root, (title, body)| {
-                root.child(
-                    h_flex()
-                        .absolute()
-                        .top(px(44.0))
-                        .right(px(20.0))
-                        .max_w(px(360.0))
-                        .px_3p5()
-                        .py_2p5()
-                        .rounded(px(r.panel))
-                        .bg(p.surface_floating.to_hsla())
-                        .border_1()
-                        .border_color(border)
-                        .shadow(floating_shadows(is_dark))
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary.to_hsla())
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_secondary.to_hsla())
-                                        .truncate()
-                                        .child(body),
-                                ),
-                        )
-                        .child(
-                            native_icon_button("dismiss-notif-toast", 24.0, false, &tokens)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.notification_toast = None;
-                                    cx.notify();
-                                }))
-                                .child(icon(
-                                    LucideIcon::X,
-                                    IconSize::Xs,
-                                    p.text_tertiary.to_hsla(),
-                                )),
-                        ),
-                )
-            })
-            // Modal overlay layer (RightInspectorPanel WebView is already hidden via set_panel_visible(false))
+            // Inspector-owned full-window overlays (Delivery/Rewind/Handoff/Promote modals or
+            // fullscreen Sandbox Preview), lifted above the split panel so they are never clipped.
+            .when_some(inspector_overlay, |root, overlay| root.child(overlay))
+            // Shell modal overlay layer (RightInspectorPanel WebView is already hidden via set_panel_visible(false))
             .when(self.layout.active_modal.is_open(), |root| {
                 let modal_el: AnyElement = match &self.layout.active_modal {
                     ShellModalKind::GlobalSearch => self.global_search.clone().into_any_element(),
@@ -1115,7 +1276,7 @@ impl Render for MangosteenDesktopApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                if !matches!(this.layout.active_modal, ShellModalKind::AddDevice) {
+                                if !this.is_add_device_running(cx) {
                                     this.close_modal(cx);
                                 }
                             }),
@@ -1129,5 +1290,61 @@ impl Render for MangosteenDesktopApp {
                         ),
                 )
             })
+            // Floating toast overlay rendered LAST so cross-task alerts and deeplink notices
+            // always remain visible above open modals (z-order: modals < toast).
+            .when_some(
+                self.notification_toast.clone(),
+                |root, (_seq, title, body)| {
+                    root.child(
+                        h_flex()
+                            .absolute()
+                            .top(px(44.0))
+                            .right(px(20.0))
+                            .max_w(px(380.0))
+                            .px_3p5()
+                            .py_2p5()
+                            .rounded(px(r.panel))
+                            .bg(p.surface_floating.to_hsla())
+                            .border_1()
+                            .border_color(border)
+                            .shadow(floating_shadows(is_dark))
+                            .items_start()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary.to_hsla())
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_secondary.to_hsla())
+                                            .child(body),
+                                    ),
+                            )
+                            .child(
+                                native_icon_button("dismiss-notif-toast", 24.0, false, &tokens)
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("关闭提示").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_notification_toast(cx);
+                                    }))
+                                    .child(icon(
+                                        LucideIcon::X,
+                                        IconSize::Xs,
+                                        p.text_tertiary.to_hsla(),
+                                    )),
+                            ),
+                    )
+                },
+            )
     }
 }

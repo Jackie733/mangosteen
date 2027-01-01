@@ -19,8 +19,9 @@ pub use model::{
     DeliveryMergeStrategy, DiffLineCommentEntry, DiffLineKind, DiffScope, DiffViewMode,
     HandoffDialogForm, HandoffOriginMode, MAX_CHECK_LOG_VIEW_CHARS, MAX_DIFF_COMMENT_SNIPPET_CHARS,
     PromoteDialogForm, PromoteProjectOption, RewindCheckpointOption, RewindDialogForm,
-    RightPanelVisibilityState, TaskDiffViewModel, TokenCostBreakdown, bound_check_log,
-    format_compact_tokens, format_diff_comments_prompt, format_review_comments_prompt,
+    RightPanelVisibilityState, TaskDiffViewModel, TokenCostBreakdown, WorktreeOverlapItem,
+    bound_check_log, format_compact_tokens, format_diff_comments_prompt,
+    format_review_comments_prompt,
 };
 
 #[cfg(feature = "gui")]
@@ -32,11 +33,13 @@ pub use modals::{TaskDeliveryDialog, TaskHandoffDialog, TaskPromoteDialog, TaskR
 
 #[cfg(feature = "gui")]
 mod panel {
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
 
     use gpui_kit::assets::IconName as LucideIcon;
-    use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+    use gpui_kit::component::button::Button;
+    use gpui_kit::component::{Sizable as _, h_flex, v_flex};
     use gpui_kit::prelude::FluentBuilder as _;
     use gpui_kit::*;
     use mgs_protocol::GENERAL_WORKSPACE_ID;
@@ -49,6 +52,7 @@ mod panel {
     use crate::terminal::GpuTerminalView;
     use crate::theme::ui_kit::{
         IconSize, current_tokens, icon, inspector_tab_item, native_icon_button, quiet_header_bar,
+        status_dot,
     };
 
     use super::checks_context::{ChecksTabView, ContextTabView};
@@ -59,6 +63,8 @@ mod panel {
     };
     use super::model::{CodeDialogKind, DeliveryActionMode, RightPanelVisibilityState};
 
+    type TaskBindingKey = (String, String, String);
+
     enum ActiveModalEntity {
         Delivery(Entity<TaskDeliveryDialog>),
         Rewind(Entity<TaskRewindDialog>),
@@ -68,18 +74,21 @@ mod panel {
 
     /// Right-hand Inspector Panel in `TaskWorkspace`.
     ///
-    /// Owns the tab bar (`Diff` | `Terminal` | `SandboxPreview` | `Context` | `Checks`),
+    /// Owns the tab bar (`Diff` | `Checks` | `Terminal` | `Context` | `SandboxPreview`),
+    /// persists `GpuTerminalView` instances per `(profile_id, project_id, task_id)`,
     /// coordinates lazy `SandboxPreviewView` native WebView visibility across panel collapse,
-    /// tab switches, and modal dialogs, and hosts the Delivery/Rewind/Handoff/Promote modals.
+    /// tab switches, and modal dialogs, and exposes full-window overlays for Delivery/Rewind/
+    /// Handoff/Promote modals and fullscreen Sandbox Preview.
     pub struct RightInspectorPanel {
         controller: Arc<DesktopAppController>,
         visibility: RightPanelVisibilityState,
         is_general_workspace: bool,
+        active_task_key: Option<TaskBindingKey>,
         diff_view: Entity<TaskDiffView>,
         checks_view: Entity<ChecksTabView>,
         context_view: Entity<ContextTabView>,
-        terminal_view: Option<Entity<GpuTerminalView>>,
-        terminal_binding_key: Option<String>,
+        terminal_views: HashMap<TaskBindingKey, Entity<GpuTerminalView>>,
+        active_terminal_key: Option<TaskBindingKey>,
         sandbox_view: Entity<SandboxPreviewView>,
         sandbox_has_code: bool,
         active_modal: Option<ActiveModalEntity>,
@@ -100,6 +109,11 @@ mod panel {
                 .selected_project_id
                 .as_deref()
                 .is_some_and(|pid| pid == GENERAL_WORKSPACE_ID);
+            let initial_task_key = Self::task_key_from_nav(
+                initial_nav.selected_profile_id.as_deref(),
+                initial_nav.selected_project_id.as_deref(),
+                initial_nav.selected_task_id.as_deref(),
+            );
             let mut visibility = RightPanelVisibilityState {
                 panel_visible: initial_nav.right_panel_open,
                 active_tab: initial_nav.right_panel_tab,
@@ -127,7 +141,7 @@ mod panel {
                 let mut view = SandboxPreviewView::new(
                     SandboxPreviewConfig {
                         code: String::new(),
-                        title: Some("HTML Sandbox Preview".to_string()),
+                        title: None,
                         file_path: None,
                         streaming: false,
                         max_preview_height: 760,
@@ -192,11 +206,12 @@ mod panel {
                 controller,
                 visibility,
                 is_general_workspace: initial_is_general,
+                active_task_key: initial_task_key,
                 diff_view,
                 checks_view,
                 context_view,
-                terminal_view: None,
-                terminal_binding_key: None,
+                terminal_views: HashMap::new(),
+                active_terminal_key: None,
                 sandbox_view,
                 sandbox_has_code: false,
                 active_modal: None,
@@ -205,6 +220,123 @@ mod panel {
                 _ws_sync_task: ws_sync_task,
                 _sandbox_action_task: sandbox_action_task,
             }
+        }
+
+        fn task_key_from_nav(
+            profile_id: Option<&str>,
+            project_id: Option<&str>,
+            task_id: Option<&str>,
+        ) -> Option<TaskBindingKey> {
+            let project_id = project_id?;
+            let task_id = task_id?;
+            Some((
+                profile_id.unwrap_or("local").to_string(),
+                project_id.to_string(),
+                task_id.to_string(),
+            ))
+        }
+
+        /// Returns `true` when an inspector-owned full-window modal or fullscreen sandbox overlay
+        /// is currently active (or queued to materialize on the next frame).
+        #[must_use]
+        pub fn has_active_overlay(&self) -> bool {
+            self.active_modal.is_some()
+                || self.pending_dialog.is_some()
+                || self.visibility.sandbox_fullscreen
+        }
+
+        /// Dismisses the currently active modal dialog or exits fullscreen sandbox preview
+        /// (restoring `SandboxDisplayMode::Inspector`, never `Inline`), synchronizes native
+        /// WebView visibility, and returns `true` if an overlay was dismissed.
+        pub fn dismiss_active_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+            if self.active_modal.is_some() || self.pending_dialog.is_some() {
+                self.close_dialog(cx);
+                return true;
+            }
+            if self.visibility.sandbox_fullscreen {
+                self.visibility.set_sandbox_fullscreen(false);
+                self.sandbox_view.update(cx, |view, cx| {
+                    view.set_display_mode(SandboxDisplayMode::Inspector, cx);
+                });
+                self.apply_webview_visibility(cx);
+                cx.notify();
+                return true;
+            }
+            false
+        }
+
+        /// Renders full-window modal dialogs (Delivery / Rewind / Handoff / Promote) or the
+        /// fullscreen Sandbox Preview overlay at the application root so overlays are never
+        /// constrained by the side inspector's width and native WebViews are never double-mounted.
+        pub fn render_root_overlay(
+            &self,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Option<AnyElement> {
+            if self.active_modal.is_none() && self.pending_dialog.is_some() {
+                cx.defer_in(window, |this, window, cx| {
+                    this.materialize_pending_modal(window, cx);
+                    cx.notify();
+                });
+                return None;
+            }
+
+            let tokens = current_tokens(cx);
+            let p = tokens.palette;
+            let backdrop = p.backdrop.to_hsla();
+            let bg = p.surface_paper.to_hsla();
+
+            if let Some(modal) = self.active_modal.as_ref() {
+                let modal_el = match modal {
+                    ActiveModalEntity::Delivery(e) => e.clone().into_any_element(),
+                    ActiveModalEntity::Rewind(e) => e.clone().into_any_element(),
+                    ActiveModalEntity::Handoff(e) => e.clone().into_any_element(),
+                    ActiveModalEntity::Promote(e) => e.clone().into_any_element(),
+                };
+                return Some(
+                    div()
+                        .id("mgs-inspector-modal-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(backdrop)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.dismiss_active_overlay(cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(modal_el),
+                        )
+                        .into_any_element(),
+                );
+            }
+
+            if self.visibility.sandbox_fullscreen {
+                return Some(
+                    v_flex()
+                        .id("mgs-sandbox-fullscreen-overlay")
+                        .absolute()
+                        .inset_0()
+                        .bg(bg)
+                        .p_3()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(self.sandbox_view.clone())
+                        .into_any_element(),
+                );
+            }
+
+            None
         }
 
         /// Propagates right-panel visibility into `SandboxPreviewView::set_visible(...)` so
@@ -245,10 +377,23 @@ mod panel {
             cx.notify();
         }
 
-        /// Loads HTML source into the Inspector's lazy `SandboxPreviewView` and switches to it.
+        /// Loads HTML/Mermaid source into the Inspector's lazy `SandboxPreviewView` and switches to it.
         pub fn set_sandbox_html(&mut self, code: String, streaming: bool, cx: &mut Context<Self>) {
+            self.set_sandbox_html_with_title(code, None, streaming, cx);
+        }
+
+        /// Loads HTML/Mermaid source and an explicit artifact title into the Inspector's lazy
+        /// `SandboxPreviewView` and switches to it.
+        pub fn set_sandbox_html_with_title(
+            &mut self,
+            code: String,
+            title: Option<String>,
+            streaming: bool,
+            cx: &mut Context<Self>,
+        ) {
             self.sandbox_has_code = !code.trim().is_empty();
             self.sandbox_view.update(cx, |view, cx| {
+                view.set_title(title, cx);
                 view.set_code(code, streaming, cx);
             });
             self.set_active_tab(RightPanelTab::SandboxPreview, cx);
@@ -271,13 +416,53 @@ mod panel {
             });
         }
 
+        fn active_terminal_entity(&self) -> Option<&Entity<GpuTerminalView>> {
+            self.active_terminal_key
+                .as_ref()
+                .and_then(|key| self.terminal_views.get(key))
+        }
+
+        fn reset_sandbox_for_task_switch(&mut self, cx: &mut Context<Self>) {
+            self.sandbox_has_code = false;
+            self.visibility.set_sandbox_fullscreen(false);
+            self.sandbox_view.update(cx, |view, cx| {
+                view.reset(cx);
+            });
+            if self.visibility.active_tab == RightPanelTab::SandboxPreview {
+                let fallback = if self.is_general_workspace {
+                    RightPanelTab::Context
+                } else {
+                    RightPanelTab::Diff
+                };
+                self.controller.set_right_panel_tab(fallback);
+                self.visibility.set_active_tab(fallback);
+            }
+        }
+
         fn sync_from_controller(&mut self, cx: &mut Context<Self>) {
             let nav = self.controller.navigation_snapshot();
             self.is_general_workspace = nav
                 .selected_project_id
                 .as_deref()
                 .is_some_and(|pid| pid == GENERAL_WORKSPACE_ID);
-            self.visibility.set_active_tab(nav.right_panel_tab);
+            let next_task_key = Self::task_key_from_nav(
+                nav.selected_profile_id.as_deref(),
+                nav.selected_project_id.as_deref(),
+                nav.selected_task_id.as_deref(),
+            );
+            let task_changed = next_task_key != self.active_task_key;
+            if task_changed {
+                self.active_task_key = next_task_key.clone();
+                self.active_terminal_key = next_task_key
+                    .as_ref()
+                    .filter(|k| self.terminal_views.contains_key(*k))
+                    .cloned();
+                self.reset_sandbox_for_task_switch(cx);
+            }
+
+            if !task_changed || nav.right_panel_tab != RightPanelTab::SandboxPreview {
+                self.visibility.set_active_tab(nav.right_panel_tab);
+            }
             self.visibility.set_external_modal_open(
                 nav.search_dialog_open
                     || nav.quickbar_open
@@ -298,7 +483,7 @@ mod panel {
             }
             self.apply_webview_visibility(cx);
 
-            let sandbox_theme = if cx.theme().is_dark() {
+            let sandbox_theme = if current_tokens(cx).mode.is_dark() {
                 SandboxTheme::Dark
             } else {
                 SandboxTheme::Light
@@ -333,21 +518,22 @@ mod panel {
         fn ensure_terminal_bound(&mut self, cx: &mut Context<Self>) {
             let snap = self.controller.ui_snapshot();
             let Some(project_id) = snap.navigation.selected_project_id.clone() else {
+                self.active_terminal_key = None;
                 return;
             };
             let Some(task_id) = snap.navigation.selected_task_id.clone() else {
+                self.active_terminal_key = None;
                 return;
             };
-            let key = format!(
-                "{}::{project_id}::{task_id}",
-                snap.navigation
-                    .selected_profile_id
-                    .as_deref()
-                    .unwrap_or("local")
-            );
-            if self.terminal_binding_key.as_deref() == Some(key.as_str())
-                && self.terminal_view.is_some()
-            {
+            let profile_key = snap
+                .navigation
+                .selected_profile_id
+                .clone()
+                .unwrap_or_else(|| "local".to_string());
+            let key: TaskBindingKey = (profile_key.clone(), project_id.clone(), task_id.clone());
+
+            if self.terminal_views.contains_key(&key) {
+                self.active_terminal_key = Some(key);
                 return;
             }
 
@@ -411,14 +597,14 @@ mod panel {
                     )
                 })
             } else {
-                let remote_pid = selected_profile.unwrap_or_else(|| "local".to_string());
+                let remote_pid = selected_profile.unwrap_or(profile_key);
                 let ctrl = Arc::clone(&self.controller);
                 cx.new(|cx| {
                     GpuTerminalView::with_remote_device(ctrl, remote_pid, project_id, task_id, cx)
                 })
             };
-            self.terminal_view = Some(view);
-            self.terminal_binding_key = Some(key);
+            self.terminal_views.insert(key.clone(), view);
+            self.active_terminal_key = Some(key);
         }
 
         fn handle_sandbox_widget_action(
@@ -520,6 +706,7 @@ mod panel {
                         task_id,
                         message_id,
                         Some(on_close),
+                        window,
                         cx,
                     )
                 })),
@@ -567,7 +754,7 @@ mod panel {
             } else {
                 self.visibility.active_tab
             };
-            if active_tab == RightPanelTab::Terminal && self.terminal_view.is_none() {
+            if active_tab == RightPanelTab::Terminal && self.active_terminal_entity().is_none() {
                 self.ensure_terminal_bound(cx);
             }
 
@@ -576,7 +763,21 @@ mod panel {
             let bg = p.surface_paper.to_hsla();
             let text_secondary = p.text_secondary.to_hsla();
             let text_tertiary = p.text_tertiary.to_hsla();
-            let backdrop = p.backdrop.to_hsla();
+
+            let diff_model = self.diff_view.read(cx).model();
+            let diff_file_count = diff_model.files.len();
+            let diff_has_overlaps = !diff_model.overlaps.is_empty();
+
+            let checks_model = self.checks_view.read(cx).model();
+            let (checks_passed, checks_failed, checks_total) = checks_model.summary_counts();
+            let checks_running = checks_model.is_running;
+
+            let terminal_count = self
+                .active_terminal_entity()
+                .map(|t| t.read(cx).tab_count())
+                .unwrap_or(0);
+
+            let review_stale = self.context_view.read(cx).model().review_stale;
 
             let mut tabs: Vec<(RightPanelTab, &'static str, LucideIcon)> = Vec::new();
             if !is_general {
@@ -589,6 +790,8 @@ mod panel {
                 tabs.push((RightPanelTab::SandboxPreview, "预览", LucideIcon::Eye));
             }
 
+            let compact_tabs = tabs.len() >= 5;
+
             div()
                 .relative()
                 .size_full()
@@ -597,31 +800,111 @@ mod panel {
                     v_flex()
                         .size_full()
                         .min_h_0()
-                        // Aligned 48px Quiet Inspector Header matching TaskHeader horizon
+                        // Aligned 48px Quiet Inspector Header resilient at 360px min width
                         .child(
                             quiet_header_bar(&tokens)
-                                .px_3()
-                                .child(h_flex().gap_0p5().items_center().min_w_0().children(
-                                    tabs.into_iter().enumerate().map(
-                                        |(ix, (tab, label, icon_name))| {
-                                            let active = active_tab == tab;
-                                            inspector_tab_item(
-                                                ("mgs-inspector-tab", ix),
-                                                icon_name,
-                                                label,
-                                                active,
-                                                &tokens,
-                                            )
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
+                                .px_2()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_x_hidden()
+                                        .gap_0p5()
+                                        .items_center()
+                                        .children(tabs.into_iter().enumerate().map(
+                                            |(ix, (tab, label, icon_name))| {
+                                                let active = active_tab == tab;
+                                                let indicator: Option<AnyElement> = match tab {
+                                                    RightPanelTab::Diff => {
+                                                        if diff_has_overlaps {
+                                                            Some(status_dot(
+                                                                p.warning.raw.to_hsla(),
+                                                                None,
+                                                            ))
+                                                        } else if diff_file_count > 0 {
+                                                            Some(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(text_tertiary)
+                                                                    .child(
+                                                                        diff_file_count.to_string(),
+                                                                    )
+                                                                    .into_any_element(),
+                                                            )
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                    RightPanelTab::Checks => {
+                                                        if checks_running {
+                                                            Some(status_dot(
+                                                                p.info.raw.to_hsla(),
+                                                                None,
+                                                            ))
+                                                        } else if checks_failed > 0 {
+                                                            Some(status_dot(
+                                                                p.danger.raw.to_hsla(),
+                                                                None,
+                                                            ))
+                                                        } else if checks_total > 0
+                                                            && checks_passed == checks_total
+                                                        {
+                                                            Some(status_dot(
+                                                                p.success.raw.to_hsla(),
+                                                                None,
+                                                            ))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                    RightPanelTab::Terminal => {
+                                                        if terminal_count > 0 {
+                                                            Some(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(text_tertiary)
+                                                                    .child(
+                                                                        terminal_count.to_string(),
+                                                                    )
+                                                                    .into_any_element(),
+                                                            )
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                    RightPanelTab::Context => {
+                                                        if review_stale {
+                                                            Some(status_dot(
+                                                                p.warning.raw.to_hsla(),
+                                                                None,
+                                                            ))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                    RightPanelTab::SandboxPreview => None,
+                                                };
+
+                                                inspector_tab_item(
+                                                    ("mgs-inspector-tab", ix),
+                                                    icon_name,
+                                                    label,
+                                                    active,
+                                                    &tokens,
+                                                )
+                                                .when(compact_tabs, |t| t.px_1p5().gap_1())
+                                                .when(!compact_tabs, |t| t.px_2())
+                                                .when_some(indicator, |t, ind| t.child(ind))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.set_active_tab(tab, cx);
-                                                }),
-                                            )
-                                        },
-                                    ),
-                                ))
+                                                }))
+                                            },
+                                        )),
+                                )
                                 .child(
                                     native_icon_button("mgs-close-inspector", 28.0, false, &tokens)
+                                        .flex_shrink_0()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.controller.set_right_panel_open(false);
                                             this.set_panel_visible(false, cx);
@@ -630,84 +913,69 @@ mod panel {
                                 ),
                         )
                         // Active Tab Body
-                        .child(
-                            div().flex_1().min_h_0().w_full().child(match active_tab {
-                                RightPanelTab::Diff => self.diff_view.clone().into_any_element(),
-                                RightPanelTab::Terminal => {
-                                    if let Some(term) = &self.terminal_view {
-                                        div()
-                                            .size_full()
-                                            .p_2()
-                                            .child(term.clone())
-                                            .into_any_element()
-                                    } else {
-                                        v_flex()
-                                            .size_full()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap_2()
-                                            .child(icon(
-                                                LucideIcon::Terminal,
-                                                IconSize::Md,
-                                                text_tertiary,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(text_tertiary)
-                                                    .child("选择一个任务以启动工作区终端"),
-                                            )
-                                            .into_any_element()
-                                    }
+                        .child(div().flex_1().min_h_0().w_full().child(match active_tab {
+                            RightPanelTab::Diff => self.diff_view.clone().into_any_element(),
+                            RightPanelTab::Terminal => {
+                                if let Some(term) = self.active_terminal_entity().cloned() {
+                                    div().size_full().p_2().child(term).into_any_element()
+                                } else {
+                                    v_flex()
+                                        .size_full()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_2()
+                                        .child(icon(
+                                            LucideIcon::Terminal,
+                                            IconSize::Md,
+                                            text_tertiary,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(text_tertiary)
+                                                .child("选择一个任务以启动工作区终端"),
+                                        )
+                                        .into_any_element()
                                 }
-                                RightPanelTab::SandboxPreview => div()
-                                    .size_full()
-                                    .p_2()
-                                    .child(self.sandbox_view.clone())
-                                    .into_any_element(),
-                                RightPanelTab::Context => {
-                                    self.context_view.clone().into_any_element()
+                            }
+                            RightPanelTab::SandboxPreview => {
+                                if self.visibility.sandbox_fullscreen {
+                                    // Never double-mount the native `wry::WebView` while the
+                                    // root fullscreen overlay is rendering `self.sandbox_view`.
+                                    v_flex()
+                                        .size_full()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_3()
+                                        .child(icon(LucideIcon::Eye, IconSize::Md, text_tertiary))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(text_tertiary)
+                                                .child("全屏预览中"),
+                                        )
+                                        .child(
+                                            Button::new("mgs-exit-sandbox-fullscreen")
+                                                .small()
+                                                .outline()
+                                                .label("退出全屏")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.dismiss_active_overlay(cx);
+                                                })),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .size_full()
+                                        .p_2()
+                                        .child(self.sandbox_view.clone())
+                                        .into_any_element()
                                 }
-                                RightPanelTab::Checks => {
-                                    self.checks_view.clone().into_any_element()
-                                }
-                            }),
-                        ),
+                            }
+                            RightPanelTab::Context => self.context_view.clone().into_any_element(),
+                            RightPanelTab::Checks => self.checks_view.clone().into_any_element(),
+                        })),
                 )
-                // Fullscreen Sandbox Overlay (when active and no modal dialog covers it)
-                .when(
-                    self.visibility.sandbox_fullscreen && self.active_modal.is_none(),
-                    |root| {
-                        root.child(
-                            v_flex()
-                                .absolute()
-                                .inset_0()
-                                .bg(bg)
-                                .p_3()
-                                .child(self.sandbox_view.clone()),
-                        )
-                    },
-                )
-                // Action Modal Overlay (Delivery / Rewind / Handoff / Promote)
-                .when_some(self.active_modal.as_ref(), |root, modal| {
-                    let modal_el = match modal {
-                        ActiveModalEntity::Delivery(e) => e.clone().into_any_element(),
-                        ActiveModalEntity::Rewind(e) => e.clone().into_any_element(),
-                        ActiveModalEntity::Handoff(e) => e.clone().into_any_element(),
-                        ActiveModalEntity::Promote(e) => e.clone().into_any_element(),
-                    };
-                    root.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .bg(backdrop)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .p_4()
-                            .child(modal_el),
-                    )
-                })
                 .into_any_element()
         }
     }

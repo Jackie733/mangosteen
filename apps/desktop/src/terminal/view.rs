@@ -12,18 +12,21 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_hub::terminal::{CreateTerminalOptions, TerminalManager};
 
 use crate::state::DesktopAppController;
+use crate::theme::MangosteenColorPalette;
+use crate::theme::ui_kit::{IconSize, current_tokens, empty_state, icon, native_icon_button};
 
 use super::remote::{WsRemoteTerminalSink, format_remote_terminal_error};
 use super::session::{MAX_TERMINALS_PER_TASK, TerminalTabManager, TerminalTabStatus};
 use super::vt::{
-    DEFAULT_BG, DEFAULT_COLS, DEFAULT_CURSOR, DEFAULT_ROWS, GridPoint, Rgb8, SearchMatch,
+    DEFAULT_BG, DEFAULT_COLS, DEFAULT_FG, DEFAULT_ROWS, GridPoint, Rgb8, SearchMatch,
     SelectionRange, TerminalSnapshot, TerminalVt, encode_key_input, encode_paste,
 };
 
@@ -49,11 +52,22 @@ struct RemoteSpawnContext {
     task_id: String,
 }
 
+#[derive(Clone, Copy)]
+struct TerminalThemeColors {
+    base_bg: Hsla,
+    base_fg: Hsla,
+    selection_bg: Hsla,
+    match_bg: Hsla,
+    active_match_bg: Hsla,
+    cursor_color: Hsla,
+}
+
 struct TerminalPaintData {
     snapshot: TerminalSnapshot,
     selection: Option<SelectionRange>,
     search_matches: Vec<SearchMatch>,
     active_match_index: Option<usize>,
+    colors: TerminalThemeColors,
 }
 
 pub struct GpuTerminalView {
@@ -65,6 +79,7 @@ pub struct GpuTerminalView {
     canvas_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     selection: Option<SelectionRange>,
     dragging_selection: bool,
+    scroll_accumulator_px: f32,
     search_open: bool,
     search_query: String,
     search_matches: Vec<SearchMatch>,
@@ -95,7 +110,7 @@ impl GpuTerminalView {
                 Ok(_) => None,
                 Err(err) => {
                     let _ = manager.create_virtual_tab(
-                        "Terminal 1".to_string(),
+                        "终端 1".to_string(),
                         DEFAULT_COLS,
                         DEFAULT_ROWS,
                     );
@@ -149,7 +164,7 @@ impl GpuTerminalView {
             },
         ) {
             Ok(_) => None,
-            Err(err) => Some(format!("Failed to attach Hub terminal: {err}")),
+            Err(err) => Some(format!("挂载本机终端失败: {err}")),
         };
 
         Self::build_internal(
@@ -236,6 +251,7 @@ impl GpuTerminalView {
             canvas_bounds: Arc::new(Mutex::new(None)),
             selection: None,
             dragging_selection: false,
+            scroll_accumulator_px: 0.0,
             search_open: false,
             search_query: String::new(),
             search_matches: Vec::new(),
@@ -247,6 +263,11 @@ impl GpuTerminalView {
 
     pub fn tab_manager(&self) -> Arc<Mutex<TerminalTabManager>> {
         Arc::clone(&self.tabs)
+    }
+
+    #[must_use]
+    pub fn tab_count(&self) -> usize {
+        self.tabs.lock().map(|mgr| mgr.tab_count()).unwrap_or(0)
     }
 
     fn spawn_remote_tab(&mut self, reuse_existing: bool, cx: &mut Context<Self>) {
@@ -308,7 +329,7 @@ impl GpuTerminalView {
 
                     let tab_id = term_id.clone();
                     let tab_index = this.tabs.lock().map(|m| m.tab_count() + 1).unwrap_or(1);
-                    let title = format!("Remote {tab_index}");
+                    let title = format!("远端终端 {tab_index}");
 
                     let close_ctrl = Arc::clone(&rctx.controller);
                     let close_pid = rctx.profile_id.clone();
@@ -378,7 +399,7 @@ impl GpuTerminalView {
         let res = if let Ok(mut mgr) = self.tabs.lock() {
             if mgr.is_full() {
                 Err(format!(
-                    "Maximum {MAX_TERMINALS_PER_TASK} terminals per task reached"
+                    "每个任务最多同时打开 {MAX_TERMINALS_PER_TASK} 个终端标签"
                 ))
             } else if let Some(ctx) = &self.hub_ctx {
                 mgr.attach_hub_session(
@@ -401,7 +422,7 @@ impl GpuTerminalView {
                     .map_err(|e| e.to_string())
             }
         } else {
-            Err("terminal manager lock unavailable".to_string())
+            Err("终端管理器锁不可用".to_string())
         };
 
         self.status_notice = res.err();
@@ -453,7 +474,7 @@ impl GpuTerminalView {
             }
             if let Ok(mut mgr) = self.tabs.lock() {
                 if let Err(err) = mgr.restart_tab(&tab_id) {
-                    self.status_notice = Some(format!("Restart failed: {err}"));
+                    self.status_notice = Some(format!("重启终端失败: {err}"));
                 } else {
                     self.status_notice = None;
                 }
@@ -461,7 +482,26 @@ impl GpuTerminalView {
             self.selection = None;
             self.refresh_search();
             cx.notify();
+        } else if self.remote_ctx.is_some() {
+            self.spawn_remote_tab(true, cx);
         }
+    }
+
+    fn reconnect_remote(&mut self, cx: &mut Context<Self>) {
+        if self.remote_ctx.is_none() {
+            return;
+        }
+        let active_id = self
+            .tabs
+            .lock()
+            .ok()
+            .and_then(|mgr| mgr.active_tab_id().map(str::to_string));
+        if let Some(tab_id) = active_id
+            && let Ok(mut mgr) = self.tabs.lock()
+        {
+            mgr.close_tab(&tab_id);
+        }
+        self.spawn_remote_tab(true, cx);
     }
 
     fn current_grid_dims(&self) -> (usize, usize) {
@@ -584,27 +624,45 @@ impl GpuTerminalView {
                 self.search_matches.clear();
                 self.active_match_index = None;
             }
+            cx.stop_propagation();
             cx.notify();
             return;
         }
 
-        // Route typing to inline search bar when open
+        // Route typing and clipboard paste to inline search bar when open
         if self.search_open {
             if lower_key == "escape" {
                 self.search_open = false;
                 self.search_matches.clear();
                 self.active_match_index = None;
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
             if lower_key == "enter" {
                 self.step_search(!ks.modifiers.shift, cx);
+                cx.stop_propagation();
                 return;
             }
             if lower_key == "backspace" {
                 self.search_query.pop();
                 self.refresh_search();
+                cx.stop_propagation();
                 cx.notify();
+                return;
+            }
+            if cmd_or_ctrl && lower_key == "v" {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    let cleaned = text.replace(['\r', '\n'], " ");
+                    if !cleaned.is_empty() {
+                        self.search_query.push_str(&cleaned);
+                        self.refresh_search();
+                        cx.notify();
+                    }
+                }
+                cx.stop_propagation();
                 return;
             }
             if !cmd_or_ctrl
@@ -613,16 +671,35 @@ impl GpuTerminalView {
             {
                 self.search_query.push_str(ch);
                 self.refresh_search();
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
+            // Never fall through to the live PTY while search bar is open.
+            if !ks.modifiers.platform {
+                cx.stop_propagation();
+            }
+            return;
         }
 
         // Clipboard Copy: Cmd+C, Ctrl+Shift+C, or Ctrl+C when selection is active
-        let is_copy_shortcut = (ks.modifiers.platform && lower_key == "c")
-            || (ks.modifiers.control && ks.modifiers.shift && lower_key == "c")
-            || (ks.modifiers.control && lower_key == "c" && self.selection.is_some());
-        if is_copy_shortcut && self.copy_selection(cx) {
+        if ks.modifiers.platform && lower_key == "c" {
+            if self.copy_selection(cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if ks.modifiers.control && ks.modifiers.shift && lower_key == "c" {
+            self.copy_selection(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if ks.modifiers.control
+            && lower_key == "c"
+            && self.selection.is_some()
+            && self.copy_selection(cx)
+        {
+            cx.stop_propagation();
             return;
         }
 
@@ -631,6 +708,13 @@ impl GpuTerminalView {
             || (ks.modifiers.control && lower_key == "v");
         if is_paste_shortcut {
             self.paste_from_clipboard(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Never forward macOS Cmd+<key> (platform modifier) into the PTY so app shortcuts
+        // (Cmd+K, Cmd+B, Cmd+N, Cmd+Q, etc.) remain untouched and never leak raw letters.
+        if ks.modifiers.platform {
             return;
         }
 
@@ -640,6 +724,7 @@ impl GpuTerminalView {
                 let (_, rows) = self.current_grid_dims();
                 mgr.scroll_active_lines(rows.max(1) as i32);
             }
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -648,11 +733,12 @@ impl GpuTerminalView {
                 let (_, rows) = self.current_grid_dims();
                 mgr.scroll_active_lines(-(rows.max(1) as i32));
             }
+            cx.stop_propagation();
             cx.notify();
             return;
         }
 
-        // Normal VT key encoding
+        // Normal VT key encoding (including Ctrl+K / Ctrl+B / Ctrl+N / Ctrl+C / etc.)
         if let Some(bytes) = encode_key_input(
             &lower_key,
             ks.modifiers.control,
@@ -664,6 +750,7 @@ impl GpuTerminalView {
                 let _ = mgr.write_active(&bytes);
             }
             self.selection = None;
+            cx.stop_propagation();
             cx.notify();
         }
     }
@@ -680,8 +767,8 @@ fn paint_terminal(
     cx: &mut App,
 ) {
     let snapshot = &data.snapshot;
-    let base_bg = rgb_to_hsla(DEFAULT_BG);
-    window.paint_quad(fill(bounds, base_bg));
+    let colors = data.colors;
+    window.paint_quad(fill(bounds, colors.base_bg));
 
     let origin_x = f32::from(bounds.origin.x) + PADDING_PX;
     let origin_y = f32::from(bounds.origin.y) + PADDING_PX;
@@ -690,10 +777,6 @@ fn paint_terminal(
     let mono_regular = font("monospace");
     let font_size = px(FONT_SIZE_PX);
     let line_height = px(CELL_HEIGHT_PX);
-
-    let selection_bg = hsla(0.57, 0.85, 0.56, 0.32);
-    let match_bg = hsla(0.13, 0.90, 0.55, 0.28);
-    let active_match_bg = hsla(0.08, 0.95, 0.55, 0.55);
 
     for (row_idx, row) in snapshot.grid.iter().enumerate() {
         let y = origin_y + (row_idx as f32) * CELL_HEIGHT_PX;
@@ -713,7 +796,7 @@ fn paint_terminal(
                 .selection
                 .is_some_and(|sel| sel.contains(row_idx, col_idx))
             {
-                window.paint_quad(fill(cell_rect, selection_bg));
+                window.paint_quad(fill(cell_rect, colors.selection_bg));
             }
         }
 
@@ -727,9 +810,9 @@ fn paint_terminal(
                     let w = ((end_col - start_col) as f32) * CELL_WIDTH_PX;
                     let rect = Bounds::new(point(px(x), px(y)), size(px(w), line_height));
                     let fill_color = if data.active_match_index == Some(idx) {
-                        active_match_bg
+                        colors.active_match_bg
                     } else {
-                        match_bg
+                        colors.match_bg
                     };
                     window.paint_quad(fill(rect, fill_color));
                 }
@@ -744,7 +827,11 @@ fn paint_terminal(
             let start_len = row_text.len();
             row_text.push(cell.c);
             let char_bytes = row_text.len() - start_len;
-            let color = rgb_to_hsla(cell.fg);
+            let color = if cell.fg == DEFAULT_FG {
+                colors.base_fg
+            } else {
+                rgb_to_hsla(cell.fg)
+            };
             let want_weight = if cell.bold {
                 FontWeight::BOLD
             } else {
@@ -822,9 +909,7 @@ fn paint_terminal(
             point(px(cx_px), px(cy_px)),
             size(px(CELL_WIDTH_PX), line_height),
         );
-        let mut cursor_color = rgb_to_hsla(DEFAULT_CURSOR);
-        cursor_color.a = 0.65;
-        window.paint_quad(fill(cursor_rect, cursor_color));
+        window.paint_quad(fill(cursor_rect, colors.cursor_color));
     }
 }
 
@@ -836,13 +921,30 @@ impl Focusable for GpuTerminalView {
 
 impl Render for GpuTerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let bar_bg = theme.secondary;
-        let muted = theme.muted_foreground;
-        let primary = theme.primary;
-        let green = theme.green;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let dark_palette = MangosteenColorPalette::plum_dark();
+        let border = p.border.to_hsla();
+        let bar_bg = p.surface_sunken.to_hsla();
+        let fg = p.text_primary.to_hsla();
+        let muted = p.text_secondary.to_hsla();
+        let tertiary = p.text_tertiary.to_hsla();
+        let brand = p.brand.to_hsla();
+        let green = p.success.raw.to_hsla();
         let is_focused = self.focus_handle.is_focused(window);
+
+        let paint_colors = TerminalThemeColors {
+            base_bg: if tokens.mode.is_dark() {
+                p.surface_navigator.to_hsla()
+            } else {
+                dark_palette.surface_paper.to_hsla()
+            },
+            base_fg: dark_palette.text_primary.to_hsla(),
+            selection_bg: p.brand.with_alpha(0.32).to_hsla(),
+            match_bg: p.warning.raw.with_alpha(0.28).to_hsla(),
+            active_match_bg: p.warning.raw.with_alpha(0.58).to_hsla(),
+            cursor_color: dark_palette.brand.with_alpha(0.75).to_hsla(),
+        };
 
         let (tabs, active_id, is_full) = self
             .tabs
@@ -856,6 +958,14 @@ impl Render for GpuTerminalView {
             })
             .unwrap_or_else(|_| (Vec::new(), None, false));
 
+        let active_disconnected = active_id.as_deref().is_some_and(|aid| {
+            tabs.iter()
+                .find(|t| t.id == aid)
+                .is_some_and(|t| !matches!(t.status, TerminalTabStatus::Running))
+        });
+        let show_remote_reconnect =
+            self.remote_ctx.is_some() && (active_disconnected || tabs.is_empty());
+
         let tabs_for_canvas = Arc::clone(&self.tabs);
         let bounds_for_canvas = Arc::clone(&self.canvas_bounds);
         let selection_for_canvas = self.selection;
@@ -864,9 +974,9 @@ impl Render for GpuTerminalView {
 
         v_flex()
             .size_full()
-            .rounded_md()
+            .rounded(px(tokens.radius.panel))
             .border_1()
-            .border_color(if is_focused { primary } else { border })
+            .border_color(if is_focused { brand } else { border })
             .overflow_hidden()
             // Tab strip & controls
             .child(
@@ -879,6 +989,7 @@ impl Render for GpuTerminalView {
                     .border_color(border)
                     .justify_between()
                     .items_center()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         h_flex()
@@ -892,7 +1003,7 @@ impl Render for GpuTerminalView {
                                 let dot_color = match tab.status {
                                     TerminalTabStatus::Running => green,
                                     TerminalTabStatus::Exited(_) | TerminalTabStatus::Detached => {
-                                        muted
+                                        tertiary
                                     }
                                 };
 
@@ -902,40 +1013,72 @@ impl Render for GpuTerminalView {
                                     .gap_1p5()
                                     .px_2()
                                     .py_0p5()
-                                    .rounded_sm()
+                                    .rounded(px(tokens.radius.sm))
+                                    .bg(if is_active {
+                                        p.surface_paper.to_hsla()
+                                    } else {
+                                        transparent_black()
+                                    })
                                     .border_1()
-                                    .border_color(if is_active { primary } else { border })
+                                    .border_color(if is_active { brand } else { border })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.select_tab(&tab_id_select, cx);
                                         window.focus(&this.focus_handle, cx);
                                     }))
                                     .child(div().size(px(6.0)).rounded_full().bg(dot_color))
-                                    .child(div().text_xs().child(tab.title.clone()))
                                     .child(
-                                        Button::new(SharedString::from(format!(
-                                            "mgs-term-close-{}",
-                                            tab.id
-                                        )))
-                                        .small()
-                                        .ghost()
-                                        .label("×")
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.close_tab(&tab_id_close, cx);
-                                            }),
-                                        ),
+                                        div()
+                                            .text_xs()
+                                            .text_color(if is_active { fg } else { muted })
+                                            .child(tab.title.clone()),
+                                    )
+                                    .child(
+                                        native_icon_button(
+                                            SharedString::from(format!(
+                                                "mgs-term-close-{}",
+                                                tab.id
+                                            )),
+                                            20.0,
+                                            false,
+                                            &tokens,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.close_tab(&tab_id_close, cx);
+                                        }))
+                                        .child(icon(
+                                            LucideIcon::X,
+                                            IconSize::Xs,
+                                            tertiary,
+                                        )),
                                     )
                             }))
                             .when(!is_full, |row| {
                                 row.child(
-                                    Button::new("mgs-term-new-tab")
-                                        .small()
-                                        .ghost()
-                                        .label("+")
+                                    native_icon_button("mgs-term-new-tab", 24.0, false, &tokens)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_new_tab(cx);
                                             window.focus(&this.focus_handle, cx);
-                                        })),
+                                        }))
+                                        .child(icon(LucideIcon::Plus, IconSize::Xs, muted)),
+                                )
+                            })
+                            .when(!tabs.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(tokens.radius.xs))
+                                        .text_xs()
+                                        .text_color(if is_full {
+                                            p.warning.text.to_hsla()
+                                        } else {
+                                            tertiary
+                                        })
+                                        .child(format!(
+                                            "{}/{}",
+                                            tabs.len(),
+                                            MAX_TERMINALS_PER_TASK
+                                        )),
                                 )
                             }),
                     )
@@ -943,8 +1086,21 @@ impl Render for GpuTerminalView {
                         h_flex()
                             .items_center()
                             .gap_1()
+                            .flex_wrap()
                             .when_some(self.status_notice.clone(), |row, msg| {
-                                row.child(div().text_xs().text_color(muted).child(msg))
+                                row.child(div().text_xs().text_color(muted).truncate().child(msg))
+                            })
+                            .when(show_remote_reconnect, |row| {
+                                row.child(
+                                    Button::new("mgs-term-reconnect")
+                                        .small()
+                                        .outline()
+                                        .label("重连")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.reconnect_remote(cx);
+                                            window.focus(&this.focus_handle, cx);
+                                        })),
+                                )
                             })
                             .child(
                                 Button::new("mgs-term-search-toggle")
@@ -983,7 +1139,7 @@ impl Render for GpuTerminalView {
             // Optional incremental search bar
             .when(self.search_open, |col| {
                 let match_summary = if self.search_matches.is_empty() {
-                    "0 matches".to_string()
+                    "0 项匹配".to_string()
                 } else {
                     format!(
                         "{}/{}",
@@ -1002,10 +1158,10 @@ impl Render for GpuTerminalView {
                         .justify_between()
                         .items_center()
                         .gap_2()
-                        .child(div().text_xs().child(format!(
-                            "Search: {} ({match_summary})",
+                        .child(div().text_xs().text_color(fg).truncate().child(format!(
+                            "查找：{} ({match_summary})",
                             if self.search_query.is_empty() {
-                                "type to filter…"
+                                "直接键入或粘贴关键词…"
                             } else {
                                 self.search_query.as_str()
                             }
@@ -1013,11 +1169,12 @@ impl Render for GpuTerminalView {
                         .child(
                             h_flex()
                                 .gap_1()
+                                .flex_shrink_0()
                                 .child(
                                     Button::new("mgs-term-search-prev")
                                         .small()
                                         .ghost()
-                                        .label("Prev")
+                                        .label("上一处")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.step_search(false, cx);
                                         })),
@@ -1026,28 +1183,64 @@ impl Render for GpuTerminalView {
                                     Button::new("mgs-term-search-next")
                                         .small()
                                         .ghost()
-                                        .label("Next")
+                                        .label("下一处")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.step_search(true, cx);
                                         })),
                                 )
                                 .child(
-                                    Button::new("mgs-term-search-close")
-                                        .small()
-                                        .ghost()
-                                        .label("×")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.search_open = false;
-                                            this.search_matches.clear();
-                                            this.active_match_index = None;
-                                            cx.notify();
-                                        })),
+                                    native_icon_button(
+                                        "mgs-term-search-close",
+                                        24.0,
+                                        false,
+                                        &tokens,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_open = false;
+                                        this.search_matches.clear();
+                                        this.active_match_index = None;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(
+                                        LucideIcon::X,
+                                        IconSize::Xs,
+                                        muted,
+                                    )),
                                 ),
                         ),
                 )
             })
-            // GPU Terminal Canvas
-            .child(
+            // GPU Terminal Canvas OR Empty-State CTA when all tabs are closed
+            .child(if tabs.is_empty() {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .bg(p.surface_paper.to_hsla())
+                    .child(empty_state(
+                        icon(LucideIcon::Terminal, IconSize::Md, tertiary).into_any_element(),
+                        self.status_notice
+                            .clone()
+                            .unwrap_or_else(|| "暂无打开的终端标签".to_string()),
+                        Some(
+                            Button::new("mgs-term-empty-new")
+                                .primary()
+                                .small()
+                                .label(if self.remote_ctx.is_some() {
+                                    "连接远端终端"
+                                } else {
+                                    "新建终端"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_new_tab(cx);
+                                    window.focus(&this.focus_handle, cx);
+                                }))
+                                .into_any_element(),
+                        ),
+                        &tokens,
+                    ))
+                    .into_any_element()
+            } else {
                 div()
                     .id("mgs-gpu-terminal-canvas")
                     .flex_1()
@@ -1096,12 +1289,14 @@ impl Render for GpuTerminalView {
                     )
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
                         let delta_y = f32::from(ev.delta.pixel_delta(px(CELL_HEIGHT_PX)).y);
-                        let lines = (delta_y / CELL_HEIGHT_PX).round() as i32;
-                        if lines != 0
-                            && let Ok(mgr) = this.tabs.lock()
-                        {
-                            mgr.scroll_active_lines(lines);
-                            cx.notify();
+                        this.scroll_accumulator_px += delta_y;
+                        let lines = (this.scroll_accumulator_px / CELL_HEIGHT_PX).trunc() as i32;
+                        if lines != 0 {
+                            this.scroll_accumulator_px -= (lines as f32) * CELL_HEIGHT_PX;
+                            if let Ok(mgr) = this.tabs.lock() {
+                                mgr.scroll_active_lines(lines);
+                                cx.notify();
+                            }
                         }
                     }))
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
@@ -1134,6 +1329,7 @@ impl Render for GpuTerminalView {
                                     selection: selection_for_canvas,
                                     search_matches: matches_for_canvas.clone(),
                                     active_match_index: active_match_for_canvas,
+                                    colors: paint_colors,
                                 }
                             },
                             move |bounds, paint_data, window, cx| {
@@ -1141,7 +1337,8 @@ impl Render for GpuTerminalView {
                             },
                         )
                         .size_full(),
-                    ),
-            )
+                    )
+                    .into_any_element()
+            })
     }
 }

@@ -61,12 +61,35 @@ pub struct TrayStatus {
     pub detail: String,
 }
 
-/// Formats shortcut strings using native macOS glyphs (`⌘⇧M`) while preserving Windows/Linux labels.
+/// Formats shortcut strings using native macOS glyphs (`⌘⇧M`) or readable Windows/Linux labels (`Ctrl+Shift+M`).
 #[must_use]
 pub fn format_shortcut_for_os(shortcut: &str, is_macos: bool) -> String {
     let trimmed = shortcut.trim();
-    if !is_macos || trimmed.is_empty() {
-        return trimmed.to_string();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if !is_macos {
+        let mut parts = Vec::new();
+        for raw in trimmed.split('+') {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let lower = token.to_ascii_lowercase();
+            let formatted = match lower.as_str() {
+                "commandorcontrol" | "cmdorctrl" | "control" | "ctrl" => "Ctrl".to_string(),
+                "command" | "cmd" | "super" | "meta" => "Super".to_string(),
+                "shift" => "Shift".to_string(),
+                "alt" | "option" => "Alt".to_string(),
+                "enter" | "return" => "Enter".to_string(),
+                "escape" | "esc" => "Esc".to_string(),
+                "space" => "Space".to_string(),
+                _ if token.len() == 1 => token.to_ascii_uppercase(),
+                _ => token.to_string(),
+            };
+            parts.push(formatted);
+        }
+        return parts.join("+");
     }
     let mut out = String::new();
     for raw in trimmed.split('+') {

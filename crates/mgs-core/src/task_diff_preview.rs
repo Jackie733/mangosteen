@@ -210,14 +210,22 @@ pub struct ResolveTaskRevisionSourceOptions {
     pub sync_index: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GetTaskDiffOptions {
     pub sync_index: bool,
+    /// Optional diff scope: `"baseline"` (default), `"working_tree"`, or `"commit"`.
+    pub scope: Option<String>,
+    /// Commit SHA used when `scope == Some("commit")`.
+    pub commit: Option<String>,
 }
 
 impl Default for GetTaskDiffOptions {
     fn default() -> Self {
-        Self { sync_index: true }
+        Self {
+            sync_index: true,
+            scope: None,
+            commit: None,
+        }
     }
 }
 
@@ -912,20 +920,95 @@ pub async fn get_task_diff(
     let uses_live_working_tree = matches!(rev_source, TaskRevisionSource::Live { .. });
     let inspection = rev_source.inspection().clone();
 
+    let scope_norm = opts
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let commit_req = opts
+        .commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let mut base_branch = state.worktree.base_branch.clone();
     let (observation, diff_stats, base_head) = match &rev_source {
         TaskRevisionSource::Live { code_root, .. } => {
-            let obs = observe_git_changes(
-                code_root,
-                ObserveGitChangesOptions {
-                    since_head: inspection.base_head.clone(),
-                    include_diff: true,
-                    include_commits: true,
-                    ..Default::default()
-                },
-            )
-            .await?;
-            (obs, inspection.diff_stats, inspection.base_head.clone())
+            if scope_norm == Some("commit")
+                && let Some(commit_hash) = commit_req
+            {
+                let mut resolved = observe_commit_changes(
+                    code_root,
+                    commit_hash,
+                    ObserveCommitChangesOptions {
+                        include_diff: true,
+                        include_commits: false,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                if let Ok(meta_obs) = observe_git_changes(
+                    code_root,
+                    ObserveGitChangesOptions {
+                        since_head: inspection.base_head.clone(),
+                        include_diff: false,
+                        include_commits: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                {
+                    resolved.observation.commits = meta_obs.commits;
+                }
+                let bh = resolved
+                    .observation
+                    .baseline_head
+                    .clone()
+                    .or_else(|| inspection.base_head.clone());
+                (resolved.observation, resolved.diff_stats, bh)
+            } else if scope_norm == Some("working_tree") {
+                let mut obs = observe_git_changes(
+                    code_root,
+                    ObserveGitChangesOptions {
+                        since_head: None,
+                        include_diff: true,
+                        include_commits: false,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                if let Ok(meta_obs) = observe_git_changes(
+                    code_root,
+                    ObserveGitChangesOptions {
+                        since_head: inspection.base_head.clone(),
+                        include_diff: false,
+                        include_commits: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                {
+                    obs.commits = meta_obs.commits;
+                }
+                let stats = TaskDiffStats {
+                    files_changed: obs.files.len() as u64,
+                    additions: obs.files.iter().filter_map(|f| f.additions).sum(),
+                    deletions: obs.files.iter().filter_map(|f| f.deletions).sum(),
+                };
+                (obs, stats, inspection.base_head.clone())
+            } else {
+                let obs = observe_git_changes(
+                    code_root,
+                    ObserveGitChangesOptions {
+                        since_head: inspection.base_head.clone(),
+                        include_diff: true,
+                        include_commits: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                (obs, inspection.diff_stats, inspection.base_head.clone())
+            }
         }
         other => {
             base_branch = state
@@ -942,9 +1025,14 @@ pub async fn get_task_diff(
                 .or_else(|| state.worktree.base_branch.clone());
             match other {
                 TaskRevisionSource::Commit { commit_hash, .. } => {
+                    let target_hash = if scope_norm == Some("commit") {
+                        commit_req.unwrap_or(commit_hash.as_str())
+                    } else {
+                        commit_hash.as_str()
+                    };
                     let resolved = observe_commit_changes(
                         &base,
-                        commit_hash,
+                        target_hash,
                         ObserveCommitChangesOptions {
                             include_diff: true,
                             include_commits: true,

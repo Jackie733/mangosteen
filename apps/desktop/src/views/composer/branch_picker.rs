@@ -415,6 +415,26 @@ impl BranchWorkspacePickerModel {
         }
     }
 
+    /// Returns all filtered branches flattened in display order (`pinned_local`, `other_local`, `remote`).
+    #[must_use]
+    pub fn flat_filtered_options(&self) -> Vec<ProjectBranchOption> {
+        let buckets = self.filtered_buckets();
+        buckets
+            .pinned_local
+            .into_iter()
+            .chain(buckets.other_local)
+            .chain(buckets.remote)
+            .collect()
+    }
+
+    /// Returns `true` if `item` matches the active branch selection.
+    #[must_use]
+    pub fn is_selected(&self, item: &ProjectBranchOption) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|s| s.branch == item.name && s.branch_source == item.source)
+    }
+
     #[must_use]
     pub fn trigger_label(&self) -> String {
         if let Some(sel) = &self.selection {
