@@ -1,6 +1,9 @@
 //! On-demand lazy `HtmlSandboxPreview` powered by `gpui-webview` (`wry`).
 
 pub mod html_sandbox;
+pub mod live_model;
+#[cfg(feature = "gui")]
+pub mod live_view;
 pub mod slots;
 #[cfg(feature = "gui")]
 pub mod view;
@@ -19,6 +22,14 @@ pub use html_sandbox::{
     parse_sandbox_bridge_value, sandbox_origin_for, sandbox_url, sandbox_url_for,
     serialize_js_string, strip_unsafe_document_directives,
 };
+pub use live_model::{
+    LiveConsoleEntry, LiveConsoleLevel, LiveDrawerTab, LivePickedElement, LivePreviewIpcEvent,
+    LivePreviewModel, LiveViewportPreset, LiveZoomPreset, MAX_LIVE_CONSOLE_ENTRIES,
+    build_live_preview_init_script, format_console_errors_chip, format_picked_element_chip,
+    format_server_log_error_chip, normalize_preview_navigation_url, parse_live_preview_ipc,
+};
+#[cfg(feature = "gui")]
+pub use live_view::{LivePreviewEvent, LivePreviewView};
 pub use slots::{
     EvictionCallback, MAX_ACTIVE_SANDBOX_SLOTS, SandboxSlotManager, SharedSandboxSlots,
 };

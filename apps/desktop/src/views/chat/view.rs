@@ -11,6 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -24,7 +25,7 @@ use crate::state::{DesktopAppController, DesktopUiSnapshot, RightPanelTab, Updat
 use crate::theme::ui_kit::{
     BannerTone, IconSize, action_menu_item, brand_mark_themed, composer_card_shadows,
     conditional_banner, empty_state, floating_popover_shell, floating_shadows, hairline_divider,
-    icon, native_icon_button, status_pill, worklog_summary_row,
+    icon, native_icon_button, status_dot, status_pill, worklog_summary_row,
 };
 use crate::theme::{
     MangosteenThemeGlobal, MangosteenThemeTokens, model_vendor_icon, resolve_model_vendor,
@@ -1471,6 +1472,119 @@ impl ChatStageView {
                                     )
                                 }),
                         )
+                    })
+                    .when(!header.is_general && !header.is_closed, |row| {
+                        let preview_status = self.controller.cached_task_preview(
+                            self.snapshot.navigation.selected_profile_id.as_deref(),
+                            self.snapshot
+                                .navigation
+                                .selected_project_id
+                                .as_deref()
+                                .unwrap_or(""),
+                            self.snapshot
+                                .navigation
+                                .selected_task_id
+                                .as_deref()
+                                .unwrap_or(""),
+                        );
+                        match preview_status.as_ref().map(|s| s.state.as_str()) {
+                            Some("running") => {
+                                let port_label = preview_status
+                                    .as_ref()
+                                    .and_then(|s| s.port)
+                                    .map(|pt| format!(":{pt}"))
+                                    .unwrap_or_else(|| "预览中".to_string());
+                                row.child(
+                                    h_flex()
+                                        .id("chat-action-live-preview")
+                                        .h(px(26.0))
+                                        .px_2()
+                                        .gap_1p5()
+                                        .rounded(px(r.sm))
+                                        .bg(p.success.soft.to_hsla())
+                                        .items_center()
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("打开运行中的实时应用预览 (⌘5)")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.controller.open_live_preview_tab();
+                                            cx.notify();
+                                        }))
+                                        .child(status_dot(p.success.raw.to_hsla(), None))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.success.text.to_hsla())
+                                                .child(port_label),
+                                        ),
+                                )
+                            }
+                            Some("starting") => row.child(
+                                h_flex()
+                                    .id("chat-action-live-preview")
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .gap_1p5()
+                                    .rounded(px(r.sm))
+                                    .bg(p.warning.soft.to_hsla())
+                                    .items_center()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("查看预览服务启动进度").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.open_live_preview_tab();
+                                        cx.notify();
+                                    }))
+                                    .child(status_dot(p.warning.raw.to_hsla(), None))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.warning.text.to_hsla())
+                                            .child("启动中"),
+                                    ),
+                            ),
+                            Some("failed") => row.child(
+                                h_flex()
+                                    .id("chat-action-live-preview")
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .gap_1p5()
+                                    .rounded(px(r.sm))
+                                    .bg(p.danger.soft.to_hsla())
+                                    .items_center()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("预览服务启动失败，点击查看日志")
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.open_live_preview_tab();
+                                        cx.notify();
+                                    }))
+                                    .child(status_dot(p.danger.raw.to_hsla(), None))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.danger.text.to_hsla())
+                                            .child("预览异常"),
+                                    ),
+                            ),
+                            _ => row.child(
+                                native_icon_button("chat-action-live-preview", 28.0, false, tokens)
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("实时应用预览 (Dev Server · ⌘5)")
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.open_live_preview_tab();
+                                        cx.notify();
+                                    }))
+                                    .child(icon(LucideIcon::Play, IconSize::Sm, text_secondary)),
+                            ),
+                        }
                     })
                     .when(!header.promoted_to.is_empty(), |row| {
                         row.children(header.promoted_to.iter().enumerate().map(|(ix, rec)| {

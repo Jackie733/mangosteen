@@ -108,6 +108,71 @@ pub struct PlanQuoteDraft {
     pub text: String,
 }
 
+/// Active sub-mode inside `RightPanelTab::SandboxPreview`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewSubMode {
+    /// Live Dev Server running in the task's Git worktree (`PreviewManager`).
+    #[default]
+    LiveApp,
+    /// Static HTML / Mermaid artifact generated in conversation (`SandboxPreviewView`).
+    Artifact,
+}
+
+/// Source category for structured live-preview context chips attached to Composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewContextKind {
+    /// Visual Element Picker selection (DOM selector + text + bounds + key computed styles).
+    Element,
+    /// Captured browser console error / uncaught exception / failed network request.
+    ConsoleError,
+    /// Dev Server stdout/stderr failure log excerpt.
+    ServerLog,
+}
+
+/// Removable context chip captured from Live Preview and injected into the next Composer turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewContextChip {
+    pub id: String,
+    pub kind: PreviewContextKind,
+    /// Short chip label shown in Composer (e.g. `button.cta-primary` or `TypeError: ...`).
+    pub label: String,
+    /// Structured markdown block prepended to the outgoing agent prompt.
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub created_at: i64,
+}
+
+/// Live Dev Server preview status snapshot for a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPreviewStatusSummary {
+    /// `"idle" | "starting" | "running" | "failed" | "stopped"`
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Reachable URL resolved for the desktop client (local or remote host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default)]
+    pub idle_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_loopback_warning: Option<String>,
+}
+
 /// Inline code-review comment attached to a specific file/line in a task's diff.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

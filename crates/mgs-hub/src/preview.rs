@@ -200,33 +200,70 @@ pub fn extract_candidate_ports_from_line(raw_line: &str) -> Vec<u16> {
     ports
 }
 
-/// Zero-config preview command detector: inspects `package.json` for a `dev` script and picks the
-/// repository's package manager based on lockfiles (`bun`, `pnpm`, `yarn`, fallback `npm`).
+/// Zero-config preview command detector: inspects `package.json` for a `dev` script (or web
+/// `start` script) and picks the repository's package manager based on lockfiles (`bun`, `pnpm`,
+/// `yarn`, fallback `npm`), then falls back to Django `manage.py` or a root static `index.html`.
 pub fn detect_default_preview_command(code_root: &Path) -> Option<String> {
     let pkg_path = code_root.join("package.json");
-    let raw = std::fs::read_to_string(&pkg_path).ok()?;
-    if raw.len() > 512 * 1024 {
-        return None;
+    if let Ok(raw) = std::fs::read_to_string(&pkg_path)
+        && raw.len() <= 512 * 1024
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        && let Some(scripts) = parsed.get("scripts").and_then(Value::as_object)
+    {
+        let pm_run = |script: &str| -> String {
+            if code_root.join("bun.lock").exists() || code_root.join("bun.lockb").exists() {
+                format!("bun run {script}")
+            } else if code_root.join("pnpm-lock.yaml").exists() {
+                format!("pnpm run {script}")
+            } else if code_root.join("yarn.lock").exists() {
+                format!("yarn {script}")
+            } else {
+                format!("npm run {script}")
+            }
+        };
+
+        if let Some(dev_script) = scripts.get("dev").and_then(Value::as_str)
+            && !dev_script.trim().is_empty()
+        {
+            return Some(pm_run("dev"));
+        }
+
+        if let Some(start_script) = scripts.get("start").and_then(Value::as_str) {
+            let lower = start_script.trim().to_ascii_lowercase();
+            let looks_like_web_dev = [
+                "vite",
+                "next ",
+                "astro",
+                "react-scripts",
+                "webpack",
+                "parcel",
+                "nuxt",
+                "svelte",
+                "ng serve",
+                "storybook",
+                "expo",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle));
+            if looks_like_web_dev {
+                return Some(pm_run("start"));
+            }
+        }
     }
-    let parsed: Value = serde_json::from_str(&raw).ok()?;
-    let dev_script = parsed
-        .get("scripts")
-        .and_then(|s| s.get("dev"))
-        .and_then(Value::as_str)?
-        .trim();
-    if dev_script.is_empty() {
-        return None;
+
+    if code_root.join("manage.py").is_file() {
+        #[cfg(windows)]
+        return Some("python manage.py runserver 127.0.0.1:%PORT%".to_string());
+        #[cfg(not(windows))]
+        return Some("python3 manage.py runserver 127.0.0.1:$PORT".to_string());
     }
-    if code_root.join("bun.lock").exists() || code_root.join("bun.lockb").exists() {
-        return Some("bun run dev".to_string());
+    if code_root.join("index.html").is_file() {
+        #[cfg(windows)]
+        return Some("python -m http.server %PORT% --bind 127.0.0.1".to_string());
+        #[cfg(not(windows))]
+        return Some("python3 -m http.server $PORT --bind 127.0.0.1".to_string());
     }
-    if code_root.join("pnpm-lock.yaml").exists() {
-        return Some("pnpm run dev".to_string());
-    }
-    if code_root.join("yarn.lock").exists() {
-        return Some("yarn dev".to_string());
-    }
-    Some("npm run dev".to_string())
+    None
 }
 
 pub fn format_preview_url(host: &str, port: u16) -> String {
@@ -1705,6 +1742,30 @@ impl PreviewManager {
         } else {
             None
         }
+    }
+
+    /// Lists all currently active (`Starting` or `Running`) sandbox preview servers across tasks,
+    /// sorted newest-first.
+    pub fn list_active_previews(&self) -> Vec<SandboxPreviewInfo> {
+        let entries = self
+            .inner
+            .entries
+            .lock()
+            .expect("preview entries lock poisoned");
+        let mut out = Vec::new();
+        for entry in entries.values() {
+            let st = entry.lock().expect("preview entry lock poisoned");
+            if matches!(
+                st.state,
+                SandboxPreviewState::Starting | SandboxPreviewState::Running
+            ) && (st.state == SandboxPreviewState::Starting
+                || st.pid.is_some_and(is_process_alive))
+            {
+                out.push(st.to_snapshot());
+            }
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.started_at));
+        out
     }
 
     pub fn stop_all(&self) {

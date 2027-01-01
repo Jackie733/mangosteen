@@ -79,9 +79,9 @@ use super::local_hub::{LocalHubOptions, LocalHubStack};
 use super::types::{
     ActiveView, AnswerElicitationRequest, ComposerDraft, ConsultTaskRequest, CreateTaskRequest,
     DesktopUiChange, DesktopUiSnapshot, DiffReviewComment, HubProfileView, LastBranchChoice,
-    LastModelChoice, NavigationState, PlanQuoteDraft, RewindExecuteRequest, RightPanelTab,
-    SaveProfileInput, SearchResultItem, SendTurnRequest, SettingsSection, TaskFilter,
-    UpdateTaskMetaRequest,
+    LastModelChoice, NavigationState, PlanQuoteDraft, PreviewContextChip, PreviewContextKind,
+    PreviewSubMode, RewindExecuteRequest, RightPanelTab, SaveProfileInput, SearchResultItem,
+    SendTurnRequest, SettingsSection, TaskFilter, TaskPreviewStatusSummary, UpdateTaskMetaRequest,
 };
 
 /// Resolves the app bundle resource directory containing optional `seed/mgs-seed` binaries:
@@ -202,6 +202,7 @@ pub struct DeviceOpState {
 #[derive(Default)]
 struct DesktopUiStateInner {
     navigation: NavigationState,
+    preview_sub_mode: PreviewSubMode,
     theme_mode: MangosteenThemeMode,
     motion_preference: MotionPreference,
     oob_state: OobStateSnapshot,
@@ -210,6 +211,8 @@ struct DesktopUiStateInner {
     last_model_by_project: HashMap<(String, String), LastModelChoice>,
     last_branch_by_project: HashMap<(String, String), LastBranchChoice>,
     diff_comments_by_task: HashMap<(String, String, String), Vec<DiffReviewComment>>,
+    preview_contexts_by_task: HashMap<(String, String, String), Vec<PreviewContextChip>>,
+    preview_status_by_task: HashMap<(String, String, String), TaskPreviewStatusSummary>,
     device_ops: HashMap<String, DeviceOpState>,
     last_stream_flush_ms: i64,
 }
@@ -723,6 +726,11 @@ impl DesktopAppController {
                 | "diff_comment_added"
                 | "diff_comment_removed"
                 | "diff_comments_cleared"
+                | "preview_sub_mode"
+                | "preview_context_added"
+                | "preview_context_removed"
+                | "preview_contexts_cleared"
+                | "preview_status_updated"
         );
         let touches_elicitation = matches!(
             reason_str.as_str(),
@@ -2109,6 +2117,490 @@ impl DesktopAppController {
         self.notify_ui_changed("diff_comments_cleared");
     }
 
+    // -------------------------------------------------------------------------
+    // Live Dev Server Preview & Interactive Context Chips
+    // -------------------------------------------------------------------------
+
+    #[must_use]
+    pub fn preview_sub_mode(&self) -> PreviewSubMode {
+        self.inner
+            .ui_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .preview_sub_mode
+    }
+
+    pub fn set_preview_sub_mode(&self, mode: PreviewSubMode) {
+        {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if ui.preview_sub_mode == mode {
+                return;
+            }
+            ui.preview_sub_mode = mode;
+        }
+        self.notify_ui_changed("preview_sub_mode");
+    }
+
+    /// Opens the right inspector directly to the Live Dev Server preview tab.
+    pub fn open_live_preview_tab(&self) {
+        {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            ui.preview_sub_mode = PreviewSubMode::LiveApp;
+            ui.navigation.right_panel_tab = RightPanelTab::SandboxPreview;
+            ui.navigation.right_panel_open = true;
+        }
+        self.notify_ui_changed("preview_sub_mode");
+    }
+
+    /// Opens the right inspector directly to the static HTML/Mermaid artifact preview sub-mode.
+    pub fn open_artifact_preview_tab(&self) {
+        {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            ui.preview_sub_mode = PreviewSubMode::Artifact;
+            ui.navigation.right_panel_tab = RightPanelTab::SandboxPreview;
+            ui.navigation.right_panel_open = true;
+        }
+        self.notify_ui_changed("preview_sub_mode");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_preview_context(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+        kind: PreviewContextKind,
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        url: Option<String>,
+    ) -> PreviewContextChip {
+        let pid = self.effective_profile_id(profile_id);
+        let rid = self.runtime_id_for_profile(&pid);
+        let chip = PreviewContextChip {
+            id: format!("pv-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            kind,
+            label: label.into(),
+            detail: detail.into(),
+            url,
+            created_at: now_ms_i64(),
+        };
+        {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = ui
+                .preview_contexts_by_task
+                .entry((rid, project_id.to_string(), task_id.to_string()))
+                .or_default();
+            // Cap attached chips per task to 12 to prevent prompt bloat.
+            if entry.len() >= 12 {
+                entry.remove(0);
+            }
+            entry.push(chip.clone());
+        }
+        self.notify_ui_changed("preview_context_added");
+        chip
+    }
+
+    pub fn remove_preview_context(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+        chip_id: &str,
+    ) -> bool {
+        let pid = self.effective_profile_id(profile_id);
+        let rid = self.runtime_id_for_profile(&pid);
+        let removed = {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(list) = ui.preview_contexts_by_task.get_mut(&(
+                rid,
+                project_id.to_string(),
+                task_id.to_string(),
+            )) {
+                let before = list.len();
+                list.retain(|c| c.id != chip_id);
+                list.len() != before
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.notify_ui_changed("preview_context_removed");
+        }
+        removed
+    }
+
+    #[must_use]
+    pub fn list_preview_contexts(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+    ) -> Vec<PreviewContextChip> {
+        let pid = self.effective_profile_id(profile_id);
+        let rid = self.runtime_id_for_profile(&pid);
+        self.inner
+            .ui_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .preview_contexts_by_task
+            .get(&(rid, project_id.to_string(), task_id.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn clear_preview_contexts(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+    ) {
+        let pid = self.effective_profile_id(profile_id);
+        let rid = self.runtime_id_for_profile(&pid);
+        let existed = {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            ui.preview_contexts_by_task
+                .remove(&(rid, project_id.to_string(), task_id.to_string()))
+                .is_some()
+        };
+        if existed {
+            self.notify_ui_changed("preview_contexts_cleared");
+        }
+    }
+
+    #[must_use]
+    pub fn cached_task_preview(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+    ) -> Option<TaskPreviewStatusSummary> {
+        let pid = self.effective_profile_id(profile_id);
+        let rid = self.runtime_id_for_profile(&pid);
+        self.inner
+            .ui_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .preview_status_by_task
+            .get(&(rid, project_id.to_string(), task_id.to_string()))
+            .cloned()
+    }
+
+    fn store_cached_task_preview(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+        summary: TaskPreviewStatusSummary,
+    ) {
+        let pid = self.effective_profile_id(profile_id);
+        let rid = self.runtime_id_for_profile(&pid);
+        let changed = {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let key = (rid, project_id.to_string(), task_id.to_string());
+            let prev = ui.preview_status_by_task.get(&key);
+            if prev == Some(&summary) {
+                false
+            } else {
+                ui.preview_status_by_task.insert(key, summary);
+                true
+            }
+        };
+        if changed {
+            self.notify_ui_changed("preview_status_updated");
+        }
+    }
+
+    fn parse_preview_summary(
+        &self,
+        profile_id: Option<&str>,
+        response: &Value,
+    ) -> TaskPreviewStatusSummary {
+        let preview = response.get("preview").unwrap_or(response);
+        let state = preview
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("idle")
+            .to_string();
+        let port = preview
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok());
+        let raw_url = preview
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let command = preview
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let error = preview
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let log_tail = preview
+            .get("logTail")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let pid = preview
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let started_at = preview.get("startedAt").and_then(Value::as_i64);
+        let idle_timeout_ms = preview
+            .get("idleTimeoutMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(15 * 60 * 1000);
+
+        let (resolved_url, remote_loopback_warning) =
+            self.resolve_preview_url_for_profile(profile_id, raw_url.as_deref(), port);
+
+        TaskPreviewStatusSummary {
+            state,
+            port,
+            url: resolved_url,
+            command,
+            error,
+            log_tail,
+            pid,
+            started_at,
+            idle_timeout_ms,
+            remote_loopback_warning,
+        }
+    }
+
+    /// Resolves a preview URL for the target profile:
+    /// - Local/WSL profiles keep loopback URLs directly (`http://127.0.0.1:<port>`).
+    /// - Remote HTTP/SSH profiles rewrite loopback hosts to the remote Hub's host when possible
+    ///   and surface a clear hint when the dev server binds strictly to remote `127.0.0.1`.
+    fn resolve_preview_url_for_profile(
+        &self,
+        profile_id: Option<&str>,
+        raw_url: Option<&str>,
+        port: Option<u16>,
+    ) -> (Option<String>, Option<String>) {
+        let pid = self.effective_profile_id(profile_id);
+        let base_url = raw_url
+            .map(ToString::to_string)
+            .or_else(|| port.map(|p| format!("http://127.0.0.1:{p}")));
+        let Some(url_str) = base_url else {
+            return (None, None);
+        };
+        if self.is_local_profile(&pid) {
+            return (Some(url_str), None);
+        }
+        let profile = self.list_profiles().into_iter().find(|p| p.id == pid);
+        let Some(prof) = profile else {
+            return (Some(url_str), None);
+        };
+        if is_local_host_profile_kind(&prof.kind) {
+            return (Some(url_str), None);
+        }
+        let Ok(mut parsed) = url::Url::parse(&url_str) else {
+            return (Some(url_str), None);
+        };
+        let is_loopback = matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        );
+        if !is_loopback {
+            return (Some(url_str), None);
+        }
+        if let Ok(hub_url) = url::Url::parse(&prof.url)
+            && let Some(remote_host) = hub_url.host_str()
+            && !matches!(remote_host, "127.0.0.1" | "localhost" | "::1")
+        {
+            let _ = parsed.set_host(Some(remote_host));
+            let warning = Some(format!(
+                "远端设备「{}」的开发服务监听在回环端口，已尝试映射到 {}；若无法访问请在命令中绑定 --host 0.0.0.0 或配置 SSH 端口转发。",
+                prof.name, parsed
+            ));
+            return (Some(parsed.to_string()), warning);
+        }
+        let warning = Some(format!(
+            "远端设备「{}」使用隧道连接，若内嵌预览无法直连此端口，请使用外置端口转发或终端确认绑定地址。",
+            prof.name
+        ));
+        (Some(url_str), warning)
+    }
+
+    pub async fn get_task_preview(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<TaskPreviewStatusSummary, String> {
+        let path = with_project_query(
+            &format!("/api/tasks/{}/preview", encode_segment(task_id)),
+            project_id,
+        );
+        let res = self.request_json(profile_id, "GET", &path, None).await?;
+        let summary = self.parse_preview_summary(profile_id, &res);
+        self.store_cached_task_preview(profile_id, project_id, task_id, summary.clone());
+        Ok(summary)
+    }
+
+    pub async fn start_task_preview(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+        command_override: Option<String>,
+        persist: bool,
+    ) -> Result<TaskPreviewStatusSummary, String> {
+        // Optimistically mark Starting so TaskHeader and preview toolbar respond immediately.
+        let mut optimistic = self
+            .cached_task_preview(profile_id, project_id, task_id)
+            .unwrap_or_default();
+        optimistic.state = "starting".to_string();
+        optimistic.error = None;
+        if let Some(ref cmd) = command_override
+            && !cmd.trim().is_empty()
+        {
+            optimistic.command = cmd.trim().to_string();
+        }
+        self.store_cached_task_preview(profile_id, project_id, task_id, optimistic);
+
+        let path = with_project_query(
+            &format!("/api/tasks/{}/preview", encode_segment(task_id)),
+            project_id,
+        );
+        let mut body = serde_json::Map::new();
+        if let Some(cmd) = command_override
+            && !cmd.trim().is_empty()
+        {
+            body.insert("command".to_string(), Value::String(cmd.trim().to_string()));
+        }
+        if persist {
+            body.insert("persist".to_string(), Value::Bool(true));
+        }
+        match self
+            .request_json(profile_id, "POST", &path, Some(Value::Object(body)))
+            .await
+        {
+            Ok(res) => {
+                let summary = self.parse_preview_summary(profile_id, &res);
+                self.store_cached_task_preview(profile_id, project_id, task_id, summary.clone());
+                Ok(summary)
+            }
+            Err(err) => {
+                let mut failed = self
+                    .cached_task_preview(profile_id, project_id, task_id)
+                    .unwrap_or_default();
+                failed.state = "failed".to_string();
+                failed.error = Some(err.clone());
+                // Fetch latest log_tail if available on the backend after failure.
+                if let Ok(latest) = self.request_json(profile_id, "GET", &path, None).await {
+                    let parsed = self.parse_preview_summary(profile_id, &latest);
+                    if parsed.log_tail.is_some() {
+                        failed.log_tail = parsed.log_tail;
+                    }
+                    if parsed.error.is_some() {
+                        failed.error = parsed.error;
+                    }
+                }
+                self.store_cached_task_preview(profile_id, project_id, task_id, failed);
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn stop_task_preview(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<TaskPreviewStatusSummary, String> {
+        let path = with_project_query(
+            &format!("/api/tasks/{}/preview", encode_segment(task_id)),
+            project_id,
+        );
+        let res = self.request_json(profile_id, "DELETE", &path, None).await?;
+        let summary = self.parse_preview_summary(profile_id, &res);
+        self.store_cached_task_preview(profile_id, project_id, task_id, summary.clone());
+        Ok(summary)
+    }
+
+    pub async fn save_project_preview_command(
+        &self,
+        profile_id: Option<&str>,
+        project_id: &str,
+        command: Option<String>,
+    ) -> Result<(), String> {
+        let trimmed = command
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let path = with_project_query("/api/project", project_id);
+        let payload = json!({
+            "worktree": {
+                "previewCommand": trimmed,
+            }
+        });
+        self.request_json(profile_id, "PATCH", &path, Some(payload))
+            .await?;
+        Ok(())
+    }
+
+    /// Lists all active local Dev Server previews directly from the embedded `PreviewManager`.
+    #[must_use]
+    pub fn list_local_active_previews(&self) -> Vec<(String, TaskPreviewStatusSummary)> {
+        self.inner
+            .local_hub
+            .preview_manager()
+            .list_active_previews()
+            .into_iter()
+            .map(|info| {
+                let tid = info.task_id.clone();
+                let summary = TaskPreviewStatusSummary {
+                    state: info.state.as_str().to_string(),
+                    port: info.port,
+                    url: info.url,
+                    command: info.command,
+                    error: info.error,
+                    log_tail: info.log_tail,
+                    pid: info.pid,
+                    started_at: info.started_at,
+                    idle_timeout_ms: info.idle_timeout_ms,
+                    remote_loopback_warning: None,
+                };
+                (tid, summary)
+            })
+            .collect()
+    }
+
     /// Global search across all joined devices, projects, and open tasks (`⌘K`).
     #[must_use]
     pub fn search_global(&self, query: &str) -> Vec<SearchResultItem> {
@@ -2903,12 +3395,17 @@ impl DesktopAppController {
         let res = self.request_json(profile_id, "DELETE", &path, None).await?;
         let _ = self.clear_draft(profile_id, project_id, task_id);
         self.clear_diff_comments(profile_id, project_id, task_id);
+        self.clear_preview_contexts(profile_id, project_id, task_id);
         {
             let mut ui = self
                 .inner
                 .ui_state
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
+            let pid = self.effective_profile_id(profile_id);
+            let rid = self.runtime_id_for_profile(&pid);
+            ui.preview_status_by_task
+                .remove(&(rid, project_id.to_string(), task_id.to_string()));
             if ui.navigation.selected_task_id.as_deref() == Some(task_id) {
                 ui.navigation.selected_task_id = None;
                 ui.navigation.right_panel_open = false;
@@ -2947,10 +3444,12 @@ impl DesktopAppController {
         task_id: &str,
         req: SendTurnRequest,
     ) -> Result<Value, String> {
+        let preview_contexts = self.list_preview_contexts(profile_id, project_id, task_id);
         let assembled_text = compose_turn_text_with_context(
             &req.text,
             req.plan_quotes.as_deref(),
             req.diff_comments.as_deref(),
+            (!preview_contexts.is_empty()).then_some(preview_contexts.as_slice()),
         );
         let mut body = serde_json::Map::new();
         body.insert("text".into(), Value::String(assembled_text));
@@ -2991,7 +3490,11 @@ impl DesktopAppController {
             .local_hub
             .run_on_hub(async move { transport.send_turn(&proj, &tid, payload).await })
             .await?;
-        res.map_err(|e| e.to_string())
+        let ok = res.map_err(|e| e.to_string())?;
+        if !preview_contexts.is_empty() {
+            self.clear_preview_contexts(profile_id, project_id, task_id);
+        }
+        Ok(ok)
     }
 
     pub async fn consult_task(
@@ -5140,6 +5643,7 @@ fn compose_turn_text_with_context(
     base_text: &str,
     plan_quotes: Option<&[PlanQuoteDraft]>,
     diff_comments: Option<&[DiffReviewComment]>,
+    preview_contexts: Option<&[PreviewContextChip]>,
 ) -> String {
     let mut sections: Vec<String> = Vec::new();
     if let Some(quotes) = plan_quotes
@@ -5170,6 +5674,28 @@ fn compose_turn_text_with_context(
                 String::new()
             };
             buf.push_str(&format!("- `{}{range}`: {}\n", c.file_path, c.body.trim()));
+        }
+        sections.push(buf.trim_end().to_string());
+    }
+    if let Some(previews) = preview_contexts
+        && !previews.is_empty()
+    {
+        let mut buf = String::from("实时预览上下文（来自内嵌 Dev Server 预览）：\n");
+        for chip in previews {
+            let kind_tag = match chip.kind {
+                PreviewContextKind::Element => "页面元素",
+                PreviewContextKind::ConsoleError => "运行报错",
+                PreviewContextKind::ServerLog => "服务日志",
+            };
+            buf.push_str(&format!("### [{kind_tag}] {}\n", chip.label.trim()));
+            if let Some(url) = chip.url.as_deref().filter(|s| !s.trim().is_empty()) {
+                buf.push_str(&format!("- URL: `{}`\n", url.trim()));
+            }
+            let detail = chip.detail.trim();
+            if !detail.is_empty() {
+                buf.push_str(detail);
+                buf.push('\n');
+            }
         }
         sections.push(buf.trim_end().to_string());
     }
