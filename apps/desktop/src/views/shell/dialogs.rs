@@ -116,9 +116,7 @@ impl Render for GlobalSearchDialog {
         let surface = p.surface_floating.to_hsla();
         let border = p.border.to_hsla();
         let border_strong = p.border_strong.to_hsla();
-        let text_primary = p.text_primary.to_hsla();
         let text_tertiary = p.text_tertiary.to_hsla();
-        let brand_text = p.brand_text.to_hsla();
 
         v_flex()
             .w(px(600.0))
@@ -156,83 +154,98 @@ impl Render for GlobalSearchDialog {
                     ),
             )
             .child(
-                v_flex()
-                    .id("global-search-results")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .gap_0p5()
-                    .children(self.state.entries.iter().enumerate().map(|(idx, entry)| {
-                        let selected = idx == self.state.selected_index;
-                        let entry_clone = entry.clone();
-                        let (icon_name, title, subtitle) = match entry {
-                            GlobalSearchEntry::Result(item) => {
-                                let icon_kind = match item.kind.as_str() {
-                                    "device" => LucideIcon::Server,
-                                    "project" => LucideIcon::FolderGit2,
-                                    _ => LucideIcon::MessageSquare,
+                div().flex_1().min_h_0().w_full().p_2().child(
+                    uniform_list(
+                        "global-search-results",
+                        self.state.entries.len(),
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let tokens = current_tokens(cx);
+                            let p = tokens.palette;
+                            let text_primary = p.text_primary.to_hsla();
+                            let text_tertiary = p.text_tertiary.to_hsla();
+                            let brand_text = p.brand_text.to_hsla();
+                            let mut rows = Vec::with_capacity(range.len());
+                            for idx in range {
+                                let Some(entry) = this.state.entries.get(idx) else {
+                                    continue;
                                 };
-                                (icon_kind, item.title.clone(), item.subtitle.clone())
+                                let selected = idx == this.state.selected_index;
+                                let entry_clone = entry.clone();
+                                let (icon_name, title, subtitle) = match entry {
+                                    GlobalSearchEntry::Result(item) => {
+                                        let icon_kind = match item.kind.as_str() {
+                                            "device" => LucideIcon::Server,
+                                            "project" => LucideIcon::FolderGit2,
+                                            _ => LucideIcon::MessageSquare,
+                                        };
+                                        (icon_kind, item.title.clone(), item.subtitle.clone())
+                                    }
+                                    GlobalSearchEntry::Action(act) => (
+                                        LucideIcon::Zap,
+                                        act.label().to_string(),
+                                        "快捷操作".to_string(),
+                                    ),
+                                };
+                                rows.push(
+                                    native_list_row(
+                                        SharedString::from(format!("gsearch-row-{idx}")),
+                                        36.0,
+                                        selected,
+                                        &tokens,
+                                    )
+                                    .justify_between()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.selected_index = idx;
+                                        match entry_clone.clone() {
+                                            GlobalSearchEntry::Result(item) => {
+                                                cx.emit(GlobalSearchEvent::SelectResult(item))
+                                            }
+                                            GlobalSearchEntry::Action(act) => {
+                                                cx.emit(GlobalSearchEvent::RunAction(act))
+                                            }
+                                        }
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(icon(
+                                                icon_name,
+                                                IconSize::Sm,
+                                                if selected { brand_text } else { text_tertiary },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(if selected {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(text_primary)
+                                                    .truncate()
+                                                    .child(title),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .max_w(px(230.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(text_tertiary)
+                                            .truncate()
+                                            .child(subtitle),
+                                    )
+                                    .into_any_element(),
+                                );
                             }
-                            GlobalSearchEntry::Action(act) => (
-                                LucideIcon::Zap,
-                                act.label().to_string(),
-                                "快捷操作".to_string(),
-                            ),
-                        };
-
-                        native_list_row(
-                            SharedString::from(format!("gsearch-row-{idx}")),
-                            36.0,
-                            selected,
-                            &tokens,
-                        )
-                        .justify_between()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.selected_index = idx;
-                            match entry_clone.clone() {
-                                GlobalSearchEntry::Result(item) => {
-                                    cx.emit(GlobalSearchEvent::SelectResult(item))
-                                }
-                                GlobalSearchEntry::Action(act) => {
-                                    cx.emit(GlobalSearchEvent::RunAction(act))
-                                }
-                            }
-                        }))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .min_w_0()
-                                .flex_1()
-                                .child(icon(
-                                    icon_name,
-                                    IconSize::Sm,
-                                    if selected { brand_text } else { text_tertiary },
-                                ))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(if selected {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(text_primary)
-                                        .truncate()
-                                        .child(title),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(230.0))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(text_tertiary)
-                                .truncate()
-                                .child(subtitle),
-                        )
-                    })),
+                            rows
+                        }),
+                    )
+                    .size_full(),
+                ),
             )
             // Quiet keyboard navigation footer
             .child(

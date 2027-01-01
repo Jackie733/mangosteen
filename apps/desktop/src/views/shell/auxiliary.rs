@@ -109,7 +109,8 @@ impl QuickBarWindow {
             },
         );
 
-        let mut watch_rx = controller.subscribe_ui_changes();
+        // Domain-isolated subscription: NEVER wake QuickBar on 60Hz stream text deltas!
+        let mut watch_rx = controller.subscribe_workspace_changes();
         let watch_ctrl = Arc::clone(&controller);
         let watch_task = cx.spawn(async move |this, cx| {
             while watch_rx.changed().await.is_ok() {
@@ -491,15 +492,27 @@ impl Render for QuickBarWindow {
 
 pub struct TrayPopoverWindow {
     controller: Arc<DesktopAppController>,
+    cached_vm: super::viewmodel::TrayPopoverViewModel,
     _watch_task: Task<()>,
 }
 
 impl TrayPopoverWindow {
     pub fn new(controller: Arc<DesktopAppController>, cx: &mut Context<Self>) -> Self {
-        let mut rx = controller.subscribe_ui_changes();
+        let initial_snap = controller.ui_snapshot();
+        let cached_vm = build_tray_popover_model(&initial_snap);
+        let watch_ctrl = Arc::clone(&controller);
+        // Domain-isolated subscription: NEVER wake TrayPopover on 60Hz stream text deltas!
+        let mut rx = controller.subscribe_workspace_changes();
         let watch_task = cx.spawn(async move |this, cx| {
             while rx.changed().await.is_ok() {
-                let alive = this.update(cx, |_, cx| cx.notify()).is_ok();
+                let snap = watch_ctrl.ui_snapshot();
+                let next_vm = build_tray_popover_model(&snap);
+                let alive = this
+                    .update(cx, |this, cx| {
+                        this.cached_vm = next_vm;
+                        cx.notify();
+                    })
+                    .is_ok();
                 if !alive {
                     break;
                 }
@@ -507,6 +520,7 @@ impl TrayPopoverWindow {
         });
         Self {
             controller,
+            cached_vm,
             _watch_task: watch_task,
         }
     }
@@ -524,8 +538,7 @@ impl Render for TrayPopoverWindow {
         let muted = p.text_secondary.to_hsla();
         let tertiary = p.text_tertiary.to_hsla();
 
-        let snap = self.controller.ui_snapshot();
-        let vm = build_tray_popover_model(&snap);
+        let vm = &self.cached_vm;
 
         v_flex()
             .size_full()
@@ -592,7 +605,7 @@ impl Render for TrayPopoverWindow {
                                 .child("暂无待处理任务，所有设备运转平静。"),
                         )
                     })
-                    .children(vm.attention_items.into_iter().map(|item| {
+                    .children(vm.attention_items.iter().cloned().map(|item| {
                         let pid = item.profile_id.clone();
                         let proj = item.project_id.clone();
                         let tid = item.task_id.clone();
@@ -653,7 +666,7 @@ impl Render for TrayPopoverWindow {
                             .pt_1p5()
                             .child(format!("设备 ({})", vm.devices.len())),
                     )
-                    .children(vm.devices.into_iter().map(|dev| {
+                    .children(vm.devices.iter().cloned().map(|dev| {
                         let (s_bg, s_fg, s_dot) = match dev.tone {
                             StatusTone::Success => (
                                 p.success.soft.to_hsla(),
@@ -702,7 +715,7 @@ impl Render for TrayPopoverWindow {
                             .primary()
                             .label("打开主窗口")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.controller.open_workspace_home();
+                                this.controller.return_to_workspace();
                                 cx.activate(true);
                                 window.remove_window();
                             })),

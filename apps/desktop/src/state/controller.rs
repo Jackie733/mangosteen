@@ -229,7 +229,15 @@ struct DesktopAppControllerInner {
     remote_transports: Mutex<HashMap<String, Arc<RemoteHttpWsTransport>>>,
     ui_state: RwLock<DesktopUiStateInner>,
     revision: AtomicU64,
+    nav_revision: AtomicU64,
+    workspace_revision: AtomicU64,
+    stream_revision: AtomicU64,
+    elicitation_revision: AtomicU64,
     ui_watch_tx: watch::Sender<u64>,
+    nav_watch_tx: watch::Sender<u64>,
+    workspace_watch_tx: watch::Sender<u64>,
+    stream_watch_tx: watch::Sender<u64>,
+    elicitation_watch_tx: watch::Sender<u64>,
     ui_broadcast_tx: broadcast::Sender<DesktopUiChange>,
     cancel: CancellationToken,
 }
@@ -293,6 +301,10 @@ impl DesktopAppController {
         let ssh_tunnel = Arc::new(SshTunnelManager::new());
 
         let (ui_watch_tx, _ui_watch_rx) = watch::channel(1u64);
+        let (nav_watch_tx, _nav_watch_rx) = watch::channel(1u64);
+        let (workspace_watch_tx, _workspace_watch_rx) = watch::channel(1u64);
+        let (stream_watch_tx, _stream_watch_rx) = watch::channel(1u64);
+        let (elicitation_watch_tx, _elicitation_watch_rx) = watch::channel(1u64);
         let (ui_broadcast_tx, _ui_broadcast_rx) = broadcast::channel(512);
 
         let initial_nav = NavigationState {
@@ -326,7 +338,15 @@ impl DesktopAppController {
                     ..DesktopUiStateInner::default()
                 }),
                 revision: AtomicU64::new(1),
+                nav_revision: AtomicU64::new(1),
+                workspace_revision: AtomicU64::new(1),
+                stream_revision: AtomicU64::new(1),
+                elicitation_revision: AtomicU64::new(1),
                 ui_watch_tx,
+                nav_watch_tx,
+                workspace_watch_tx,
+                stream_watch_tx,
+                elicitation_watch_tx,
                 ui_broadcast_tx,
                 cancel: CancellationToken::new(),
             }),
@@ -485,10 +505,68 @@ impl DesktopAppController {
         &self.inner.secrets
     }
 
-    /// Watch receiver bumped on every UI state change or 60Hz stream flush (ideal for GPUI views).
+    /// Watch receiver bumped on every UI state change or 60Hz stream flush (legacy union channel).
     #[must_use]
     pub fn subscribe_ui_changes(&self) -> watch::Receiver<u64> {
         self.inner.ui_watch_tx.subscribe()
+    }
+
+    /// Domain-isolated watch receiver for navigation, selection, panel visibility, theme/motion,
+    /// modals, and OOB state. NEVER bumped by 60Hz streaming deltas.
+    #[must_use]
+    pub fn subscribe_nav_changes(&self) -> watch::Receiver<u64> {
+        self.inner.nav_watch_tx.subscribe()
+    }
+
+    /// Domain-isolated watch receiver for workspace task/project index, profiles, badges,
+    /// connection status, and run start/stop flips. NEVER bumped by 60Hz streaming text deltas.
+    #[must_use]
+    pub fn subscribe_workspace_changes(&self) -> watch::Receiver<u64> {
+        self.inner.workspace_watch_tx.subscribe()
+    }
+
+    /// Domain-isolated watch receiver for 60Hz coalesced stream flushes (consumed ONLY by
+    /// `ChatStageView` / active feed tail).
+    #[must_use]
+    pub fn subscribe_stream_changes(&self) -> watch::Receiver<u64> {
+        self.inner.stream_watch_tx.subscribe()
+    }
+
+    /// Domain-isolated watch receiver for pending elicitation / approval queue updates.
+    #[must_use]
+    pub fn subscribe_elicitation_changes(&self) -> watch::Receiver<u64> {
+        self.inner.elicitation_watch_tx.subscribe()
+    }
+
+    /// Lightweight O(1) projection of navigation state (zero workspace registry cloning).
+    #[must_use]
+    pub fn navigation_snapshot(&self) -> NavigationState {
+        self.inner
+            .ui_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .navigation
+            .clone()
+    }
+
+    /// Lightweight O(1) projection of active theme mode and motion preference.
+    #[must_use]
+    pub fn theme_and_motion(&self) -> (MangosteenThemeMode, MotionPreference) {
+        let ui = self
+            .inner
+            .ui_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (ui.theme_mode, ui.motion_preference)
+    }
+
+    /// Lightweight O(1) projection of the currently selected `(profile_id, project_id, task_id)`.
+    #[must_use]
+    pub fn active_task_key(&self) -> Option<(Option<String>, String, String)> {
+        let nav = self.navigation_snapshot();
+        let project_id = nav.selected_project_id?;
+        let task_id = nav.selected_task_id?;
+        Some((nav.selected_profile_id, project_id, task_id))
     }
 
     /// Broadcast receiver delivering typed UI change / stream batch / window command events.
@@ -576,14 +654,66 @@ impl DesktopAppController {
     }
 
     fn notify_ui_changed(&self, reason: impl Into<String>) {
+        let reason_str = reason.into();
         let rev = self.inner.revision.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.inner.ui_watch_tx.send(rev);
+
+        let is_nav_only = matches!(
+            reason_str.as_str(),
+            "active_view"
+                | "open_workspace_home"
+                | "open_settings"
+                | "open_automations"
+                | "request_code_dialog"
+                | "select_profile"
+                | "select_project"
+                | "select_task"
+                | "right_panel_open"
+                | "right_panel_tab"
+                | "toggle_right_panel_tab"
+                | "sidebar_open"
+                | "sidebar_width"
+                | "task_filter"
+                | "theme_mode"
+                | "motion_preference"
+                | "search_dialog"
+                | "quickbar"
+                | "deeplink_routed"
+                | "deeplink_notice_cleared"
+                | "oob_state"
+        );
+        let touches_elicitation = matches!(
+            reason_str.as_str(),
+            "local_snapshot_refreshed"
+                | "workspace_changed"
+                | "select_task"
+                | "select_project"
+                | "select_profile"
+                | "event_lagged"
+        );
+
+        if is_nav_only {
+            let nrev = self.inner.nav_revision.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.inner.nav_watch_tx.send(nrev);
+        } else {
+            let wrev = self.inner.workspace_revision.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.inner.workspace_watch_tx.send(wrev);
+        }
+        if touches_elicitation {
+            let erev = self
+                .inner
+                .elicitation_revision
+                .fetch_add(1, Ordering::SeqCst)
+                + 1;
+            let _ = self.inner.elicitation_watch_tx.send(erev);
+        }
+
         let _ = self
             .inner
             .ui_broadcast_tx
             .send(DesktopUiChange::StateUpdated {
                 revision: rev,
-                reason: reason.into(),
+                reason: reason_str,
             });
     }
 
@@ -656,6 +786,9 @@ impl DesktopAppController {
         let cancel = self.inner.cancel.clone();
 
         self.inner.local_hub.spawn_on_hub(async move {
+            let mut last_running_sig: Vec<(Option<String>, String)> = Vec::new();
+            let mut last_elicitation_sig: Vec<String> = Vec::new();
+
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -677,6 +810,71 @@ impl DesktopAppController {
                                 }
                                 let rev = controller.inner.revision.fetch_add(1, Ordering::SeqCst) + 1;
                                 let _ = controller.inner.ui_watch_tx.send(rev);
+
+                                // Always bump the 60Hz stream channel (consumed ONLY by active feed).
+                                let srev = controller.inner.stream_revision.fetch_add(1, Ordering::SeqCst) + 1;
+                                let _ = controller.inner.stream_watch_tx.send(srev);
+
+                                // Only wake workspace/sidebar or elicitation subscribers when their
+                                // structural signatures actually flipped (zero 60Hz sidebar repaints!).
+                                let (running_sig, elicitation_sig) = controller
+                                    .inner
+                                    .stream_reducer
+                                    .read()
+                                    .map(|r| {
+                                        let mut running: Vec<(Option<String>, String)> = r
+                                            .active_runs
+                                            .values()
+                                            .filter(|run| {
+                                                matches!(
+                                                    run.status.as_str(),
+                                                    "queued" | "running" | "starting"
+                                                )
+                                            })
+                                            .filter_map(|run| {
+                                                run.task_id
+                                                    .as_ref()
+                                                    .map(|tid| (run.project_id.clone(), tid.clone()))
+                                            })
+                                            .collect();
+                                        running.sort();
+                                        running.dedup();
+
+                                        let mut elics: Vec<String> = r
+                                            .pending_elicitations
+                                            .iter()
+                                            .map(|e| e.elicitation_id.clone())
+                                            .collect();
+                                        elics.sort();
+                                        (running, elics)
+                                    })
+                                    .unwrap_or_default();
+
+                                if running_sig != last_running_sig {
+                                    last_running_sig = running_sig;
+                                    let wrev = controller
+                                        .inner
+                                        .workspace_revision
+                                        .fetch_add(1, Ordering::SeqCst)
+                                        + 1;
+                                    let _ = controller.inner.workspace_watch_tx.send(wrev);
+                                }
+                                if elicitation_sig != last_elicitation_sig {
+                                    last_elicitation_sig = elicitation_sig;
+                                    let erev = controller
+                                        .inner
+                                        .elicitation_revision
+                                        .fetch_add(1, Ordering::SeqCst)
+                                        + 1;
+                                    let _ = controller.inner.elicitation_watch_tx.send(erev);
+                                    let wrev = controller
+                                        .inner
+                                        .workspace_revision
+                                        .fetch_add(1, Ordering::SeqCst)
+                                        + 1;
+                                    let _ = controller.inner.workspace_watch_tx.send(wrev);
+                                }
+
                                 let _ = controller.inner.ui_broadcast_tx.send(
                                     DesktopUiChange::StreamBatch {
                                         revision: rev,
@@ -1173,6 +1371,30 @@ impl DesktopAppController {
             local_pid,
             mgs_protocol::project::GENERAL_WORKSPACE_ID.to_string(),
         )
+    }
+
+    /// Returns from Settings / Automations / Tray to the active task workspace, preserving the
+    /// previously selected task if present, or opening the New Task canvas on the default project.
+    pub fn return_to_workspace(&self) {
+        let has_project = {
+            let mut ui = self
+                .inner
+                .ui_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            ui.navigation.quickbar_open = false;
+            if ui.navigation.selected_project_id.is_some() {
+                ui.navigation.active_view = ActiveView::TaskWorkspace;
+                true
+            } else {
+                false
+            }
+        };
+        if has_project {
+            self.notify_ui_changed("active_view");
+        } else {
+            self.open_new_task();
+        }
     }
 
     /// Navigates directly to the New Task composer canvas on the resolved default project.
@@ -4187,7 +4409,7 @@ impl DesktopAppController {
                 self.emit_window_command("toggle");
             }
             TrayAction::OpenWorkspaceHome => {
-                self.open_workspace_home();
+                self.return_to_workspace();
                 self.emit_window_command("show");
             }
             TrayAction::OpenQuickBar => {

@@ -19,7 +19,9 @@ use mgs_protocol::{ReviewFindingDisposition, ReviewFindingSeverity, ReviewVerdic
 use serde_json::json;
 
 use crate::state::{DesktopAppController, SendTurnRequest};
-use crate::theme::ui_kit::{current_tokens, lucide, status_pill};
+use crate::theme::ui_kit::{
+    IconSize, current_tokens, empty_state, hairline_divider, icon, native_icon_button, status_pill,
+};
 
 use super::model::{
     CheckBadgeStatus, ChecksTabViewModel, ContextTabViewModel, format_compact_tokens,
@@ -57,10 +59,10 @@ impl ChecksTabView {
     }
 
     pub fn sync_from_navigation(&mut self, cx: &mut Context<Self>) {
-        let snap = self.controller.ui_snapshot();
-        let next_profile = snap.navigation.selected_profile_id;
-        let next_project = snap.navigation.selected_project_id;
-        let next_task = snap.navigation.selected_task_id;
+        let nav = self.controller.navigation_snapshot();
+        let next_profile = nav.selected_profile_id;
+        let next_project = nav.selected_project_id;
+        let next_task = nav.selected_task_id;
 
         if self.profile_id == next_profile
             && self.project_id == next_project
@@ -134,7 +136,7 @@ impl ChecksTabView {
         self.model.is_running = true;
         self.model.busy_action = Some("run_checks".to_string());
         self.model.error = None;
-        self.status_notice = Some("正在运行项目 Checks…".to_string());
+        self.status_notice = None;
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
@@ -165,12 +167,7 @@ impl ChecksTabView {
                 match res {
                     Ok(val) => {
                         this.model.apply_run_checks_response(&val);
-                        let (passed, failed, total) = this.model.summary_counts();
-                        this.status_notice = Some(if failed == 0 {
-                            format!("Checks 已完成：{passed}/{total} 通过")
-                        } else {
-                            format!("Checks 存在 {failed} 个失败项")
-                        });
+                        this.status_notice = None;
                     }
                     Err(err) => {
                         this.model.error = Some(err);
@@ -201,7 +198,7 @@ impl ChecksTabView {
         let profile_id = self.profile_id.clone();
         let controller = Arc::clone(&self.controller);
         self.model.busy_action = Some("fix_checks".to_string());
-        self.status_notice = Some("正在将失败检查项发送给 Agent 修复…".to_string());
+        self.status_notice = None;
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
@@ -231,7 +228,7 @@ impl ChecksTabView {
                 this.model.busy_action = None;
                 match res {
                     Ok(_) => {
-                        this.status_notice = Some("已发送给主程修复失败的 Checks".to_string());
+                        this.status_notice = None;
                     }
                     Err(err) => {
                         this.model.error = Some(err);
@@ -356,7 +353,7 @@ impl Render for ChecksTabView {
                         .items_center()
                         .rounded_xl()
                         .bg(p.warning.soft.to_hsla())
-                        .child(lucide(LucideIcon::TriangleAlert, 13.5, warning))
+                        .child(icon(LucideIcon::TriangleAlert, IconSize::Sm, warning))
                         .child(
                             div()
                                 .text_xs()
@@ -376,220 +373,211 @@ impl Render for ChecksTabView {
             .when_some(self.model.error.clone(), |col, err| {
                 col.child(div().text_xs().text_color(red).child(err))
             })
-            // Checks list with expandable bounded log viewer
+            // Checks list with expandable bounded log viewer (flat grouped container, hairline dividers)
             .child(if rows.is_empty() {
-                v_flex()
-                    .w_full()
-                    .py_10()
-                    .px_6()
-                    .rounded_xl()
-                    .bg(sunken)
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(lucide(LucideIcon::CircleCheck, 20.0, tertiary))
-                    .child(div().text_xs().text_color(tertiary).child(
-                        if self.task_id.is_none() {
-                            "请选择任务以查看或运行项目检查"
-                        } else {
-                            "尚未配置或运行项目检查"
-                        },
-                    ))
-                    .into_any_element()
+                empty_state(
+                    icon(LucideIcon::CircleCheck, IconSize::Md, tertiary).into_any_element(),
+                    if self.task_id.is_none() {
+                        "请选择任务以查看项目检查"
+                    } else {
+                        "尚未配置或运行项目检查"
+                    },
+                    None,
+                    &tokens,
+                )
             } else {
-                v_flex()
+                let mut list_card = v_flex()
                     .w_full()
-                    .gap_2()
-                    .children(rows.into_iter().enumerate().map(|(ix, item)| {
-                        let is_open = expanded_id.as_deref() == Some(item.id.as_str());
-                        let (pill_bg, pill_fg, pill_dot) = match item.status {
-                            CheckBadgeStatus::Passed => (
-                                p.success.soft.to_hsla(),
-                                p.success.text.to_hsla(),
-                                Some(p.success.raw.to_hsla()),
-                            ),
-                            CheckBadgeStatus::Failed | CheckBadgeStatus::TimedOut => (
-                                p.danger.soft.to_hsla(),
-                                p.danger.text.to_hsla(),
-                                Some(p.danger.raw.to_hsla()),
-                            ),
-                            CheckBadgeStatus::Running => (
-                                p.info.soft.to_hsla(),
-                                p.info.text.to_hsla(),
-                                Some(p.info.raw.to_hsla()),
-                            ),
-                            CheckBadgeStatus::Idle
-                            | CheckBadgeStatus::Skipped
-                            | CheckBadgeStatus::Cancelled => (sunken, tertiary, None),
-                        };
-                        let id_toggle = item.id.clone();
-                        let id_fix = item.id.clone();
-                        let log_copy = item.bounded_log.clone();
-                        let is_failed = matches!(
-                            item.status,
-                            CheckBadgeStatus::Failed | CheckBadgeStatus::TimedOut
-                        );
-                        let duration_label = item
-                            .duration_ms
-                            .map(|ms| format!("{:.1}s", ms as f64 / 1000.0))
-                            .unwrap_or_else(|| "—".to_string());
+                    .rounded(px(tokens.radius.panel))
+                    .bg(raised)
+                    .border_1()
+                    .border_color(border)
+                    .overflow_hidden();
 
-                        v_flex()
-                            .w_full()
-                            .rounded_xl()
-                            .bg(raised)
-                            .border_1()
-                            .border_color(border)
-                            .overflow_hidden()
-                            .child(
-                                h_flex()
-                                    .id(("mgs-check-row", ix))
-                                    .w_full()
-                                    .px_3()
-                                    .py_2p5()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(accent))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.model.toggle_expanded(&id_toggle);
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .min_w_0()
-                                            .child(status_pill(
-                                                item.status.label(),
-                                                pill_bg,
-                                                pill_fg,
-                                                pill_dot,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(fg)
-                                                    .child(item.name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(tertiary)
-                                                    .truncate()
-                                                    .child(item.command.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .flex_shrink_0()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(tertiary)
-                                                    .child(duration_label),
-                                            )
-                                            .child(lucide(
-                                                if is_open {
-                                                    LucideIcon::ChevronDown
-                                                } else {
-                                                    LucideIcon::ChevronRight
-                                                },
-                                                12.5,
-                                                tertiary,
-                                            )),
-                                    ),
-                            )
-                            .when(is_open, |card| {
-                                card.child(
-                                    v_flex()
-                                        .w_full()
-                                        .p_2()
+                for (ix, item) in rows.into_iter().enumerate() {
+                    if ix > 0 {
+                        list_card = list_card.child(hairline_divider(16.0, &tokens));
+                    }
+                    let is_open = expanded_id.as_deref() == Some(item.id.as_str());
+                    let (pill_bg, pill_fg, pill_dot) = match item.status {
+                        CheckBadgeStatus::Passed => (
+                            p.success.soft.to_hsla(),
+                            p.success.text.to_hsla(),
+                            Some(p.success.raw.to_hsla()),
+                        ),
+                        CheckBadgeStatus::Failed | CheckBadgeStatus::TimedOut => (
+                            p.danger.soft.to_hsla(),
+                            p.danger.text.to_hsla(),
+                            Some(p.danger.raw.to_hsla()),
+                        ),
+                        CheckBadgeStatus::Running => (
+                            p.info.soft.to_hsla(),
+                            p.info.text.to_hsla(),
+                            Some(p.info.raw.to_hsla()),
+                        ),
+                        CheckBadgeStatus::Idle
+                        | CheckBadgeStatus::Skipped
+                        | CheckBadgeStatus::Cancelled => (sunken, tertiary, None),
+                    };
+                    let id_toggle = item.id.clone();
+                    let id_fix = item.id.clone();
+                    let log_copy = item.bounded_log.clone();
+                    let is_failed = matches!(
+                        item.status,
+                        CheckBadgeStatus::Failed | CheckBadgeStatus::TimedOut
+                    );
+                    let duration_label = item
+                        .duration_ms
+                        .map(|ms| format!("{:.1}s", ms as f64 / 1000.0))
+                        .unwrap_or_else(|| "—".to_string());
+
+                    list_card = list_card
+                        .child(
+                            h_flex()
+                                .id(("mgs-check-row", ix))
+                                .w_full()
+                                .px_4()
+                                .py_2p5()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .hover(move |s| s.bg(accent))
+                                .active(move |s| s.bg(p.active_tint.to_hsla()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.model.toggle_expanded(&id_toggle);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    h_flex()
+                                        .items_center()
                                         .gap_2()
-                                        .border_t_1()
-                                        .border_color(border)
+                                        .min_w_0()
+                                        .child(status_pill(
+                                            item.status.label(),
+                                            pill_bg,
+                                            pill_fg,
+                                            pill_dot,
+                                        ))
                                         .child(
-                                            h_flex()
-                                                .justify_between()
-                                                .items_center()
-                                                .child(div().text_xs().text_color(muted).child(
-                                                    if item.log_truncated {
-                                                        "输出日志（已截取末尾窗口）"
-                                                    } else {
-                                                        "输出日志 (stdout/stderr)"
-                                                    },
-                                                ))
-                                                .child(
-                                                    h_flex()
-                                                        .gap_1()
-                                                        .when(
-                                                            is_failed && !self.model.is_task_closed,
-                                                            |bar| {
-                                                                bar.child(
-                                                                    Button::new((
-                                                                        "check-item-fix",
-                                                                        ix,
-                                                                    ))
-                                                                    .small()
-                                                                    .outline()
-                                                                    .disabled(busy)
-                                                                    .label("让 Agent 修复此项")
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            this.trigger_fix_failing_checks(
-                                                                                Some(vec![
-                                                                                    id_fix.clone(),
-                                                                                ]),
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                                )
-                                                            },
-                                                        )
-                                                        .child(
-                                                            Button::new(("check-log-copy", ix))
-                                                                .small()
-                                                                .ghost()
-                                                                .label("复制日志")
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        cx.write_to_clipboard(
-                                                                            ClipboardItem::new_string(
-                                                                                log_copy.clone(),
-                                                                            ),
-                                                                        );
-                                                                        this.status_notice = Some(
-                                                                            "已复制检查日志"
-                                                                                .to_string(),
-                                                                        );
-                                                                        cx.notify();
-                                                                    },
-                                                                )),
-                                                        ),
-                                                ),
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(fg)
+                                                .child(item.name.clone()),
                                         )
                                         .child(
                                             div()
-                                                .id(("mgs-check-log-box", ix))
-                                                .w_full()
-                                                .max_h(px(220.0))
-                                                .overflow_y_scroll()
-                                                .p_2()
-                                                .rounded_sm()
-                                                .bg(sunken)
                                                 .text_xs()
-                                                .text_color(fg)
-                                                .child(item.bounded_log),
+                                                .text_color(tertiary)
+                                                .truncate()
+                                                .child(item.command.clone()),
                                         ),
                                 )
-                            })
-                    }))
-                    .into_any_element()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(tertiary)
+                                                .child(duration_label),
+                                        )
+                                        .child(icon(
+                                            if is_open {
+                                                LucideIcon::ChevronDown
+                                            } else {
+                                                LucideIcon::ChevronRight
+                                            },
+                                            IconSize::Xs,
+                                            tertiary,
+                                        )),
+                                ),
+                        )
+                        .when(is_open, |card| {
+                            card.child(
+                                v_flex()
+                                    .w_full()
+                                    .px_4()
+                                    .py_2p5()
+                                    .gap_2()
+                                    .bg(sunken)
+                                    .border_t_1()
+                                    .border_color(border)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(div().text_xs().text_color(muted).child(
+                                                if item.log_truncated {
+                                                    "输出日志（已截取末尾窗口）"
+                                                } else {
+                                                    "输出日志"
+                                                },
+                                            ))
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .when(
+                                                        is_failed && !self.model.is_task_closed,
+                                                        |bar| {
+                                                            bar.child(
+                                                                Button::new((
+                                                                    "check-item-fix",
+                                                                    ix,
+                                                                ))
+                                                                .small()
+                                                                .outline()
+                                                                .disabled(busy)
+                                                                .label("让 Agent 修复此项")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.trigger_fix_failing_checks(
+                                                                            Some(vec![
+                                                                                id_fix.clone(),
+                                                                            ]),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                        },
+                                                    )
+                                                    .child(
+                                                        Button::new(("check-log-copy", ix))
+                                                            .small()
+                                                            .ghost()
+                                                            .label("复制日志")
+                                                            .on_click(cx.listener(
+                                                                move |_this, _, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            log_copy.clone(),
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("mgs-check-log-box", ix))
+                                            .w_full()
+                                            .max_h(px(220.0))
+                                            .overflow_y_scroll()
+                                            .p_2()
+                                            .rounded_sm()
+                                            .bg(p.surface_paper.to_hsla())
+                                            .text_xs()
+                                            .text_color(fg)
+                                            .child(item.bounded_log),
+                                    ),
+                            )
+                        });
+                }
+                list_card.into_any_element()
             })
     }
 }
@@ -634,10 +622,10 @@ impl ContextTabView {
     }
 
     pub fn sync_from_navigation(&mut self, cx: &mut Context<Self>) {
-        let snap = self.controller.ui_snapshot();
-        let next_profile = snap.navigation.selected_profile_id;
-        let next_project = snap.navigation.selected_project_id;
-        let next_task = snap.navigation.selected_task_id;
+        let nav = self.controller.navigation_snapshot();
+        let next_profile = nav.selected_profile_id;
+        let next_project = nav.selected_project_id;
+        let next_task = nav.selected_task_id;
 
         if self.profile_id == next_profile
             && self.project_id == next_project
@@ -737,7 +725,7 @@ impl ContextTabView {
         let profile_id = self.profile_id.clone();
         let controller = Arc::clone(&self.controller);
         self.sending_review_fix = true;
-        self.status_notice = Some("正在将所选审查问题发送给 Agent 修复…".to_string());
+        self.status_notice = None;
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
@@ -767,7 +755,7 @@ impl ContextTabView {
                 this.sending_review_fix = false;
                 match res {
                     Ok(_) => {
-                        this.status_notice = Some("已发送审查修复指令给 Agent".to_string());
+                        this.status_notice = None;
                     }
                     Err(err) => {
                         this.status_notice = Some(format!("发送失败: {err}"));
@@ -818,19 +806,11 @@ impl Render for ContextTabView {
                             .child("任务审计与上下文"),
                     )
                     .child(
-                        div()
-                            .id("ctx-refresh-btn")
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(26.0))
-                            .rounded_md()
-                            .hover(move |s| s.bg(p.accent.to_hsla()))
+                        native_icon_button("ctx-refresh-btn", 26.0, false, &tokens)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh(cx);
                             }))
-                            .child(lucide(LucideIcon::RefreshCw, 13.5, muted)),
+                            .child(icon(LucideIcon::RefreshCw, IconSize::Sm, muted)),
                     ),
             )
             .when_some(self.status_notice.clone(), |col, msg| {

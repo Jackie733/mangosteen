@@ -288,7 +288,6 @@ mod gui_logos {
     use gpui_kit::{AnyElement, Hsla, Image, ImageFormat, IntoElement as _, Styled as _, img, px};
 
     use super::ModelVendorId;
-    use crate::theme::ui_kit::lucide;
 
     type VendorLogoCache = HashMap<(ModelVendorId, bool), Arc<Image>>;
 
@@ -385,7 +384,10 @@ mod gui_logos {
                 .flex_shrink_0()
                 .into_any_element()
         } else {
-            lucide(LucideIcon::Cpu, size_px, fallback_color).into_any_element()
+            gpui_kit::component::Icon::new(LucideIcon::Cpu)
+                .size(px(size_px))
+                .text_color(fallback_color)
+                .into_any_element()
         }
     }
 }

@@ -112,6 +112,129 @@ pub struct ConnectionSummaryPill {
     pub tone: StatusTone,
 }
 
+/// Flattened fixed-height (`32px`) sidebar row consumed by GPUI `uniform_list` for O(visible)
+/// 120Hz scrolling regardless of total task count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlatSidebarRow {
+    DeviceHeader {
+        profile_id: String,
+        name: String,
+        status_tone: StatusTone,
+        collapsed: bool,
+        attention_count: usize,
+        is_local: bool,
+    },
+    ProjectHeader {
+        profile_id: String,
+        project_id: String,
+        name: String,
+        is_general: bool,
+        selected: bool,
+        collapsed: bool,
+        open_count: u64,
+    },
+    Task(SidebarTaskRow),
+}
+
+/// Flattens a [`SidebarViewModel`] into uniform-height rows for virtualized `uniform_list`.
+#[must_use]
+pub fn flatten_sidebar_rows(vm: &SidebarViewModel, local_profile_id: &str) -> Vec<FlatSidebarRow> {
+    match vm.mode {
+        SidebarMode::Timeline => vm
+            .timeline_tasks
+            .iter()
+            .cloned()
+            .map(FlatSidebarRow::Task)
+            .collect(),
+        SidebarMode::Projects => {
+            let multi_device = vm.devices.len() > 1;
+            let mut rows = Vec::new();
+            for dev in &vm.devices {
+                if multi_device || dev.attention_count > 0 {
+                    rows.push(FlatSidebarRow::DeviceHeader {
+                        profile_id: dev.profile_id.clone(),
+                        name: dev.name.clone(),
+                        status_tone: dev.status_tone,
+                        collapsed: dev.collapsed,
+                        attention_count: dev.attention_count,
+                        is_local: dev.profile_id == local_profile_id,
+                    });
+                }
+                if dev.collapsed {
+                    continue;
+                }
+                for proj in &dev.projects {
+                    rows.push(FlatSidebarRow::ProjectHeader {
+                        profile_id: proj.profile_id.clone(),
+                        project_id: proj.project_id.clone(),
+                        name: proj.name.clone(),
+                        is_general: proj.project_id == mgs_protocol::project::GENERAL_WORKSPACE_ID,
+                        selected: proj.selected,
+                        collapsed: proj.collapsed,
+                        open_count: proj.open_count,
+                    });
+                    if !proj.collapsed {
+                        for task in &proj.tasks {
+                            rows.push(FlatSidebarRow::Task(task.clone()));
+                        }
+                    }
+                }
+            }
+            rows
+        }
+    }
+}
+
+/// Responsive panel layout disposition guaranteeing `CenterStage >= 420px` even on narrow
+/// desktop viewports (`920–1199px`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellPanelDisposition {
+    pub show_inline_sidebar: bool,
+    pub show_inline_right_panel: bool,
+    pub show_overlay_right_panel: bool,
+}
+
+/// Computes whether Sidebar and RightInspector fit side-by-side or whether RightInspector must
+/// degrade to a right-aligned overlay drawer to protect `CenterStage >= 420px`.
+#[must_use]
+pub fn resolve_narrow_panel_mode(
+    window_width: f32,
+    sidebar_open: bool,
+    right_panel_open: bool,
+) -> ShellPanelDisposition {
+    let layout = crate::theme::LayoutMetrics::MANGOSTEEN;
+    let is_narrow = window_width.is_finite() && window_width < layout.expanded_breakpoint;
+    if !right_panel_open {
+        return ShellPanelDisposition {
+            show_inline_sidebar: sidebar_open,
+            show_inline_right_panel: false,
+            show_overlay_right_panel: false,
+        };
+    }
+    if is_narrow && sidebar_open {
+        // Protect CenterStage >= 420px: keep sidebar inline and float RightInspector as an overlay.
+        ShellPanelDisposition {
+            show_inline_sidebar: true,
+            show_inline_right_panel: false,
+            show_overlay_right_panel: true,
+        }
+    } else if window_width.is_finite()
+        && window_width < (layout.center_stage_min_width + layout.right_panel_min_width)
+    {
+        ShellPanelDisposition {
+            show_inline_sidebar: false,
+            show_inline_right_panel: false,
+            show_overlay_right_panel: true,
+        }
+    } else {
+        ShellPanelDisposition {
+            show_inline_sidebar: sidebar_open,
+            show_inline_right_panel: true,
+            show_overlay_right_panel: false,
+        }
+    }
+}
+
 /// Complete headless viewmodel for `DesktopSidebar`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarViewModel {
@@ -152,7 +275,7 @@ pub fn task_status_meta(
     attention_reason: Option<&str>,
 ) -> (&'static str, StatusTone, bool) {
     if waiting_elicitation_count > 0 {
-        return ("等待确认", StatusTone::Warning, true);
+        return ("待确认", StatusTone::Warning, true);
     }
     if is_running || derived_status == "running" {
         return ("运行中", StatusTone::Info, false);

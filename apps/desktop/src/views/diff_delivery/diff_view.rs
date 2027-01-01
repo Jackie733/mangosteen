@@ -24,7 +24,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::state::{DesktopAppController, SendTurnRequest};
-use crate::theme::ui_kit::{current_tokens, lucide, recessed_segment_item, recessed_segment_track};
+use crate::theme::ui_kit::{
+    IconSize, current_tokens, icon, native_icon_button, recessed_segment_item,
+    recessed_segment_track,
+};
 
 use super::model::{
     DiffLineKind, DiffScope, DiffViewMode, TaskDiffViewModel, format_diff_comments_prompt,
@@ -50,6 +53,8 @@ pub struct TaskDiffView {
     file_filter_input: Entity<InputState>,
     file_tree_open: bool,
     drafts: HashMap<String, ActiveCommentDraft>,
+    cached_annotations: Vec<DiffAnnotation>,
+    cached_annotations_sig: u64,
     next_draft_seq: usize,
     parse_error: Option<String>,
     status_notice: Option<String>,
@@ -92,6 +97,8 @@ impl TaskDiffView {
             file_filter_input,
             file_tree_open: false,
             drafts: HashMap::new(),
+            cached_annotations: Vec::new(),
+            cached_annotations_sig: 0,
             next_draft_seq: 1,
             parse_error: None,
             status_notice: None,
@@ -106,10 +113,10 @@ impl TaskDiffView {
     /// Synchronizes target `(profile_id, project_id, task_id)` from `DesktopAppController`
     /// and triggers a fresh diff load whenever the selected task changes.
     pub fn sync_from_navigation(&mut self, cx: &mut Context<Self>) {
-        let snap = self.controller.ui_snapshot();
-        let next_profile = snap.navigation.selected_profile_id;
-        let next_project = snap.navigation.selected_project_id;
-        let next_task = snap.navigation.selected_task_id;
+        let nav = self.controller.navigation_snapshot();
+        let next_profile = nav.selected_profile_id;
+        let next_project = nav.selected_project_id;
+        let next_task = nav.selected_task_id;
 
         if self.profile_id == next_profile
             && self.project_id == next_project
@@ -467,6 +474,71 @@ impl TaskDiffView {
         });
         self._send_task = Some(task);
     }
+    fn ensure_annotations_cache(&mut self) -> Vec<DiffAnnotation> {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.model.comments.len().hash(&mut hasher);
+        for c in &self.model.comments {
+            c.id.hash(&mut hasher);
+            c.file_path.hash(&mut hasher);
+            c.effective_line().hash(&mut hasher);
+            c.is_old_side().hash(&mut hasher);
+        }
+        self.drafts.len().hash(&mut hasher);
+        let mut draft_keys: Vec<&String> = self.drafts.keys().collect();
+        draft_keys.sort();
+        for k in draft_keys {
+            if let Some(d) = self.drafts.get(k) {
+                d.id.hash(&mut hasher);
+                d.file_path.hash(&mut hasher);
+                d.line.hash(&mut hasher);
+                d.is_old_side.hash(&mut hasher);
+                d.editing_existing.hash(&mut hasher);
+            }
+        }
+        let sig = hasher.finish();
+        if sig != self.cached_annotations_sig {
+            let mut annotations: Vec<DiffAnnotation> = Vec::new();
+            for c in &self.model.comments {
+                let side = if c.is_old_side() {
+                    DiffSide::Original
+                } else {
+                    DiffSide::Modified
+                };
+                annotations.push(
+                    DiffAnnotation::line(
+                        SharedString::from(c.id.clone()),
+                        DiffLinePosition::new(
+                            c.file_path.clone(),
+                            side,
+                            c.effective_line() as usize,
+                        ),
+                    )
+                    .full_width(),
+                );
+            }
+            for draft in self.drafts.values() {
+                if draft.editing_existing {
+                    continue;
+                }
+                let side = if draft.is_old_side {
+                    DiffSide::Original
+                } else {
+                    DiffSide::Modified
+                };
+                annotations.push(
+                    DiffAnnotation::line(
+                        SharedString::from(draft.id.clone()),
+                        DiffLinePosition::new(draft.file_path.clone(), side, draft.line as usize),
+                    )
+                    .full_width(),
+                );
+            }
+            self.cached_annotations = annotations;
+            self.cached_annotations_sig = sig;
+        }
+        self.cached_annotations.clone()
+    }
 }
 
 impl Render for TaskDiffView {
@@ -488,39 +560,8 @@ impl Render for TaskDiffView {
         let entity_for_add = entity.clone();
         let entity_for_render = entity.clone();
 
-        // Build DiffAnnotations from both saved comments and active inline drafts.
-        let mut annotations: Vec<DiffAnnotation> = Vec::new();
-        for c in &self.model.comments {
-            let side = if c.is_old_side() {
-                DiffSide::Original
-            } else {
-                DiffSide::Modified
-            };
-            annotations.push(
-                DiffAnnotation::line(
-                    SharedString::from(c.id.clone()),
-                    DiffLinePosition::new(c.file_path.clone(), side, c.effective_line() as usize),
-                )
-                .full_width(),
-            );
-        }
-        for draft in self.drafts.values() {
-            if draft.editing_existing {
-                continue;
-            }
-            let side = if draft.is_old_side {
-                DiffSide::Original
-            } else {
-                DiffSide::Modified
-            };
-            annotations.push(
-                DiffAnnotation::line(
-                    SharedString::from(draft.id.clone()),
-                    DiffLinePosition::new(draft.file_path.clone(), side, draft.line as usize),
-                )
-                .full_width(),
-            );
-        }
+        // Reuse cached DiffAnnotations unless comments or active inline drafts changed.
+        let annotations = self.ensure_annotations_cache();
 
         let comments_snapshot = self.model.comments.clone();
         let drafts_snapshot = self.drafts.clone();
@@ -655,48 +696,40 @@ impl Render for TaskDiffView {
                             .items_center()
                             .gap_0p5()
                             .child(
-                                div()
-                                    .id("diff-toggle-tree")
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(26.0))
-                                    .rounded_md()
-                                    .bg(if self.file_tree_open {
-                                        accent
+                                native_icon_button(
+                                    "diff-toggle-tree",
+                                    26.0,
+                                    self.file_tree_open,
+                                    &tokens,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.file_tree_open = !this.file_tree_open;
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    LucideIcon::PanelLeft,
+                                    IconSize::Sm,
+                                    if self.file_tree_open {
+                                        p.brand_text.to_hsla()
                                     } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .hover(move |s| s.bg(accent))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.file_tree_open = !this.file_tree_open;
-                                        cx.notify();
-                                    }))
-                                    .child(lucide(
-                                        LucideIcon::PanelLeft,
-                                        14.0,
-                                        if self.file_tree_open {
-                                            p.brand_text.to_hsla()
-                                        } else {
-                                            muted
-                                        },
-                                    )),
+                                        muted
+                                    },
+                                )),
                             )
                             .child(
                                 h_flex()
                                     .id("diff-toggle-mode")
-                                    .cursor_pointer()
                                     .h(px(26.0))
                                     .px_2()
                                     .gap_1()
                                     .rounded_md()
                                     .items_center()
                                     .hover(move |s| s.bg(accent))
+                                    .active(move |s| s.bg(p.active_tint.to_hsla()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_mode(cx);
                                     }))
-                                    .child(lucide(LucideIcon::Columns2, 13.5, muted))
+                                    .child(icon(LucideIcon::Columns2, IconSize::Sm, muted))
                                     .child(
                                         div().text_xs().text_color(muted).child(
                                             match self.model.view_mode {
@@ -707,15 +740,7 @@ impl Render for TaskDiffView {
                                     ),
                             )
                             .child(
-                                div()
-                                    .id("diff-collapse-all")
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(26.0))
-                                    .rounded_md()
-                                    .hover(move |s| s.bg(accent))
+                                native_icon_button("diff-collapse-all", 26.0, false, &tokens)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.model.collapse_all();
                                         this.diff_state.update(cx, |s, cx| {
@@ -723,18 +748,10 @@ impl Render for TaskDiffView {
                                         });
                                         cx.notify();
                                     }))
-                                    .child(lucide(LucideIcon::ChevronsDownUp, 13.5, muted)),
+                                    .child(icon(LucideIcon::ChevronsDownUp, IconSize::Sm, muted)),
                             )
                             .child(
-                                div()
-                                    .id("diff-expand-all")
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(26.0))
-                                    .rounded_md()
-                                    .hover(move |s| s.bg(accent))
+                                native_icon_button("diff-expand-all", 26.0, false, &tokens)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.model.expand_all();
                                         this.diff_state.update(cx, |s, cx| {
@@ -742,18 +759,10 @@ impl Render for TaskDiffView {
                                         });
                                         cx.notify();
                                     }))
-                                    .child(lucide(LucideIcon::ChevronsUpDown, 13.5, muted)),
+                                    .child(icon(LucideIcon::ChevronsUpDown, IconSize::Sm, muted)),
                             )
                             .child(
-                                div()
-                                    .id("diff-add-top-comment")
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(26.0))
-                                    .rounded_md()
-                                    .hover(move |s| s.bg(accent))
+                                native_icon_button("diff-add-top-comment", 26.0, false, &tokens)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let pos = this
                                             .diff_state
@@ -772,22 +781,18 @@ impl Render for TaskDiffView {
                                             this.open_new_comment_draft(pos, window, cx);
                                         }
                                     }))
-                                    .child(lucide(LucideIcon::MessageSquarePlus, 13.5, muted)),
+                                    .child(icon(
+                                        LucideIcon::MessageSquarePlus,
+                                        IconSize::Sm,
+                                        muted,
+                                    )),
                             )
                             .child(
-                                div()
-                                    .id("diff-live-refresh")
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(26.0))
-                                    .rounded_md()
-                                    .hover(move |s| s.bg(accent))
+                                native_icon_button("diff-live-refresh", 26.0, false, &tokens)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh(cx);
                                     }))
-                                    .child(lucide(LucideIcon::RefreshCw, 13.5, muted)),
+                                    .child(icon(LucideIcon::RefreshCw, IconSize::Sm, muted)),
                             ),
                     ),
             )

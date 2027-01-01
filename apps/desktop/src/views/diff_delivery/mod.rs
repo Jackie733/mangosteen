@@ -47,7 +47,9 @@ mod panel {
     };
     use crate::state::{ActiveView, DesktopAppController, RightPanelTab};
     use crate::terminal::GpuTerminalView;
-    use crate::theme::ui_kit::{IconSize, current_tokens, icon, native_icon_button};
+    use crate::theme::ui_kit::{
+        IconSize, current_tokens, icon, inspector_tab_item, native_icon_button, quiet_header_bar,
+    };
 
     use super::checks_context::{ChecksTabView, ContextTabView};
     use super::diff_view::TaskDiffView;
@@ -72,6 +74,7 @@ mod panel {
     pub struct RightInspectorPanel {
         controller: Arc<DesktopAppController>,
         visibility: RightPanelVisibilityState,
+        is_general_workspace: bool,
         diff_view: Entity<TaskDiffView>,
         checks_view: Entity<ChecksTabView>,
         context_view: Entity<ContextTabView>,
@@ -81,7 +84,8 @@ mod panel {
         sandbox_has_code: bool,
         active_modal: Option<ActiveModalEntity>,
         pending_dialog: Option<CodeDialogKind>,
-        _ui_sync_task: Task<()>,
+        _nav_sync_task: Task<()>,
+        _ws_sync_task: Task<()>,
         _sandbox_action_task: Task<()>,
     }
 
@@ -91,14 +95,18 @@ mod panel {
             window: &mut Window,
             cx: &mut Context<Self>,
         ) -> Self {
-            let initial_snap = controller.ui_snapshot();
+            let initial_nav = controller.navigation_snapshot();
+            let initial_is_general = initial_nav
+                .selected_project_id
+                .as_deref()
+                .is_some_and(|pid| pid == GENERAL_WORKSPACE_ID);
             let mut visibility = RightPanelVisibilityState {
-                panel_visible: initial_snap.navigation.right_panel_open,
-                active_tab: initial_snap.navigation.right_panel_tab,
+                panel_visible: initial_nav.right_panel_open,
+                active_tab: initial_nav.right_panel_tab,
                 active_dialog: None,
-                external_modal_open: initial_snap.navigation.search_dialog_open
-                    || initial_snap.navigation.quickbar_open
-                    || initial_snap.navigation.active_view != ActiveView::TaskWorkspace,
+                external_modal_open: initial_nav.search_dialog_open
+                    || initial_nav.quickbar_open
+                    || initial_nav.active_view != ActiveView::TaskWorkspace,
                 sandbox_fullscreen: false,
             };
 
@@ -149,16 +157,10 @@ mod panel {
                 }
             });
 
-            // Subscribe to `DesktopAppController` UI revisions for reactive tab, task, and modal sync.
-            let mut ui_watch = controller.subscribe_ui_changes();
-            let ui_sync_task = cx.spawn(async move |this, cx| {
-                loop {
-                    // Bridge tokio::sync::watch::Receiver::changed on the Hub runtime so GPUI's
-                    // smol executor polls cleanly without requiring a Tokio reactor on UI thread.
-                    let changed = ui_watch.changed().await.is_ok();
-                    if !changed {
-                        break;
-                    }
+            // Domain-isolated subscriptions: NEVER wake RightInspectorPanel on 60Hz stream flushes!
+            let mut nav_watch = controller.subscribe_nav_changes();
+            let nav_sync_task = cx.spawn(async move |this, cx| {
+                while nav_watch.changed().await.is_ok() {
                     let alive = this
                         .update(cx, |this, cx| {
                             this.sync_from_controller(cx);
@@ -170,11 +172,26 @@ mod panel {
                 }
             });
 
-            visibility.set_panel_visible(initial_snap.navigation.right_panel_open);
+            let mut ws_watch = controller.subscribe_workspace_changes();
+            let ws_sync_task = cx.spawn(async move |this, cx| {
+                while ws_watch.changed().await.is_ok() {
+                    let alive = this
+                        .update(cx, |this, cx| {
+                            this.sync_from_controller(cx);
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+            });
+
+            visibility.set_panel_visible(initial_nav.right_panel_open);
 
             Self {
                 controller,
                 visibility,
+                is_general_workspace: initial_is_general,
                 diff_view,
                 checks_view,
                 context_view,
@@ -184,7 +201,8 @@ mod panel {
                 sandbox_has_code: false,
                 active_modal: None,
                 pending_dialog: None,
-                _ui_sync_task: ui_sync_task,
+                _nav_sync_task: nav_sync_task,
+                _ws_sync_task: ws_sync_task,
                 _sandbox_action_task: sandbox_action_task,
             }
         }
@@ -254,13 +272,16 @@ mod panel {
         }
 
         fn sync_from_controller(&mut self, cx: &mut Context<Self>) {
-            let snap = self.controller.ui_snapshot();
-            self.visibility
-                .set_active_tab(snap.navigation.right_panel_tab);
+            let nav = self.controller.navigation_snapshot();
+            self.is_general_workspace = nav
+                .selected_project_id
+                .as_deref()
+                .is_some_and(|pid| pid == GENERAL_WORKSPACE_ID);
+            self.visibility.set_active_tab(nav.right_panel_tab);
             self.visibility.set_external_modal_open(
-                snap.navigation.search_dialog_open
-                    || snap.navigation.quickbar_open
-                    || snap.navigation.active_view != ActiveView::TaskWorkspace,
+                nav.search_dialog_open
+                    || nav.quickbar_open
+                    || nav.active_view != ActiveView::TaskWorkspace,
             );
             if let Some(req) = self.controller.take_pending_code_dialog() {
                 let kind = match req.as_str() {
@@ -284,18 +305,17 @@ mod panel {
             };
             self.sandbox_view.read(cx).sync_theme(sandbox_theme, cx);
 
-            self.diff_view
-                .update(cx, |v, cx| v.sync_from_navigation(cx));
-            self.checks_view
-                .update(cx, |v, cx| v.sync_from_navigation(cx));
-            self.context_view
-                .update(cx, |v, cx| v.sync_from_navigation(cx));
+            // Only notify/refresh sub-tabs when panel is visible (hibernates hidden tabs).
+            if self.visibility.panel_visible {
+                self.diff_view
+                    .update(cx, |v, cx| v.sync_from_navigation(cx));
+                self.checks_view
+                    .update(cx, |v, cx| v.sync_from_navigation(cx));
+                self.context_view
+                    .update(cx, |v, cx| v.sync_from_navigation(cx));
+            }
 
-            let is_general = snap
-                .navigation
-                .selected_project_id
-                .as_deref()
-                .is_some_and(|pid| pid == GENERAL_WORKSPACE_ID);
+            let is_general = self.is_general_workspace;
             if is_general
                 && matches!(
                     self.visibility.active_tab,
@@ -535,12 +555,8 @@ mod panel {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.materialize_pending_modal(window, cx);
 
-            let snap = self.controller.ui_snapshot();
-            let is_general = snap
-                .navigation
-                .selected_project_id
-                .as_deref()
-                .is_some_and(|pid| pid == GENERAL_WORKSPACE_ID);
+            // Uses cached `is_general_workspace` — ZERO `controller.ui_snapshot()` inside `render()`!
+            let is_general = self.is_general_workspace;
 
             let active_tab = if is_general
                 && matches!(
@@ -557,19 +573,11 @@ mod panel {
 
             let tokens = current_tokens(cx);
             let p = tokens.palette;
-            let is_dark = tokens.mode.is_dark();
-            let border = p.border.to_hsla();
             let bg = p.surface_paper.to_hsla();
-            let accent = p.accent.to_hsla();
-            let active_tint = p.active_tint(is_dark).to_hsla();
-            let text_primary = p.text_primary.to_hsla();
             let text_secondary = p.text_secondary.to_hsla();
             let text_tertiary = p.text_tertiary.to_hsla();
             let backdrop = p.backdrop.to_hsla();
 
-            // Match React `RightPanel.tsx` 1:1:
-            // - Code projects: 变更 -> 检查 -> 终端 -> 审计 (+ 预览 only when HTML artifact loaded)
-            // - General workspace (通用对话): 审计 (+ 预览 only when HTML artifact loaded)
             let mut tabs: Vec<(RightPanelTab, &'static str, LucideIcon)> = Vec::new();
             if !is_general {
                 tabs.push((RightPanelTab::Diff, "变更", LucideIcon::FileDiff));
@@ -590,63 +598,25 @@ mod panel {
                         .size_full()
                         .min_h_0()
                         // Aligned 48px Quiet Inspector Header matching TaskHeader horizon
-                        // (clean borderless Apple-style tabs — zero double-bordered segmented box)
                         .child(
-                            h_flex()
-                                .h(px(tokens.layout.quiet_header_height))
-                                .w_full()
+                            quiet_header_bar(&tokens)
                                 .px_3()
-                                .bg(bg)
-                                .border_b_1()
-                                .border_color(border)
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .child(h_flex().gap_0p5().items_center().children(
+                                .child(h_flex().gap_0p5().items_center().min_w_0().children(
                                     tabs.into_iter().enumerate().map(
                                         |(ix, (tab, label, icon_name))| {
                                             let active = active_tab == tab;
-                                            h_flex()
-                                                .id(("mgs-inspector-tab", ix))
-                                                .h(px(28.0))
-                                                .px_2p5()
-                                                .gap_1p5()
-                                                .rounded(px(7.0))
-                                                .items_center()
-                                                .bg(if active {
-                                                    accent
-                                                } else {
-                                                    gpui_kit::transparent_black()
-                                                })
-                                                .hover(move |s| s.bg(accent))
-                                                .active(move |s| s.bg(active_tint))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                            inspector_tab_item(
+                                                ("mgs-inspector-tab", ix),
+                                                icon_name,
+                                                label,
+                                                active,
+                                                &tokens,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
                                                     this.set_active_tab(tab, cx);
-                                                }))
-                                                .child(icon(
-                                                    icon_name,
-                                                    IconSize::Xs,
-                                                    if active {
-                                                        p.brand_text.to_hsla()
-                                                    } else {
-                                                        text_tertiary
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(if active {
-                                                            FontWeight::MEDIUM
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        })
-                                                        .text_color(if active {
-                                                            text_primary
-                                                        } else {
-                                                            text_secondary
-                                                        })
-                                                        .child(label),
-                                                )
+                                                }),
+                                            )
                                         },
                                     ),
                                 ))

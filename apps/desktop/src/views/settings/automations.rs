@@ -13,8 +13,8 @@ use serde_json::json;
 
 use crate::state::DesktopAppController;
 use crate::theme::ui_kit::{
-    current_tokens, lucide, recessed_segment_item, recessed_segment_track, settings_field_row,
-    settings_group, settings_row, status_pill,
+    IconSize, current_tokens, empty_state, icon, recessed_segment_item, recessed_segment_track,
+    settings_field_row, settings_group, settings_row, status_pill,
 };
 
 use super::viewmodel::{
@@ -592,30 +592,12 @@ impl Render for AutomationView {
                         )
                     })
                     .when(self.state.rules.is_empty() && !self.state.loading, |col| {
-                        col.child(
-                            v_flex()
-                                .py_12()
-                                .px_6()
-                                .rounded_2xl()
-                                .bg(sunken)
-                                .items_center()
-                                .justify_center()
-                                .gap_2()
-                                .child(lucide(LucideIcon::Clock, 22.0, tertiary))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(muted)
-                                        .child("暂无自动化规则"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(tertiary)
-                                        .child("点击右上角「新建自动化」创建 Gitee 晨报或定时 /ask 巡检。"),
-                                ),
-                        )
+                        col.child(empty_state(
+                            icon(LucideIcon::Clock, IconSize::Md, tertiary).into_any_element(),
+                            "暂无自动化规则",
+                            None,
+                            &tokens,
+                        ))
                     })
                     .children(self.state.rules.iter().map(|rule| {
                         let rule_clone = rule.clone();

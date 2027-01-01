@@ -11,16 +11,19 @@
 //!   Thinking Depth selector (Plan mode is triggered per-turn via `/plan`, matching Tauri React)
 //! - Attachment chips, `@` mention chips, plan quote chips, and large paste-block indicators.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_protocol::project::GENERAL_WORKSPACE_ID;
+use mgs_protocol::runs::{ElicitationAction, ElicitationFieldKind, PendingElicitationItem};
 use mgs_protocol::task::{DiscoveredSkill, TaskBranchMode};
 use serde_json::Value;
 
@@ -28,10 +31,12 @@ use crate::state::{
     ConsultTaskRequest, CreateTaskRequest, DesktopAppController, DesktopUiSnapshot, SendTurnRequest,
 };
 use crate::theme::ui_kit::{
-    IconSize, composer_card_shadows, floating_shadows, icon, lucide, native_icon_button,
-    native_list_row, recessed_segment_item, recessed_segment_track,
+    IconSize, approval_option_row, composer_card_shadows, floating_shadows, icon,
+    native_icon_button, native_list_row, recessed_segment_item, recessed_segment_track,
+    status_pill,
 };
 use crate::theme::{MangosteenThemeGlobal, MangosteenThemeTokens, model_vendor_icon};
+use crate::views::chat::{ApprovalRiskTone, ElicitationCardModel, SECRET_MASK_DISPLAY};
 
 use super::branch_picker::{BranchSelectOutcome, BranchWorkspacePickerModel};
 use super::draft::{ComposerAttachmentChip, ComposerDispatchMode, ComposerDockModel};
@@ -80,7 +85,18 @@ pub struct ComposerDockView {
     submitting: bool,
     uploading_attachments: bool,
     notice: Option<String>,
-    _ui_watch_task: Task<()>,
+    /// Double-Esc guard preventing accidental run cancellation while streaming.
+    last_escape_at: Option<Instant>,
+    /// In-place desktop approval morphing state (lossless Steer override preserves user draft).
+    elicitation_cards: Vec<ElicitationCardModel>,
+    active_elicitation_idx: usize,
+    steer_override: bool,
+    elicitation_attempted_submit: HashSet<String>,
+    elicitation_inputs: HashMap<String, Entity<InputState>>,
+    elicitation_custom_inputs: HashMap<String, Entity<InputState>>,
+    _nav_watch_task: Task<()>,
+    _ws_watch_task: Task<()>,
+    _elicit_watch_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -104,7 +120,7 @@ impl ComposerDockView {
         let textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(2)
-                .placeholder("输入指令… (/ 命令与技能，@ 引用文件，⌘↵ 发送)")
+                .placeholder("输入指令…")
         });
         let model_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索模型、厂商或引擎…"));
@@ -141,23 +157,72 @@ impl ComposerDockView {
             },
         );
 
-        let (tx, rx) = smol::channel::bounded::<u64>(4);
-        let mut watch_rx = controller.subscribe_ui_changes();
+        // Domain-isolated subscriptions: ZERO 60Hz stream delta wakeups on ComposerDockView!
+        let (nav_tx, nav_rx) = smol::channel::bounded::<u64>(4);
+        let mut nav_watch = controller.subscribe_nav_changes();
         controller.local_hub().spawn_on_hub(async move {
-            while watch_rx.changed().await.is_ok() {
-                let rev = *watch_rx.borrow();
-                match tx.try_send(rev) {
+            while nav_watch.changed().await.is_ok() {
+                let rev = *nav_watch.borrow();
+                match nav_tx.try_send(rev) {
                     Ok(()) | Err(smol::channel::TrySendError::Full(_)) => {}
                     Err(smol::channel::TrySendError::Closed(_)) => break,
                 }
             }
         });
-
-        let ui_watch_task = cx.spawn(async move |this, cx| {
-            while rx.recv().await.is_ok() {
+        let nav_watch_task = cx.spawn(async move |this, cx| {
+            while nav_rx.recv().await.is_ok() {
                 let ok = this
                     .update(cx, |this, cx| {
                         this.sync_from_controller(None, cx);
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        });
+
+        let (ws_tx, ws_rx) = smol::channel::bounded::<u64>(4);
+        let mut ws_watch = controller.subscribe_workspace_changes();
+        controller.local_hub().spawn_on_hub(async move {
+            while ws_watch.changed().await.is_ok() {
+                let rev = *ws_watch.borrow();
+                match ws_tx.try_send(rev) {
+                    Ok(()) | Err(smol::channel::TrySendError::Full(_)) => {}
+                    Err(smol::channel::TrySendError::Closed(_)) => break,
+                }
+            }
+        });
+        let ws_watch_task = cx.spawn(async move |this, cx| {
+            while ws_rx.recv().await.is_ok() {
+                let ok = this
+                    .update(cx, |this, cx| {
+                        this.sync_from_controller(None, cx);
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        });
+
+        let (elicit_tx, elicit_rx) = smol::channel::bounded::<u64>(4);
+        let mut elicit_watch = controller.subscribe_elicitation_changes();
+        controller.local_hub().spawn_on_hub(async move {
+            while elicit_watch.changed().await.is_ok() {
+                let rev = *elicit_watch.borrow();
+                match elicit_tx.try_send(rev) {
+                    Ok(()) | Err(smol::channel::TrySendError::Full(_)) => {}
+                    Err(smol::channel::TrySendError::Closed(_)) => break,
+                }
+            }
+        });
+        let elicit_watch_task = cx.spawn(async move |this, cx| {
+            while elicit_rx.recv().await.is_ok() {
+                let ok = this
+                    .update(cx, |this, cx| {
+                        this.sync_elicitations();
+                        cx.notify();
                     })
                     .is_ok();
                 if !ok {
@@ -190,7 +255,16 @@ impl ComposerDockView {
             submitting: false,
             uploading_attachments: false,
             notice: None,
-            _ui_watch_task: ui_watch_task,
+            last_escape_at: None,
+            elicitation_cards: Vec::new(),
+            active_elicitation_idx: 0,
+            steer_override: false,
+            elicitation_attempted_submit: HashSet::new(),
+            elicitation_inputs: HashMap::new(),
+            elicitation_custom_inputs: HashMap::new(),
+            _nav_watch_task: nav_watch_task,
+            _ws_watch_task: ws_watch_task,
+            _elicit_watch_task: elicit_watch_task,
             _subscriptions: vec![sub_textarea, sub_model_search],
         };
         view.sync_from_controller(Some(window), cx);
@@ -246,6 +320,8 @@ impl ComposerDockView {
         // Load SQLite per-task draft when switching task or when an external quote/action updated it
         let next_key = self.current_draft_key();
         if next_key != self.draft_key {
+            self.steer_override = false;
+            self.last_escape_at = None;
             self.draft_key = next_key.clone();
             if let Some((profile_id, project_id, task_id)) = next_key {
                 if let Ok(loaded) =
@@ -318,6 +394,7 @@ impl ComposerDockView {
             }
         }
 
+        self.sync_elicitations();
         cx.notify();
     }
 
@@ -433,6 +510,7 @@ impl ComposerDockView {
         }
         self.refresh_popups();
         self.persist_draft_now();
+        self.sync_elicitations();
         cx.notify();
     }
 
@@ -507,6 +585,7 @@ impl ComposerDockView {
         self.apply_textarea_value(next_text, window, cx);
         self.active_slash = None;
         self.persist_draft_now();
+        self.sync_elicitations();
         cx.notify();
     }
 
@@ -520,6 +599,7 @@ impl ComposerDockView {
         self.apply_textarea_value(next_text, window, cx);
         self.active_mention = None;
         self.persist_draft_now();
+        self.sync_elicitations();
         cx.notify();
     }
 
@@ -534,6 +614,7 @@ impl ComposerDockView {
                 .controller
                 .clear_draft(profile_id.as_deref(), project_id, task_id);
         }
+        self.sync_elicitations();
         cx.notify();
     }
 
@@ -547,7 +628,7 @@ impl ComposerDockView {
             return;
         }
         let Some(project_id) = self.snapshot.navigation.selected_project_id.clone() else {
-            self.notice = Some("Select a project before sending.".to_string());
+            self.notice = Some("请先选择项目".to_string());
             cx.notify();
             return;
         };
@@ -718,7 +799,253 @@ impl ComposerDockView {
                 .cancel_run(profile_id.as_deref(), &project_id, &task_id)
                 .await;
         });
-        self.notice = Some("Stopping active run…".to_string());
+        self.last_escape_at = None;
+        self.notice = None;
+        self.sync_elicitations();
+        cx.notify();
+    }
+
+    /// Synchronizes pending elicitations for the active task so Composer morphs in place.
+    fn sync_elicitations(&mut self) {
+        let Some(project_id) = self.snapshot.navigation.selected_project_id.as_deref() else {
+            self.elicitation_cards.clear();
+            self.active_elicitation_idx = 0;
+            self.steer_override = false;
+            return;
+        };
+        let Some(task_id) = self.snapshot.navigation.selected_task_id.as_deref() else {
+            self.elicitation_cards.clear();
+            self.active_elicitation_idx = 0;
+            self.steer_override = false;
+            return;
+        };
+
+        let mut items: Vec<PendingElicitationItem> = Vec::new();
+        let mut seen_ids = HashSet::new();
+
+        if let Ok(reducer) = self.controller.stream_reducer().read() {
+            for item in &reducer.pending_elicitations {
+                if item.task_id == task_id
+                    && item
+                        .project_id
+                        .as_deref()
+                        .is_none_or(|pid| pid == project_id)
+                    && seen_ids.insert(item.elicitation_id.clone())
+                {
+                    items.push(item.clone());
+                }
+            }
+        }
+        for ws_item in &self.snapshot.workspace.elicitations {
+            if ws_item.task_id.as_deref() == Some(task_id)
+                && ws_item
+                    .project_id
+                    .as_deref()
+                    .is_none_or(|pid| pid == project_id)
+                && seen_ids.insert(ws_item.elicitation_id.clone())
+                && let Ok(parsed) =
+                    serde_json::from_value::<PendingElicitationItem>(ws_item.raw.clone())
+            {
+                items.push(parsed);
+            }
+        }
+
+        let mut existing_by_id: HashMap<String, ElicitationCardModel> = self
+            .elicitation_cards
+            .drain(..)
+            .map(|c| (c.item.elicitation_id.clone(), c))
+            .collect();
+        let mut next_cards = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(prev) = existing_by_id.remove(&item.elicitation_id) {
+                next_cards.push(prev);
+            } else {
+                next_cards.push(ElicitationCardModel::new(item));
+            }
+        }
+        let live_keys: HashSet<String> = next_cards
+            .iter()
+            .flat_map(|c| {
+                let eid = c.item.elicitation_id.clone();
+                c.item
+                    .fields
+                    .iter()
+                    .map(move |f| format!("{eid}::{}", f.key))
+            })
+            .collect();
+        self.elicitation_inputs.retain(|k, _| live_keys.contains(k));
+        self.elicitation_custom_inputs
+            .retain(|k, _| live_keys.contains(k));
+
+        if next_cards.is_empty() {
+            self.steer_override = false;
+        }
+        self.elicitation_cards = next_cards;
+        if self.active_elicitation_idx >= self.elicitation_cards.len() {
+            self.active_elicitation_idx = 0;
+        }
+    }
+
+    fn is_in_approval_mode(&self) -> bool {
+        !self.elicitation_cards.is_empty() && !self.steer_override
+    }
+
+    fn ensure_elicitation_input(
+        &mut self,
+        card_id: &str,
+        field_key: &str,
+        is_secret: bool,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let map_key = format!("{card_id}::{field_key}");
+        if let Some(existing) = self.elicitation_inputs.get(&map_key) {
+            return existing.clone();
+        }
+        let ph = placeholder.to_string();
+        let entity = cx.new(|cx| {
+            let state = InputState::new(window, cx).placeholder(ph);
+            if is_secret { state.masked(true) } else { state }
+        });
+        let cid = card_id.to_string();
+        let fkey = field_key.to_string();
+        let sub = cx.subscribe_in(
+            &entity,
+            window,
+            move |this, state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let val = state.read(cx).value().to_string();
+                    if let Some(card) = this
+                        .elicitation_cards
+                        .iter_mut()
+                        .find(|c| c.item.elicitation_id == cid)
+                    {
+                        let is_num = card
+                            .item
+                            .fields
+                            .iter()
+                            .find(|f| f.key == fkey)
+                            .is_some_and(|f| f.kind == ElicitationFieldKind::Number);
+                        if is_num {
+                            card.set_number_from_str(&fkey, &val);
+                        } else {
+                            card.set_text(&fkey, val);
+                        }
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        self._subscriptions.push(sub);
+        self.elicitation_inputs.insert(map_key, entity.clone());
+        entity
+    }
+
+    fn ensure_elicitation_custom_input(
+        &mut self,
+        card_id: &str,
+        field_key: &str,
+        is_secret: bool,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let map_key = format!("{card_id}::{field_key}");
+        if let Some(existing) = self.elicitation_custom_inputs.get(&map_key) {
+            return existing.clone();
+        }
+        let ph = placeholder.to_string();
+        let entity = cx.new(|cx| {
+            let state = InputState::new(window, cx).placeholder(ph);
+            if is_secret { state.masked(true) } else { state }
+        });
+        let cid = card_id.to_string();
+        let fkey = field_key.to_string();
+        let sub = cx.subscribe_in(
+            &entity,
+            window,
+            move |this, state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let val = state.read(cx).value().to_string();
+                    if let Some(card) = this
+                        .elicitation_cards
+                        .iter_mut()
+                        .find(|c| c.item.elicitation_id == cid)
+                    {
+                        card.set_custom_text(&fkey, val);
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        self._subscriptions.push(sub);
+        self.elicitation_custom_inputs
+            .insert(map_key, entity.clone());
+        entity
+    }
+
+    fn submit_elicitation(
+        &mut self,
+        card_index: usize,
+        action: ElicitationAction,
+        apply_recommended: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let profile_id = self.snapshot.navigation.selected_profile_id.clone();
+        let Some(card) = self.elicitation_cards.get_mut(card_index) else {
+            return;
+        };
+        if card.submitting {
+            return;
+        }
+        if apply_recommended {
+            let _ = card.apply_all_recommended();
+        }
+        let eid = card.item.elicitation_id.clone();
+        if action == ElicitationAction::Accept {
+            self.elicitation_attempted_submit.insert(eid.clone());
+        }
+        let req = match card.to_answer_request(profile_id, action) {
+            Ok(req) => req,
+            Err(validation) => {
+                card.last_submit_error = validation.error;
+                cx.notify();
+                return;
+            }
+        };
+        card.submitting = true;
+        card.last_submit_error = None;
+        let controller = Arc::clone(&self.controller);
+        let (tx, rx) = smol::channel::bounded(1);
+
+        self.controller.local_hub().spawn_on_hub(async move {
+            let res = controller.answer_elicitation(req).await;
+            let _ = tx.send(res).await;
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(card) = this
+                    .elicitation_cards
+                    .iter_mut()
+                    .find(|c| c.item.elicitation_id == eid)
+                {
+                    card.submitting = false;
+                    if let Err(err) = res {
+                        card.last_submit_error = Some(err);
+                    }
+                }
+                this.sync_elicitations();
+                cx.notify();
+            });
+        })
+        .detach();
+
+        self.sync_elicitations();
         cx.notify();
     }
 
@@ -826,6 +1153,67 @@ impl ComposerDockView {
         if key == "escape" && self.has_any_open_popup() {
             self.close_all_popups(cx);
             cx.stop_propagation();
+            return;
+        }
+
+        // In-place approval mode: 1-9 quick-select option when active field is select/boolean.
+        if plain
+            && self.is_in_approval_mode()
+            && key.len() == 1
+            && let Some(digit) = key.chars().next().and_then(|c| c.to_digit(10))
+            && (1..=9).contains(&digit)
+        {
+            let opt_idx = (digit - 1) as usize;
+            let idx = self
+                .active_elicitation_idx
+                .min(self.elicitation_cards.len().saturating_sub(1));
+            if let Some(card) = self.elicitation_cards.get_mut(idx)
+                && let Some(field) = card.active_field().cloned()
+            {
+                match field.kind {
+                    ElicitationFieldKind::SingleSelect => {
+                        if let Some(opt) = field.options.as_ref().and_then(|o| o.get(opt_idx)) {
+                            card.set_single_select(&field.key, opt.value.clone());
+                            if let Some(next_i) = card.next_unanswered_field_index() {
+                                card.select_field_index(next_i);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    ElicitationFieldKind::MultiSelect => {
+                        if let Some(opt) = field.options.as_ref().and_then(|o| o.get(opt_idx)) {
+                            card.toggle_multi_select(&field.key, &opt.value);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    ElicitationFieldKind::Boolean if opt_idx <= 1 => {
+                        card.set_boolean(&field.key, opt_idx == 0);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Double-Esc safety guard while running: arm within 1500ms window before stopping run.
+        if key == "escape" && self.is_running && !self.is_in_approval_mode() {
+            let now = Instant::now();
+            if let Some(prev) = self.last_escape_at
+                && now.duration_since(prev) <= Duration::from_millis(1500)
+            {
+                self.stop_active_run(cx);
+            } else {
+                self.last_escape_at = Some(now);
+                self.notice = Some("再按一次 Esc 停止当前运行".to_string());
+                cx.notify();
+            }
+            cx.stop_propagation();
         }
     }
 
@@ -837,6 +1225,7 @@ impl ComposerDockView {
         self.model_picker.open = false;
         self.active_slash = None;
         self.active_mention = None;
+        self.sync_elicitations();
         cx.notify();
     }
 
@@ -920,6 +1309,529 @@ impl ComposerDockView {
         })
         .detach();
     }
+    /// In-place approval morphing inside the Composer card slot (`docs/design/components.md`),
+    /// with a lossless `"自由介入"` (Steer) toggle that preserves both text drafts and approval answers.
+    fn render_in_place_approval_card(
+        &mut self,
+        tokens: &MangosteenThemeTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let total = self.elicitation_cards.len();
+        let idx = self.active_elicitation_idx.min(total.saturating_sub(1));
+        let card = self.elicitation_cards[idx].clone();
+        let card_id = card.item.elicitation_id.clone();
+        let validation = card.validate();
+        let can_recommended = card.can_apply_recommended();
+        let p = tokens.palette;
+        let r = tokens.radius;
+        let reading_col_w = tokens.density.reading_column_width;
+        let is_danger = card.risk_tone == ApprovalRiskTone::Danger;
+        let active_field = card.active_field().cloned();
+
+        let active_input = active_field.as_ref().and_then(|f| {
+            if matches!(
+                f.kind,
+                ElicitationFieldKind::Text | ElicitationFieldKind::Number
+            ) {
+                let is_secret = f.secret == Some(true);
+                let ph = if is_secret {
+                    "输入密钥内容…"
+                } else if f.kind == ElicitationFieldKind::Number {
+                    "输入数值…"
+                } else {
+                    "输入回复…"
+                };
+                Some(self.ensure_elicitation_input(&card_id, &f.key, is_secret, ph, window, cx))
+            } else {
+                None
+            }
+        });
+        let active_custom_input =
+            active_field.as_ref().and_then(|f| {
+                if matches!(
+                    f.kind,
+                    ElicitationFieldKind::SingleSelect | ElicitationFieldKind::MultiSelect
+                ) && f.custom_field_key.is_some()
+                {
+                    let is_secret = f.secret == Some(true);
+                    let ph = f
+                        .custom_placeholder
+                        .as_deref()
+                        .unwrap_or("其他（自定义输入）…");
+                    Some(self.ensure_elicitation_custom_input(
+                        &card_id, &f.key, is_secret, ph, window, cx,
+                    ))
+                } else {
+                    None
+                }
+            });
+
+        let (badge_bg, badge_fg, badge_dot) = if is_danger {
+            (
+                p.danger.soft.to_hsla(),
+                p.danger.text.to_hsla(),
+                p.danger.raw.to_hsla(),
+            )
+        } else {
+            (
+                p.brand_soft.to_hsla(),
+                p.brand_text.to_hsla(),
+                p.brand.to_hsla(),
+            )
+        };
+        let badge_label = if card.is_url_mode() {
+            if total > 1 {
+                format!("授权确认 · {}/{total}", idx + 1)
+            } else {
+                "授权确认".to_string()
+            }
+        } else if total > 1 {
+            format!("待确认 · {}/{total}", idx + 1)
+        } else {
+            "待确认".to_string()
+        };
+
+        let mut card_box = v_flex()
+            .w_full()
+            .p_4()
+            .gap_3()
+            .rounded(px(r.panel))
+            .bg(p.surface_raised.to_hsla())
+            .border_1()
+            .border_color(if is_danger {
+                p.danger.raw.to_hsla()
+            } else {
+                p.brand.to_hsla()
+            })
+            .shadow(composer_card_shadows(tokens.mode.is_dark()))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(status_pill(
+                                badge_label,
+                                badge_bg,
+                                badge_fg,
+                                Some(badge_dot),
+                            ))
+                            .when_some(card.item.server_name.clone(), |row, srv| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_tertiary.to_hsla())
+                                        .child(srv),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .when(total > 1, |row| {
+                                row.child(
+                                    native_icon_button("elicit-prev", 24.0, false, tokens)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.active_elicitation_idx > 0 {
+                                                this.active_elicitation_idx -= 1;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(icon(
+                                            LucideIcon::ChevronLeft,
+                                            IconSize::Sm,
+                                            p.text_secondary.to_hsla(),
+                                        )),
+                                )
+                                .child(
+                                    native_icon_button("elicit-next", 24.0, false, tokens)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.active_elicitation_idx + 1
+                                                < this.elicitation_cards.len()
+                                            {
+                                                this.active_elicitation_idx += 1;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(icon(
+                                            LucideIcon::ChevronRight,
+                                            IconSize::Sm,
+                                            p.text_secondary.to_hsla(),
+                                        )),
+                                )
+                            })
+                            .child(
+                                Button::new("elicit-switch-steer")
+                                    .small()
+                                    .ghost()
+                                    .label("自由介入")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.steer_override = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(p.text_primary.to_hsla())
+                    .child(card.item.message.clone()),
+            );
+
+        if card.is_url_mode() {
+            if let Some(safe) = card.safe_url() {
+                card_box = card_box.child(
+                    h_flex()
+                        .p_2()
+                        .rounded(px(r.sm))
+                        .bg(p.surface_sunken.to_hsla())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.brand_text.to_hsla())
+                                .child(card.url_host().unwrap_or(safe)),
+                        ),
+                );
+            }
+        } else {
+            if card.is_multi_question() {
+                let mut tab_row = h_flex().gap_1().flex_wrap();
+                for (f_idx, f) in card.item.fields.iter().enumerate() {
+                    let label = f
+                        .header
+                        .clone()
+                        .unwrap_or_else(|| format!("问题 {}", f_idx + 1));
+                    let is_active = f_idx == card.active_field_index;
+                    let answered = card.is_field_answered(f);
+                    tab_row = tab_row.child(
+                        Button::new(SharedString::from(format!("elicit-tab-{card_id}-{f_idx}")))
+                            .small()
+                            .label(if answered {
+                                format!("{label} ✓")
+                            } else {
+                                label
+                            })
+                            .when(is_active, |b| b.primary())
+                            .when(!is_active, |b| b.outline())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(c) = this.elicitation_cards.get_mut(idx) {
+                                    c.select_field_index(f_idx);
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                card_box = card_box.child(tab_row);
+            }
+
+            if let Some(field) = active_field {
+                let fkey = field.key.clone();
+                let draft = card.drafts.get(&fkey).cloned().unwrap_or_default();
+                let field_err = validation
+                    .field_errors
+                    .as_ref()
+                    .and_then(|errs| errs.get(&fkey))
+                    .cloned();
+
+                let mut field_box = v_flex().gap_1p5().child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary.to_hsla())
+                        .child(if field.required {
+                            format!("{} *", field.title)
+                        } else {
+                            field.title.clone()
+                        }),
+                );
+
+                if let Some(desc) = &field.description {
+                    field_box = field_box.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary.to_hsla())
+                            .child(desc.clone()),
+                    );
+                }
+
+                match field.kind {
+                    ElicitationFieldKind::SingleSelect => {
+                        if let Some(options) = &field.options {
+                            let mut opts_col = v_flex().gap_1p5();
+                            for (o_idx, opt) in options.iter().enumerate() {
+                                let opt_val = opt.value.clone();
+                                let fk = fkey.clone();
+                                let selected = matches!(
+                                    &draft.value,
+                                    Some(mgs_protocol::runs::ElicitationValue::String(s))
+                                        if s == &opt.value
+                                );
+                                let hint = (o_idx < 9).then(|| format!("{}", o_idx + 1));
+                                opts_col = opts_col.child(
+                                    approval_option_row(
+                                        SharedString::from(format!(
+                                            "elicit-opt-{card_id}-{fkey}-{o_idx}"
+                                        )),
+                                        opt.label.clone(),
+                                        opt.description.clone().map(SharedString::from),
+                                        selected,
+                                        opt.recommended == Some(true),
+                                        hint,
+                                        false,
+                                        tokens,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if let Some(c) = this.elicitation_cards.get_mut(idx) {
+                                                c.set_single_select(&fk, opt_val.clone());
+                                                if let Some(next_i) =
+                                                    c.next_unanswered_field_index()
+                                                {
+                                                    c.select_field_index(next_i);
+                                                }
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                );
+                            }
+                            field_box = field_box.child(opts_col);
+                        }
+                    }
+                    ElicitationFieldKind::MultiSelect => {
+                        if let Some(options) = &field.options {
+                            let selected_arr = match &draft.value {
+                                Some(mgs_protocol::runs::ElicitationValue::StringArray(a)) => {
+                                    a.as_slice()
+                                }
+                                _ => &[],
+                            };
+                            let mut opts_col = v_flex().gap_1p5();
+                            for (o_idx, opt) in options.iter().enumerate() {
+                                let opt_val = opt.value.clone();
+                                let fk = fkey.clone();
+                                let checked = selected_arr.iter().any(|v| v == &opt.value);
+                                let hint = (o_idx < 9).then(|| format!("{}", o_idx + 1));
+                                opts_col = opts_col.child(
+                                    approval_option_row(
+                                        SharedString::from(format!(
+                                            "elicit-mopt-{card_id}-{fkey}-{o_idx}"
+                                        )),
+                                        opt.label.clone(),
+                                        opt.description.clone().map(SharedString::from),
+                                        checked,
+                                        opt.recommended == Some(true),
+                                        hint,
+                                        true,
+                                        tokens,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if let Some(c) = this.elicitation_cards.get_mut(idx) {
+                                                c.toggle_multi_select(&fk, &opt_val);
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                );
+                            }
+                            field_box = field_box.child(opts_col);
+                        }
+                    }
+                    ElicitationFieldKind::Boolean => {
+                        let fk_t = fkey.clone();
+                        let fk_f = fkey.clone();
+                        let cur_bool = match draft.value {
+                            Some(mgs_protocol::runs::ElicitationValue::Bool(b)) => Some(b),
+                            _ => None,
+                        };
+                        field_box = field_box.child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div().flex_1().child(
+                                        approval_option_row(
+                                            SharedString::from(format!(
+                                                "elicit-bool-yes-{card_id}-{fkey}"
+                                            )),
+                                            "是",
+                                            None,
+                                            cur_bool == Some(true),
+                                            false,
+                                            Some("1".to_string()),
+                                            false,
+                                            tokens,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(c) = this.elicitation_cards.get_mut(idx)
+                                                {
+                                                    c.set_boolean(&fk_t, true);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    div().flex_1().child(
+                                        approval_option_row(
+                                            SharedString::from(format!(
+                                                "elicit-bool-no-{card_id}-{fkey}"
+                                            )),
+                                            "否",
+                                            None,
+                                            cur_bool == Some(false),
+                                            false,
+                                            Some("2".to_string()),
+                                            false,
+                                            tokens,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(c) = this.elicitation_cards.get_mut(idx)
+                                                {
+                                                    c.set_boolean(&fk_f, false);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    ),
+                                ),
+                        );
+                    }
+                    ElicitationFieldKind::Text | ElicitationFieldKind::Number => {
+                        if let Some(input_entity) = active_input {
+                            let is_secret = field.secret == Some(true);
+                            let mut input_el = Input::new(&input_entity);
+                            if is_secret {
+                                input_el = input_el.mask_toggle();
+                            }
+                            field_box = field_box.child(input_el);
+                            if is_secret {
+                                field_box = field_box.child(
+                                    div().text_xs().text_color(p.text_tertiary.to_hsla()).child(
+                                        format!("密钥在日志中脱敏显示 ({SECRET_MASK_DISPLAY})"),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if let Some(custom_entity) = active_custom_input {
+                    let mut custom_el = Input::new(&custom_entity);
+                    if field.secret == Some(true) {
+                        custom_el = custom_el.mask_toggle();
+                    }
+                    field_box = field_box.child(custom_el);
+                }
+
+                let show_validation = self.elicitation_attempted_submit.contains(&card_id);
+                if show_validation && let Some(err_msg) = field_err {
+                    field_box = field_box.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.danger.text.to_hsla())
+                            .child(err_msg),
+                    );
+                }
+                card_box = card_box.child(field_box);
+            }
+        }
+
+        if let Some(err) = card.last_submit_error.clone() {
+            card_box = card_box.child(
+                div()
+                    .text_xs()
+                    .text_color(p.danger.text.to_hsla())
+                    .child(err),
+            );
+        }
+
+        card_box = card_box.child(
+            h_flex()
+                .pt_2()
+                .border_t_1()
+                .border_color(p.border.to_hsla())
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("elicit-decline")
+                        .ghost()
+                        .label("跳过")
+                        .disabled(card.submitting)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.submit_elicitation(idx, ElicitationAction::Decline, false, cx);
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .when(can_recommended, |row| {
+                            row.child(
+                                Button::new("elicit-recommended")
+                                    .outline()
+                                    .label("采纳推荐项")
+                                    .disabled(card.submitting)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.submit_elicitation(
+                                            idx,
+                                            ElicitationAction::Accept,
+                                            true,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("elicit-accept")
+                                .primary()
+                                .label(if card.submitting {
+                                    "提交中…"
+                                } else if card.is_url_mode() {
+                                    "继续授权"
+                                } else {
+                                    "确认提交"
+                                })
+                                .disabled(card.submitting || !validation.ok)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.submit_elicitation(
+                                        idx,
+                                        ElicitationAction::Accept,
+                                        false,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+        );
+
+        v_flex()
+            .id("mgs-composer-dock")
+            .w_full()
+            .px_6()
+            .pb_4()
+            .pt_2()
+            .bg(p.surface_paper.to_hsla())
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(reading_col_w))
+                    .mx_auto()
+                    .child(card_box),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for ComposerDockView {
@@ -928,14 +1840,19 @@ impl Render for ComposerDockView {
             self.apply_textarea_value(pending, window, cx);
         }
         let tokens = self.theme_tokens(cx);
+        if self.is_in_approval_mode() {
+            return self.render_in_place_approval_card(&tokens, window, cx);
+        }
         let p = tokens.palette;
+        let r = tokens.radius;
         let is_dark = tokens.mode.is_dark();
         let reading_col_w = tokens.density.reading_column_width;
         let is_general = self.is_general_project();
         let is_new_task = self.is_new_task_mode();
         let can_send = !self.submitting && !self.model.is_empty();
+        let pending_elicit_count = self.elicitation_cards.len();
         let accent = p.accent.to_hsla();
-        let active_tint = p.active_tint(is_dark).to_hsla();
+        let active_tint = p.active_tint.to_hsla();
         let text_primary = p.text_primary.to_hsla();
         let text_secondary = p.text_secondary.to_hsla();
         let text_tertiary = p.text_tertiary.to_hsla();
@@ -1021,20 +1938,6 @@ impl Render for ComposerDockView {
                     }),
                 );
             }
-            popup = popup.child(
-                h_flex()
-                    .px_2p5()
-                    .pt_1()
-                    .pb_0p5()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(text_tertiary)
-                            .child("↑↓ 选择 · ↵ / Tab 确认 · Esc 关闭"),
-                    ),
-            );
             Some(popup.into_any_element())
         } else if let Some((_, candidates)) = self.active_mention.clone() {
             let selected_idx = self
@@ -1092,14 +1995,6 @@ impl Render for ComposerDockView {
                     ),
                 );
             }
-            popup = popup.child(
-                h_flex().px_2p5().pt_1().pb_0p5().child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(text_tertiary)
-                        .child("↑↓ 选择 · ↵ / Tab 引用 · Esc 关闭"),
-                ),
-            );
             Some(popup.into_any_element())
         } else if self.branch_picker.open && is_new_task && !is_general {
             let buckets = self.branch_picker.filtered_buckets();
@@ -1222,7 +2117,7 @@ impl Render for ComposerDockView {
                         }
                         cx.notify();
                     }))
-                    .child(lucide(LucideIcon::GitBranch, 12.5, text_tertiary))
+                    .child(icon(LucideIcon::GitBranch, IconSize::Xs, text_tertiary))
                     .child(div().text_xs().text_color(text_primary).child(label)),
                 );
             }
@@ -1269,7 +2164,7 @@ impl Render for ComposerDockView {
                             .px_2p5()
                             .pt_1()
                             .pb_0p5()
-                            .text_size(px(11.0))
+                            .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(text_tertiary)
                             .child(format!("{hlabel} ({hid})")),
@@ -1332,7 +2227,7 @@ impl Render for ComposerDockView {
                                     .when(show_id_sub, |r| {
                                         r.child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_xs()
                                                 .text_color(text_tertiary)
                                                 .truncate()
                                                 .child(opt.model.clone()),
@@ -1346,7 +2241,7 @@ impl Render for ComposerDockView {
                                     .flex_shrink_0()
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_xs()
                                             .text_color(text_tertiary)
                                             .child(vendor.label()),
                                     )
@@ -1438,12 +2333,7 @@ impl Render for ComposerDockView {
                                                     .child("思考深度"),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(text_tertiary)
-                                            .child(hint),
-                                    ),
+                                    .child(div().text_xs().text_color(text_tertiary).child(hint)),
                             )
                             .child(recessed_segment_track(&tokens).w_full().children(
                                 supported_efforts.iter().enumerate().map(|(ix, eff)| {
@@ -1519,6 +2409,49 @@ impl Render for ComposerDockView {
                             ),
                         )
                     })
+                    // Steer override return strip when user temporarily stepped out of approval card
+                    .when(pending_elicit_count > 0 && self.steer_override, |col| {
+                        col.child(
+                            h_flex()
+                                .id("composer-return-approval")
+                                .w_full()
+                                .h(px(30.0))
+                                .px_3()
+                                .rounded(px(r.control))
+                                .bg(p.brand_soft.to_hsla())
+                                .items_center()
+                                .justify_between()
+                                .hover(move |s| s.bg(accent))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.steer_override = false;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(icon(
+                                            LucideIcon::CircleAlert,
+                                            IconSize::Xs,
+                                            p.brand_text.to_hsla(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.brand_text.to_hsla())
+                                                .child(format!("有 {pending_elicit_count} 项待确认")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.brand_text.to_hsla())
+                                        .child("返回审批"),
+                                ),
+                        )
+                    })
                     // 5. Attachment, Mention, Quote & Paste-block chips strip
                     .when(
                         self.model.skill_name.is_some()
@@ -1532,7 +2465,6 @@ impl Render for ComposerDockView {
                                 chips = chips.child(
                                     h_flex()
                                         .id("chip-skill")
-                                        .cursor_pointer()
                                         .h(px(24.0))
                                         .px_2()
                                         .gap_1()
@@ -1551,7 +2483,7 @@ impl Render for ComposerDockView {
                                                 .text_color(p.brand_text.to_hsla())
                                                 .child(format!("/{sk}")),
                                         )
-                                        .child(lucide(LucideIcon::X, 11.0, p.brand_text.to_hsla())),
+                                        .child(icon(LucideIcon::X, IconSize::Xs, p.brand_text.to_hsla())),
                                 );
                             }
                             for (i, m) in self.model.mentions.iter().enumerate() {
@@ -1559,7 +2491,6 @@ impl Render for ComposerDockView {
                                 chips = chips.child(
                                     h_flex()
                                         .id(SharedString::from(format!("chip-mention-{i}")))
-                                        .cursor_pointer()
                                         .h(px(24.0))
                                         .px_2()
                                         .gap_1()
@@ -1579,7 +2510,7 @@ impl Render for ComposerDockView {
                                                 .text_color(text_secondary)
                                                 .child(format!("@{}", m.path)),
                                         )
-                                        .child(lucide(LucideIcon::X, 11.0, text_tertiary)),
+                                        .child(icon(LucideIcon::X, IconSize::Xs, text_tertiary)),
                                 );
                             }
                             for (i, att) in self.model.attachments.iter().enumerate() {
@@ -1605,13 +2536,13 @@ impl Render for ComposerDockView {
                                             this.persist_draft_now();
                                             cx.notify();
                                         }))
-                                        .child(lucide(
+                                        .child(icon(
                                             if is_img {
                                                 LucideIcon::Image
                                             } else {
                                                 LucideIcon::Paperclip
                                             },
-                                            12.0,
+                                            IconSize::Xs,
                                             text_secondary,
                                         ))
                                         .child(
@@ -1623,12 +2554,12 @@ impl Render for ComposerDockView {
                                         .when_some(size_label, |row, sz| {
                                             row.child(
                                                 div()
-                                                    .text_size(px(11.0))
+                                                    .text_xs()
                                                     .text_color(text_tertiary)
                                                     .child(sz),
                                             )
                                         })
-                                        .child(lucide(LucideIcon::X, 11.0, text_tertiary)),
+                                        .child(icon(LucideIcon::X, IconSize::Xs, text_tertiary)),
                                 );
                             }
                             for (i, paste) in self.model.paste_chips.iter().enumerate() {
@@ -1636,7 +2567,6 @@ impl Render for ComposerDockView {
                                 chips = chips.child(
                                     h_flex()
                                         .id(SharedString::from(format!("chip-paste-{i}")))
-                                        .cursor_pointer()
                                         .h(px(24.0))
                                         .px_2()
                                         .gap_1()
@@ -1655,7 +2585,7 @@ impl Render for ComposerDockView {
                                                 .text_color(text_secondary)
                                                 .child(paste.label()),
                                         )
-                                        .child(lucide(LucideIcon::X, 11.0, text_tertiary)),
+                                        .child(icon(LucideIcon::X, IconSize::Xs, text_tertiary)),
                                 );
                             }
                             for (i, q) in self.model.plan_quotes.iter().enumerate() {
@@ -1664,7 +2594,6 @@ impl Render for ComposerDockView {
                                 chips = chips.child(
                                     h_flex()
                                         .id(SharedString::from(format!("chip-quote-{i}")))
-                                        .cursor_pointer()
                                         .h(px(24.0))
                                         .px_2()
                                         .gap_1()
@@ -1676,14 +2605,14 @@ impl Render for ComposerDockView {
                                             this.persist_draft_now();
                                             cx.notify();
                                         }))
-                                        .child(lucide(LucideIcon::Quote, 11.0, p.brand_text.to_hsla()))
+                                        .child(icon(LucideIcon::Quote, IconSize::Xs, p.brand_text.to_hsla()))
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(p.brand_text.to_hsla())
                                                 .child(preview),
                                         )
-                                        .child(lucide(LucideIcon::X, 11.0, p.brand_text.to_hsla())),
+                                        .child(icon(LucideIcon::X, IconSize::Xs, p.brand_text.to_hsla())),
                                 );
                             }
                             col.child(chips)
@@ -1896,7 +2825,6 @@ impl Render for ComposerDockView {
                                                     r.child(
                                                         h_flex()
                                                             .id("composer-queue-turn")
-                                                            .cursor_pointer()
                                                             .h(px(28.0))
                                                             .px_2p5()
                                                             .gap_1()
@@ -1905,6 +2833,7 @@ impl Render for ComposerDockView {
                                                             .border_color(p.border_strong.to_hsla())
                                                             .items_center()
                                                             .hover(move |s| s.bg(accent))
+                                                            .active(move |s| s.bg(active_tint))
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
                                                                     this.submit(
@@ -1914,9 +2843,9 @@ impl Render for ComposerDockView {
                                                                     );
                                                                 },
                                                             ))
-                                                            .child(lucide(
+                                                            .child(icon(
                                                                 LucideIcon::ListPlus,
-                                                                13.0,
+                                                                IconSize::Sm,
                                                                 text_secondary,
                                                             ))
                                                             .child(
@@ -1929,7 +2858,6 @@ impl Render for ComposerDockView {
                                                     .child(
                                                         h_flex()
                                                             .id("composer-steer-turn")
-                                                            .cursor_pointer()
                                                             .h(px(28.0))
                                                             .px_2p5()
                                                             .gap_1()
@@ -1945,9 +2873,9 @@ impl Render for ComposerDockView {
                                                                     );
                                                                 },
                                                             ))
-                                                            .child(lucide(
+                                                            .child(icon(
                                                                 LucideIcon::CornerDownRight,
-                                                                13.0,
+                                                                IconSize::Sm,
                                                                 p.primary_foreground.to_hsla(),
                                                             ))
                                                             .child(
@@ -1960,14 +2888,13 @@ impl Render for ComposerDockView {
                                                                         p.primary_foreground
                                                                             .to_hsla(),
                                                                     )
-                                                                    .child("插话"),
+                                                                    .child("介入"),
                                                             ),
                                                     )
                                                 })
                                                 .child(
                                                     div()
                                                         .id("composer-stop-run")
-                                                        .cursor_pointer()
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
@@ -1977,9 +2904,9 @@ impl Render for ComposerDockView {
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.stop_active_run(cx);
                                                         }))
-                                                        .child(lucide(
+                                                        .child(icon(
                                                             LucideIcon::Square,
-                                                            11.5,
+                                                            IconSize::Xs,
                                                             p.danger.on_solid.to_hsla(),
                                                         )),
                                                 )
@@ -1988,7 +2915,6 @@ impl Render for ComposerDockView {
                                                 row.child(
                                                     div()
                                                         .id("composer-send")
-                                                        .when(can_send, |d| d.cursor_pointer())
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
@@ -2010,9 +2936,9 @@ impl Render for ComposerDockView {
                                                                 }
                                                             },
                                                         ))
-                                                        .child(lucide(
+                                                        .child(icon(
                                                             LucideIcon::ArrowUp,
-                                                            15.0,
+                                                            IconSize::Md,
                                                             if can_send {
                                                                 p.primary_foreground.to_hsla()
                                                             } else {
@@ -2035,5 +2961,6 @@ impl Render for ComposerDockView {
                         )
                     }),
             )
+            .into_any_element()
     }
 }

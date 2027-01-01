@@ -3,10 +3,11 @@
 use std::time::Duration;
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Global, Hsla, px, rgba};
+use gpui_kit::{App, BoxShadow, Global, Hsla, point, px, rgba};
 
 use super::tokens::{
-    MangosteenThemeMode, MangosteenThemeTokens, MotionPreference, ResolvedThemeMode, RgbaColor,
+    ElevationTokens, MangosteenColorPalette, MangosteenThemeMode, MangosteenThemeTokens,
+    MotionPreference, ResolvedThemeMode, RgbaColor, ShadowLayer, StatusColorTokens,
 };
 
 impl RgbaColor {
@@ -17,12 +18,161 @@ impl RgbaColor {
     }
 }
 
-/// GPUI global storing the full resolved Mangosteen token bundle (5-tier surfaces, Plum brand,
-/// reading measure, compact density constants, and reduced-motion timings).
+impl ShadowLayer {
+    /// Converts this pure-Rust shadow layer token into a GPUI `BoxShadow`.
+    #[must_use]
+    pub fn to_box_shadow(self) -> BoxShadow {
+        BoxShadow {
+            color: self.color.to_hsla(),
+            offset: point(px(self.offset_x), px(self.offset_y)),
+            blur_radius: px(self.blur_radius),
+            spread_radius: px(self.spread_radius),
+            inset: self.inset,
+        }
+    }
+}
+
+/// Precomputed GPUI `Hsla` status colors (computed once per theme switch for 120Hz zero-overhead render).
+#[derive(Debug, Clone, Copy)]
+pub struct HslaStatusColors {
+    pub raw: Hsla,
+    pub text: Hsla,
+    pub soft: Hsla,
+    pub solid: Hsla,
+    pub on_solid: Hsla,
+}
+
+impl From<StatusColorTokens> for HslaStatusColors {
+    fn from(s: StatusColorTokens) -> Self {
+        Self {
+            raw: s.raw.to_hsla(),
+            text: s.text.to_hsla(),
+            soft: s.soft.to_hsla(),
+            solid: s.solid.to_hsla(),
+            on_solid: s.on_solid.to_hsla(),
+        }
+    }
+}
+
+/// Precomputed GPUI `Hsla` palette cached inside [`MangosteenThemeGlobal`].
+#[derive(Debug, Clone, Copy)]
+pub struct HslaPalette {
+    pub surface_navigator: Hsla,
+    pub surface_navigator_vibrant: Hsla,
+    pub surface_sunken: Hsla,
+    pub surface_paper: Hsla,
+    pub surface_raised: Hsla,
+    pub surface_floating: Hsla,
+    pub text_primary: Hsla,
+    pub text_secondary: Hsla,
+    pub text_tertiary: Hsla,
+    pub border: Hsla,
+    pub border_strong: Hsla,
+    pub border_control: Hsla,
+    pub input_border: Hsla,
+    pub brand: Hsla,
+    pub brand_text: Hsla,
+    pub brand_foreground: Hsla,
+    pub brand_soft: Hsla,
+    pub accent: Hsla,
+    pub accent_foreground: Hsla,
+    pub active_tint: Hsla,
+    pub primary: Hsla,
+    pub primary_foreground: Hsla,
+    pub secondary: Hsla,
+    pub secondary_foreground: Hsla,
+    pub muted: Hsla,
+    pub muted_foreground: Hsla,
+    pub ring: Hsla,
+    pub backdrop: Hsla,
+    pub dark_specular_highlight: Hsla,
+    pub info: HslaStatusColors,
+    pub success: HslaStatusColors,
+    pub warning: HslaStatusColors,
+    pub danger: HslaStatusColors,
+}
+
+impl HslaPalette {
+    #[must_use]
+    pub fn from_palette(p: &MangosteenColorPalette, is_dark: bool) -> Self {
+        Self {
+            surface_navigator: p.surface_navigator.to_hsla(),
+            surface_navigator_vibrant: p.surface_navigator_vibrant(is_dark).to_hsla(),
+            surface_sunken: p.surface_sunken.to_hsla(),
+            surface_paper: p.surface_paper.to_hsla(),
+            surface_raised: p.surface_raised.to_hsla(),
+            surface_floating: p.surface_floating.to_hsla(),
+            text_primary: p.text_primary.to_hsla(),
+            text_secondary: p.text_secondary.to_hsla(),
+            text_tertiary: p.text_tertiary.to_hsla(),
+            border: p.border.to_hsla(),
+            border_strong: p.border_strong.to_hsla(),
+            border_control: p.border_control.to_hsla(),
+            input_border: p.input_border.to_hsla(),
+            brand: p.brand.to_hsla(),
+            brand_text: p.brand_text.to_hsla(),
+            brand_foreground: p.brand_foreground.to_hsla(),
+            brand_soft: p.brand_soft.to_hsla(),
+            accent: p.accent.to_hsla(),
+            accent_foreground: p.accent_foreground.to_hsla(),
+            active_tint: p.active_tint.to_hsla(),
+            primary: p.primary.to_hsla(),
+            primary_foreground: p.primary_foreground.to_hsla(),
+            secondary: p.secondary.to_hsla(),
+            secondary_foreground: p.secondary_foreground.to_hsla(),
+            muted: p.muted.to_hsla(),
+            muted_foreground: p.muted_foreground.to_hsla(),
+            ring: p.ring.to_hsla(),
+            backdrop: p.backdrop.to_hsla(),
+            dark_specular_highlight: p.dark_specular_highlight.to_hsla(),
+            info: HslaStatusColors::from(p.info),
+            success: HslaStatusColors::from(p.success),
+            warning: HslaStatusColors::from(p.warning),
+            danger: HslaStatusColors::from(p.danger),
+        }
+    }
+}
+
+/// Precomputed GPUI `BoxShadow` bundles cached once per theme switch.
+#[derive(Debug, Clone)]
+pub struct ElevationShadows {
+    pub brand_mark_rim: Vec<BoxShadow>,
+    pub card_subtle: Vec<BoxShadow>,
+    pub paper_card: Vec<BoxShadow>,
+    pub composer_card: Vec<BoxShadow>,
+    pub floating: Vec<BoxShadow>,
+    pub segment_pill: Vec<BoxShadow>,
+}
+
+impl ElevationShadows {
+    #[must_use]
+    pub fn from_elevation(e: &ElevationTokens) -> Self {
+        let conv = |layers: &[ShadowLayer]| -> Vec<BoxShadow> {
+            layers
+                .iter()
+                .copied()
+                .map(ShadowLayer::to_box_shadow)
+                .collect()
+        };
+        Self {
+            brand_mark_rim: conv(&e.brand_mark_rim),
+            card_subtle: conv(&e.card_subtle),
+            paper_card: conv(&e.paper_card),
+            composer_card: conv(&e.composer_card),
+            floating: conv(&e.floating),
+            segment_pill: conv(&e.segment_pill),
+        }
+    }
+}
+
+/// GPUI global storing the full resolved Mangosteen token bundle plus precomputed `HslaPalette`
+/// and `ElevationShadows` (computed once per theme switch for 120Hz zero-overhead rendering).
 #[derive(Debug, Clone)]
 pub struct MangosteenThemeGlobal {
     pub requested_mode: MangosteenThemeMode,
     pub tokens: MangosteenThemeTokens,
+    pub hsla: HslaPalette,
+    pub shadows: ElevationShadows,
 }
 
 impl Global for MangosteenThemeGlobal {}
@@ -160,9 +310,14 @@ pub fn apply_mangosteen_theme(
 
     Theme::sync_scrollbar_appearance(cx);
 
+    let hsla = HslaPalette::from_palette(&tokens.palette, tokens.mode.is_dark());
+    let shadows = ElevationShadows::from_elevation(&tokens.elevation);
+
     cx.set_global(MangosteenThemeGlobal {
         requested_mode: mode,
         tokens: tokens.clone(),
+        hsla,
+        shadows,
     });
 
     tokens

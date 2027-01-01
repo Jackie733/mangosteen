@@ -102,13 +102,11 @@ impl GpuTerminalView {
                     if let Some(id) = manager.active_tab_id().map(str::to_string) {
                         manager.feed_bytes(
                             &id,
-                            format!(
-                                "\x1b[1;33m[Fallback VT]\x1b[0m Local PTY unavailable: {err}\r\n"
-                            )
-                            .as_bytes(),
+                            format!("\x1b[1;33m[内置兼容终端]\x1b[0m 本机 PTY 不可用：{err}\r\n")
+                                .as_bytes(),
                         );
                     }
-                    Some(format!("Fallback VT ({err})"))
+                    Some(format!("内置兼容终端（{err}）"))
                 }
             };
 
@@ -907,7 +905,6 @@ impl Render for GpuTerminalView {
                                     .rounded_sm()
                                     .border_1()
                                     .border_color(if is_active { primary } else { border })
-                                    .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.select_tab(&tab_id_select, cx);
                                         window.focus(&this.focus_handle, cx);

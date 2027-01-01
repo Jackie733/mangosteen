@@ -269,9 +269,10 @@ pub struct MangosteenColorPalette {
     pub brand_foreground: RgbaColor,
     pub brand_soft: RgbaColor,
 
-    // Neutral interactive hover tint (`--coss-accent` — NEVER Plum purple)
+    // Neutral interactive hover & active tints (`--coss-accent` — NEVER Plum purple)
     pub accent: RgbaColor,
     pub accent_foreground: RgbaColor,
+    pub active_tint: RgbaColor,
 
     // Primary / secondary / muted controls
     pub primary: RgbaColor,
@@ -336,6 +337,7 @@ impl MangosteenColorPalette {
             brand_soft,
             accent: RgbaColor::from_hex_alpha(0x18181b, 0.055),
             accent_foreground: text_primary,
+            active_tint: RgbaColor::from_hex_alpha(0x18181b, 0.095),
             primary: text_primary,
             primary_foreground: surface_paper,
             secondary: surface_sunken,
@@ -422,6 +424,7 @@ impl MangosteenColorPalette {
             brand_soft,
             accent: RgbaColor::from_hex_alpha(0xffffff, 0.06),
             accent_foreground: text_primary,
+            active_tint: RgbaColor::from_hex_alpha(0xffffff, 0.105),
             primary: text_primary,
             primary_foreground: surface_paper,
             secondary: surface_raised,
@@ -495,11 +498,242 @@ impl MangosteenColorPalette {
 
     /// Tactile active/pressed background tint (slightly deeper than neutral hover `accent`).
     #[must_use]
-    pub fn active_tint(&self, is_dark: bool) -> RgbaColor {
-        if is_dark {
-            RgbaColor::from_hex_alpha(0xffffff, 0.105)
-        } else {
-            RgbaColor::from_hex_alpha(0x18181b, 0.095)
+    pub const fn active_tint(&self, _is_dark: bool) -> RgbaColor {
+        self.active_tint
+    }
+}
+
+/// Unified concentric radius scale eliminating magic pixel radii across views.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RadiusScale {
+    /// 4px: checkboxes, inline tags, micro badges.
+    pub xs: f32,
+    /// 6px: inner segmented pills, compact chips.
+    pub sm: f32,
+    /// 8px: standard buttons, inputs, list rows, recessed segment tracks.
+    pub control: f32,
+    /// 10px: approval option rows, composer cards, grouped sub-surfaces.
+    pub card: f32,
+    /// 12px: Joined Paper Card, Settings grouped cards, popovers, modals.
+    pub panel: f32,
+    /// Full capsule radius.
+    pub pill: f32,
+}
+
+impl Default for RadiusScale {
+    fn default() -> Self {
+        Self::MANGOSTEEN
+    }
+}
+
+impl RadiusScale {
+    pub const MANGOSTEEN: Self = Self {
+        xs: 4.0,
+        sm: 6.0,
+        control: 8.0,
+        card: 10.0,
+        panel: 12.0,
+        pill: 9999.0,
+    };
+}
+
+/// Pure-Rust shadow layer descriptor translated to GPUI `BoxShadow` in `gpui_bridge`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ShadowLayer {
+    pub color: RgbaColor,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur_radius: f32,
+    pub spread_radius: f32,
+    pub inset: bool,
+}
+
+/// Semantic elevation shadow bundles for Craft / Apple Studio Paper depth hierarchy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElevationTokens {
+    /// Inset specular highlight for the Mangosteen plum emblem.
+    pub brand_mark_rim: Vec<ShadowLayer>,
+    /// Subtle card elevation (dark: top 1px specular rim; light: whisper drop shadow).
+    pub card_subtle: Vec<ShadowLayer>,
+    /// Joined Paper Card (`--elev-2`).
+    pub paper_card: Vec<ShadowLayer>,
+    /// Floating Composer card (`--elev-1`..`--elev-2`).
+    pub composer_card: Vec<ShadowLayer>,
+    /// Popovers, modals, QuickBar, GlobalSearch (`--elev-3`).
+    pub floating: Vec<ShadowLayer>,
+    /// Active pill inside recessed macOS segmented control.
+    pub segment_pill: Vec<ShadowLayer>,
+}
+
+impl ElevationTokens {
+    #[must_use]
+    pub fn for_mode(mode: ResolvedThemeMode) -> Self {
+        let brand_mark_rim = vec![ShadowLayer {
+            color: RgbaColor::from_rgba(255, 255, 255, 0x24),
+            offset_x: 0.0,
+            offset_y: 1.0,
+            blur_radius: 0.0,
+            spread_radius: 0.0,
+            inset: true,
+        }];
+
+        match mode {
+            ResolvedThemeMode::Dark => Self {
+                brand_mark_rim,
+                card_subtle: vec![ShadowLayer {
+                    color: RgbaColor::from_rgba(255, 255, 255, 0x10),
+                    offset_x: 0.0,
+                    offset_y: 1.0,
+                    blur_radius: 0.0,
+                    spread_radius: 0.0,
+                    inset: true,
+                }],
+                paper_card: vec![
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(255, 255, 255, 0x10),
+                        offset_x: 0.0,
+                        offset_y: 1.0,
+                        blur_radius: 0.0,
+                        spread_radius: 0.0,
+                        inset: true,
+                    },
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(0, 0, 0, 0x80),
+                        offset_x: 0.0,
+                        offset_y: 8.0,
+                        blur_radius: 24.0,
+                        spread_radius: -6.0,
+                        inset: false,
+                    },
+                ],
+                composer_card: vec![
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(255, 255, 255, 0x12),
+                        offset_x: 0.0,
+                        offset_y: 1.0,
+                        blur_radius: 0.0,
+                        spread_radius: 0.0,
+                        inset: true,
+                    },
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(0, 0, 0, 0x75),
+                        offset_x: 0.0,
+                        offset_y: 8.0,
+                        blur_radius: 22.0,
+                        spread_radius: -6.0,
+                        inset: false,
+                    },
+                ],
+                floating: vec![
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(255, 255, 255, 0x17),
+                        offset_x: 0.0,
+                        offset_y: 1.0,
+                        blur_radius: 0.0,
+                        spread_radius: 0.0,
+                        inset: true,
+                    },
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(0, 0, 0, 0xb8),
+                        offset_x: 0.0,
+                        offset_y: 22.0,
+                        blur_radius: 48.0,
+                        spread_radius: -10.0,
+                        inset: false,
+                    },
+                ],
+                segment_pill: vec![
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(255, 255, 255, 0x12),
+                        offset_x: 0.0,
+                        offset_y: 1.0,
+                        blur_radius: 0.0,
+                        spread_radius: 0.0,
+                        inset: true,
+                    },
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(0, 0, 0, 0x44),
+                        offset_x: 0.0,
+                        offset_y: 1.0,
+                        blur_radius: 2.0,
+                        spread_radius: 0.0,
+                        inset: false,
+                    },
+                ],
+            },
+            ResolvedThemeMode::Light => Self {
+                brand_mark_rim,
+                card_subtle: vec![ShadowLayer {
+                    color: RgbaColor::from_rgba(0x18, 0x18, 0x1b, 0x08),
+                    offset_x: 0.0,
+                    offset_y: 1.0,
+                    blur_radius: 2.0,
+                    spread_radius: 0.0,
+                    inset: false,
+                }],
+                paper_card: vec![
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(0x18, 0x18, 0x1b, 0x14),
+                        offset_x: 0.0,
+                        offset_y: 4.0,
+                        blur_radius: 16.0,
+                        spread_radius: -3.0,
+                        inset: false,
+                    },
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(0x18, 0x18, 0x1b, 0x0a),
+                        offset_x: 0.0,
+                        offset_y: 1.0,
+                        blur_radius: 3.0,
+                        spread_radius: 0.0,
+                        inset: false,
+                    },
+                ],
+                composer_card: vec![
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(0x18, 0x18, 0x1b, 0x14),
+                        offset_x: 0.0,
+                        offset_y: 6.0,
+                        blur_radius: 20.0,
+                        spread_radius: -6.0,
+                        inset: false,
+                    },
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(0x18, 0x18, 0x1b, 0x0a),
+                        offset_x: 0.0,
+                        offset_y: 1.0,
+                        blur_radius: 2.5,
+                        spread_radius: 0.0,
+                        inset: false,
+                    },
+                ],
+                floating: vec![
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(0x18, 0x18, 0x1b, 0x2b),
+                        offset_x: 0.0,
+                        offset_y: 18.0,
+                        blur_radius: 40.0,
+                        spread_radius: -8.0,
+                        inset: false,
+                    },
+                    ShadowLayer {
+                        color: RgbaColor::from_rgba(0x18, 0x18, 0x1b, 0x12),
+                        offset_x: 0.0,
+                        offset_y: 4.0,
+                        blur_radius: 12.0,
+                        spread_radius: -2.0,
+                        inset: false,
+                    },
+                ],
+                segment_pill: vec![ShadowLayer {
+                    color: RgbaColor::from_rgba(0x18, 0x18, 0x1b, 0x14),
+                    offset_x: 0.0,
+                    offset_y: 1.0,
+                    blur_radius: 2.5,
+                    spread_radius: 0.0,
+                    inset: false,
+                }],
+            },
         }
     }
 }
@@ -783,6 +1017,8 @@ pub struct MangosteenThemeTokens {
     pub palette: MangosteenColorPalette,
     pub typography: TypographyScale,
     pub spacing: SpacingScale,
+    pub radius: RadiusScale,
+    pub elevation: ElevationTokens,
     pub density: DensityTokens,
     pub layout: LayoutMetrics,
     pub z_index: ZIndexLadder,
@@ -807,6 +1043,8 @@ impl MangosteenThemeTokens {
             palette: MangosteenColorPalette::for_mode(mode),
             typography: TypographyScale::MANGOSTEEN,
             spacing: SpacingScale::MANGOSTEEN,
+            radius: RadiusScale::MANGOSTEEN,
+            elevation: ElevationTokens::for_mode(mode),
             density: DensityTokens::MANGOSTEEN,
             layout: LayoutMetrics::MANGOSTEEN,
             z_index: ZIndexLadder::MANGOSTEEN,

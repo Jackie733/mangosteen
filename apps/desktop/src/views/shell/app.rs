@@ -8,29 +8,25 @@
 //! - Collapsible `RightInspectorPanel` with strict `set_panel_visible(false, cx)` synchronization
 //!   whenever collapsed, navigating away from `TaskWorkspace`, or opening any overlay dialog!
 
-use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_client::events::ClientEvent;
 use mgs_client::registry::MobileExportStatus;
 
 use crate::state::{
-    ActiveView, DesktopAppController, DesktopUiSnapshot, SettingsSection, TaskFilter,
+    ActiveView, DesktopAppController, DesktopUiSnapshot, RightPanelTab, SettingsSection,
 };
 use crate::theme::ui_kit::{
-    IconSize, brand_mark, current_tokens, dark_specular_shadows, floating_shadows,
-    format_display_path, format_relative_time_zh, icon, native_icon_button, native_list_row,
-    navigator_canvas_bg, paper_card_shadows, recessed_segment_item, recessed_segment_track,
-    status_dot, status_pill,
+    IconSize, brand_mark_themed, current_tokens, empty_state, floating_shadows, icon, kbd_chip,
+    modal_dialog_shell, native_icon_button, navigator_canvas_bg, paper_card_shadows, status_pill,
 };
-use crate::theme::{DensityTokens, MangosteenThemeTokens, apply_mangosteen_theme};
+use crate::theme::{MangosteenThemeTokens, apply_mangosteen_theme};
 use crate::views::chat::ChatStageView;
 use crate::views::composer::ComposerDockView;
 use crate::views::diff_delivery::RightInspectorPanel;
@@ -40,10 +36,11 @@ use super::dialogs::{
     AddDeviceDialog, AddDeviceEvent, EditDeviceDialog, EditDeviceEvent, GlobalSearchDialog,
     GlobalSearchEvent, MobileExportDialog, MobileExportEvent,
 };
+use super::sidebar::{SidebarEvent, SidebarView};
 use super::viewmodel::{
-    CenterStageRoute, GlobalQuickAction, OobFlowState, OobPhase, ShellLayoutCoordinator,
-    ShellModalKind, SidebarMode, SidebarViewModel, StatusTone, build_sidebar_model,
-    format_project_counters, resolve_center_stage,
+    CenterStageRoute, ConnectionSummaryPill, GlobalQuickAction, OobFlowState, OobPhase,
+    ShellLayoutCoordinator, ShellModalKind, StatusTone, compute_connection_pill,
+    resolve_center_stage, resolve_narrow_panel_mode,
 };
 
 /// Callback invoked when the user updates the global QuickBar shortcut from Settings.
@@ -53,12 +50,13 @@ pub struct MangosteenDesktopApp {
     controller: Arc<DesktopAppController>,
     focus_handle: FocusHandle,
 
-    // Peer Wave 5B views wired via exact public contracts
+    // Independent domain-isolated child views
+    sidebar_view: Entity<SidebarView>,
     chat_stage: Entity<ChatStageView>,
     composer_dock: Entity<ComposerDockView>,
     right_panel: Entity<RightInspectorPanel>,
 
-    // Owned Wave 5B settings & automations views
+    // Owned settings & automations views
     settings_canvas: Entity<SettingsCanvas>,
     automation_view: Entity<AutomationView>,
 
@@ -68,33 +66,17 @@ pub struct MangosteenDesktopApp {
     edit_device_dialog: Option<Entity<EditDeviceDialog>>,
     mobile_export_dialog: Option<Entity<MobileExportDialog>>,
 
-    // Shell state & coordinators
+    // Shell state & cached non-streaming projections
     snapshot: DesktopUiSnapshot,
-    sidebar_mode: SidebarMode,
-    collapsed_devices: HashSet<String>,
-    collapsed_projects: HashSet<(String, String)>,
+    connection_pill: ConnectionSummaryPill,
     oob_flow: OobFlowState,
     layout: ShellLayoutCoordinator,
     on_rebind_hotkey: Option<HotkeyRebindCallback>,
     notification_toast: Option<(String, String)>,
 
-    // Smooth 220ms sidebar expand/collapse transition state
-    sidebar_anim_seq: u64,
-    sidebar_animating: bool,
-    sidebar_anim_from: f32,
-    sidebar_anim_to: f32,
-    _sidebar_anim_timer: Option<Task<()>>,
-
-    // Smooth 220ms right inspector panel expand/collapse transition state
-    right_panel_anim_seq: u64,
-    right_panel_animating: bool,
-    right_panel_anim_from: f32,
-    right_panel_anim_to: f32,
-    last_right_panel_visible: bool,
-    _right_panel_anim_timer: Option<Task<()>>,
-
     _subscriptions: Vec<Subscription>,
-    _ui_watch_task: Task<()>,
+    _nav_watch_task: Task<()>,
+    _ws_watch_task: Task<()>,
     _client_events_task: Task<()>,
     _settings_req_task: Task<()>,
 }
@@ -115,14 +97,31 @@ impl MangosteenDesktopApp {
             controller.open_new_task();
         }
         let snapshot = controller.ui_snapshot();
+        let connection_pill = compute_connection_pill(&snapshot.workspace.sources);
         let oob_flow = OobFlowState::from_snapshot(&snapshot.oob_state);
         let focus_handle = cx.focus_handle();
 
-        // Wire Wave 5B peer views through their exact public contracts
+        // Wire independent child views through their public contracts
+        let sidebar_view = cx.new(|cx| SidebarView::new(Arc::clone(&controller), cx));
         let chat_stage = cx.new(|cx| ChatStageView::new(Arc::clone(&controller), window, cx));
         let composer_dock = cx.new(|cx| ComposerDockView::new(Arc::clone(&controller), window, cx));
         let right_panel =
             cx.new(|cx| RightInspectorPanel::new(Arc::clone(&controller), window, cx));
+
+        let sub_sidebar = cx.subscribe_in(
+            &sidebar_view,
+            window,
+            |this, _entity, ev: &SidebarEvent, window, cx| match ev {
+                SidebarEvent::OpenGlobalSearch => this.open_global_search(window, cx),
+                SidebarEvent::OpenAddDevice => this.open_add_device(window, cx),
+                SidebarEvent::CollapseSidebar => {
+                    this.controller.set_sidebar_open(false);
+                    this.refresh_snapshot_and_visibility(cx);
+                }
+                SidebarEvent::ToggleTheme => this.toggle_theme(cx),
+                SidebarEvent::NavigationChanged => this.refresh_snapshot_and_visibility(cx),
+            },
+        );
 
         let (settings_req_tx, settings_req_rx) = smol::channel::unbounded::<SettingsShellRequest>();
         let settings_cb = Arc::new(move |req: SettingsShellRequest| {
@@ -157,7 +156,7 @@ impl MangosteenDesktopApp {
                         }
                         _ => {
                             this.controller.select_profile(hit.profile_id.clone());
-                            this.controller.open_workspace_home();
+                            this.controller.return_to_workspace();
                         }
                     }
                     this.refresh_snapshot_and_visibility(cx);
@@ -176,29 +175,31 @@ impl MangosteenDesktopApp {
             true
         });
 
-        let mut ui_watch_rx = controller.subscribe_ui_changes();
-        let watch_ctrl = Arc::clone(&controller);
-        let ui_watch_task = cx.spawn(async move |this, cx| {
-            while ui_watch_rx.changed().await.is_ok() {
-                let next = watch_ctrl.ui_snapshot();
+        // Domain-isolated subscriptions: NEVER wake MangosteenDesktopApp on 60Hz stream flushes!
+        let mut nav_watch_rx = controller.subscribe_nav_changes();
+        let nav_ctrl = Arc::clone(&controller);
+        let nav_watch_task = cx.spawn(async move |this, cx| {
+            while nav_watch_rx.changed().await.is_ok() {
+                let next = nav_ctrl.ui_snapshot();
                 let alive = this
                     .update(cx, |this, cx| {
-                        this.snapshot = next;
-                        this.oob_flow.sync_from_snapshot(&this.snapshot.oob_state);
-                        if this.snapshot.navigation.search_dialog_open
-                            && this.layout.active_modal == ShellModalKind::None
-                        {
-                            this.layout.open_modal(ShellModalKind::GlobalSearch);
-                        } else if !this.snapshot.navigation.search_dialog_open
-                            && this.layout.active_modal == ShellModalKind::GlobalSearch
-                        {
-                            this.layout.close_modal();
-                        }
-                        this.settings_canvas.update(cx, |view, cx| {
-                            view.sync_section(this.snapshot.navigation.settings_section, cx);
-                        });
-                        this.sync_right_panel_visibility(cx);
-                        cx.notify();
+                        this.apply_snapshot_update(next, cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
+
+        let mut ws_watch_rx = controller.subscribe_workspace_changes();
+        let ws_ctrl = Arc::clone(&controller);
+        let ws_watch_task = cx.spawn(async move |this, cx| {
+            while ws_watch_rx.changed().await.is_ok() {
+                let next = ws_ctrl.ui_snapshot();
+                let alive = this
+                    .update(cx, |this, cx| {
+                        this.apply_snapshot_update(next, cx);
                     })
                     .is_ok();
                 if !alive {
@@ -272,11 +273,11 @@ impl MangosteenDesktopApp {
         });
 
         let layout = ShellLayoutCoordinator::new();
-        let initial_right_visible = layout.effective_right_panel_visible(&snapshot);
 
         let mut app = Self {
             controller,
             focus_handle,
+            sidebar_view,
             chat_stage,
             composer_dock,
             right_panel,
@@ -287,26 +288,14 @@ impl MangosteenDesktopApp {
             edit_device_dialog: None,
             mobile_export_dialog: None,
             snapshot,
-            sidebar_mode: SidebarMode::Projects,
-            collapsed_devices: HashSet::new(),
-            collapsed_projects: HashSet::new(),
+            connection_pill,
             oob_flow,
             layout,
             on_rebind_hotkey,
             notification_toast: None,
-            sidebar_anim_seq: 0,
-            sidebar_animating: false,
-            sidebar_anim_from: 1.0,
-            sidebar_anim_to: 1.0,
-            _sidebar_anim_timer: None,
-            right_panel_anim_seq: 0,
-            right_panel_animating: false,
-            right_panel_anim_from: if initial_right_visible { 1.0 } else { 0.0 },
-            right_panel_anim_to: if initial_right_visible { 1.0 } else { 0.0 },
-            last_right_panel_visible: initial_right_visible,
-            _right_panel_anim_timer: None,
-            _subscriptions: vec![sub_search],
-            _ui_watch_task: ui_watch_task,
+            _subscriptions: vec![sub_sidebar, sub_search],
+            _nav_watch_task: nav_watch_task,
+            _ws_watch_task: ws_watch_task,
             _client_events_task: client_events_task,
             _settings_req_task: settings_req_task,
         };
@@ -314,11 +303,31 @@ impl MangosteenDesktopApp {
         app
     }
 
-    fn refresh_snapshot_and_visibility(&mut self, cx: &mut Context<Self>) {
-        self.snapshot = self.controller.ui_snapshot();
+    fn apply_snapshot_update(&mut self, next: DesktopUiSnapshot, cx: &mut Context<Self>) {
+        self.connection_pill = compute_connection_pill(&next.workspace.sources);
+        self.snapshot = next;
         self.oob_flow.sync_from_snapshot(&self.snapshot.oob_state);
+        if self.snapshot.navigation.search_dialog_open
+            && self.layout.active_modal == ShellModalKind::None
+        {
+            self.layout.open_modal(ShellModalKind::GlobalSearch);
+        } else if !self.snapshot.navigation.search_dialog_open
+            && self.layout.active_modal == ShellModalKind::GlobalSearch
+        {
+            self.layout.close_modal();
+        }
+        if self.snapshot.navigation.active_view == ActiveView::Settings {
+            self.settings_canvas.update(cx, |view, cx| {
+                view.sync_section(self.snapshot.navigation.settings_section, cx);
+            });
+        }
         self.sync_right_panel_visibility(cx);
         cx.notify();
+    }
+
+    fn refresh_snapshot_and_visibility(&mut self, cx: &mut Context<Self>) {
+        let next = self.controller.ui_snapshot();
+        self.apply_snapshot_update(next, cx);
     }
 
     /// Strict native WebView z-order guard: consumes any queued Chat -> Inspector HTML artifact
@@ -331,46 +340,9 @@ impl MangosteenDesktopApp {
                 panel.set_sandbox_html(req.card.code, req.card.is_unclosed_streaming, cx);
             });
         }
-        let target_visible = self.layout.effective_right_panel_visible(&self.snapshot);
-        if target_visible != self.last_right_panel_visible {
-            self.last_right_panel_visible = target_visible;
-            let duration_ms = current_tokens(cx).motion.panel_reveal_ms;
-            if duration_ms > 0 {
-                self.right_panel_anim_seq = self.right_panel_anim_seq.wrapping_add(1);
-                let seq = self.right_panel_anim_seq;
-                self.right_panel_anim_from = if target_visible { 0.0 } else { 1.0 };
-                self.right_panel_anim_to = if target_visible { 1.0 } else { 0.0 };
-                self.right_panel_animating = true;
-                // Keep native WebView hidden during slide transition so it never lags behind GPU layers.
-                self.right_panel
-                    .update(cx, |panel, cx| panel.set_panel_visible(false, cx));
-                self._right_panel_anim_timer = Some(cx.spawn(async move |this, cx| {
-                    smol::Timer::after(Duration::from_millis(duration_ms + 24)).await;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.right_panel_anim_seq == seq {
-                            this.right_panel_animating = false;
-                            let final_vis =
-                                this.layout.effective_right_panel_visible(&this.snapshot);
-                            this.right_panel.update(cx, |panel, cx| {
-                                panel.set_panel_visible(final_vis, cx);
-                            });
-                            cx.notify();
-                        }
-                    });
-                }));
-                let _ = self
-                    .layout
-                    .next_right_panel_visibility_transition(&self.snapshot);
-                return;
-            } else {
-                self.right_panel_animating = false;
-                self._right_panel_anim_timer = None;
-            }
-        }
-        if !self.right_panel_animating
-            && let Some(visible) = self
-                .layout
-                .next_right_panel_visibility_transition(&self.snapshot)
+        if let Some(visible) = self
+            .layout
+            .next_right_panel_visibility_transition(&self.snapshot)
         {
             self.right_panel
                 .update(cx, |panel, cx| panel.set_panel_visible(visible, cx));
@@ -481,7 +453,7 @@ impl MangosteenDesktopApp {
     ) {
         match req {
             SettingsShellRequest::CloseSettings => {
-                self.controller.open_workspace_home();
+                self.controller.return_to_workspace();
                 self.refresh_snapshot_and_visibility(cx);
             }
             SettingsShellRequest::OpenAddDevice => self.open_add_device(window, cx),
@@ -507,7 +479,7 @@ impl MangosteenDesktopApp {
                 self.refresh_snapshot_and_visibility(cx);
             }
             GlobalQuickAction::OpenWorkspaceHome => {
-                self.controller.open_workspace_home();
+                self.controller.return_to_workspace();
                 self.refresh_snapshot_and_visibility(cx);
             }
             GlobalQuickAction::OpenAddDevice => self.open_add_device(window, cx),
@@ -527,40 +499,18 @@ impl MangosteenDesktopApp {
             GlobalQuickAction::ToggleTheme => self.toggle_theme(cx),
             GlobalQuickAction::ToggleSidebar => {
                 let open = !self.snapshot.navigation.sidebar_open;
-                self.set_sidebar_open_animated(open, cx);
+                self.set_sidebar_open_instant(open, cx);
             }
         }
     }
 
-    fn set_sidebar_open_animated(&mut self, next_open: bool, cx: &mut Context<Self>) {
+    /// 0ms instant sidebar toggle obeying `tokens.motion.instant_ms = 0` (zero frame-by-frame
+    /// Markdown/Diff reflow thrashing during `⌘B`).
+    fn set_sidebar_open_instant(&mut self, next_open: bool, cx: &mut Context<Self>) {
         if self.snapshot.navigation.sidebar_open == next_open {
             return;
         }
-        let tokens = current_tokens(cx);
-        let duration_ms = tokens.motion.panel_reveal_ms;
         self.controller.set_sidebar_open(next_open);
-        if duration_ms == 0 {
-            self.sidebar_animating = false;
-            self._sidebar_anim_timer = None;
-            self.refresh_snapshot_and_visibility(cx);
-            return;
-        }
-
-        self.sidebar_anim_seq = self.sidebar_anim_seq.wrapping_add(1);
-        let seq = self.sidebar_anim_seq;
-        self.sidebar_anim_from = if next_open { 0.0 } else { 1.0 };
-        self.sidebar_anim_to = if next_open { 1.0 } else { 0.0 };
-        self.sidebar_animating = true;
-
-        self._sidebar_anim_timer = Some(cx.spawn(async move |this, cx| {
-            smol::Timer::after(Duration::from_millis(duration_ms + 24)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.sidebar_anim_seq == seq {
-                    this.sidebar_animating = false;
-                    cx.notify();
-                }
-            });
-        }));
         self.refresh_snapshot_and_visibility(cx);
     }
 
@@ -610,11 +560,37 @@ impl MangosteenDesktopApp {
                 }
                 "b" => {
                     let next = !self.snapshot.navigation.sidebar_open;
-                    self.set_sidebar_open_animated(next, cx);
+                    self.set_sidebar_open_instant(next, cx);
                 }
                 "." => {
                     let next = !self.snapshot.navigation.right_panel_open;
                     self.controller.set_right_panel_open(next);
+                    self.refresh_snapshot_and_visibility(cx);
+                }
+                "1" => {
+                    self.controller.set_right_panel_open(true);
+                    self.controller.set_right_panel_tab(RightPanelTab::Diff);
+                    self.refresh_snapshot_and_visibility(cx);
+                }
+                "2" => {
+                    self.controller.set_right_panel_open(true);
+                    self.controller.set_right_panel_tab(RightPanelTab::Checks);
+                    self.refresh_snapshot_and_visibility(cx);
+                }
+                "3" => {
+                    self.controller.set_right_panel_open(true);
+                    self.controller.set_right_panel_tab(RightPanelTab::Terminal);
+                    self.refresh_snapshot_and_visibility(cx);
+                }
+                "4" => {
+                    self.controller.set_right_panel_open(true);
+                    self.controller.set_right_panel_tab(RightPanelTab::Context);
+                    self.refresh_snapshot_and_visibility(cx);
+                }
+                "5" => {
+                    self.controller.set_right_panel_open(true);
+                    self.controller
+                        .set_right_panel_tab(RightPanelTab::SandboxPreview);
                     self.refresh_snapshot_and_visibility(cx);
                 }
                 "/" => {
@@ -636,6 +612,18 @@ impl MangosteenDesktopApp {
                 }
                 _ => {}
             }
+        } else if primary_mod
+            && ev.keystroke.modifiers.shift
+            && !ev.keystroke.modifiers.alt
+            && ev.keystroke.key == "/"
+        {
+            if self.layout.active_modal == ShellModalKind::ShortcutCheatSheet {
+                self.close_modal(cx);
+            } else {
+                self.layout.open_modal(ShellModalKind::ShortcutCheatSheet);
+                self.sync_right_panel_visibility(cx);
+                cx.notify();
+            }
         }
     }
 
@@ -654,100 +642,58 @@ impl MangosteenDesktopApp {
 
         let shortcuts: Vec<(&str, String)> = vec![
             ("全局搜索与快捷命令", format!("{mod_key}K")),
+            ("新建任务", format!("{mod_key}N")),
             ("切换侧边栏", format!("{mod_key}B")),
-            ("切换右侧检查/变更面板", format!("{mod_key}.")),
+            ("切换右侧检查器", format!("{mod_key}.")),
+            (
+                "切换检查器页签（变更/检查/终端/审计/预览）",
+                format!("{mod_key}1 – 5"),
+            ),
             ("全局呼出 QuickBar", quickbar_hotkey),
             ("发送当前指令", format!("{mod_key}↵")),
-            ("换行（输入框内）", "Shift+↵".to_string()),
-            ("触发斜杠命令 / 技能", "/".to_string()),
-            ("引用工作区文件", "@".to_string()),
-            ("终端内搜索", format!("{mod_key}F")),
+            ("斜杠命令 / 引用文件", "/ · @".to_string()),
             ("审批卡快捷选项", "1 – 9".to_string()),
-            ("打开 / 关闭快捷键速查", format!("{mod_key}/")),
-            ("关闭当前弹窗", "Esc".to_string()),
+            ("关闭当前浮层", "Esc".to_string()),
         ];
 
-        v_flex()
-            .w(px(480.0))
-            .max_w(px(540.0))
-            .p_5()
-            .gap_4()
-            .rounded_xl()
-            .bg(p.surface_raised.to_hsla())
-            .border_1()
-            .border_color(p.border.to_hsla())
-            .shadow(floating_shadows(tokens.mode.is_dark()))
-            .child(
+        let body = v_flex()
+            .w_full()
+            .px_4()
+            .py_3()
+            .gap_1()
+            .children(shortcuts.into_iter().map(|(label, key)| {
                 h_flex()
+                    .w_full()
+                    .h(px(30.0))
                     .justify_between()
                     .items_center()
                     .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary.to_hsla())
-                                    .child("键盘快捷键速查"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_tertiary.to_hsla())
-                                    .child("随时按 Esc 关闭"),
-                            ),
-                    )
-                    .child(
                         div()
-                            .id("shortcut-sheet-close")
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(26.0))
-                            .rounded_md()
-                            .hover(move |s| s.bg(p.accent.to_hsla()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_modal(cx);
-                            }))
-                            .child(icon(LucideIcon::X, IconSize::Sm, p.text_tertiary.to_hsla())),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .children(shortcuts.into_iter().map(|(label, key)| {
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(p.surface_sunken.to_hsla())
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_primary.to_hsla())
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(p.surface_raised.to_hsla())
-                                    .border_1()
-                                    .border_color(p.border.to_hsla())
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.brand_text.to_hsla())
-                                    .child(key),
-                            )
-                    })),
-            )
-            .into_any_element()
+                            .text_xs()
+                            .text_color(p.text_primary.to_hsla())
+                            .child(label),
+                    )
+                    .child(kbd_chip(key, tokens))
+            }))
+            .into_any_element();
+
+        let footer = native_icon_button("shortcut-sheet-close", 28.0, false, tokens)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_modal(cx);
+            }))
+            .child(icon(LucideIcon::X, IconSize::Sm, p.text_tertiary.to_hsla()))
+            .into_any_element();
+
+        modal_dialog_shell(
+            "mgs-shortcut-cheat-sheet",
+            480.0,
+            "键盘快捷键",
+            None,
+            body,
+            Some(footer),
+            tokens,
+        )
+        .into_any_element()
     }
 
     fn tone_dot_and_halo(
@@ -778,15 +724,14 @@ impl MangosteenDesktopApp {
     /// - On Windows/Linux: calm `TitleBar` with native window controls on the right.
     fn render_collapsed_or_platform_titlebar(
         &self,
-        sidebar_vm: &SidebarViewModel,
         tokens: &MangosteenThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = tokens.palette;
         let sidebar_open = self.snapshot.navigation.sidebar_open;
-        let (conn_dot, _) = self.tone_dot_and_halo(sidebar_vm.connection_pill.tone, tokens);
+        let (conn_dot, _) = self.tone_dot_and_halo(self.connection_pill.tone, tokens);
         let conn_degraded = matches!(
-            sidebar_vm.connection_pill.tone,
+            self.connection_pill.tone,
             StatusTone::Warning | StatusTone::Danger
         );
         let text_secondary = p.text_secondary.to_hsla();
@@ -801,7 +746,7 @@ impl MangosteenDesktopApp {
                 native_icon_button("tb-sidebar-toggle", 28.0, false, tokens)
                     .on_click(cx.listener(|this, _, _, cx| {
                         let next = !this.snapshot.navigation.sidebar_open;
-                        this.set_sidebar_open_animated(next, cx);
+                        this.set_sidebar_open_instant(next, cx);
                     }))
                     .child(icon(
                         if show_collapsed_controls {
@@ -833,7 +778,7 @@ impl MangosteenDesktopApp {
                 )
             })
             .when(conn_degraded, |row| {
-                let (pill_bg, pill_fg) = if sidebar_vm.connection_pill.tone == StatusTone::Danger {
+                let (pill_bg, pill_fg) = if self.connection_pill.tone == StatusTone::Danger {
                     (p.danger.soft.to_hsla(), p.danger.text.to_hsla())
                 } else {
                     (p.warning.soft.to_hsla(), p.warning.text.to_hsla())
@@ -846,7 +791,7 @@ impl MangosteenDesktopApp {
                             this.refresh_snapshot_and_visibility(cx);
                         }))
                         .child(status_pill(
-                            sidebar_vm.connection_pill.label.clone(),
+                            self.connection_pill.label.clone(),
                             pill_bg,
                             pill_fg,
                             Some(conn_dot),
@@ -885,1087 +830,37 @@ impl MangosteenDesktopApp {
         }
     }
 
-    fn render_sidebar(
-        &self,
-        vm: &SidebarViewModel,
-        tokens: &MangosteenThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let p = tokens.palette;
-        let is_dark = tokens.mode.is_dark();
-        let sidebar_bg = navigator_canvas_bg(tokens);
-        let text_primary = p.text_primary.to_hsla();
-        let text_secondary = p.text_secondary.to_hsla();
-        let text_tertiary = p.text_tertiary.to_hsla();
-        let brand_soft = p.brand_soft.to_hsla();
-        let brand_text = p.brand_text.to_hsla();
-        let accent = p.accent.to_hsla();
-        let active_tint = p.active_tint(is_dark).to_hsla();
-        let row_h = DensityTokens::MANGOSTEEN.task_row_height;
-        let active_view = self.snapshot.navigation.active_view;
-        let is_new_task_canvas = active_view == ActiveView::TaskWorkspace
-            && self.snapshot.navigation.selected_task_id.is_none();
-        let is_closed_filter = vm.task_filter == TaskFilter::Closed;
-        let (conn_dot, _) = self.tone_dot_and_halo(vm.connection_pill.tone, tokens);
-        let conn_degraded = matches!(
-            vm.connection_pill.tone,
-            StatusTone::Warning | StatusTone::Danger
-        );
-        let show_macos_unified_top = cfg!(target_os = "macos");
-
-        v_flex()
-            .size_full()
-            .min_w(px(tokens.layout.sidebar_min_width))
-            .bg(sidebar_bg)
-            // Apple HIG Unified Split Sidebar Top: exact 40px height matching macOS traffic-light
-            // container (12 + 16 + 12 = 40px), zero logo, dead-center aligned utility icons.
-            .when(show_macos_unified_top, |col| {
-                col.child(
-                    h_flex()
-                        .h(px(40.0))
-                        .w_full()
-                        .pl(px(80.0))
-                        .pr_2p5()
-                        .items_center()
-                        .justify_between()
-                        .window_control_area(WindowControlArea::Drag)
-                        .child(div().flex_1().h_full())
-                        .child(
-                            h_flex()
-                                .gap_0p5()
-                                .items_center()
-                                .child(
-                                    native_icon_button("sb-top-search", 28.0, false, tokens)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_global_search(window, cx);
-                                        }))
-                                        .child(icon(
-                                            LucideIcon::Search,
-                                            IconSize::Sm,
-                                            text_secondary,
-                                        )),
-                                )
-                                .child(
-                                    native_icon_button("sb-top-new-task", 28.0, false, tokens)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.controller.open_new_task();
-                                            this.refresh_snapshot_and_visibility(cx);
-                                        }))
-                                        .child(icon(
-                                            LucideIcon::SquarePen,
-                                            IconSize::Sm,
-                                            text_secondary,
-                                        )),
-                                )
-                                .child(
-                                    native_icon_button("sb-top-collapse", 28.0, false, tokens)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_sidebar_open_animated(false, cx);
-                                        }))
-                                        .child(icon(
-                                            LucideIcon::PanelLeftClose,
-                                            IconSize::Md,
-                                            text_secondary,
-                                        )),
-                                ),
-                        ),
-                )
-            })
-            // Primary navigation stack (aligned 1:1 with Tauri React DesktopSidebar: 新建任务 + 自动化)
-            .child(
-                v_flex()
-                    .px_2p5()
-                    .pt_1()
-                    .pb_3()
-                    .gap_1()
-                    .child(
-                        native_list_row("sb-new-task", row_h, is_new_task_canvas, tokens)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller.open_new_task();
-                                this.refresh_snapshot_and_visibility(cx);
-                            }))
-                            .child(icon(
-                                LucideIcon::SquarePen,
-                                IconSize::Sm,
-                                if is_new_task_canvas {
-                                    brand_text
-                                } else {
-                                    text_secondary
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(text_primary)
-                                    .child("新建任务"),
-                            ),
-                    )
-                    .child(
-                        native_list_row(
-                            "sb-nav-automations",
-                            row_h,
-                            active_view == ActiveView::Automations,
-                            tokens,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.controller.open_automations();
-                            this.refresh_snapshot_and_visibility(cx);
-                        }))
-                        .child(icon(
-                            LucideIcon::Clock,
-                            IconSize::Sm,
-                            if active_view == ActiveView::Automations {
-                                brand_text
-                            } else {
-                                text_secondary
-                            },
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .font_weight(if active_view == ActiveView::Automations {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(text_primary)
-                                .child("自动化"),
-                        )
-                        .when(self.snapshot.badge_count > 0, |row| {
-                            row.child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .bg(p.warning.soft.to_hsla())
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.warning.text.to_hsla())
-                                    .child(format!("{}", self.snapshot.badge_count)),
-                            )
-                        }),
-                    )
-                    .when(is_closed_filter, |col| {
-                        col.child(
-                            h_flex()
-                                .mt_1()
-                                .px_2p5()
-                                .py_1()
-                                .rounded_lg()
-                                .bg(brand_soft)
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .child(icon(LucideIcon::Archive, IconSize::Xs, brand_text))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(brand_text)
-                                                .child("已关闭任务"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("sb-filter-return-open")
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(brand_text)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.controller.set_task_filter(TaskFilter::Open);
-                                            this.refresh_snapshot_and_visibility(cx);
-                                        }))
-                                        .child("返回活跃"),
-                                ),
-                        )
-                    }),
-            )
-            // macOS Recessed Segmented Mode Bar (Projects / Timeline) + Add Device
-            .child(
-                h_flex()
-                    .px_3()
-                    .pt_2()
-                    .pb_2()
-                    .gap_2()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        recessed_segment_track(tokens)
-                            .flex_1()
-                            .child(
-                                recessed_segment_item(
-                                    "sb-mode-projects",
-                                    "项目",
-                                    self.sidebar_mode == SidebarMode::Projects,
-                                    tokens,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sidebar_mode = SidebarMode::Projects;
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                recessed_segment_item(
-                                    "sb-mode-timeline",
-                                    "时间线",
-                                    self.sidebar_mode == SidebarMode::Timeline,
-                                    tokens,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sidebar_mode = SidebarMode::Timeline;
-                                    cx.notify();
-                                })),
-                            ),
-                    )
-                    .child(
-                        native_icon_button("sb-add-device", 24.0, false, tokens)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_add_device(window, cx);
-                            }))
-                            .child(icon(LucideIcon::Plus, IconSize::Sm, text_secondary)),
-                    ),
-            )
-            // Scrollable Device -> Project -> Tasks tree OR Timeline list (One Content Edge, Zero vertical tree lines)
-            .child(
-                v_flex()
-                    .id("desktop-sidebar-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_2()
-                    .pb_3()
-                    .gap_1()
-                    .child(match self.sidebar_mode {
-                        SidebarMode::Timeline => v_flex()
-                            .gap_0p5()
-                            .children(vm.timeline_tasks.iter().map(|row| {
-                                let pid = row.profile_id.clone();
-                                let proj = row.project_id.clone();
-                                let tid = row.task_id.clone();
-                                let (dot_color, halo_color) =
-                                    self.tone_dot_and_halo(row.tone, tokens);
-                                let rel_time = format_relative_time_zh(row.updated_at);
-                                let is_urgent =
-                                    row.needs_attention || row.waiting_elicitation_count > 0;
-                                native_list_row(
-                                    SharedString::from(format!(
-                                        "sb-tl-{}-{}",
-                                        row.profile_id, row.task_id
-                                    )),
-                                    row_h,
-                                    row.selected,
-                                    tokens,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.controller.select_task(
-                                        Some(pid.clone()),
-                                        Some(proj.clone()),
-                                        Some(tid.clone()),
-                                    );
-                                    this.refresh_snapshot_and_visibility(cx);
-                                }))
-                                .child(status_dot(dot_color, halo_color))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_sm()
-                                        .font_weight(if is_urgent {
-                                            FontWeight::SEMIBOLD
-                                        } else if row.selected {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if row.selected || is_urgent {
-                                            text_primary
-                                        } else {
-                                            text_secondary
-                                        })
-                                        .truncate()
-                                        .child(row.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(text_tertiary)
-                                        .flex_shrink_0()
-                                        .child(if rel_time.is_empty() {
-                                            row.project_name.clone()
-                                        } else {
-                                            rel_time
-                                        }),
-                                )
-                            }))
-                            .into_any_element(),
-                        SidebarMode::Projects => v_flex()
-                            .gap_3()
-                            .children(vm.devices.iter().map(|dev| {
-                                let dev_pid = dev.profile_id.clone();
-                                let (dev_dot, _) =
-                                    self.tone_dot_and_halo(dev.status_tone, tokens);
-                                let is_local = dev.profile_id == self.controller.local_profile_id();
-                                let multi_device = vm.devices.len() > 1;
-                                v_flex()
-                                    .gap_1()
-                                    .when(multi_device || dev.attention_count > 0, |col| {
-                                        col.child(
-                                            h_flex()
-                                                .id(SharedString::from(format!(
-                                                    "sb-dev-{}",
-                                                    dev.profile_id
-                                                )))
-                                                .h(px(24.0))
-                                                .px_2p5()
-                                                .rounded(px(6.0))
-                                                .justify_between()
-                                                .items_center()
-                                                .hover(move |s| s.bg(accent))
-                                                .active(move |s| s.bg(active_tint))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if !this.collapsed_devices.remove(&dev_pid) {
-                                                        this.collapsed_devices
-                                                            .insert(dev_pid.clone());
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    h_flex()
-                                                        .gap_1p5()
-                                                        .items_center()
-                                                        .min_w_0()
-                                                        .child(icon(
-                                                            if dev.collapsed {
-                                                                LucideIcon::ChevronRight
-                                                            } else {
-                                                                LucideIcon::ChevronDown
-                                                            },
-                                                            IconSize::Xs,
-                                                            text_tertiary,
-                                                        ))
-                                                        .child(icon(
-                                                            if is_local {
-                                                                LucideIcon::Laptop
-                                                            } else {
-                                                                LucideIcon::Server
-                                                            },
-                                                            IconSize::Xs,
-                                                            text_tertiary,
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(text_tertiary)
-                                                                .truncate()
-                                                                .child(dev.name.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .size(px(5.5))
-                                                                .rounded_full()
-                                                                .flex_shrink_0()
-                                                                .bg(dev_dot),
-                                                        ),
-                                                )
-                                                .when(dev.attention_count > 0, |hdr| {
-                                                    hdr.child(status_pill(
-                                                        format!("{}", dev.attention_count),
-                                                        p.danger.soft.to_hsla(),
-                                                        p.danger.text.to_hsla(),
-                                                        None,
-                                                    ))
-                                                }),
-                                        )
-                                    })
-                                    .when(!dev.collapsed, |col| {
-                                        col.children(dev.projects.iter().map(|proj| {
-                                            let p_key =
-                                                (proj.profile_id.clone(), proj.project_id.clone());
-                                            let p_new_prof = proj.profile_id.clone();
-                                            let p_new_id = proj.project_id.clone();
-                                            let is_gen = proj.project_id
-                                                == mgs_protocol::project::GENERAL_WORKSPACE_ID;
-                                            v_flex()
-                                                .gap_0p5()
-                                                .child(
-                                                    h_flex()
-                                                        .id(SharedString::from(format!(
-                                                            "sb-proj-{}-{}",
-                                                            proj.profile_id, proj.project_id
-                                                        )))
-                                                        .h(px(26.0))
-                                                        .px_2p5()
-                                                        .rounded(px(7.0))
-                                                        .justify_between()
-                                                        .items_center()
-                                                        .bg(if proj.selected {
-                                                            accent
-                                                        } else {
-                                                            gpui_kit::transparent_black()
-                                                        })
-                                                        .hover(move |s| s.bg(accent))
-                                                        .active(move |s| s.bg(active_tint))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if !this
-                                                                    .collapsed_projects
-                                                                    .remove(&p_key)
-                                                                {
-                                                                    this.collapsed_projects
-                                                                        .insert(p_key.clone());
-                                                                }
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .child(
-                                                            h_flex()
-                                                                .gap_1p5()
-                                                                .items_center()
-                                                                .min_w_0()
-                                                                .flex_1()
-                                                                .child(icon(
-                                                                    if proj.collapsed {
-                                                                        LucideIcon::ChevronRight
-                                                                    } else {
-                                                                        LucideIcon::ChevronDown
-                                                                    },
-                                                                    IconSize::Xs,
-                                                                    text_tertiary,
-                                                                ))
-                                                                .child(icon(
-                                                                    if is_gen {
-                                                                        LucideIcon::MessageSquare
-                                                                    } else {
-                                                                        LucideIcon::FolderGit2
-                                                                    },
-                                                                    IconSize::Xs,
-                                                                    if is_gen {
-                                                                        brand_text
-                                                                    } else {
-                                                                        text_tertiary
-                                                                    },
-                                                                ))
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(11.5))
-                                                                        .font_weight(
-                                                                            FontWeight::SEMIBOLD,
-                                                                        )
-                                                                        .text_color(text_tertiary)
-                                                                        .truncate()
-                                                                        .child(if is_gen {
-                                                                            "通用对话".to_string()
-                                                                        } else {
-                                                                            proj.name.clone()
-                                                                        }),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            native_icon_button(
-                                                                SharedString::from(format!(
-                                                                    "sb-proj-new-{}-{}",
-                                                                    proj.profile_id,
-                                                                    proj.project_id
-                                                                )),
-                                                                20.0,
-                                                                false,
-                                                                tokens,
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.controller.select_task(
-                                                                        Some(p_new_prof.clone()),
-                                                                        Some(p_new_id.clone()),
-                                                                        None,
-                                                                    );
-                                                                    this.refresh_snapshot_and_visibility(cx);
-                                                                },
-                                                            ))
-                                                            .child(icon(
-                                                                LucideIcon::Plus,
-                                                                IconSize::Xs,
-                                                                text_tertiary,
-                                                            )),
-                                                        ),
-                                                )
-                                                .when(!proj.collapsed, |pcol| {
-                                                    pcol.child(
-                                                        v_flex().gap_0p5().children(
-                                                            proj.tasks.iter().map(|row| {
-                                                                let pid = row.profile_id.clone();
-                                                                let proj_id =
-                                                                    row.project_id.clone();
-                                                                let tid = row.task_id.clone();
-                                                                let (dot_color, halo_color) = self
-                                                                    .tone_dot_and_halo(
-                                                                        row.tone, tokens,
-                                                                    );
-                                                                let rel_time =
-                                                                    format_relative_time_zh(
-                                                                        row.updated_at,
-                                                                    );
-                                                                let is_urgent = row.needs_attention
-                                                                    || row.waiting_elicitation_count
-                                                                        > 0;
-                                                                native_list_row(
-                                                                    SharedString::from(format!(
-                                                                        "sb-task-{}-{}",
-                                                                        row.profile_id, row.task_id
-                                                                    )),
-                                                                    row_h,
-                                                                    row.selected,
-                                                                    tokens,
-                                                                )
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.controller
-                                                                            .select_task(
-                                                                                Some(pid.clone()),
-                                                                                Some(
-                                                                                    proj_id.clone(),
-                                                                                ),
-                                                                                Some(tid.clone()),
-                                                                            );
-                                                                        this.refresh_snapshot_and_visibility(cx);
-                                                                    },
-                                                                ))
-                                                                .child(status_dot(
-                                                                    dot_color, halo_color,
-                                                                ))
-                                                                .child(
-                                                                    div()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .text_sm()
-                                                                        .font_weight(if is_urgent {
-                                                                            FontWeight::SEMIBOLD
-                                                                        } else if row.selected {
-                                                                            FontWeight::MEDIUM
-                                                                        } else {
-                                                                            FontWeight::NORMAL
-                                                                        })
-                                                                        .text_color(
-                                                                            if row.selected
-                                                                                || is_urgent
-                                                                            {
-                                                                                text_primary
-                                                                            } else {
-                                                                                text_secondary
-                                                                            },
-                                                                        )
-                                                                        .truncate()
-                                                                        .child(row.title.clone()),
-                                                                )
-                                                                .when(!rel_time.is_empty(), |r| {
-                                                                    r.child(
-                                                                        div()
-                                                                            .text_size(px(11.0))
-                                                                            .text_color(
-                                                                                text_tertiary,
-                                                                            )
-                                                                            .flex_shrink_0()
-                                                                            .child(rel_time),
-                                                                    )
-                                                                })
-                                                            }),
-                                                        ),
-                                                    )
-                                                })
-                                        }))
-                                    })
-                            }))
-                            .into_any_element(),
-                    }),
-            )
-            // Quiet Native Sidebar Footer (proximity-grouped, zero horizontal divider)
-            .child(
-                h_flex()
-                    .h(px(40.0))
-                    .px_2p5()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .gap_0p5()
-                            .items_center()
-                            .child(
-                                native_icon_button(
-                                    "sb-nav-settings",
-                                    28.0,
-                                    active_view == ActiveView::Settings,
-                                    tokens,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.controller.open_settings(SettingsSection::General);
-                                    this.refresh_snapshot_and_visibility(cx);
-                                }))
-                                .child(icon(
-                                    LucideIcon::Settings,
-                                    IconSize::Sm,
-                                    if active_view == ActiveView::Settings {
-                                        brand_text
-                                    } else {
-                                        text_secondary
-                                    },
-                                )),
-                            )
-                            .child(
-                                native_icon_button(
-                                    "sb-filter-toggle",
-                                    28.0,
-                                    is_closed_filter,
-                                    tokens,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let next = match this.snapshot.navigation.task_filter {
-                                        TaskFilter::Open => TaskFilter::Closed,
-                                        TaskFilter::Closed => TaskFilter::Open,
-                                    };
-                                    this.controller.set_task_filter(next);
-                                    this.refresh_snapshot_and_visibility(cx);
-                                }))
-                                .child(icon(
-                                    LucideIcon::Archive,
-                                    IconSize::Sm,
-                                    if is_closed_filter {
-                                        brand_text
-                                    } else {
-                                        text_secondary
-                                    },
-                                )),
-                            )
-                            .child(
-                                native_icon_button("sb-theme-toggle", 28.0, false, tokens)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_theme(cx);
-                                    }))
-                                    .child(icon(
-                                        if is_dark {
-                                            LucideIcon::Sun
-                                        } else {
-                                            LucideIcon::Moon
-                                        },
-                                        IconSize::Sm,
-                                        text_secondary,
-                                    )),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .id("sb-footer-connections")
-                            .h(px(26.0))
-                            .px_2()
-                            .gap_1p5()
-                            .rounded(px(7.0))
-                            .items_center()
-                            .bg(if conn_degraded {
-                                p.warning.soft.to_hsla()
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(move |s| s.bg(accent))
-                            .active(move |s| s.bg(active_tint))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller.open_settings(SettingsSection::Connections);
-                                this.refresh_snapshot_and_visibility(cx);
-                            }))
-                            .child(div().size(px(6.0)).rounded_full().bg(conn_dot))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if conn_degraded {
-                                        p.warning.text.to_hsla()
-                                    } else {
-                                        text_tertiary
-                                    })
-                                    .child(if conn_degraded {
-                                        vm.connection_pill.label.clone()
-                                    } else {
-                                        "本机 Hub".to_string()
-                                    }),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_workspace_home(
+    /// Minimal OOB bootstrap recovery view shown ONLY when the embedded local Hub has not reached
+    /// `Ready` (bootstrapping or startup failure). Normal navigation lands directly in TaskWorkspace.
+    fn render_oob_recovery(
         &self,
         tokens: &MangosteenThemeTokens,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let p = tokens.palette;
-        let is_dark = tokens.mode.is_dark();
-        let border = p.border.to_hsla();
-        let border_strong = p.border_strong.to_hsla();
-        let text_primary = p.text_primary.to_hsla();
-        let text_secondary = p.text_secondary.to_hsla();
-        let text_tertiary = p.text_tertiary.to_hsla();
-        let card_bg = if is_dark {
-            p.surface_raised.to_hsla()
-        } else {
-            p.surface_paper.to_hsla()
+    ) -> AnyElement {
+        let title = match self.oob_flow.phase {
+            OobPhase::Bootstrapping => "正在启动本机 Hub 服务…",
+            OobPhase::Error => self
+                .oob_flow
+                .message
+                .as_deref()
+                .unwrap_or("本机 Hub 初始化异常"),
+            _ => "正在准备本机工作区…",
         };
-        let card_hover = if is_dark {
-            p.surface_floating.to_hsla()
-        } else {
-            p.surface_sunken.to_hsla()
-        };
-        let icon_tile_bg = p.surface_sunken.to_hsla();
-        let show_oob = self.oob_flow.should_show_onboarding(&self.snapshot);
-
-        v_flex()
-            .id("workspace-home-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(980.0))
-                    .mx_auto()
-                    .px_10()
-                    .py_10()
-                    .gap_8()
-                    // Editorial Hero Header
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_4()
-                            .child(
-                                h_flex()
-                                    .gap_4()
-                                    .items_center()
-                                    .child(brand_mark(38.0, is_dark))
-                                    .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_size(px(22.0))
-                                                    .line_height(px(28.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(text_primary)
-                                                    .child("工作空间"),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(text_secondary)
-                                                            .child(format!(
-                                                                "{} 台设备",
-                                                                self.snapshot
-                                                                    .workspace
-                                                                    .sources
-                                                                    .len()
-                                                            )),
-                                                    )
-                                                    .when(
-                                                        self.snapshot.workspace.running_count > 0,
-                                                        |r| {
-                                                            r.child(status_pill(
-                                                                format!(
-                                                                    "{} 运行中",
-                                                                    self.snapshot
-                                                                        .workspace
-                                                                        .running_count
-                                                                ),
-                                                                p.info.soft.to_hsla(),
-                                                                p.info.text.to_hsla(),
-                                                                Some(p.info.raw.to_hsla()),
-                                                            ))
-                                                        },
-                                                    )
-                                                    .when(self.snapshot.badge_count > 0, |r| {
-                                                        r.child(status_pill(
-                                                            format!(
-                                                                "{} 待处理",
-                                                                self.snapshot.badge_count
-                                                            ),
-                                                            p.warning.soft.to_hsla(),
-                                                            p.warning.text.to_hsla(),
-                                                            Some(p.warning.raw.to_hsla()),
-                                                        ))
-                                                    }),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("home-add-device")
-                                            .small()
-                                            .outline()
-                                            .label("连接设备")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_add_device(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("home-open-settings")
-                                            .small()
-                                            .ghost()
-                                            .label("设置")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.controller
-                                                    .open_settings(SettingsSection::General);
-                                                this.refresh_snapshot_and_visibility(cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    // Calm OOB Onboarding / Bootstrap Status Card
-                    .when(show_oob, |col| {
-                        let accent_bar = match self.oob_flow.phase {
-                            OobPhase::Error => p.danger.raw.to_hsla(),
-                            OobPhase::Bootstrapping => p.info.raw.to_hsla(),
-                            _ => p.brand.to_hsla(),
-                        };
-                        col.child(
-                            h_flex()
-                                .rounded_xl()
-                                .bg(card_bg)
-                                .border_1()
-                                .border_color(border)
-                                .overflow_hidden()
-                                .child(div().w(px(3.0)).h_full().bg(accent_bar))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .p_5()
-                                        .gap_2p5()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(text_primary)
-                                                .child(match self.oob_flow.phase {
-                                                    OobPhase::Bootstrapping => {
-                                                        "正在启动本机内嵌 Hub 服务…"
-                                                    }
-                                                    OobPhase::Error => "本机服务初始化异常",
-                                                    OobPhase::Ready => {
-                                                        "欢迎使用 Mangosteen 原生桌面端"
-                                                    }
-                                                    OobPhase::Idle => "准备初始化本机工作空间",
-                                                }),
-                                        )
-                                        .child(
-                                            div().text_xs().text_color(text_secondary).child(
-                                                self.oob_flow.message.clone().unwrap_or_else(|| {
-                                                    "从下方选择一个项目开启异步任务，或连接 WSL2 / SSH 远端开发机。"
-                                                        .to_string()
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .pt_1()
-                                                .gap_2()
-                                                .when(self.oob_flow.phase != OobPhase::Ready, |r| {
-                                                    r.child(
-                                                        Button::new("oob-retry-btn")
-                                                            .small()
-                                                            .primary()
-                                                            .label("重新初始化本机服务")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.retry_local_oob(cx);
-                                                                },
-                                                            )),
-                                                    )
-                                                })
-                                                .child(
-                                                    Button::new("oob-dismiss-btn")
-                                                        .small()
-                                                        .ghost()
-                                                        .label("知道了")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.oob_flow.dismiss_welcome();
-                                                            cx.notify();
-                                                        })),
-                                                ),
-                                        ),
-                                ),
-                        )
-                    })
-                    // Airy Device -> Project Card Grid
-                    .children(self.snapshot.workspace.sources.iter().map(|source| {
-                        let is_local = source.profile_id == self.controller.local_profile_id();
-                        v_flex()
-                            .gap_3()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(icon(
-                                        if is_local {
-                                            LucideIcon::Laptop
-                                        } else {
-                                            LucideIcon::Server
-                                        },
-                                        IconSize::Sm,
-                                        text_tertiary,
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(text_secondary)
-                                            .child(source.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(text_tertiary)
-                                            .child(format!("{} 个项目", source.projects.len())),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_4()
-                                    .children(source.projects.iter().map(|proj| {
-                                        let pid = source.profile_id.clone();
-                                        let proj_id = proj.id.clone();
-                                        let has_activity = proj.open_count > 0
-                                            || proj.running_count > 0
-                                            || proj.attention_count > 0;
-                                        v_flex()
-                                            .id(SharedString::from(format!(
-                                                "home-proj-{}-{}",
-                                                source.profile_id, proj.id
-                                            )))
-                                            .w(px(296.0))
-                                            .p_5()
-                                            .rounded(px(14.0))
-                                            .bg(card_bg)
-                                            .border_1()
-                                            .border_color(border)
-                                            .shadow(dark_specular_shadows(is_dark))
-                                            .hover(move |s| {
-                                                s.bg(card_hover).border_color(border_strong)
-                                            })
-                                            .gap_3p5()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.controller.select_project(
-                                                    Some(pid.clone()),
-                                                    Some(proj_id.clone()),
-                                                );
-                                                this.refresh_snapshot_and_visibility(cx);
-                                            }))
-                                            .child(
-                                                h_flex()
-                                                    .gap_3()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .size(px(36.0))
-                                                            .rounded(px(10.0))
-                                                            .bg(if proj.is_general {
-                                                                p.brand_soft.to_hsla()
-                                                            } else {
-                                                                icon_tile_bg
-                                                            })
-                                                            .flex_shrink_0()
-                                                            .child(icon(
-                                                                if proj.is_general {
-                                                                    LucideIcon::MessageSquare
-                                                                } else {
-                                                                    LucideIcon::FolderGit2
-                                                                },
-                                                                IconSize::Md,
-                                                                if proj.is_general {
-                                                                    p.brand_text.to_hsla()
-                                                                } else {
-                                                                    text_secondary
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        v_flex()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .gap_0p5()
-                                                            .child(
-                                                                div()
-                                                                    .text_sm()
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(text_primary)
-                                                                    .truncate()
-                                                                    .child(if proj.is_general {
-                                                                        "通用对话".to_string()
-                                                                    } else {
-                                                                        proj.name.clone()
-                                                                    }),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(text_tertiary)
-                                                                    .truncate()
-                                                                    .child(if proj.is_general {
-                                                                        "轻量多轮对话与草稿"
-                                                                            .to_string()
-                                                                    } else {
-                                                                        format_display_path(
-                                                                            &proj.root,
-                                                                        )
-                                                                    }),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .pt_2()
-                                                    .border_t_1()
-                                                    .border_color(border)
-                                                    .justify_between()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(if has_activity {
-                                                                text_secondary
-                                                            } else {
-                                                                text_tertiary
-                                                            })
-                                                            .child(if has_activity {
-                                                                format_project_counters(proj)
-                                                            } else {
-                                                                "暂无活跃任务".to_string()
-                                                            }),
-                                                    )
-                                                    .child(icon(
-                                                        LucideIcon::ChevronRight,
-                                                        IconSize::Xs,
-                                                        text_tertiary,
-                                                    )),
-                                            )
-                                    })),
-                            )
-                    })),
-            )
+        let action = (self.oob_flow.phase == OobPhase::Error).then(|| {
+            Button::new("oob-retry-btn")
+                .primary()
+                .label("重试启动本机 Hub")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.retry_local_oob(cx);
+                }))
+                .into_any_element()
+        });
+        empty_state(
+            brand_mark_themed(36.0, tokens),
+            title.to_string(),
+            action,
+            tokens,
+        )
     }
 }
 
@@ -1976,82 +871,48 @@ impl Focusable for MangosteenDesktopApp {
 }
 
 impl Render for MangosteenDesktopApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = current_tokens(cx);
         let p = tokens.palette;
+        let r = tokens.radius;
         let is_dark = tokens.mode.is_dark();
         let canvas_bg = navigator_canvas_bg(&tokens);
         let paper_bg = p.surface_paper.to_hsla();
         let border = p.border.to_hsla();
         let backdrop = p.backdrop.to_hsla();
         let sidebar_open = self.snapshot.navigation.sidebar_open;
-        let show_top_titlebar =
-            !cfg!(target_os = "macos") || (!sidebar_open && !self.sidebar_animating);
-
-        let sidebar_vm = build_sidebar_model(
-            &self.snapshot,
-            "",
-            self.sidebar_mode,
-            &self.collapsed_devices,
-            &self.collapsed_projects,
-        );
-        let route = resolve_center_stage(&self.snapshot);
         let show_right_panel = self.layout.effective_right_panel_visible(&self.snapshot);
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let disposition = resolve_narrow_panel_mode(viewport_w, sidebar_open, show_right_panel);
+        let show_top_titlebar = !cfg!(target_os = "macos") || !disposition.show_inline_sidebar;
+        let route = resolve_center_stage(&self.snapshot);
 
-        let center_el: AnyElement = match route {
-            CenterStageRoute::WorkspaceHome => {
-                self.render_workspace_home(&tokens, cx).into_any_element()
+        let center_el: AnyElement = if self.oob_flow.phase != OobPhase::Ready
+            && !matches!(route, CenterStageRoute::Settings)
+        {
+            self.render_oob_recovery(&tokens, cx)
+        } else {
+            match route {
+                CenterStageRoute::Settings => self.settings_canvas.clone().into_any_element(),
+                CenterStageRoute::Automations => self.automation_view.clone().into_any_element(),
+                CenterStageRoute::TaskWorkspace | CenterStageRoute::WorkspaceHome => v_flex()
+                    .size_full()
+                    .bg(paper_bg)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(self.chat_stage.clone()),
+                    )
+                    .child(div().w_full().child(self.composer_dock.clone()))
+                    .into_any_element(),
             }
-            CenterStageRoute::Settings => self.settings_canvas.clone().into_any_element(),
-            CenterStageRoute::Automations => self.automation_view.clone().into_any_element(),
-            CenterStageRoute::TaskWorkspace => v_flex()
-                .size_full()
-                .bg(paper_bg)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(self.chat_stage.clone()),
-                )
-                .child(div().w_full().child(self.composer_dock.clone()))
-                .into_any_element(),
         };
 
-        // Joined Paper Card wrapping CenterStage + animated/draggable Split RightInspectorPanel
-        let paper_card_body: AnyElement = if self.right_panel_animating {
-            let from = self.right_panel_anim_from;
-            let to = self.right_panel_anim_to;
-            let target_w = 480.0_f32;
-            let duration_ms = tokens.motion.panel_reveal_ms.max(1);
-            let animated_inspector = div()
-                .h_full()
-                .overflow_hidden()
-                .flex_shrink_0()
-                .border_l_1()
-                .border_color(border)
-                .child(
-                    div()
-                        .w(px(target_w))
-                        .h_full()
-                        .child(self.right_panel.clone()),
-                )
-                .with_animation(
-                    ("mgs-right-panel-reveal", self.right_panel_anim_seq),
-                    Animation::new(Duration::from_millis(duration_ms))
-                        .with_easing(ease_out_quint()),
-                    move |el, delta| {
-                        let t = (from + (to - from) * delta).clamp(0.0, 1.0);
-                        el.w(px(target_w * t)).opacity(t)
-                    },
-                );
-            h_flex()
-                .size_full()
-                .min_w_0()
-                .child(div().flex_1().min_w_0().h_full().child(center_el))
-                .child(animated_inspector)
-                .into_any_element()
-        } else if show_right_panel {
+        // Joined Paper Card wrapping CenterStage + Split RightInspectorPanel (or Overlay Drawer on
+        // narrow windows 920-1199px to guarantee CenterStage >= 420px).
+        let paper_card_body: AnyElement = if disposition.show_inline_right_panel {
             h_resizable("mgs-paper-inspector-split")
                 .child(
                     resizable_panel()
@@ -2065,6 +926,43 @@ impl Render for MangosteenDesktopApp {
                         .child(div().size_full().min_w_0().child(self.right_panel.clone())),
                 )
                 .into_any_element()
+        } else if disposition.show_overlay_right_panel {
+            let drawer_w = (viewport_w - 280.0).clamp(tokens.layout.right_panel_min_width, 520.0);
+            div()
+                .relative()
+                .size_full()
+                .min_w_0()
+                .child(center_el)
+                .child(
+                    div()
+                        .id("narrow-inspector-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(backdrop)
+                        .flex()
+                        .justify_end()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.controller.set_right_panel_open(false);
+                                this.refresh_snapshot_and_visibility(cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(drawer_w))
+                                .h_full()
+                                .bg(paper_bg)
+                                .border_l_1()
+                                .border_color(border)
+                                .shadow(floating_shadows(is_dark))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(self.right_panel.clone()),
+                        ),
+                )
+                .into_any_element()
         } else {
             div()
                 .size_full()
@@ -2076,79 +974,25 @@ impl Render for MangosteenDesktopApp {
         let paper_card_inner = div()
             .size_full()
             .bg(paper_bg)
-            .rounded(px(tokens.layout.paper_card_radius))
+            .rounded(px(r.panel))
             .border_1()
             .border_color(border)
             .shadow(paper_card_shadows(is_dark))
             .overflow_hidden()
             .child(paper_card_body);
 
-        let paper_card_shell: AnyElement = if self.sidebar_animating {
-            let from = self.sidebar_anim_from;
-            let to = self.sidebar_anim_to;
-            let duration_ms = tokens.motion.panel_reveal_ms.max(1);
-            let is_macos = cfg!(target_os = "macos");
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .pr_2()
-                .pb_2()
-                .child(paper_card_inner)
-                .with_animation(
-                    ("mgs-paper-inset-reveal", self.sidebar_anim_seq),
-                    Animation::new(Duration::from_millis(duration_ms))
-                        .with_easing(ease_out_quint()),
-                    move |el, delta| {
-                        let t = (from + (to - from) * delta).clamp(0.0, 1.0);
-                        let el = el.pl(px(8.0 * (1.0 - t)));
-                        if is_macos { el.pt(px(8.0 * t)) } else { el }
-                    },
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .pr_2()
-                .pb_2()
-                .when(!show_top_titlebar, |d| d.pt_2())
-                .when(!sidebar_open, |d| d.pl_2())
-                .child(paper_card_inner)
-                .into_any_element()
-        };
+        let paper_card_shell: AnyElement = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pr_2()
+            .pb_2()
+            .when(!show_top_titlebar, |d| d.pt_2())
+            .when(!disposition.show_inline_sidebar, |d| d.pl_2())
+            .child(paper_card_inner)
+            .into_any_element();
 
-        let main_body: AnyElement = if self.sidebar_animating {
-            let from = self.sidebar_anim_from;
-            let to = self.sidebar_anim_to;
-            let target_w = self.snapshot.navigation.sidebar_width;
-            let duration_ms = tokens.motion.panel_reveal_ms.max(1);
-            let animated_sidebar = div()
-                .h_full()
-                .overflow_hidden()
-                .flex_shrink_0()
-                .child(div().w(px(target_w)).h_full().child(self.render_sidebar(
-                    &sidebar_vm,
-                    &tokens,
-                    cx,
-                )))
-                .with_animation(
-                    ("mgs-sidebar-reveal", self.sidebar_anim_seq),
-                    Animation::new(Duration::from_millis(duration_ms))
-                        .with_easing(ease_out_quint()),
-                    move |el, delta| {
-                        let t = (from + (to - from) * delta).clamp(0.0, 1.0);
-                        el.w(px(target_w * t)).opacity(t)
-                    },
-                );
-            h_flex()
-                .size_full()
-                .min_h_0()
-                .child(animated_sidebar)
-                .child(paper_card_shell)
-                .into_any_element()
-        } else if sidebar_open {
+        let main_body: AnyElement = if disposition.show_inline_sidebar {
             h_resizable("mgs-shell-sidebar-split")
                 .with_handle_appearance(std::rc::Rc::new(|_handle, _window, _cx| None))
                 .child(
@@ -2158,7 +1002,7 @@ impl Render for MangosteenDesktopApp {
                             px(tokens.layout.sidebar_min_width)
                                 ..px(tokens.layout.sidebar_max_width),
                         )
-                        .child(self.render_sidebar(&sidebar_vm, &tokens, cx)),
+                        .child(self.sidebar_view.clone()),
                 )
                 .child(
                     resizable_panel()
@@ -2170,33 +1014,6 @@ impl Render for MangosteenDesktopApp {
             paper_card_shell
         };
 
-        let animated_macos_top_bar: Option<AnyElement> =
-            if cfg!(target_os = "macos") && self.sidebar_animating {
-                let from = self.sidebar_anim_from;
-                let to = self.sidebar_anim_to;
-                let duration_ms = tokens.motion.panel_reveal_ms.max(1);
-                Some(
-                    div()
-                        .w_full()
-                        .overflow_hidden()
-                        .flex_shrink_0()
-                        .child(self.render_collapsed_or_platform_titlebar(&sidebar_vm, &tokens, cx))
-                        .with_animation(
-                            ("mgs-topbar-reveal", self.sidebar_anim_seq),
-                            Animation::new(Duration::from_millis(duration_ms))
-                                .with_easing(ease_out_quint()),
-                            move |el, delta| {
-                                let t = (from + (to - from) * delta).clamp(0.0, 1.0);
-                                let inv = 1.0 - t;
-                                el.h(px(40.0 * inv)).opacity(inv)
-                            },
-                        )
-                        .into_any_element(),
-                )
-            } else {
-                None
-            };
-
         div()
             .relative()
             .size_full()
@@ -2206,19 +1023,12 @@ impl Render for MangosteenDesktopApp {
             .child(
                 v_flex()
                     .size_full()
-                    // Calm TitleBar shown on Windows/Linux or when macOS sidebar is collapsed
-                    // (smoothly animated in lockstep during macOS sidebar expand/collapse)
-                    .when_some(animated_macos_top_bar, |col, bar| col.child(bar))
                     .when(show_top_titlebar, |col| {
-                        col.child(self.render_collapsed_or_platform_titlebar(
-                            &sidebar_vm,
-                            &tokens,
-                            cx,
-                        ))
+                        col.child(self.render_collapsed_or_platform_titlebar(&tokens, cx))
                     })
                     .child(div().flex_1().min_h_0().w_full().child(main_body)),
             )
-            // Floating toast overlay (top-right, non-disruptive, zero layout jump)
+            // Floating toast overlay (cross-task alerts/failures only, zero layout jump)
             .when_some(self.notification_toast.clone(), |root, (title, body)| {
                 root.child(
                     h_flex()
@@ -2228,11 +1038,11 @@ impl Render for MangosteenDesktopApp {
                         .max_w(px(360.0))
                         .px_3p5()
                         .py_2p5()
-                        .rounded_xl()
+                        .rounded(px(r.panel))
                         .bg(p.surface_floating.to_hsla())
                         .border_1()
-                        .border_color(p.border_strong.to_hsla())
-                        .shadow(crate::theme::ui_kit::floating_shadows(is_dark))
+                        .border_color(border)
+                        .shadow(floating_shadows(is_dark))
                         .items_center()
                         .gap_3()
                         .child(
@@ -2256,15 +1066,7 @@ impl Render for MangosteenDesktopApp {
                                 ),
                         )
                         .child(
-                            div()
-                                .id("dismiss-notif-toast")
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(22.0))
-                                .rounded_md()
-                                .hover(move |s| s.bg(p.accent.to_hsla()))
+                            native_icon_button("dismiss-notif-toast", 24.0, false, &tokens)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.notification_toast = None;
                                     cx.notify();

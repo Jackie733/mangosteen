@@ -11,21 +11,20 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::{TextView, TextViewState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_client::editors::OpenInEditorRequest;
 use mgs_protocol::project::GENERAL_WORKSPACE_ID;
-use mgs_protocol::runs::{
-    ElicitationAction, ElicitationFieldKind, PendingElicitationItem, RunStatus,
-};
+use mgs_protocol::runs::RunStatus;
 use mgs_protocol::shared::AttachmentMeta;
 use mgs_protocol::task::{TaskDerivedStatus, TaskDetail, TaskMessageRole};
 
 use crate::state::{DesktopAppController, DesktopUiSnapshot, RightPanelTab, UpdateTaskMetaRequest};
 use crate::theme::ui_kit::{
-    IconSize, approval_option_row, brand_mark, composer_card_shadows, floating_shadows, icon,
-    lucide, native_icon_button, status_pill,
+    BannerTone, IconSize, action_menu_item, brand_mark_themed, composer_card_shadows,
+    conditional_banner, empty_state, floating_popover_shell, floating_shadows, hairline_divider,
+    icon, native_icon_button, status_pill,
 };
 use crate::theme::{
     MangosteenThemeGlobal, MangosteenThemeTokens, model_vendor_icon, resolve_model_vendor,
@@ -34,7 +33,6 @@ use crate::theme::{
 use super::artifacts::{
     HtmlArtifactCard, extract_html_artifacts_from_markdown, set_active_inspector_artifact,
 };
-use super::elicitation::{ApprovalRiskTone, ElicitationCardModel, SECRET_MASK_DISPLAY};
 use super::header::{StatusPillTone, TaskHeaderModel};
 use super::scroll::ScrollFollowState;
 use super::selection::SelectionIslandState;
@@ -89,6 +87,10 @@ pub struct ChatStageView {
     header_model: Option<TaskHeaderModel>,
     title_input: Entity<InputState>,
     feed_rows: Vec<FeedRowModel>,
+    /// Number of immutable persisted rows at the prefix of `feed_rows` (O(1) 60Hz stream updates).
+    persisted_rows_count: usize,
+    /// Invalidates persisted prefix cache only when `task_detail` actually updates.
+    persisted_rows_dirty: bool,
     md_cache: HashMap<String, (String, Entity<TextViewState>)>,
     scroller_state: Entity<MessageScrollerState>,
     scroll_follow: ScrollFollowState,
@@ -96,15 +98,12 @@ pub struct ChatStageView {
     selected_step_detail: Option<StepDetailModel>,
     selection_island: SelectionIslandState,
     ask_input: Entity<InputState>,
-    elicitation_cards: Vec<ElicitationCardModel>,
-    active_elicitation_idx: usize,
-    elicitation_attempted_submit: HashSet<String>,
-    elicitation_inputs: HashMap<String, Entity<InputState>>,
-    elicitation_custom_inputs: HashMap<String, Entity<InputState>>,
     header_menu_open: bool,
     header_menu_dismissed_at: Option<std::time::Instant>,
-    status_toast: Option<String>,
-    _ui_watch_task: Task<()>,
+    error_notice: Option<String>,
+    _nav_watch_task: Task<()>,
+    _ws_watch_task: Task<()>,
+    _stream_watch_task: Task<()>,
     _detail_fetch_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -142,24 +141,73 @@ impl ChatStageView {
             },
         );
 
-        // Bridge Tokio `watch::Receiver<u64>` onto a bounded smol channel for 60Hz GPUI updates.
-        let (tx, rx) = smol::channel::bounded::<u64>(4);
-        let mut watch_rx = controller.subscribe_ui_changes();
+        // Domain-isolated subscriptions:
+        // 1) nav + workspace updates refresh selection/metadata;
+        // 2) 60Hz stream ticks update ONLY the live tail row with zero `ui_snapshot()` cloning!
+        let (nav_tx, nav_rx) = smol::channel::bounded::<u64>(4);
+        let mut nav_watch = controller.subscribe_nav_changes();
         controller.local_hub().spawn_on_hub(async move {
-            while watch_rx.changed().await.is_ok() {
-                let rev = *watch_rx.borrow();
-                match tx.try_send(rev) {
+            while nav_watch.changed().await.is_ok() {
+                let rev = *nav_watch.borrow();
+                match nav_tx.try_send(rev) {
                     Ok(()) | Err(smol::channel::TrySendError::Full(_)) => {}
                     Err(smol::channel::TrySendError::Closed(_)) => break,
                 }
             }
         });
-
-        let ui_watch_task = cx.spawn(async move |this, cx| {
-            while rx.recv().await.is_ok() {
+        let nav_watch_task = cx.spawn(async move |this, cx| {
+            while nav_rx.recv().await.is_ok() {
                 let ok = this
                     .update(cx, |this, cx| {
                         this.sync_from_controller(cx);
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        });
+
+        let (ws_tx, ws_rx) = smol::channel::bounded::<u64>(4);
+        let mut ws_watch = controller.subscribe_workspace_changes();
+        controller.local_hub().spawn_on_hub(async move {
+            while ws_watch.changed().await.is_ok() {
+                let rev = *ws_watch.borrow();
+                match ws_tx.try_send(rev) {
+                    Ok(()) | Err(smol::channel::TrySendError::Full(_)) => {}
+                    Err(smol::channel::TrySendError::Closed(_)) => break,
+                }
+            }
+        });
+        let ws_watch_task = cx.spawn(async move |this, cx| {
+            while ws_rx.recv().await.is_ok() {
+                let ok = this
+                    .update(cx, |this, cx| {
+                        this.sync_from_controller(cx);
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        });
+
+        let (stream_tx, stream_rx) = smol::channel::bounded::<u64>(4);
+        let mut stream_watch = controller.subscribe_stream_changes();
+        controller.local_hub().spawn_on_hub(async move {
+            while stream_watch.changed().await.is_ok() {
+                let rev = *stream_watch.borrow();
+                match stream_tx.try_send(rev) {
+                    Ok(()) | Err(smol::channel::TrySendError::Full(_)) => {}
+                    Err(smol::channel::TrySendError::Closed(_)) => break,
+                }
+            }
+        });
+        let stream_watch_task = cx.spawn(async move |this, cx| {
+            while stream_rx.recv().await.is_ok() {
+                let ok = this
+                    .update(cx, |this, cx| {
+                        this.sync_stream_tail_only(cx);
                     })
                     .is_ok();
                 if !ok {
@@ -181,6 +229,8 @@ impl ChatStageView {
             header_model: None,
             title_input,
             feed_rows: Vec::new(),
+            persisted_rows_count: 0,
+            persisted_rows_dirty: true,
             md_cache: HashMap::new(),
             scroller_state,
             scroll_follow: ScrollFollowState::new(),
@@ -188,15 +238,12 @@ impl ChatStageView {
             selected_step_detail: None,
             selection_island: SelectionIslandState::default(),
             ask_input,
-            elicitation_cards: Vec::new(),
-            active_elicitation_idx: 0,
-            elicitation_attempted_submit: HashSet::new(),
-            elicitation_inputs: HashMap::new(),
-            elicitation_custom_inputs: HashMap::new(),
             header_menu_open: false,
             header_menu_dismissed_at: None,
-            status_toast: None,
-            _ui_watch_task: ui_watch_task,
+            error_notice: None,
+            _nav_watch_task: nav_watch_task,
+            _ws_watch_task: ws_watch_task,
+            _stream_watch_task: stream_watch_task,
             _detail_fetch_task: None,
             _subscriptions: vec![sub_title, sub_ask],
         };
@@ -262,6 +309,9 @@ impl ChatStageView {
             self.header_menu_open = false;
             self.md_cache.clear();
             self.feed_rows.clear();
+            self.persisted_rows_count = 0;
+            self.persisted_rows_dirty = true;
+            self.error_notice = None;
             self.expanded_worklog_blocks.clear();
             self.selected_step_detail = None;
             self.scroll_follow.on_task_switch();
@@ -313,7 +363,32 @@ impl ChatStageView {
             }
         }
 
-        self.sync_elicitations_from_stream_and_workspace();
+        self.rebuild_header_and_feed(cx);
+        cx.notify();
+    }
+
+    /// O(1) 60Hz stream tail update: skips `controller.ui_snapshot()` and skips rebuilding
+    /// immutable persisted history rows! Only updates the active streaming run tail.
+    fn sync_stream_tail_only(&mut self, cx: &mut Context<Self>) {
+        let Some((profile_id, project_id, task_id)) = self.loaded_task_key.clone() else {
+            return;
+        };
+        let stream_running = self
+            .controller
+            .stream_reducer()
+            .read()
+            .map(|r| r.is_task_running(Some(&project_id), &task_id))
+            .unwrap_or(false);
+        let run_state_transitioned = stream_running != self.was_stream_running;
+        self.was_stream_running = stream_running;
+
+        if run_state_transitioned {
+            if self.loading_detail {
+                self.pending_detail_refetch = true;
+            } else {
+                self.fetch_task_detail(profile_id, project_id, task_id, cx);
+            }
+        }
         self.rebuild_header_and_feed(cx);
         cx.notify();
     }
@@ -356,9 +431,10 @@ impl ChatStageView {
                             Ok(detail) => {
                                 this.task_detail = Some(detail);
                                 this.detail_error = None;
+                                this.persisted_rows_dirty = true;
                             }
                             Err(err) => {
-                                this.detail_error = Some(format!("Failed to decode task: {err}"));
+                                this.detail_error = Some(format!("解析任务详情失败：{err}"));
                             }
                         }
                     }
@@ -376,82 +452,6 @@ impl ChatStageView {
                 cx.notify();
             });
         }));
-    }
-
-    fn sync_elicitations_from_stream_and_workspace(&mut self) {
-        let Some((_, ref project_id, ref task_id)) = self.loaded_task_key else {
-            self.elicitation_cards.clear();
-            self.active_elicitation_idx = 0;
-            return;
-        };
-
-        let mut items: Vec<PendingElicitationItem> = Vec::new();
-        let mut seen_ids = HashSet::new();
-
-        // 1. Live stream reducer elicitations
-        if let Ok(reducer) = self.controller.stream_reducer().read() {
-            for item in &reducer.pending_elicitations {
-                if item.task_id == *task_id
-                    && item
-                        .project_id
-                        .as_deref()
-                        .is_none_or(|pid| pid == project_id.as_str())
-                    && seen_ids.insert(item.elicitation_id.clone())
-                {
-                    items.push(item.clone());
-                }
-            }
-        }
-
-        // 2. Workspace snapshot elicitations (handles remote profiles / reconnect hydration)
-        for ws_item in &self.snapshot.workspace.elicitations {
-            if ws_item.task_id.as_deref() == Some(task_id.as_str())
-                && ws_item
-                    .project_id
-                    .as_deref()
-                    .is_none_or(|pid| pid == project_id.as_str())
-                && seen_ids.insert(ws_item.elicitation_id.clone())
-                && let Ok(parsed) =
-                    serde_json::from_value::<PendingElicitationItem>(ws_item.raw.clone())
-            {
-                items.push(parsed);
-            }
-        }
-
-        // Preserve existing interactive drafts for unchanged elicitation IDs.
-        let mut existing_by_id: HashMap<String, ElicitationCardModel> = self
-            .elicitation_cards
-            .drain(..)
-            .map(|c| (c.item.elicitation_id.clone(), c))
-            .collect();
-
-        let mut next_cards = Vec::with_capacity(items.len());
-        for item in items {
-            if let Some(prev) = existing_by_id.remove(&item.elicitation_id) {
-                next_cards.push(prev);
-            } else {
-                next_cards.push(ElicitationCardModel::new(item));
-            }
-        }
-
-        let live_keys: HashSet<String> = next_cards
-            .iter()
-            .flat_map(|c| {
-                let eid = c.item.elicitation_id.clone();
-                c.item
-                    .fields
-                    .iter()
-                    .map(move |f| format!("{eid}::{}", f.key))
-            })
-            .collect();
-        self.elicitation_inputs.retain(|k, _| live_keys.contains(k));
-        self.elicitation_custom_inputs
-            .retain(|k, _| live_keys.contains(k));
-
-        self.elicitation_cards = next_cards;
-        if self.active_elicitation_idx >= self.elicitation_cards.len() {
-            self.active_elicitation_idx = 0;
-        }
     }
 
     fn rebuild_header_and_feed(&mut self, cx: &mut Context<Self>) {
@@ -512,48 +512,57 @@ impl ChatStageView {
         }
 
         let prev_len = self.feed_rows.len();
-        let mut next_rows: Vec<FeedRowModel> = Vec::new();
         let mut remeasure_indices: Vec<usize> = Vec::new();
 
-        let persisted_messages = self
-            .task_detail
-            .as_ref()
-            .map(|d| d.state.messages.clone())
-            .unwrap_or_default();
-        for msg in &persisted_messages {
-            let trace_events = msg
-                .run_id
-                .as_deref()
-                .and_then(|rid| live_traces.get(rid))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let blocks = build_worklog_blocks_from_message(msg, trace_events, None, None);
-            let markdown_text = collect_prose_markdown(&blocks, &msg.text);
-            let artifacts = extract_html_artifacts_from_markdown(&markdown_text, false);
-            let key = format!("msg:{}", msg.id);
-            let (md_state, changed) = self.upsert_markdown_state(&key, &markdown_text, cx);
-            if changed {
-                remeasure_indices.push(next_rows.len());
-            }
-            let model_label = msg.effective_model.clone().or_else(|| msg.model.clone());
-            let attachments = msg.attachments.clone().unwrap_or_default();
-            let mentions = msg
-                .mentions
+        // O(1) 60Hz optimization: only rebuild historical persisted rows when `task_detail`
+        // actually changed (`persisted_rows_dirty`). On 60Hz stream ticks, reuse the immutable
+        // persisted prefix untouched and only update the active tail run row(s)!
+        if self.persisted_rows_dirty {
+            self.feed_rows.clear();
+            let persisted_messages = self
+                .task_detail
                 .as_ref()
-                .map(|list| list.iter().map(|m| m.path.clone()).collect())
+                .map(|d| d.state.messages.clone())
                 .unwrap_or_default();
-            next_rows.push(FeedRowModel {
-                key,
-                role: msg.role,
-                model_label,
-                streaming: false,
-                blocks,
-                markdown_text,
-                md_state,
-                artifacts,
-                attachments,
-                mentions,
-            });
+            for msg in &persisted_messages {
+                let trace_events = msg
+                    .run_id
+                    .as_deref()
+                    .and_then(|rid| live_traces.get(rid))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let blocks = build_worklog_blocks_from_message(msg, trace_events, None, None);
+                let markdown_text = collect_prose_markdown(&blocks, &msg.text);
+                let artifacts = extract_html_artifacts_from_markdown(&markdown_text, false);
+                let key = format!("msg:{}", msg.id);
+                let (md_state, changed) = self.upsert_markdown_state(&key, &markdown_text, cx);
+                if changed {
+                    remeasure_indices.push(self.feed_rows.len());
+                }
+                let model_label = msg.effective_model.clone().or_else(|| msg.model.clone());
+                let attachments = msg.attachments.clone().unwrap_or_default();
+                let mentions = msg
+                    .mentions
+                    .as_ref()
+                    .map(|list| list.iter().map(|m| m.path.clone()).collect())
+                    .unwrap_or_default();
+                self.feed_rows.push(FeedRowModel {
+                    key,
+                    role: msg.role,
+                    model_label,
+                    streaming: false,
+                    blocks,
+                    markdown_text,
+                    md_state,
+                    artifacts,
+                    attachments,
+                    mentions,
+                });
+            }
+            self.persisted_rows_count = self.feed_rows.len();
+            self.persisted_rows_dirty = false;
+        } else {
+            self.feed_rows.truncate(self.persisted_rows_count);
         }
 
         // Append live 60Hz streaming runs as active feed rows with incremental `TextViewState::push_str`!
@@ -589,10 +598,10 @@ impl ChatStageView {
             let key = format!("live:{}", run.id);
             let (md_state, changed) = self.upsert_markdown_state(&key, &markdown_text, cx);
             if changed {
-                remeasure_indices.push(next_rows.len());
+                remeasure_indices.push(self.feed_rows.len());
             }
 
-            next_rows.push(FeedRowModel {
+            self.feed_rows.push(FeedRowModel {
                 key,
                 role: TaskMessageRole::Assistant,
                 model_label: Some(
@@ -610,8 +619,7 @@ impl ChatStageView {
             });
         }
 
-        let next_len = next_rows.len();
-        self.feed_rows = next_rows;
+        let next_len = self.feed_rows.len();
 
         // Sync scroll-follow state with MessageScrollerState
         let scroller_following = self.scroller_state.read(cx).is_following_tail();
@@ -760,7 +768,7 @@ impl ChatStageView {
         else {
             return;
         };
-        match self.controller.open_in_editor(&OpenInEditorRequest {
+        if let Err(err) = self.controller.open_in_editor(&OpenInEditorRequest {
             path,
             line: None,
             column: None,
@@ -768,10 +776,9 @@ impl ChatStageView {
             node_id: None,
             wsl_distro: None,
         }) {
-            Ok(editor) => self.status_toast = Some(format!("Opened in {editor}")),
-            Err(err) => self.status_toast = Some(err),
+            self.error_notice = Some(err);
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn open_worktree_in_terminal(&mut self, cx: &mut Context<Self>) {
@@ -783,9 +790,9 @@ impl ChatStageView {
             return;
         };
         if let Err(err) = self.controller.open_in_terminal(&path, None, None) {
-            self.status_toast = Some(err);
+            self.error_notice = Some(err);
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn reveal_worktree_folder(&mut self, cx: &mut Context<Self>) {
@@ -797,9 +804,9 @@ impl ChatStageView {
             return;
         };
         if let Err(err) = self.controller.reveal_in_file_manager(&path, None, None) {
-            self.status_toast = Some(err);
+            self.error_notice = Some(err);
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn open_artifact_in_inspector(&mut self, card: HtmlArtifactCard, cx: &mut Context<Self>) {
@@ -831,7 +838,6 @@ impl ChatStageView {
             let _ =
                 self.controller
                     .save_draft(profile_id.as_deref(), &project_id, &task_id, &draft);
-            self.status_toast = Some("Quoted to Composer".to_string());
         }
         self.selection_island.clear();
         self.ask_input
@@ -839,165 +845,13 @@ impl ChatStageView {
         cx.notify();
     }
 
-    fn ensure_elicitation_input(
-        &mut self,
-        card_id: &str,
-        field_key: &str,
-        is_secret: bool,
-        placeholder: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        let map_key = format!("{card_id}::{field_key}");
-        if let Some(existing) = self.elicitation_inputs.get(&map_key) {
-            return existing.clone();
+    fn recovery_banner_reason(&self) -> Option<(BannerTone, String, bool)> {
+        if let Some(err) = self.detail_error.as_deref() {
+            return Some((BannerTone::Danger, err.to_string(), false));
         }
-        let ph = placeholder.to_string();
-        let entity = cx.new(|cx| {
-            let state = InputState::new(window, cx).placeholder(ph);
-            if is_secret { state.masked(true) } else { state }
-        });
-        let cid = card_id.to_string();
-        let fkey = field_key.to_string();
-        let sub = cx.subscribe_in(
-            &entity,
-            window,
-            move |this, state, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    let val = state.read(cx).value().to_string();
-                    if let Some(card) = this
-                        .elicitation_cards
-                        .iter_mut()
-                        .find(|c| c.item.elicitation_id == cid)
-                    {
-                        let is_num = card
-                            .item
-                            .fields
-                            .iter()
-                            .find(|f| f.key == fkey)
-                            .is_some_and(|f| f.kind == ElicitationFieldKind::Number);
-                        if is_num {
-                            card.set_number_from_str(&fkey, &val);
-                        } else {
-                            card.set_text(&fkey, val);
-                        }
-                        cx.notify();
-                    }
-                }
-            },
-        );
-        self._subscriptions.push(sub);
-        self.elicitation_inputs.insert(map_key, entity.clone());
-        entity
-    }
-
-    fn ensure_elicitation_custom_input(
-        &mut self,
-        card_id: &str,
-        field_key: &str,
-        is_secret: bool,
-        placeholder: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        let map_key = format!("{card_id}::{field_key}");
-        if let Some(existing) = self.elicitation_custom_inputs.get(&map_key) {
-            return existing.clone();
+        if let Some(err) = self.error_notice.as_deref() {
+            return Some((BannerTone::Danger, err.to_string(), false));
         }
-        let ph = placeholder.to_string();
-        let entity = cx.new(|cx| {
-            let state = InputState::new(window, cx).placeholder(ph);
-            if is_secret { state.masked(true) } else { state }
-        });
-        let cid = card_id.to_string();
-        let fkey = field_key.to_string();
-        let sub = cx.subscribe_in(
-            &entity,
-            window,
-            move |this, state, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    let val = state.read(cx).value().to_string();
-                    if let Some(card) = this
-                        .elicitation_cards
-                        .iter_mut()
-                        .find(|c| c.item.elicitation_id == cid)
-                    {
-                        card.set_custom_text(&fkey, val);
-                        cx.notify();
-                    }
-                }
-            },
-        );
-        self._subscriptions.push(sub);
-        self.elicitation_custom_inputs
-            .insert(map_key, entity.clone());
-        entity
-    }
-
-    fn submit_elicitation(
-        &mut self,
-        card_index: usize,
-        action: ElicitationAction,
-        apply_recommended: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let profile_id = self.snapshot.navigation.selected_profile_id.clone();
-        let Some(card) = self.elicitation_cards.get_mut(card_index) else {
-            return;
-        };
-        if card.submitting {
-            return;
-        }
-        if apply_recommended {
-            let _ = card.apply_all_recommended();
-        }
-        let eid = card.item.elicitation_id.clone();
-        if action == ElicitationAction::Accept {
-            self.elicitation_attempted_submit.insert(eid.clone());
-        }
-        let req = match card.to_answer_request(profile_id, action) {
-            Ok(req) => req,
-            Err(validation) => {
-                card.last_submit_error = validation.error;
-                cx.notify();
-                return;
-            }
-        };
-        card.submitting = true;
-        card.last_submit_error = None;
-        let controller = Arc::clone(&self.controller);
-        let (tx, rx) = smol::channel::bounded(1);
-
-        self.controller.local_hub().spawn_on_hub(async move {
-            let res = controller.answer_elicitation(req).await;
-            let _ = tx.send(res).await;
-        });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if let Some(card) = this
-                    .elicitation_cards
-                    .iter_mut()
-                    .find(|c| c.item.elicitation_id == eid)
-                {
-                    card.submitting = false;
-                    if let Err(err) = res {
-                        card.last_submit_error = Some(err);
-                    }
-                }
-                this.sync_elicitations_from_stream_and_workspace();
-                cx.notify();
-            });
-        })
-        .detach();
-
-        cx.notify();
-    }
-
-    fn recovery_banner_reason(&self) -> Option<String> {
         if self.header_model.as_ref().is_some_and(|h| h.is_running) {
             return None;
         }
@@ -1009,7 +863,7 @@ impl ChatStageView {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return Some(reason.to_string());
+            return Some((BannerTone::Warning, reason.to_string(), true));
         }
         if let Some(last_run) = detail.state.runs.last()
             && matches!(last_run.status, RunStatus::Failed | RunStatus::Cancelled)
@@ -1020,122 +874,101 @@ impl ChatStageView {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("上一轮执行中断或异常结束");
-            return Some(format!("上一轮执行未完成：{err_msg}"));
+            return Some((
+                BannerTone::Warning,
+                format!("上一轮执行未完成：{err_msg}"),
+                true,
+            ));
         }
         None
     }
 
     fn render_recovery_banner(
         &self,
+        tone: BannerTone,
         reason: &str,
+        is_run_recovery: bool,
         tokens: &MangosteenThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let p = tokens.palette;
-        let reason_text = reason.to_string();
-
-        h_flex()
-            .w_full()
-            .px_5()
-            .py_2()
-            .bg(p.warning.soft.to_hsla())
-            .border_b_1()
-            .border_color(p.border.to_hsla())
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .items_center()
-                    .gap_2()
-                    .child(lucide(
-                        LucideIcon::TriangleAlert,
-                        14.0,
-                        p.warning.text.to_hsla(),
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.warning.text.to_hsla())
-                            .truncate()
-                            .child(reason_text),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .flex_shrink_0()
-                    .child(
-                        Button::new("chat-recovery-retry")
-                            .xsmall()
-                            .primary()
-                            .label("重试上一轮")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let Some((pid, proj, tid)) = this.loaded_task_key.clone() else {
-                                    return;
-                                };
-                                let ctrl = Arc::clone(&this.controller);
-                                this.status_toast = Some("正在重试上一轮执行…".to_string());
-                                cx.notify();
-                                cx.spawn(async move |this, cx| {
-                                    let res = ctrl.retry_task(pid.as_deref(), &proj, &tid).await;
-                                    let _ = this.update(cx, |this, cx| {
-                                        match res {
-                                            Ok(_) => {
-                                                this.status_toast =
-                                                    Some("已重新触发上一轮执行".to_string());
-                                                this.fetch_task_detail(pid, proj, tid, cx);
-                                            }
-                                            Err(err) => {
-                                                this.status_toast =
-                                                    Some(format!("重试失败：{err}"));
-                                            }
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
-                            })),
-                    )
-                    .child(
-                        Button::new("chat-recovery-audit")
-                            .xsmall()
-                            .ghost()
-                            .label("查看审计")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller.set_right_panel_open(true);
-                                this.controller.set_right_panel_tab(RightPanelTab::Context);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("chat-recovery-dismiss")
-                            .xsmall()
-                            .ghost()
-                            .label("忽略")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let Some((pid, proj, tid)) = this.loaded_task_key.clone() else {
-                                    return;
-                                };
-                                let ctrl = Arc::clone(&this.controller);
-                                cx.spawn(async move |this, cx| {
-                                    let _ =
-                                        ctrl.dismiss_attention(pid.as_deref(), &proj, &tid).await;
-                                    let _ = this.update(cx, |this, cx| {
+        let mut actions: Vec<AnyElement> = Vec::new();
+        if is_run_recovery {
+            actions.push(
+                Button::new("chat-recovery-retry")
+                    .small()
+                    .primary()
+                    .label("重试上一轮")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let Some((pid, proj, tid)) = this.loaded_task_key.clone() else {
+                            return;
+                        };
+                        let ctrl = Arc::clone(&this.controller);
+                        cx.spawn(async move |this, cx| {
+                            let res = ctrl.retry_task(pid.as_deref(), &proj, &tid).await;
+                            let _ = this.update(cx, |this, cx| {
+                                match res {
+                                    Ok(_) => {
+                                        this.error_notice = None;
                                         this.fetch_task_detail(pid, proj, tid, cx);
-                                    });
-                                })
-                                .detach();
-                            })),
-                    ),
-            )
-            .into_any_element()
+                                    }
+                                    Err(err) => {
+                                        this.error_notice = Some(format!("重试失败：{err}"));
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }))
+                    .into_any_element(),
+            );
+            actions.push(
+                Button::new("chat-recovery-audit")
+                    .small()
+                    .ghost()
+                    .label("查看审计")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.controller.set_right_panel_open(true);
+                        this.controller.set_right_panel_tab(RightPanelTab::Context);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+            actions.push(
+                Button::new("chat-recovery-dismiss")
+                    .small()
+                    .ghost()
+                    .label("忽略")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let Some((pid, proj, tid)) = this.loaded_task_key.clone() else {
+                            return;
+                        };
+                        let ctrl = Arc::clone(&this.controller);
+                        cx.spawn(async move |this, cx| {
+                            let _ = ctrl.dismiss_attention(pid.as_deref(), &proj, &tid).await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.fetch_task_detail(pid, proj, tid, cx);
+                            });
+                        })
+                        .detach();
+                    }))
+                    .into_any_element(),
+            );
+        } else {
+            actions.push(
+                Button::new("chat-error-dismiss")
+                    .small()
+                    .ghost()
+                    .label("关闭")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.error_notice = None;
+                        this.detail_error = None;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        conditional_banner(tone, reason.to_string(), actions, tokens)
     }
 
     fn status_pill_colors(
@@ -1347,7 +1180,6 @@ impl ChatStageView {
                                     cap.child(
                                         h_flex()
                                             .id("chat-header-diff-pill")
-                                            .cursor_pointer()
                                             .h(px(22.0))
                                             .px_2()
                                             .gap_1()
@@ -1360,9 +1192,9 @@ impl ChatStageView {
                                                     .set_right_panel_tab(RightPanelTab::Diff);
                                                 cx.notify();
                                             }))
-                                            .child(lucide(
+                                            .child(icon(
                                                 LucideIcon::FileDiff,
-                                                12.0,
+                                                IconSize::Xs,
                                                 text_tertiary,
                                             ))
                                             .child(
@@ -1409,7 +1241,6 @@ impl ChatStageView {
                                     cap.child(
                                         h_flex()
                                             .id("chat-header-checks-pill")
-                                            .cursor_pointer()
                                             .h(px(22.0))
                                             .px_2()
                                             .gap_1()
@@ -1422,7 +1253,7 @@ impl ChatStageView {
                                                     .set_right_panel_tab(RightPanelTab::Checks);
                                                 cx.notify();
                                             }))
-                                            .child(lucide(chk_icon, 12.0, chk_color))
+                                            .child(icon(chk_icon, IconSize::Xs, chk_color))
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -1445,7 +1276,6 @@ impl ChatStageView {
                                             } else {
                                                 "chat-action-deliver"
                                             })
-                                            .cursor_pointer()
                                             .h(px(22.0))
                                             .px_2()
                                             .gap_1()
@@ -1492,7 +1322,6 @@ impl ChatStageView {
                             let label = format!("↗ {}", rec.project_name);
                             h_flex()
                                 .id(("chat-promoted-link", ix))
-                                .cursor_pointer()
                                 .h(px(26.0))
                                 .px_2()
                                 .rounded_md()
@@ -1583,27 +1412,13 @@ impl ChatStageView {
             return None;
         }
         let header = self.header_model.as_ref()?;
-        let p = tokens.palette;
-        let is_dark = tokens.mode.is_dark();
-        let accent = p.accent.to_hsla();
-        let text_primary = p.text_primary.to_hsla();
-        let text_secondary = p.text_secondary.to_hsla();
         let has_wt = header.worktree_path.is_some() && !header.is_general;
         let is_closed = header.is_closed;
 
-        let mut menu = v_flex()
-            .id("chat-header-overflow-menu")
+        let mut menu = floating_popover_shell("chat-header-overflow-menu", 208.0, tokens)
             .absolute()
             .top(px(tokens.layout.quiet_header_height + 4.0))
             .right(px(16.0))
-            .w(px(208.0))
-            .p_1p5()
-            .gap_0p5()
-            .rounded_xl()
-            .bg(p.surface_floating.to_hsla())
-            .border_1()
-            .border_color(p.border_strong.to_hsla())
-            .shadow(floating_shadows(is_dark))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -1618,161 +1433,106 @@ impl ChatStageView {
         if has_wt {
             menu = menu
                 .child(
-                    h_flex()
-                        .id("menu-open-editor")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px_2p5()
-                        .gap_2()
-                        .rounded_md()
-                        .items_center()
-                        .hover(move |s| s.bg(accent))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.header_menu_open = false;
-                            this.open_worktree_in_editor(cx);
-                        }))
-                        .child(lucide(LucideIcon::ExternalLink, 13.5, text_secondary))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(text_primary)
-                                .child("在编辑器中打开"),
-                        ),
+                    action_menu_item(
+                        "menu-open-editor",
+                        LucideIcon::ExternalLink,
+                        "在编辑器中打开",
+                        None,
+                        false,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.header_menu_open = false;
+                        this.open_worktree_in_editor(cx);
+                    })),
                 )
                 .child(
-                    h_flex()
-                        .id("menu-open-terminal")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px_2p5()
-                        .gap_2()
-                        .rounded_md()
-                        .items_center()
-                        .hover(move |s| s.bg(accent))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.header_menu_open = false;
-                            this.open_worktree_in_terminal(cx);
-                        }))
-                        .child(lucide(LucideIcon::Terminal, 13.5, text_secondary))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(text_primary)
-                                .child("在终端中打开"),
-                        ),
+                    action_menu_item(
+                        "menu-open-terminal",
+                        LucideIcon::Terminal,
+                        "在终端中打开",
+                        None,
+                        false,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.header_menu_open = false;
+                        this.open_worktree_in_terminal(cx);
+                    })),
                 )
                 .child(
-                    h_flex()
-                        .id("menu-open-folder")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px_2p5()
-                        .gap_2()
-                        .rounded_md()
-                        .items_center()
-                        .hover(move |s| s.bg(accent))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.header_menu_open = false;
-                            this.reveal_worktree_folder(cx);
-                        }))
-                        .child(lucide(LucideIcon::Folder, 13.5, text_secondary))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(text_primary)
-                                .child("在访达中显示"),
-                        ),
+                    action_menu_item(
+                        "menu-open-folder",
+                        LucideIcon::Folder,
+                        "在访达中显示",
+                        None,
+                        false,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.header_menu_open = false;
+                        this.reveal_worktree_folder(cx);
+                    })),
                 )
-                .child(div().my_1().h(px(1.0)).w_full().bg(p.border.to_hsla()));
+                .child(div().my_1().child(hairline_divider(0.0, tokens)));
         }
 
         if !is_closed {
             menu = menu
                 .child(
-                    h_flex()
-                        .id("menu-rewind")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px_2p5()
-                        .gap_2()
-                        .rounded_md()
-                        .items_center()
-                        .hover(move |s| s.bg(accent))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.header_menu_open = false;
-                            this.controller.request_code_dialog("rewind");
-                            cx.notify();
-                        }))
-                        .child(lucide(LucideIcon::RotateCcw, 13.5, text_secondary))
-                        .child(div().text_xs().text_color(text_primary).child("回退检查点")),
+                    action_menu_item(
+                        "menu-rewind",
+                        LucideIcon::RotateCcw,
+                        "回退检查点",
+                        None,
+                        false,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.header_menu_open = false;
+                        this.controller.request_code_dialog("rewind");
+                        cx.notify();
+                    })),
                 )
                 .child(
-                    h_flex()
-                        .id("menu-handoff")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px_2p5()
-                        .gap_2()
-                        .rounded_md()
-                        .items_center()
-                        .hover(move |s| s.bg(accent))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.header_menu_open = false;
-                            this.controller.request_code_dialog("handoff");
-                            cx.notify();
-                        }))
-                        .child(lucide(LucideIcon::Share2, 13.5, text_secondary))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(text_primary)
-                                .child("交接至新任务"),
-                        ),
+                    action_menu_item(
+                        "menu-handoff",
+                        LucideIcon::Share2,
+                        "交接至新任务",
+                        None,
+                        false,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.header_menu_open = false;
+                        this.controller.request_code_dialog("handoff");
+                        cx.notify();
+                    })),
                 )
-                .child(div().my_1().h(px(1.0)).w_full().bg(p.border.to_hsla()));
+                .child(div().my_1().child(hairline_divider(0.0, tokens)));
         }
 
         menu = menu.child(
-            h_flex()
-                .id("menu-close-reopen")
-                .cursor_pointer()
-                .h(px(30.0))
-                .px_2p5()
-                .gap_2()
-                .rounded_md()
-                .items_center()
-                .hover(move |s| s.bg(accent))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.header_menu_open = false;
-                    this.toggle_close_or_reopen(cx);
-                }))
-                .child(lucide(
-                    if is_closed {
-                        LucideIcon::RotateCcw
-                    } else {
-                        LucideIcon::Archive
-                    },
-                    13.5,
-                    if is_closed {
-                        text_secondary
-                    } else {
-                        p.danger.text.to_hsla()
-                    },
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(if is_closed {
-                            text_primary
-                        } else {
-                            p.danger.text.to_hsla()
-                        })
-                        .child(if is_closed {
-                            "重新打开任务"
-                        } else {
-                            "关闭任务"
-                        }),
-                ),
+            action_menu_item(
+                "menu-close-reopen",
+                if is_closed {
+                    LucideIcon::RotateCcw
+                } else {
+                    LucideIcon::Archive
+                },
+                if is_closed {
+                    "重新打开任务"
+                } else {
+                    "关闭任务"
+                },
+                None,
+                !is_closed,
+                tokens,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.header_menu_open = false;
+                this.toggle_close_or_reopen(cx);
+            })),
         );
 
         Some(menu.into_any_element())
@@ -1787,6 +1547,7 @@ impl ChatStageView {
     ) -> AnyElement {
         let p = tokens.palette;
         let accent = p.accent.to_hsla();
+        let active_tint = p.active_tint.to_hsla();
         let row_h = tokens.density.tool_summary_row_height;
         let status_dot = match step.status {
             StepStatus::Running => p.info.raw.to_hsla(),
@@ -1798,7 +1559,6 @@ impl ChatStageView {
 
         h_flex()
             .id(SharedString::from(format!("step-row-{step_id}")))
-            .cursor_pointer()
             .h(px(row_h))
             .w_full()
             .px_2p5()
@@ -1807,6 +1567,7 @@ impl ChatStageView {
             .justify_between()
             .rounded_md()
             .hover(move |s| s.bg(accent))
+            .active(move |s| s.bg(active_tint))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected_step_detail = Some(detail_model.clone());
                 cx.notify();
@@ -1819,7 +1580,7 @@ impl ChatStageView {
                     .gap_2()
                     .child(
                         div()
-                            .size(px(5.5))
+                            .size(px(6.0))
                             .rounded_full()
                             .flex_shrink_0()
                             .bg(status_dot),
@@ -1853,7 +1614,11 @@ impl ChatStageView {
                                 .child(dur),
                         )
                     })
-                    .child(lucide(LucideIcon::Eye, 12.5, p.text_tertiary.to_hsla())),
+                    .child(icon(
+                        LucideIcon::Eye,
+                        IconSize::Xs,
+                        p.text_tertiary.to_hsla(),
+                    )),
             )
             .into_any_element()
     }
@@ -2142,7 +1907,7 @@ impl ChatStageView {
                             .rounded_lg()
                             .bg(p.brand_soft.to_hsla())
                             .flex_shrink_0()
-                            .child(lucide(LucideIcon::Code, 14.5, p.brand_text.to_hsla())),
+                            .child(icon(LucideIcon::Code, IconSize::Sm, p.brand_text.to_hsla())),
                     )
                     .child(
                         v_flex()
@@ -2186,12 +1951,10 @@ impl ChatStageView {
                             .small()
                             .ghost()
                             .label("复制源码")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |_this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     code_for_copy.clone(),
                                 ));
-                                this.status_toast = Some("已复制 HTML 源码".to_string());
-                                cx.notify();
                             })),
                     )
                     .child(
@@ -2205,543 +1968,6 @@ impl ChatStageView {
                     ),
             )
             .into_any_element()
-    }
-
-    fn render_elicitation_deck(
-        &mut self,
-        tokens: &MangosteenThemeTokens,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if self.elicitation_cards.is_empty() {
-            return None;
-        }
-        let total = self.elicitation_cards.len();
-        let idx = self.active_elicitation_idx.min(total - 1);
-        let card = self.elicitation_cards[idx].clone();
-        let card_id = card.item.elicitation_id.clone();
-        let validation = card.validate();
-        let can_recommended = card.can_apply_recommended();
-        let p = tokens.palette;
-        let border_color = match card.risk_tone {
-            ApprovalRiskTone::Danger => p.danger.raw.to_hsla(),
-            ApprovalRiskTone::Info => p.brand.to_hsla(),
-        };
-
-        // Pre-prepare input entities for visible text/number and custom-select fields.
-        let active_field = card.active_field().cloned();
-        let active_input = active_field.as_ref().and_then(|f| {
-            if matches!(
-                f.kind,
-                ElicitationFieldKind::Text | ElicitationFieldKind::Number
-            ) {
-                let is_secret = f.secret == Some(true);
-                let ph = if is_secret {
-                    "输入密钥内容…"
-                } else if f.kind == ElicitationFieldKind::Number {
-                    "输入数值…"
-                } else {
-                    "输入回复…"
-                };
-                Some(self.ensure_elicitation_input(&card_id, &f.key, is_secret, ph, window, cx))
-            } else {
-                None
-            }
-        });
-        let active_custom_input =
-            active_field.as_ref().and_then(|f| {
-                if matches!(
-                    f.kind,
-                    ElicitationFieldKind::SingleSelect | ElicitationFieldKind::MultiSelect
-                ) && f.custom_field_key.is_some()
-                {
-                    let is_secret = f.secret == Some(true);
-                    let ph = f
-                        .custom_placeholder
-                        .as_deref()
-                        .unwrap_or("其他（自定义输入）…");
-                    Some(self.ensure_elicitation_custom_input(
-                        &card_id, &f.key, is_secret, ph, window, cx,
-                    ))
-                } else {
-                    None
-                }
-            });
-
-        let mut container = v_flex()
-            .w_full()
-            .max_w(px(tokens.density.reading_column_width))
-            .mx_auto()
-            .mb_3()
-            .p_5()
-            .gap_3p5()
-            .rounded(px(16.0))
-            .bg(p.surface_raised.to_hsla())
-            .border_1()
-            .border_color(if card.risk_tone == ApprovalRiskTone::Danger {
-                border_color
-            } else {
-                p.border_strong.to_hsla()
-            })
-            .shadow(composer_card_shadows(tokens.mode.is_dark()));
-
-        // Card header + pager + collapse (unified Chinese copy & calm status pill)
-        let badge_bg = if card.risk_tone == ApprovalRiskTone::Danger {
-            p.danger.soft.to_hsla()
-        } else {
-            p.brand_soft.to_hsla()
-        };
-        let badge_fg = if card.risk_tone == ApprovalRiskTone::Danger {
-            p.danger.text.to_hsla()
-        } else {
-            p.brand_text.to_hsla()
-        };
-        let badge_dot = if card.risk_tone == ApprovalRiskTone::Danger {
-            p.danger.raw.to_hsla()
-        } else {
-            p.brand.to_hsla()
-        };
-        let badge_label = if card.is_url_mode() {
-            if total > 1 {
-                format!("授权确认 · {}/{total}", idx + 1)
-            } else {
-                "授权确认".to_string()
-            }
-        } else if total > 1 {
-            format!("待确认 · {}/{total}", idx + 1)
-        } else {
-            "待确认".to_string()
-        };
-
-        container = container.child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(status_pill(
-                            badge_label,
-                            badge_bg,
-                            badge_fg,
-                            Some(badge_dot),
-                        ))
-                        .when_some(card.item.server_name.clone(), |r, srv| {
-                            r.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_tertiary.to_hsla())
-                                    .child(srv),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .when(total > 1, |r| {
-                            r.child(
-                                native_icon_button("elicitation-prev", 24.0, false, tokens)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.active_elicitation_idx > 0 {
-                                            this.active_elicitation_idx -= 1;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(icon(
-                                        LucideIcon::ChevronLeft,
-                                        IconSize::Sm,
-                                        p.text_secondary.to_hsla(),
-                                    )),
-                            )
-                            .child(
-                                native_icon_button("elicitation-next", 24.0, false, tokens)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.active_elicitation_idx + 1
-                                            < this.elicitation_cards.len()
-                                        {
-                                            this.active_elicitation_idx += 1;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(icon(
-                                        LucideIcon::ChevronRight,
-                                        IconSize::Sm,
-                                        p.text_secondary.to_hsla(),
-                                    )),
-                            )
-                        })
-                        .child(
-                            Button::new("elicitation-collapse")
-                                .small()
-                                .ghost()
-                                .label(if card.collapsed { "展开" } else { "收起" })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(c) = this.elicitation_cards.get_mut(idx) {
-                                        c.collapsed = !c.collapsed;
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                ),
-        );
-
-        if !card.collapsed {
-            container = container.child(
-                div()
-                    .text_sm()
-                    .text_color(p.text_primary.to_hsla())
-                    .child(card.item.message.clone()),
-            );
-
-            if card.is_url_mode() {
-                if let Some(safe) = card.safe_url() {
-                    container = container.child(
-                        h_flex()
-                            .p_2()
-                            .rounded_md()
-                            .bg(p.surface_sunken.to_hsla())
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.brand_text.to_hsla())
-                                    .child(card.url_host().unwrap_or(safe)),
-                            ),
-                    );
-                }
-            } else {
-                // Multi-question step tabs
-                if card.is_multi_question() {
-                    let mut tab_row = h_flex().gap_1().flex_wrap();
-                    for (f_idx, f) in card.item.fields.iter().enumerate() {
-                        let label = f
-                            .header
-                            .clone()
-                            .unwrap_or_else(|| format!("Q{}", f_idx + 1));
-                        let is_active = f_idx == card.active_field_index;
-                        let answered = card.is_field_answered(f);
-                        tab_row = tab_row.child(
-                            Button::new(SharedString::from(format!(
-                                "elicit-tab-{card_id}-{f_idx}"
-                            )))
-                            .small()
-                            .label(if answered {
-                                format!("{label} ✓")
-                            } else {
-                                label
-                            })
-                            .when(is_active, |b| b.primary())
-                            .when(!is_active, |b| b.outline())
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if let Some(c) = this.elicitation_cards.get_mut(idx) {
-                                        c.select_field_index(f_idx);
-                                        cx.notify();
-                                    }
-                                },
-                            )),
-                        );
-                    }
-                    container = container.child(tab_row);
-                }
-
-                // Active field body
-                if let Some(field) = active_field {
-                    let fkey = field.key.clone();
-                    let draft = card.drafts.get(&fkey).cloned().unwrap_or_default();
-                    let field_err = validation
-                        .field_errors
-                        .as_ref()
-                        .and_then(|errs| errs.get(&fkey))
-                        .cloned();
-
-                    let mut field_box = v_flex().gap_1p5().child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary.to_hsla())
-                            .child(if field.required {
-                                format!("{} *", field.title)
-                            } else {
-                                field.title.clone()
-                            }),
-                    );
-
-                    if let Some(desc) = &field.description {
-                        field_box = field_box.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_secondary.to_hsla())
-                                .child(desc.clone()),
-                        );
-                    }
-
-                    match field.kind {
-                        ElicitationFieldKind::SingleSelect => {
-                            if let Some(options) = &field.options {
-                                let mut opts_col = v_flex().gap_1p5();
-                                for (o_idx, opt) in options.iter().enumerate() {
-                                    let opt_val = opt.value.clone();
-                                    let fk = fkey.clone();
-                                    let selected = matches!(
-                                        &draft.value,
-                                        Some(mgs_protocol::runs::ElicitationValue::String(s))
-                                            if s == &opt.value
-                                    );
-                                    let hint = (o_idx < 9).then(|| format!("{}", o_idx + 1));
-                                    opts_col = opts_col.child(
-                                        approval_option_row(
-                                            SharedString::from(format!(
-                                                "elicit-opt-{card_id}-{fkey}-{o_idx}"
-                                            )),
-                                            opt.label.clone(),
-                                            opt.description.clone().map(SharedString::from),
-                                            selected,
-                                            opt.recommended == Some(true),
-                                            hint,
-                                            false,
-                                            tokens,
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                if let Some(c) = this.elicitation_cards.get_mut(idx)
-                                                {
-                                                    c.set_single_select(&fk, opt_val.clone());
-                                                    if let Some(next_i) =
-                                                        c.next_unanswered_field_index()
-                                                    {
-                                                        c.select_field_index(next_i);
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
-                                    );
-                                }
-                                field_box = field_box.child(opts_col);
-                            }
-                        }
-                        ElicitationFieldKind::MultiSelect => {
-                            if let Some(options) = &field.options {
-                                let selected_arr = match &draft.value {
-                                    Some(mgs_protocol::runs::ElicitationValue::StringArray(a)) => {
-                                        a.as_slice()
-                                    }
-                                    _ => &[],
-                                };
-                                let mut opts_col = v_flex().gap_1p5();
-                                for (o_idx, opt) in options.iter().enumerate() {
-                                    let opt_val = opt.value.clone();
-                                    let fk = fkey.clone();
-                                    let checked = selected_arr.iter().any(|v| v == &opt.value);
-                                    let hint = (o_idx < 9).then(|| format!("{}", o_idx + 1));
-                                    opts_col = opts_col.child(
-                                        approval_option_row(
-                                            SharedString::from(format!(
-                                                "elicit-mopt-{card_id}-{fkey}-{o_idx}"
-                                            )),
-                                            opt.label.clone(),
-                                            opt.description.clone().map(SharedString::from),
-                                            checked,
-                                            opt.recommended == Some(true),
-                                            hint,
-                                            true,
-                                            tokens,
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                if let Some(c) = this.elicitation_cards.get_mut(idx)
-                                                {
-                                                    c.toggle_multi_select(&fk, &opt_val);
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
-                                    );
-                                }
-                                field_box = field_box.child(opts_col);
-                            }
-                        }
-                        ElicitationFieldKind::Boolean => {
-                            let fk_t = fkey.clone();
-                            let fk_f = fkey.clone();
-                            let cur_bool = match draft.value {
-                                Some(mgs_protocol::runs::ElicitationValue::Bool(b)) => Some(b),
-                                _ => None,
-                            };
-                            field_box =
-                                field_box.child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(
-                                            div().flex_1().child(
-                                                approval_option_row(
-                                                    SharedString::from(format!(
-                                                        "elicit-bool-yes-{card_id}-{fkey}"
-                                                    )),
-                                                    "是",
-                                                    None,
-                                                    cur_bool == Some(true),
-                                                    false,
-                                                    Some("1".to_string()),
-                                                    false,
-                                                    tokens,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(c) =
-                                                        this.elicitation_cards.get_mut(idx)
-                                                    {
-                                                        c.set_boolean(&fk_t, true);
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                            ),
-                                        )
-                                        .child(
-                                            div().flex_1().child(
-                                                approval_option_row(
-                                                    SharedString::from(format!(
-                                                        "elicit-bool-no-{card_id}-{fkey}"
-                                                    )),
-                                                    "否",
-                                                    None,
-                                                    cur_bool == Some(false),
-                                                    false,
-                                                    Some("2".to_string()),
-                                                    false,
-                                                    tokens,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(c) =
-                                                        this.elicitation_cards.get_mut(idx)
-                                                    {
-                                                        c.set_boolean(&fk_f, false);
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                            ),
-                                        ),
-                                );
-                        }
-                        ElicitationFieldKind::Text | ElicitationFieldKind::Number => {
-                            if let Some(input_entity) = active_input {
-                                let is_secret = field.secret == Some(true);
-                                let mut input_el = Input::new(&input_entity);
-                                if is_secret {
-                                    input_el = input_el.mask_toggle();
-                                }
-                                field_box = field_box.child(input_el);
-                                if is_secret {
-                                    field_box = field_box.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_tertiary.to_hsla())
-                                            .child(format!(
-                                                "Secret input masked ({SECRET_MASK_DISPLAY}) in logs & summaries"
-                                            )),
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(custom_entity) = active_custom_input {
-                        let mut custom_el = Input::new(&custom_entity);
-                        if field.secret == Some(true) {
-                            custom_el = custom_el.mask_toggle();
-                        }
-                        field_box = field_box.child(custom_el);
-                    }
-
-                    let show_validation = self.elicitation_attempted_submit.contains(&card_id);
-                    if show_validation && let Some(err_msg) = field_err {
-                        field_box = field_box.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.danger.text.to_hsla())
-                                .child(err_msg),
-                        );
-                    }
-                    container = container.child(field_box);
-                }
-            }
-
-            if let Some(err) = card.last_submit_error.clone() {
-                container = container.child(
-                    div()
-                        .text_xs()
-                        .text_color(p.danger.text.to_hsla())
-                        .child(err),
-                );
-            }
-
-            // Action footer: Skip + Apply Recommended + Confirm Submit
-            container = container.child(
-                h_flex()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(p.border.to_hsla())
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("elicit-decline")
-                            .ghost()
-                            .label("跳过")
-                            .disabled(card.submitting)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.submit_elicitation(idx, ElicitationAction::Decline, false, cx);
-                            })),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .when(can_recommended, |row| {
-                                row.child(
-                                    Button::new("elicit-recommended")
-                                        .outline()
-                                        .label("采纳推荐项")
-                                        .disabled(card.submitting)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.submit_elicitation(
-                                                idx,
-                                                ElicitationAction::Accept,
-                                                true,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("elicit-accept")
-                                    .primary()
-                                    .label(if card.submitting {
-                                        "提交中…"
-                                    } else if card.is_url_mode() {
-                                        "继续授权"
-                                    } else {
-                                        "确认提交"
-                                    })
-                                    .disabled(card.submitting || !validation.ok)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.submit_elicitation(
-                                            idx,
-                                            ElicitationAction::Accept,
-                                            false,
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    ),
-            );
-        }
-
-        Some(container.into_any_element())
     }
 }
 
@@ -2763,7 +1989,7 @@ fn collect_prose_markdown(blocks: &[WorklogTimelineBlock], fallback_text: &str) 
 }
 
 impl Render for ChatStageView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.theme_tokens(cx);
         let p = tokens.palette;
         let is_dark = tokens.mode.is_dark();
@@ -2772,7 +1998,6 @@ impl Render for ChatStageView {
 
         let header_el = self.render_task_header(&tokens, cx);
         let overflow_menu_el = self.render_header_overflow_menu(&tokens, cx);
-        let elicitation_el = self.render_elicitation_deck(&tokens, window, cx);
         let step_detail_el = self
             .selected_step_detail
             .as_ref()
@@ -2799,51 +2024,20 @@ impl Render for ChatStageView {
                     .size_full()
                     // 1. Quiet 48px TaskHeader bar
                     .child(header_el)
-                    // Optional actionable Task Recovery Banner (interrupted/errored run or attention reason)
-                    .when_some(self.recovery_banner_reason(), |col, reason| {
-                        col.child(self.render_recovery_banner(&reason, &tokens, cx))
-                    })
-                    // Optional transient toast banner
-                    .when_some(self.status_toast.clone(), |col, msg| {
-                        col.child(
-                            h_flex()
-                                .w_full()
-                                .px_5()
-                                .py_1p5()
-                                .bg(p.surface_sunken.to_hsla())
-                                .border_b_1()
-                                .border_color(p.border.to_hsla())
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_secondary.to_hsla())
-                                        .child(msg),
-                                )
-                                .child(
-                                    div()
-                                        .id("chat-dismiss-toast")
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(20.0))
-                                        .rounded_md()
-                                        .hover(move |s| s.bg(p.accent.to_hsla()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.status_toast = None;
-                                            cx.notify();
-                                        }))
-                                        .child(lucide(
-                                            LucideIcon::X,
-                                            12.0,
-                                            p.text_tertiary.to_hsla(),
-                                        )),
-                                ),
-                        )
-                    })
-                    // 2. Center MessageFeed (60Hz streaming Markdown via MessageScroller + TextView)
+                    // MAX-1 conditional recovery / error bar (zero stacked banners or routine toasts)
+                    .when_some(
+                        self.recovery_banner_reason(),
+                        |col, (tone, reason, is_run_recovery)| {
+                            col.child(self.render_recovery_banner(
+                                tone,
+                                &reason,
+                                is_run_recovery,
+                                &tokens,
+                                cx,
+                            ))
+                        },
+                    )
+                    // 2. Center MessageFeed (O(1) 60Hz streaming Markdown via MessageScroller + TextView)
                     .child(
                         div()
                             .relative()
@@ -2852,80 +2046,16 @@ impl Render for ChatStageView {
                             .w_full()
                             .overflow_hidden()
                             .child(if row_count == 0 {
-                                v_flex()
-                                    .size_full()
-                                    .items_center()
-                                    .justify_center()
-                                    .px_8()
-                                    .pb_10()
-                                    .gap_4()
-                                    .child(brand_mark(40.0, is_dark))
-                                    .child(
-                                        v_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .text_lg()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.text_primary.to_hsla())
-                                                    .child(if self.loaded_task_key.is_some() {
-                                                        "准备就绪，输入你的下一步指令"
-                                                    } else {
-                                                        "在下方描述目标，开启异步任务"
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.text_tertiary.to_hsla())
-                                                    .child(
-                                                        "独立 Git Worktree 隔离开发 · 透明检查与多模型协作",
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .pt_1()
-                                            .flex_wrap()
-                                            .justify_center()
-                                            .children(
-                                                [
-                                                    ("/plan", "先制定方案"),
-                                                    ("/review", "代码审查"),
-                                                    ("@file", "引用代码文件"),
-                                                ]
-                                                .into_iter()
-                                                .map(|(cmd, desc)| {
-                                                    h_flex()
-                                                        .px_2p5()
-                                                        .py_1()
-                                                        .gap_1p5()
-                                                        .rounded_full()
-                                                        .bg(p.surface_sunken.to_hsla())
-                                                        .border_1()
-                                                        .border_color(p.border.to_hsla())
-                                                        .items_center()
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(p.brand_text.to_hsla())
-                                                                .child(cmd),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(
-                                                                    p.text_tertiary.to_hsla(),
-                                                                )
-                                                                .child(desc),
-                                                        )
-                                                }),
-                                            ),
-                                    )
-                                    .into_any_element()
+                                empty_state(
+                                    brand_mark_themed(36.0, &tokens),
+                                    if self.loaded_task_key.is_some() {
+                                        "输入下一步指令"
+                                    } else {
+                                        "在下方描述目标，开启任务"
+                                    },
+                                    None,
+                                    &tokens,
+                                )
                             } else {
                                 MessageScroller::new(
                                     "mgs-message-feed-scroller",
@@ -3006,9 +2136,8 @@ impl Render for ChatStageView {
                                                             .when(
                                                                 role == TaskMessageRole::Assistant,
                                                                 |r| {
-                                                                    r.child(brand_mark(
-                                                                        16.0,
-                                                                        is_dark_row,
+                                                                    r.child(brand_mark_themed(
+                                                                        16.0, &tokens,
                                                                     ))
                                                                 },
                                                             )
@@ -3069,7 +2198,6 @@ impl Render for ChatStageView {
                                                                 .id(SharedString::from(format!(
                                                                     "quote-msg-{row_key}"
                                                                 )))
-                                                                .cursor_pointer()
                                                                 .h(px(22.0))
                                                                 .px_1p5()
                                                                 .gap_1()
@@ -3092,9 +2220,9 @@ impl Render for ChatStageView {
                                                                         cx.notify();
                                                                     });
                                                                 })
-                                                                .child(lucide(
+                                                                .child(icon(
                                                                     LucideIcon::Quote,
-                                                                    11.5,
+                                                                    IconSize::Xs,
                                                                     p.text_tertiary.to_hsla(),
                                                                 ))
                                                                 .child(
@@ -3137,7 +2265,6 @@ impl Render for ChatStageView {
                                                         .id(SharedString::from(format!(
                                                             "toggle-worklog-{id}"
                                                         )))
-                                                        .cursor_pointer()
                                                         .h(px(tokens
                                                             .density
                                                             .tool_summary_row_height))
@@ -3165,13 +2292,13 @@ impl Render for ChatStageView {
                                                                 .items_center()
                                                                 .gap_2()
                                                                 .min_w_0()
-                                                                .child(lucide(
+                                                                .child(icon(
                                                                     if expanded {
                                                                         LucideIcon::ChevronDown
                                                                     } else {
                                                                         LucideIcon::ChevronRight
                                                                     },
-                                                                    12.5,
+                                                                    IconSize::Xs,
                                                                     p.text_tertiary.to_hsla(),
                                                                 ))
                                                                 .child(
@@ -3326,7 +2453,6 @@ impl Render for ChatStageView {
                                                 chip_row = chip_row.child(
                                                     h_flex()
                                                         .id(att_id)
-                                                        .cursor_pointer()
                                                         .px_2p5()
                                                         .py_1()
                                                         .gap_1p5()
@@ -3343,13 +2469,13 @@ impl Render for ChatStageView {
                                                                 ),
                                                             );
                                                         })
-                                                        .child(lucide(
+                                                        .child(icon(
                                                             if is_img {
                                                                 LucideIcon::Image
                                                             } else {
                                                                 LucideIcon::Paperclip
                                                             },
-                                                            12.5,
+                                                            IconSize::Xs,
                                                             p.brand_text.to_hsla(),
                                                         ))
                                                         .child(
@@ -3377,7 +2503,6 @@ impl Render for ChatStageView {
                                                 chip_row = chip_row.child(
                                                     h_flex()
                                                         .id(m_id)
-                                                        .cursor_pointer()
                                                         .px_2()
                                                         .py_0p5()
                                                         .gap_1()
@@ -3435,7 +2560,6 @@ impl Render for ChatStageView {
                                 wrapper.child(
                                     h_flex()
                                         .id("chat-jump-to-latest-pill")
-                                        .cursor_pointer()
                                         .absolute()
                                         .bottom_4()
                                         .right_6()
@@ -3445,7 +2569,7 @@ impl Render for ChatStageView {
                                         .rounded_full()
                                         .bg(p.surface_floating.to_hsla())
                                         .border_1()
-                                        .border_color(p.border_strong.to_hsla())
+                                        .border_color(p.border.to_hsla())
                                         .shadow(floating_shadows(is_dark))
                                         .items_center()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3454,9 +2578,9 @@ impl Render for ChatStageView {
                                                 .update(cx, |s, cx| s.scroll_to_end(cx));
                                             cx.notify();
                                         }))
-                                        .child(lucide(
+                                        .child(icon(
                                             LucideIcon::ArrowDown,
-                                            13.0,
+                                            IconSize::Xs,
                                             p.text_primary.to_hsla(),
                                         ))
                                         .child(
@@ -3501,9 +2625,9 @@ impl Render for ChatStageView {
                                                 .min_w_0()
                                                 .gap_1p5()
                                                 .items_center()
-                                                .child(lucide(
+                                                .child(icon(
                                                     LucideIcon::Quote,
-                                                    12.5,
+                                                    IconSize::Xs,
                                                     p.brand_text.to_hsla(),
                                                 ))
                                                 .child(
@@ -3548,34 +2672,29 @@ impl Render for ChatStageView {
                                                     )
                                                 })
                                                 .child(
-                                                    div()
-                                                        .id("selection-island-dismiss")
-                                                        .cursor_pointer()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .size(px(22.0))
-                                                        .rounded_md()
-                                                        .hover(move |s| s.bg(p.accent.to_hsla()))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.selection_island.clear();
-                                                            cx.notify();
-                                                        }))
-                                                        .child(lucide(
-                                                            LucideIcon::X,
-                                                            12.5,
-                                                            p.text_tertiary.to_hsla(),
-                                                        )),
+                                                    native_icon_button(
+                                                        "selection-island-dismiss",
+                                                        24.0,
+                                                        false,
+                                                        &tokens,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.selection_island.clear();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon(
+                                                        LucideIcon::X,
+                                                        IconSize::Xs,
+                                                        p.text_tertiary.to_hsla(),
+                                                    )),
                                                 ),
                                         ),
                                 )
                                 .when(ask_mode, |c| c.child(Input::new(&self.ask_input))),
                         )
                     })
-                    // 4. Optional expanded StepDetailPanel
-                    .when_some(step_detail_el, |col, panel| col.child(panel))
-                    // 5. Pending ElicitationCard(s)
-                    .when_some(elicitation_el, |col, card| col.child(card)),
+                    // 4. Optional expanded StepDetailPanel (pending Elicitation now morphs in-place inside ComposerDockView)
+                    .when_some(step_detail_el, |col, panel| col.child(panel)),
             )
             // Floating Header Overflow Menu (deferred overlay; closes on click-outside & Esc)
             .when_some(overflow_menu_el, |root, menu| {
