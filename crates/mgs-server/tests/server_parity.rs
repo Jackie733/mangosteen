@@ -2489,3 +2489,113 @@ async fn feishu_channel_manager_and_workspace_backend_wiring_parity() {
     assert_eq!(forced_close.worktree_cleaned, Some(true));
     bus.dispose();
 }
+
+#[tokio::test]
+async fn task_preview_start_command_override_persist_and_stop() {
+    let tmp = TempDir::new().unwrap();
+    let hub_dir = tmp.path().join("hub");
+    let repo = tmp.path().join("preview-web-app");
+    fs::create_dir_all(&hub_dir).unwrap();
+    init_git_repo(&repo);
+    init_project(
+        &repo,
+        InitProjectInput {
+            name: Some("preview-web-app".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    fs::write(repo.join("index.html"), "<h1>Mangosteen Preview</h1>").unwrap();
+
+    let task = create_task(
+        &repo,
+        CreateTaskInput {
+            title: Some("Live Preview Route Test".into()),
+            worktree: Some(CreateTaskWorktreeInput {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut cfg = HubServerConfig::new(&repo);
+    cfg.hub_dir = Some(hub_dir);
+    let srv = start_hub_server(
+        cfg,
+        HubServerDeps {
+            executor: Some(empty_executor()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let override_cmd = "python3 -m http.server $PORT --bind 127.0.0.1";
+
+    // Start preview with explicit command override + persist=true
+    let start_res = client
+        .post(format!("{}/api/tasks/{}/preview", srv.url, task.id))
+        .json(&json!({
+            "command": override_cmd,
+            "persist": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_res.status().as_u16(), 200);
+    let start_json: Value = start_res.json().await.unwrap();
+    assert_eq!(start_json["preview"]["state"], "running");
+    assert_eq!(start_json["preview"]["command"], override_cmd);
+    let preview_url = start_json["preview"]["url"].as_str().unwrap().to_string();
+    assert!(preview_url.starts_with("http://127.0.0.1:"));
+
+    // Verify worktree.previewCommand was persisted into .mangosteen/project.json
+    let meta = mgs_core::engine::read_project_meta(&repo).unwrap();
+    assert_eq!(
+        meta.worktree
+            .as_ref()
+            .and_then(|w| w.preview_command.as_deref()),
+        Some(override_cmd)
+    );
+
+    // Verify the live server serves our static index.html
+    let page_html = client
+        .get(&preview_url)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page_html.contains("Mangosteen Preview"));
+
+    // Verify GET /api/tasks/:id/preview reflects running state
+    let get_json: Value = client
+        .get(format!("{}/api/tasks/{}/preview", srv.url, task.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(get_json["preview"]["state"], "running");
+
+    // Stop cleanly via DELETE /api/tasks/:id/preview
+    let stop_json: Value = client
+        .delete(format!("{}/api/tasks/{}/preview", srv.url, task.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stop_json["preview"]["state"], "stopped");
+
+    srv.stop();
+    srv.wait_for_shutdown().await;
+}

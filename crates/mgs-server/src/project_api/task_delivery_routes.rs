@@ -773,6 +773,36 @@ pub async fn handle_task_delivery_routes(
                     "通用会话未绑定代码项目，不支持沙箱预览",
                 ));
             }
+            let body = if raw_body.is_empty() {
+                Value::Null
+            } else {
+                parse_json_body(raw_body)?
+            };
+            let override_cmd = body
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let persist_cmd = body
+                .get("persist")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if persist_cmd && let Some(ref cmd) = override_cmd {
+                let patch = mgs_core::engine::UpdateProjectConfigPatch {
+                    worktree: Some(mgs_core::engine::ProjectWorktreePatch {
+                        preview_command: Some(Some(cmd.clone())),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let _ = mgs_core::engine::update_project_config(base, patch).await?;
+                ctx.broadcast(json!({
+                    "type": "project.updated",
+                    "root": base.to_string_lossy(),
+                }));
+            }
+            let effective_command = override_cmd.unwrap_or(configured_command);
             let state = read_task_state(base, task_id)?;
             let code_root = resolve_task_code_root(
                 base,
@@ -789,7 +819,7 @@ pub async fn handle_task_delivery_routes(
                     project_root: base.to_path_buf(),
                     task_id: task_id.to_string(),
                     code_root,
-                    command: configured_command,
+                    command: effective_command,
                     expected_worktree_path: if state.worktree.enabled {
                         state.worktree.path.clone().map(std::path::PathBuf::from)
                     } else {

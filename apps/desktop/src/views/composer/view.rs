@@ -699,7 +699,22 @@ impl ComposerDockView {
             cx.notify();
             return;
         };
-        if !self.model.has_sendable_content() {
+        let has_preview_contexts = self
+            .snapshot
+            .navigation
+            .selected_task_id
+            .as_deref()
+            .is_some_and(|tid| {
+                !self
+                    .controller
+                    .list_preview_contexts(
+                        self.snapshot.navigation.selected_profile_id.as_deref(),
+                        &project_id,
+                        tid,
+                    )
+                    .is_empty()
+            });
+        if !self.model.has_sendable_content() && !has_preview_contexts {
             return;
         }
         let profile_id = self.snapshot.navigation.selected_profile_id.clone();
@@ -2318,7 +2333,19 @@ impl Render for ComposerDockView {
         let reading_col_w = tokens.density.reading_column_width;
         let is_general = self.is_general_project();
         let is_new_task = self.is_new_task_mode();
-        let can_send = !self.submitting && self.model.has_sendable_content();
+        let preview_contexts = match (
+            self.snapshot.navigation.selected_project_id.as_deref(),
+            self.snapshot.navigation.selected_task_id.as_deref(),
+        ) {
+            (Some(proj), Some(tid)) => self.controller.list_preview_contexts(
+                self.snapshot.navigation.selected_profile_id.as_deref(),
+                proj,
+                tid,
+            ),
+            _ => Vec::new(),
+        };
+        let can_send =
+            !self.submitting && (self.model.has_sendable_content() || !preview_contexts.is_empty());
         let pending_elicit_count = self.elicitation_cards.len();
         let accent = p.accent.to_hsla();
         let active_tint = p.active_tint.to_hsla();
@@ -3056,9 +3083,63 @@ impl Render for ComposerDockView {
                             || !self.model.attachments.is_empty()
                             || !self.model.paste_chips.is_empty()
                             || !self.model.plan_quotes.is_empty()
-                            || !self.model.diff_comments.is_empty(),
+                            || !self.model.diff_comments.is_empty()
+                            || !preview_contexts.is_empty(),
                         |col| {
                             let mut chips = h_flex().gap_1p5().flex_wrap().items_center().px_1();
+                            for (i, pc) in preview_contexts.iter().enumerate() {
+                                let chip_id = pc.id.clone();
+                                let prof_opt =
+                                    self.snapshot.navigation.selected_profile_id.clone();
+                                let proj_opt =
+                                    self.snapshot.navigation.selected_project_id.clone();
+                                let tid_opt = self.snapshot.navigation.selected_task_id.clone();
+                                let (chip_bg, chip_fg, chip_icon) = match pc.kind {
+                                    crate::state::PreviewContextKind::Element => (
+                                        p.brand_soft.to_hsla(),
+                                        p.brand_text.to_hsla(),
+                                        LucideIcon::Crosshair,
+                                    ),
+                                    crate::state::PreviewContextKind::ConsoleError
+                                    | crate::state::PreviewContextKind::ServerLog => (
+                                        p.danger.soft.to_hsla(),
+                                        p.danger.text.to_hsla(),
+                                        LucideIcon::TriangleAlert,
+                                    ),
+                                };
+                                let label = crate::views::chat::collapse_one_line(&pc.label, 38);
+                                chips = chips.child(
+                                    h_flex()
+                                        .id(SharedString::from(format!("chip-preview-ctx-{i}")))
+                                        .h(px(24.0))
+                                        .px_2()
+                                        .gap_1()
+                                        .rounded_full()
+                                        .bg(chip_bg)
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let (Some(proj), Some(tid)) =
+                                                (proj_opt.as_deref(), tid_opt.as_deref())
+                                            {
+                                                this.controller.remove_preview_context(
+                                                    prof_opt.as_deref(),
+                                                    proj,
+                                                    tid,
+                                                    &chip_id,
+                                                );
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(icon(chip_icon, IconSize::Xs, chip_fg))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(chip_fg)
+                                                .child(label),
+                                        )
+                                        .child(icon(LucideIcon::X, IconSize::Xs, chip_fg)),
+                                );
+                            }
                             if let Some(sk) = self.model.skill_name.clone() {
                                 chips = chips.child(
                                     h_flex()

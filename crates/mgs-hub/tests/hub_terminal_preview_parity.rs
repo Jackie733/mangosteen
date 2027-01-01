@@ -377,6 +377,38 @@ fn preview_ansi_port_extraction_and_command_detection() {
         detect_default_preview_command(dir.path()).as_deref(),
         Some("bun run dev")
     );
+
+    // Web-dev scripts.start fallback when scripts.dev is absent
+    let start_dir = TempDir::new().unwrap();
+    std::fs::write(
+        start_dir.path().join("package.json"),
+        r#"{"scripts":{"start":"vite --port 3000"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        detect_default_preview_command(start_dir.path()).as_deref(),
+        Some("npm run start")
+    );
+
+    // Django manage.py fallback
+    let django_dir = TempDir::new().unwrap();
+    std::fs::write(
+        django_dir.path().join("manage.py"),
+        "#!/usr/bin/env python3\n",
+    )
+    .unwrap();
+    assert_eq!(
+        detect_default_preview_command(django_dir.path()).as_deref(),
+        Some("python3 manage.py runserver 127.0.0.1:$PORT")
+    );
+
+    // Static index.html fallback
+    let static_dir = TempDir::new().unwrap();
+    std::fs::write(static_dir.path().join("index.html"), "<h1>hello</h1>").unwrap();
+    assert_eq!(
+        detect_default_preview_command(static_dir.path()).as_deref(),
+        Some("python3 -m http.server $PORT --bind 127.0.0.1")
+    );
 }
 
 #[tokio::test]
@@ -449,6 +481,12 @@ with socketserver.TCPServer((os.environ["HOST"], int(os.environ["PORT"])), H) as
     let url = started.url.as_ref().unwrap();
     assert_eq!(url, &format!("http://127.0.0.1:{port}"));
 
+    // list_active_previews exposes the active running server
+    let active = mgr.list_active_previews();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].task_id, "task-prev01");
+    assert_eq!(active[0].port, Some(port));
+
     // Active port anti-SSRF gates
     assert!(mgr.is_active_port(port, None));
     assert!(mgr.is_active_port(port, Some("task-prev01")));
@@ -482,6 +520,7 @@ with socketserver.TCPServer((os.environ["HOST"], int(os.environ["PORT"])), H) as
     assert!(stopped.stopped);
     assert_eq!(stopped.preview.state, SandboxPreviewState::Stopped);
     assert!(!mgr.is_active_port(port, None));
+    assert!(mgr.list_active_previews().is_empty());
 
     // Port should close promptly after reaping process group
     let deadline = Instant::now() + Duration::from_secs(4);

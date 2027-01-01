@@ -20,7 +20,7 @@ use gpui_kit::{
 use mgs_desktop::platform::MemorySecretStore;
 use mgs_desktop::state::{
     CreateTaskRequest, DesktopAppController, DesktopControllerOptions, DesktopStateGlobal,
-    RightPanelTab, SettingsSection,
+    PreviewContextKind, RightPanelTab, SettingsSection,
 };
 use mgs_desktop::theme::{MangosteenThemeMode, MotionPreference, apply_mangosteen_theme};
 use mgs_desktop::views::shell::{MangosteenDesktopApp, QuickBarWindow, TrayPopoverWindow};
@@ -820,6 +820,84 @@ fn main() {
         std::thread::sleep(Duration::from_millis(25));
         cx.run_until_parked();
     }
+
+    // 27. Inspector Live Preview — Idle Launch Card (Plum Light)
+    std::fs::write(
+        repo_dir.join("index.html"),
+        "<!doctype html><html><body><h1>Mangosteen Workbench</h1></body></html>\n",
+    )
+    .unwrap();
+    controller.set_theme_mode(MangosteenThemeMode::Light);
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Light, MotionPreference::Reduced, cx);
+    });
+    controller.open_live_preview_tab();
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "27_inspector_live_preview_idle_light.png",
+    );
+
+    // 28 & 29. Inspector Live Preview — Running Dev Server + Composer Element/Error Context Chips (Dark & Light)
+    let _ = rt.block_on(controller.start_task_preview(
+        Some(controller.local_profile_id()),
+        &project_id,
+        &primary_task_id,
+        Some("python3 -m http.server $PORT --bind 127.0.0.1".to_string()),
+        true,
+    ));
+    let _ = controller.add_preview_context(
+        Some(controller.local_profile_id()),
+        &project_id,
+        &primary_task_id,
+        PreviewContextKind::Element,
+        "button.primary-cta · \"提交更改\"",
+        "- Selector: `button.primary-cta`\n- Tag: `<button>` · `.primary-cta`\n- Box: `128×36 px` (viewport `1280px`)",
+        Some("http://127.0.0.1:5173/settings".to_string()),
+    );
+    let _ = controller.add_preview_context(
+        Some(controller.local_profile_id()),
+        &project_id,
+        &primary_task_id,
+        PreviewContextKind::ConsoleError,
+        "2 条页面报错 · TypeError: Cannot read properties of undefined",
+        "- [错误] TypeError: Cannot read properties of undefined (app.tsx:42)",
+        Some("http://127.0.0.1:5173/settings".to_string()),
+    );
+    controller.open_live_preview_tab();
+    controller.set_theme_mode(MangosteenThemeMode::Dark);
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Dark, MotionPreference::Reduced, cx);
+    });
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "28_inspector_live_preview_running_dark.png",
+    );
+
+    controller.set_theme_mode(MangosteenThemeMode::Light);
+    cx.update(|cx| {
+        apply_mangosteen_theme(MangosteenThemeMode::Light, MotionPreference::Reduced, cx);
+    });
+    snap(
+        &mut session,
+        &mut cx,
+        &out_dir,
+        "29_inspector_live_preview_running_light.png",
+    );
+
+    controller.clear_preview_contexts(
+        Some(controller.local_profile_id()),
+        &project_id,
+        &primary_task_id,
+    );
+    let _ = rt.block_on(controller.stop_task_preview(
+        Some(controller.local_profile_id()),
+        &project_id,
+        &primary_task_id,
+    ));
 
     // 14. Sidebar Collapsed + Task Workspace — Plum Light
     controller.set_theme_mode(MangosteenThemeMode::Light);

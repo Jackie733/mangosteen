@@ -45,14 +45,15 @@ mod panel {
     use mgs_protocol::GENERAL_WORKSPACE_ID;
 
     use crate::sandbox_preview::{
-        ComposerFillMode, SandboxDisplayMode, SandboxPreviewConfig, SandboxPreviewView,
-        SandboxTheme, SandboxWidgetAction, load_local_chart_js, load_local_mermaid_js,
+        ComposerFillMode, LivePreviewEvent, LivePreviewView, SandboxDisplayMode,
+        SandboxPreviewConfig, SandboxPreviewView, SandboxTheme, SandboxWidgetAction,
+        load_local_chart_js, load_local_mermaid_js,
     };
-    use crate::state::{ActiveView, DesktopAppController, RightPanelTab};
+    use crate::state::{ActiveView, DesktopAppController, PreviewSubMode, RightPanelTab};
     use crate::terminal::GpuTerminalView;
     use crate::theme::ui_kit::{
         IconSize, current_tokens, icon, inspector_tab_item, native_icon_button, quiet_header_bar,
-        status_dot,
+        recessed_segment_item, recessed_segment_track, status_dot,
     };
 
     use super::checks_context::{ChecksTabView, ContextTabView};
@@ -89,10 +90,13 @@ mod panel {
         context_view: Entity<ContextTabView>,
         terminal_views: HashMap<TaskBindingKey, Entity<GpuTerminalView>>,
         active_terminal_key: Option<TaskBindingKey>,
+        live_preview_view: Entity<LivePreviewView>,
+        live_preview_fullscreen: bool,
         sandbox_view: Entity<SandboxPreviewView>,
         sandbox_has_code: bool,
         active_modal: Option<ActiveModalEntity>,
         pending_dialog: Option<CodeDialogKind>,
+        _live_preview_sub: Subscription,
         _nav_sync_task: Task<()>,
         _ws_sync_task: Task<()>,
         _sandbox_action_task: Task<()>,
@@ -127,6 +131,18 @@ mod panel {
             let diff_view = cx.new(|cx| TaskDiffView::new(Arc::clone(&controller), window, cx));
             let checks_view = cx.new(|cx| ChecksTabView::new(Arc::clone(&controller), cx));
             let context_view = cx.new(|cx| ContextTabView::new(Arc::clone(&controller), cx));
+            let live_preview_view =
+                cx.new(|cx| LivePreviewView::new(Arc::clone(&controller), window, cx));
+            let live_preview_sub = cx.subscribe(
+                &live_preview_view,
+                |this, _entity, ev: &LivePreviewEvent, cx| match *ev {
+                    LivePreviewEvent::SetFullscreen(fs) => {
+                        this.live_preview_fullscreen = fs;
+                        this.apply_webview_visibility(cx);
+                        cx.notify();
+                    }
+                },
+            );
 
             let (sandbox_tx, sandbox_rx) = smol::channel::unbounded::<SandboxWidgetAction>();
             let on_sandbox_action = Arc::new(move |action: SandboxWidgetAction| {
@@ -152,7 +168,7 @@ mod panel {
                     Some(on_sandbox_action),
                     cx,
                 );
-                view.set_visible(visibility.should_show_webview(), cx);
+                view.set_visible(false, cx);
                 view
             });
 
@@ -202,7 +218,7 @@ mod panel {
 
             visibility.set_panel_visible(initial_nav.right_panel_open);
 
-            Self {
+            let panel = Self {
                 controller,
                 visibility,
                 is_general_workspace: initial_is_general,
@@ -212,14 +228,19 @@ mod panel {
                 context_view,
                 terminal_views: HashMap::new(),
                 active_terminal_key: None,
+                live_preview_view,
+                live_preview_fullscreen: false,
                 sandbox_view,
                 sandbox_has_code: false,
                 active_modal: None,
                 pending_dialog: None,
+                _live_preview_sub: live_preview_sub,
                 _nav_sync_task: nav_sync_task,
                 _ws_sync_task: ws_sync_task,
                 _sandbox_action_task: sandbox_action_task,
-            }
+            };
+            panel.apply_webview_visibility(cx);
+            panel
         }
 
         fn task_key_from_nav(
@@ -236,21 +257,30 @@ mod panel {
             ))
         }
 
-        /// Returns `true` when an inspector-owned full-window modal or fullscreen sandbox overlay
+        /// Returns `true` when an inspector-owned full-window modal or fullscreen preview overlay
         /// is currently active (or queued to materialize on the next frame).
         #[must_use]
         pub fn has_active_overlay(&self) -> bool {
             self.active_modal.is_some()
                 || self.pending_dialog.is_some()
                 || self.visibility.sandbox_fullscreen
+                || self.live_preview_fullscreen
         }
 
-        /// Dismisses the currently active modal dialog or exits fullscreen sandbox preview
+        /// Dismisses the currently active modal dialog or exits fullscreen preview
         /// (restoring `SandboxDisplayMode::Inspector`, never `Inline`), synchronizes native
         /// WebView visibility, and returns `true` if an overlay was dismissed.
         pub fn dismiss_active_overlay(&mut self, cx: &mut Context<Self>) -> bool {
             if self.active_modal.is_some() || self.pending_dialog.is_some() {
                 self.close_dialog(cx);
+                return true;
+            }
+            if self.live_preview_fullscreen {
+                self.live_preview_fullscreen = false;
+                self.live_preview_view
+                    .update(cx, |view, cx| view.set_fullscreen(false, cx));
+                self.apply_webview_visibility(cx);
+                cx.notify();
                 return true;
             }
             if self.visibility.sandbox_fullscreen {
@@ -266,7 +296,7 @@ mod panel {
         }
 
         /// Renders full-window modal dialogs (Delivery / Rewind / Handoff / Promote) or the
-        /// fullscreen Sandbox Preview overlay at the application root so overlays are never
+        /// fullscreen Preview overlay at the application root so overlays are never
         /// constrained by the side inspector's width and native WebViews are never double-mounted.
         pub fn render_root_overlay(
             &self,
@@ -320,6 +350,21 @@ mod panel {
                 );
             }
 
+            if self.live_preview_fullscreen {
+                return Some(
+                    v_flex()
+                        .id("mgs-live-preview-fullscreen-overlay")
+                        .absolute()
+                        .inset_0()
+                        .bg(bg)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(self.live_preview_view.clone())
+                        .into_any_element(),
+                );
+            }
+
             if self.visibility.sandbox_fullscreen {
                 return Some(
                     v_flex()
@@ -339,8 +384,8 @@ mod panel {
             None
         }
 
-        /// Propagates right-panel visibility into `SandboxPreviewView::set_visible(...)` so
-        /// native OS WebView NEVER floats over hidden panels, other tabs, or modal dialogs.
+        /// Propagates right-panel visibility into both `LivePreviewView` and `SandboxPreviewView`
+        /// so native OS WebViews NEVER float over hidden panels, other tabs, or modal dialogs.
         pub fn set_panel_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
             self.visibility.set_panel_visible(visible);
             self.apply_webview_visibility(cx);
@@ -348,7 +393,7 @@ mod panel {
         }
 
         /// Opens a Delivery, Rewind, Handoff, or Promote modal dialog and immediately hides any
-        /// mounted native `SandboxPreviewView` WebView while the modal is open.
+        /// mounted native WebView while the modal is open.
         pub fn open_dialog(&mut self, dialog: CodeDialogKind, cx: &mut Context<Self>) {
             self.visibility.open_dialog(dialog.clone());
             self.apply_webview_visibility(cx);
@@ -383,7 +428,7 @@ mod panel {
         }
 
         /// Loads HTML/Mermaid source and an explicit artifact title into the Inspector's lazy
-        /// `SandboxPreviewView` and switches to it.
+        /// `SandboxPreviewView` and switches to the `Artifact` preview sub-mode.
         pub fn set_sandbox_html_with_title(
             &mut self,
             code: String,
@@ -392,6 +437,8 @@ mod panel {
             cx: &mut Context<Self>,
         ) {
             self.sandbox_has_code = !code.trim().is_empty();
+            self.controller
+                .set_preview_sub_mode(PreviewSubMode::Artifact);
             self.sandbox_view.update(cx, |view, cx| {
                 view.set_title(title, cx);
                 view.set_code(code, streaming, cx);
@@ -406,13 +453,30 @@ mod panel {
 
         #[must_use]
         pub fn is_webview_visible(&self) -> bool {
-            self.visibility.should_show_webview()
+            self.visibility.should_show_webview() || self.live_preview_fullscreen
         }
 
         fn apply_webview_visibility(&self, cx: &mut Context<Self>) {
-            let show = self.visibility.should_show_webview();
+            let blocked_by_modal =
+                self.visibility.active_dialog.is_some() || self.visibility.external_modal_open;
+            let show_base = self.visibility.should_show_webview();
+            let sub_mode = if self.is_general_workspace {
+                PreviewSubMode::Artifact
+            } else {
+                self.controller.preview_sub_mode()
+            };
+            let show_live = !blocked_by_modal
+                && ((show_base && sub_mode == PreviewSubMode::LiveApp)
+                    || self.live_preview_fullscreen);
+            let show_artifact = !blocked_by_modal
+                && ((show_base && sub_mode == PreviewSubMode::Artifact)
+                    || self.visibility.sandbox_fullscreen);
+
+            self.live_preview_view.update(cx, |view, cx| {
+                view.set_visible(show_live, cx);
+            });
             self.sandbox_view.update(cx, |view, cx| {
-                view.set_visible(show, cx);
+                view.set_visible(show_artifact, cx);
             });
         }
 
@@ -424,18 +488,21 @@ mod panel {
 
         fn reset_sandbox_for_task_switch(&mut self, cx: &mut Context<Self>) {
             self.sandbox_has_code = false;
+            self.live_preview_fullscreen = false;
             self.visibility.set_sandbox_fullscreen(false);
+            self.live_preview_view
+                .update(cx, |view, cx| view.set_fullscreen(false, cx));
             self.sandbox_view.update(cx, |view, cx| {
                 view.reset(cx);
             });
             if self.visibility.active_tab == RightPanelTab::SandboxPreview {
-                let fallback = if self.is_general_workspace {
-                    RightPanelTab::Context
-                } else {
-                    RightPanelTab::Diff
-                };
-                self.controller.set_right_panel_tab(fallback);
-                self.visibility.set_active_tab(fallback);
+                if self.is_general_workspace {
+                    self.controller.set_right_panel_tab(RightPanelTab::Context);
+                    self.visibility.set_active_tab(RightPanelTab::Context);
+                } else if self.controller.preview_sub_mode() == PreviewSubMode::Artifact {
+                    self.controller
+                        .set_preview_sub_mode(PreviewSubMode::LiveApp);
+                }
             }
         }
 
@@ -460,7 +527,10 @@ mod panel {
                 self.reset_sandbox_for_task_switch(cx);
             }
 
-            if !task_changed || nav.right_panel_tab != RightPanelTab::SandboxPreview {
+            if !task_changed
+                || !self.is_general_workspace
+                || nav.right_panel_tab != RightPanelTab::SandboxPreview
+            {
                 self.visibility.set_active_tab(nav.right_panel_tab);
             }
             self.visibility.set_external_modal_open(
@@ -742,6 +812,17 @@ mod panel {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.materialize_pending_modal(window, cx);
 
+            let nav = self.controller.navigation_snapshot();
+            self.live_preview_view.update(cx, |v, cx| {
+                v.bind_task(
+                    nav.selected_profile_id.clone(),
+                    nav.selected_project_id.clone(),
+                    nav.selected_task_id.clone(),
+                    window,
+                    cx,
+                );
+            });
+
             // Uses cached `is_general_workspace` — ZERO `controller.ui_snapshot()` inside `render()`!
             let is_general = self.is_general_workspace;
 
@@ -763,6 +844,7 @@ mod panel {
             let bg = p.surface_paper.to_hsla();
             let text_secondary = p.text_secondary.to_hsla();
             let text_tertiary = p.text_tertiary.to_hsla();
+            let border = p.border.to_hsla();
 
             let diff_model = self.diff_view.read(cx).model();
             let diff_file_count = diff_model.files.len();
@@ -779,6 +861,16 @@ mod panel {
 
             let review_stale = self.context_view.read(cx).model().review_stale;
 
+            let (preview_status_str, preview_error_count) = {
+                let lm = self.live_preview_view.read(cx).model();
+                (lm.status.state.clone(), lm.error_count())
+            };
+            let preview_sub_mode = if is_general {
+                PreviewSubMode::Artifact
+            } else {
+                self.controller.preview_sub_mode()
+            };
+
             let mut tabs: Vec<(RightPanelTab, &'static str, LucideIcon)> = Vec::new();
             if !is_general {
                 tabs.push((RightPanelTab::Diff, "变更", LucideIcon::FileDiff));
@@ -786,8 +878,8 @@ mod panel {
                 tabs.push((RightPanelTab::Terminal, "终端", LucideIcon::Terminal));
             }
             tabs.push((RightPanelTab::Context, "审计", LucideIcon::ClipboardList));
-            if self.sandbox_has_code || active_tab == RightPanelTab::SandboxPreview {
-                tabs.push((RightPanelTab::SandboxPreview, "预览", LucideIcon::Eye));
+            if !is_general || self.sandbox_has_code || active_tab == RightPanelTab::SandboxPreview {
+                tabs.push((RightPanelTab::SandboxPreview, "预览", LucideIcon::Globe));
             }
 
             let compact_tabs = tabs.len() >= 5;
@@ -883,7 +975,28 @@ mod panel {
                                                             None
                                                         }
                                                     }
-                                                    RightPanelTab::SandboxPreview => None,
+                                                    RightPanelTab::SandboxPreview => {
+                                                        if preview_status_str == "failed"
+                                                            || preview_error_count > 0
+                                                        {
+                                                            Some(status_dot(
+                                                                p.danger.raw.to_hsla(),
+                                                                None,
+                                                            ))
+                                                        } else if preview_status_str == "running" {
+                                                            Some(status_dot(
+                                                                p.success.raw.to_hsla(),
+                                                                None,
+                                                            ))
+                                                        } else if preview_status_str == "starting" {
+                                                            Some(status_dot(
+                                                                p.warning.raw.to_hsla(),
+                                                                None,
+                                                            ))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
                                                 };
 
                                                 inspector_tab_item(
@@ -939,15 +1052,16 @@ mod panel {
                                 }
                             }
                             RightPanelTab::SandboxPreview => {
-                                if self.visibility.sandbox_fullscreen {
+                                if self.live_preview_fullscreen || self.visibility.sandbox_fullscreen
+                                {
                                     // Never double-mount the native `wry::WebView` while the
-                                    // root fullscreen overlay is rendering `self.sandbox_view`.
+                                    // root fullscreen overlay is rendering it.
                                     v_flex()
                                         .size_full()
                                         .items_center()
                                         .justify_center()
                                         .gap_3()
-                                        .child(icon(LucideIcon::Eye, IconSize::Md, text_tertiary))
+                                        .child(icon(LucideIcon::Globe, IconSize::Md, text_tertiary))
                                         .child(
                                             div()
                                                 .text_xs()
@@ -965,10 +1079,102 @@ mod panel {
                                         )
                                         .into_any_element()
                                 } else {
-                                    div()
+                                    v_flex()
                                         .size_full()
-                                        .p_2()
-                                        .child(self.sandbox_view.clone())
+                                        .min_h_0()
+                                        .when(!is_general, |col| {
+                                            col.child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .h(px(36.0))
+                                                    .px_2()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .border_b_1()
+                                                    .border_color(border)
+                                                    .child(
+                                                        recessed_segment_track(&tokens)
+                                                            .child(
+                                                                recessed_segment_item(
+                                                                    "mgs-preview-mode-live",
+                                                                    "应用预览",
+                                                                    preview_sub_mode
+                                                                        == PreviewSubMode::LiveApp,
+                                                                    &tokens,
+                                                                )
+                                                                .gap_1()
+                                                                .px_2()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.controller
+                                                                            .set_preview_sub_mode(
+                                                                                PreviewSubMode::LiveApp,
+                                                                            );
+                                                                        this.apply_webview_visibility(
+                                                                            cx,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                recessed_segment_item(
+                                                                    "mgs-preview-mode-artifact",
+                                                                    "产物预览",
+                                                                    preview_sub_mode
+                                                                        == PreviewSubMode::Artifact,
+                                                                    &tokens,
+                                                                )
+                                                                .gap_1()
+                                                                .px_2()
+                                                                .when(self.sandbox_has_code, |btn| {
+                                                                    btn.child(status_dot(
+                                                                        p.brand.to_hsla(),
+                                                                        None,
+                                                                    ))
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.controller
+                                                                            .set_preview_sub_mode(
+                                                                                PreviewSubMode::Artifact,
+                                                                            );
+                                                                        this.apply_webview_visibility(
+                                                                            cx,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(text_tertiary)
+                                                            .child(
+                                                                if preview_sub_mode
+                                                                    == PreviewSubMode::LiveApp
+                                                                {
+                                                                    "Dev Server"
+                                                                } else {
+                                                                    "HTML / Mermaid"
+                                                                },
+                                                            ),
+                                                    ),
+                                            )
+                                        })
+                                        .child(div().flex_1().min_h_0().w_full().child(
+                                            match preview_sub_mode {
+                                                PreviewSubMode::LiveApp => {
+                                                    self.live_preview_view.clone().into_any_element()
+                                                }
+                                                PreviewSubMode::Artifact => div()
+                                                    .size_full()
+                                                    .p_2()
+                                                    .child(self.sandbox_view.clone())
+                                                    .into_any_element(),
+                                            },
+                                        ))
                                         .into_any_element()
                                 }
                             }

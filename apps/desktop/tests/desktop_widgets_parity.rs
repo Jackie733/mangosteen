@@ -651,3 +651,271 @@ fn sandbox_bundled_chart_js_and_mermaid_document_generation() {
     assert!(rendered.contains("data-mgs-vendor=\"mermaid\""));
     assert!(rendered.contains("data-mgs-mermaid=\"1\""));
 }
+
+#[test]
+fn live_preview_model_url_ipc_and_prompt_formatting() {
+    use mgs_desktop::sandbox_preview::{
+        LiveConsoleLevel, LiveDrawerTab, LivePickedElement, LivePreviewIpcEvent, LivePreviewModel,
+        LiveViewportPreset, LiveZoomPreset, MAX_LIVE_CONSOLE_ENTRIES,
+        build_live_preview_init_script, format_console_errors_chip, format_picked_element_chip,
+        format_server_log_error_chip, normalize_preview_navigation_url, parse_live_preview_ipc,
+    };
+    use mgs_desktop::state::TaskPreviewStatusSummary;
+
+    // 1. URL normalization + scheme safety
+    assert_eq!(
+        normalize_preview_navigation_url("http://127.0.0.1:5173", "/dashboard").unwrap(),
+        "http://127.0.0.1:5173/dashboard"
+    );
+    assert_eq!(
+        normalize_preview_navigation_url("http://127.0.0.1:5173", "settings?tab=preview").unwrap(),
+        "http://127.0.0.1:5173/settings?tab=preview"
+    );
+    assert_eq!(
+        normalize_preview_navigation_url("http://127.0.0.1:5173", "https://localhost:3000/app")
+            .unwrap(),
+        "https://localhost:3000/app"
+    );
+    assert!(normalize_preview_navigation_url("http://127.0.0.1:5173", "").is_err());
+    assert!(
+        normalize_preview_navigation_url("http://127.0.0.1:5173", "javascript:alert(1)").is_err()
+    );
+    assert!(
+        normalize_preview_navigation_url("http://127.0.0.1:5173", "file:///etc/passwd").is_err()
+    );
+
+    // 2. Init script contains nonce + hooks
+    let token = "tok-live-99";
+    let script = build_live_preview_init_script(token);
+    assert!(script.contains(token));
+    assert!(script.contains("__mgsSetPickerActive"));
+    assert!(script.contains("console.error"));
+    assert!(script.contains("window.fetch"));
+
+    // 3. IPC token verification & event parsing
+    assert!(
+        parse_live_preview_ipc(r#"{"token":"wrong","type":"picker_cancelled"}"#, token).is_none()
+    );
+    assert_eq!(
+        parse_live_preview_ipc(
+            r#"{"token":"tok-live-99","type":"location","url":"http://127.0.0.1:5173/home","title":"Home"}"#,
+            token
+        ),
+        Some(LivePreviewIpcEvent::Location {
+            url: "http://127.0.0.1:5173/home".to_string(),
+            title: Some("Home".to_string()),
+        })
+    );
+    assert!(
+        parse_live_preview_ipc(
+            r#"{"token":"tok-live-99","type":"location","url":"javascript:void(0)"}"#,
+            token
+        )
+        .is_none()
+    );
+    assert_eq!(
+        parse_live_preview_ipc(
+            r#"{"token":"tok-live-99","type":"console","level":"network","message":"GET /api/items -> 500","source":"fetch"}"#,
+            token
+        ),
+        Some(LivePreviewIpcEvent::Console {
+            level: LiveConsoleLevel::Network,
+            message: "GET /api/items -> 500".to_string(),
+            source: Some("fetch".to_string()),
+            stack: None,
+            page_url: None,
+        })
+    );
+    assert_eq!(
+        parse_live_preview_ipc(
+            r#"{"token":"tok-live-99","type":"picker_cancelled"}"#,
+            token
+        ),
+        Some(LivePreviewIpcEvent::PickerCancelled)
+    );
+
+    let picked_evt = parse_live_preview_ipc(
+        r#"{"token":"tok-live-99","type":"element_picked","selector":"button.primary-cta","tag":"button","id":"submit-btn","classes":["primary-cta","rounded"],"text":"保存设置","width":128,"height":36,"styles":"color: #fff; font-size: 13px","url":"http://127.0.0.1:5173/settings","viewportWidth":1280}"#,
+        token,
+    )
+    .expect("element_picked parsed");
+    let LivePreviewIpcEvent::ElementPicked(picked) = picked_evt else {
+        panic!("expected ElementPicked");
+    };
+    assert_eq!(picked.selector, "button.primary-cta");
+    assert_eq!(picked.id_attr.as_deref(), Some("submit-btn"));
+    assert_eq!(picked.text_excerpt, "保存设置");
+    assert_eq!(picked.rect_w, 128);
+    assert_eq!(picked.rect_h, 36);
+    assert_eq!(picked.viewport_width, 1280);
+
+    // 4. Structured chip formatters
+    let (el_label, el_detail) = format_picked_element_chip(&LivePickedElement {
+        selector: "button.primary-cta".to_string(),
+        tag: "button".to_string(),
+        id_attr: Some("submit-btn".to_string()),
+        classes: vec!["primary-cta".to_string()],
+        text_excerpt: "保存设置".to_string(),
+        rect_w: 128,
+        rect_h: 36,
+        styles_summary: "color: #fff".to_string(),
+        page_url: "http://127.0.0.1:5173/settings".to_string(),
+        viewport_width: 1280,
+    });
+    assert!(el_label.contains("button.primary-cta"));
+    assert!(el_label.contains("保存设置"));
+    assert!(el_detail.contains("`button.primary-cta`"));
+    assert!(el_detail.contains("`#submit-btn`"));
+    assert!(el_detail.contains("128×36 px"));
+
+    // 5. ViewModel state machine & caps
+    let mut model = LivePreviewModel::default();
+    assert_eq!(LiveViewportPreset::Desktop.width_px(), None);
+    assert_eq!(LiveViewportPreset::Tablet.width_px(), Some(768.0));
+    assert_eq!(LiveViewportPreset::Mobile.width_px(), Some(390.0));
+    assert_eq!(LiveZoomPreset::Zoom100.next(), LiveZoomPreset::Zoom125);
+    assert_eq!(LiveZoomPreset::Zoom125.next(), LiveZoomPreset::Zoom75);
+
+    model.apply_status(TaskPreviewStatusSummary {
+        state: "running".to_string(),
+        url: Some("http://127.0.0.1:5173".to_string()),
+        port: Some(5173),
+        command: "npm run dev".to_string(),
+        log_tail: Some("VITE ready\nERROR: failed to resolve import".to_string()),
+        ..Default::default()
+    });
+    assert!(model.is_running());
+    assert_eq!(model.current_url, "http://127.0.0.1:5173");
+    model.log_filter = "error".to_string();
+    assert_eq!(model.filtered_log_lines().len(), 1);
+
+    for i in 0..(MAX_LIVE_CONSOLE_ENTRIES + 5) {
+        model.push_console_entry(
+            if i % 2 == 0 {
+                LiveConsoleLevel::Error
+            } else {
+                LiveConsoleLevel::Warn
+            },
+            format!("msg-{i}"),
+            Some("app.tsx:10".to_string()),
+            None,
+            None,
+        );
+    }
+    assert_eq!(model.console_entries.len(), MAX_LIVE_CONSOLE_ENTRIES);
+    assert_eq!(model.error_count(), MAX_LIVE_CONSOLE_ENTRIES / 2);
+
+    let (err_label, err_detail) = format_console_errors_chip(&model.console_entries);
+    assert!(err_label.contains("条页面报错"));
+    assert!(err_detail.contains("[错误]"));
+
+    let (log_label, log_detail) =
+        format_server_log_error_chip("npm run dev", Some("EADDRINUSE"), "line1\nline2");
+    assert!(log_label.contains("EADDRINUSE"));
+    assert!(log_detail.contains("npm run dev"));
+    assert!(log_detail.contains("line2"));
+
+    // Failed state auto-opens server logs drawer
+    model.apply_status(TaskPreviewStatusSummary {
+        state: "failed".to_string(),
+        error: Some("exit code 1".to_string()),
+        ..Default::default()
+    });
+    assert!(model.drawer_open);
+    assert_eq!(model.drawer_tab, LiveDrawerTab::ServerLogs);
+
+    model.reset_for_task_switch();
+    assert!(!model.is_running());
+    assert!(model.console_entries.is_empty());
+}
+
+#[tokio::test]
+async fn live_preview_controller_context_chips_and_sub_mode() {
+    use mgs_desktop::platform::MemorySecretStore;
+    use mgs_desktop::state::{
+        DesktopAppController, DesktopControllerOptions, PreviewContextKind, PreviewSubMode,
+        RightPanelTab,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let hub_dir = tmp.path().join("hub");
+    let root_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    let controller = DesktopAppController::start(DesktopControllerOptions::for_test(
+        &cfg_dir,
+        &hub_dir,
+        &root_dir,
+        Arc::new(MemorySecretStore::new()),
+    ))
+    .await
+    .expect("boot headless desktop controller");
+
+    // Default sub-mode is LiveApp; open_artifact / open_live switch tab + sub-mode cleanly
+    assert_eq!(controller.preview_sub_mode(), PreviewSubMode::LiveApp);
+    controller.open_artifact_preview_tab();
+    assert_eq!(controller.preview_sub_mode(), PreviewSubMode::Artifact);
+    assert_eq!(
+        controller.navigation_snapshot().right_panel_tab,
+        RightPanelTab::SandboxPreview
+    );
+    assert!(controller.navigation_snapshot().right_panel_open);
+
+    controller.open_live_preview_tab();
+    assert_eq!(controller.preview_sub_mode(), PreviewSubMode::LiveApp);
+
+    // Context chip add / list / remove / cap / clear lifecycle
+    let c1 = controller.add_preview_context(
+        None,
+        "proj-1",
+        "task-1",
+        PreviewContextKind::Element,
+        "button.cta",
+        "- Selector: `button.cta`",
+        Some("http://127.0.0.1:5173/".to_string()),
+    );
+    let c2 = controller.add_preview_context(
+        None,
+        "proj-1",
+        "task-1",
+        PreviewContextKind::ConsoleError,
+        "TypeError: undefined",
+        "- [错误] TypeError",
+        None,
+    );
+    let listed = controller.list_preview_contexts(None, "proj-1", "task-1");
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, c1.id);
+    assert_eq!(listed[1].id, c2.id);
+
+    controller.remove_preview_context(None, "proj-1", "task-1", &c1.id);
+    let listed = controller.list_preview_contexts(None, "proj-1", "task-1");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, c2.id);
+
+    // Cap at 12 chips per task
+    for i in 0..15 {
+        controller.add_preview_context(
+            None,
+            "proj-1",
+            "task-1",
+            PreviewContextKind::ServerLog,
+            format!("log-{i}"),
+            format!("detail-{i}"),
+            None,
+        );
+    }
+    assert_eq!(
+        controller
+            .list_preview_contexts(None, "proj-1", "task-1")
+            .len(),
+        12
+    );
+
+    controller.clear_preview_contexts(None, "proj-1", "task-1");
+    assert!(
+        controller
+            .list_preview_contexts(None, "proj-1", "task-1")
+            .is_empty()
+    );
+}
