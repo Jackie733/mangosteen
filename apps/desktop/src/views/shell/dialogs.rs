@@ -98,6 +98,10 @@ impl GlobalSearchDialog {
             s.set_value("", window, cx);
             s.focus(window, cx);
         });
+        self.refresh_entries(cx);
+    }
+
+    pub fn refresh_entries(&mut self, cx: &mut Context<Self>) {
         let hits = self.controller.search_global("");
         self.state.update_query("", hits);
         self.state.selected_index = 0;
@@ -161,6 +165,7 @@ impl Render for GlobalSearchDialog {
         let border = p.border.to_hsla();
         let border_strong = p.border_strong.to_hsla();
         let text_tertiary = p.text_tertiary.to_hsla();
+        let list_height = ((self.state.entries.len() as f32) * 36.0 + 16.0).clamp(120.0, 360.0);
 
         v_flex()
             .w(px(600.0))
@@ -198,7 +203,7 @@ impl Render for GlobalSearchDialog {
                             .child(kbd_chip("Esc", &tokens)),
                     ),
             )
-            .child(div().flex_1().min_h(px(120.0)).w_full().p_2().child(
+            .child(div().h(px(list_height)).w_full().p_2().child(
                 if self.state.entries.is_empty() {
                     v_flex()
                         .size_full()

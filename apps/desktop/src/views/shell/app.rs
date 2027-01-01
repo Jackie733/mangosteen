@@ -378,6 +378,8 @@ impl MangosteenDesktopApp {
         if self.snapshot.navigation.search_dialog_open
             && self.layout.active_modal == ShellModalKind::None
         {
+            self.global_search
+                .update(cx, |dlg, cx| dlg.refresh_entries(cx));
             self.layout.open_modal(ShellModalKind::GlobalSearch);
         } else if !self.snapshot.navigation.search_dialog_open
             && self.layout.active_modal == ShellModalKind::GlobalSearch
