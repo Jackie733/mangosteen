@@ -274,7 +274,7 @@ pub fn apply_mangosteen_theme(
         // Lists & Tabs
         theme.colors.list = p.surface_navigator.to_hsla();
         theme.colors.list_hover = p.accent.composite_over(p.surface_navigator).to_hsla();
-        theme.colors.list_active = p.brand_soft.to_hsla();
+        theme.colors.list_active = p.accent.composite_over(p.surface_navigator).to_hsla();
         theme.colors.list_active_border = p.brand.to_hsla();
         theme.colors.list_head = p.surface_sunken.to_hsla();
         theme.colors.tab_bar = p.surface_sunken.to_hsla();

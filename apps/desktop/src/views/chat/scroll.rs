@@ -113,4 +113,20 @@ impl ScrollFollowState {
             Some("Jump to latest".to_string())
         }
     }
+
+    /// Chinese label for the floating Jump-to-Latest pill (`None` while already following tail).
+    #[must_use]
+    pub fn jump_pill_label_zh(&self) -> Option<String> {
+        if self.following_tail {
+            return None;
+        }
+        if self.unread_updates_while_pinned > 0 {
+            Some(format!(
+                "回到底部 · {} 条更新",
+                self.unread_updates_while_pinned
+            ))
+        } else {
+            Some("回到底部".to_string())
+        }
+    }
 }

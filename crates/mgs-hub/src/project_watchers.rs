@@ -131,6 +131,15 @@ impl ProjectWatchersController {
             let Ok(event) = res else {
                 return;
             };
+            // Ignore read-access and metadata-only events (e.g. Linux INotifyWatcher
+            // Access(Open/Close(Read))) so reading `.mangosteen/` during snapshot hydration
+            // never triggers a self-sustaining refresh loop.
+            if matches!(
+                event.kind,
+                notify::EventKind::Access(_) | notify::EventKind::Other
+            ) {
+                return;
+            }
             let rels: Vec<String> = if event.paths.is_empty() {
                 vec![String::new()]
             } else {

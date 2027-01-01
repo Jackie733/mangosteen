@@ -19,21 +19,22 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_protocol::project::GENERAL_WORKSPACE_ID;
 use mgs_protocol::runs::{ElicitationAction, ElicitationFieldKind, PendingElicitationItem};
-use mgs_protocol::task::{DiscoveredSkill, TaskBranchMode};
+use mgs_protocol::task::{DiscoveredSkill, TaskBranchMode, TaskInteractionMode};
 use serde_json::Value;
 
 use crate::state::{
     ConsultTaskRequest, CreateTaskRequest, DesktopAppController, DesktopUiSnapshot, SendTurnRequest,
 };
 use crate::theme::ui_kit::{
-    IconSize, approval_option_row, composer_card_shadows, floating_shadows, icon,
-    native_icon_button, native_list_row, recessed_segment_item, recessed_segment_track,
-    status_pill,
+    IconSize, InlineBannerTone, approval_option_row, composer_card_shadows, floating_shadows, icon,
+    inline_banner, native_icon_button, native_list_row, recessed_segment_item,
+    recessed_segment_track, status_pill,
 };
 use crate::theme::{MangosteenThemeGlobal, MangosteenThemeTokens, model_vendor_icon};
 use crate::views::chat::{ApprovalRiskTone, ElicitationCardModel, SECRET_MASK_DISPLAY};
@@ -66,14 +67,18 @@ pub struct ComposerDockView {
     snapshot: DesktopUiSnapshot,
     textarea: Entity<TextareaState>,
     model_search_input: Entity<InputState>,
+    branch_search_input: Entity<InputState>,
     draft_key: Option<(Option<String>, String, String)>,
     loaded_project_meta_key: Option<(Option<String>, String)>,
     model: ComposerDockModel,
     last_synced_draft_text: String,
     pending_textarea_sync: Option<String>,
     suppress_textarea_change: bool,
+    _draft_save_task: Option<Task<()>>,
     branch_picker: BranchWorkspacePickerModel,
+    branch_selected_idx: usize,
     model_picker: ModelEffortPickerState,
+    model_selected_idx: usize,
     dismissed_popup_guard: Option<(ComposerPopupKind, Instant)>,
     skills: Vec<DiscoveredSkill>,
     code_root_files: Vec<String>,
@@ -92,6 +97,9 @@ pub struct ComposerDockView {
     active_elicitation_idx: usize,
     steer_override: bool,
     elicitation_attempted_submit: HashSet<String>,
+    elicitation_opened_urls: HashSet<String>,
+    copied_url_card_id: Option<String>,
+    _copied_url_task: Option<Task<()>>,
     elicitation_inputs: HashMap<String, Entity<InputState>>,
     elicitation_custom_inputs: HashMap<String, Entity<InputState>>,
     _nav_watch_task: Task<()>,
@@ -119,11 +127,13 @@ impl ComposerDockView {
         let snapshot = controller.ui_snapshot();
         let textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .rows(2)
+                .auto_grow(2, 8)
                 .placeholder("输入指令…")
         });
         let model_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索模型、厂商或引擎…"));
+        let branch_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索本地或远程分支…"));
 
         let sub_textarea = cx.subscribe_in(
             &textarea,
@@ -150,8 +160,21 @@ impl ComposerDockView {
         let sub_model_search = cx.subscribe_in(
             &model_search_input,
             window,
-            |_this, _state, ev: &InputEvent, _window, cx| {
+            |this, _state, ev: &InputEvent, _window, cx| {
                 if matches!(ev, InputEvent::Change) {
+                    this.model_selected_idx = 0;
+                    cx.notify();
+                }
+            },
+        );
+
+        let sub_branch_search = cx.subscribe_in(
+            &branch_search_input,
+            window,
+            |this, state, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.branch_picker.query = state.read(cx).value().to_string();
+                    this.branch_selected_idx = 0;
                     cx.notify();
                 }
             },
@@ -236,14 +259,18 @@ impl ComposerDockView {
             snapshot,
             textarea,
             model_search_input,
+            branch_search_input,
             draft_key: None,
             loaded_project_meta_key: None,
             model: ComposerDockModel::new(),
             last_synced_draft_text: String::new(),
             pending_textarea_sync: None,
             suppress_textarea_change: false,
+            _draft_save_task: None,
             branch_picker: BranchWorkspacePickerModel::new(),
+            branch_selected_idx: 0,
             model_picker: ModelEffortPickerState::new(),
+            model_selected_idx: 0,
             dismissed_popup_guard: None,
             skills: Vec::new(),
             code_root_files: Vec::new(),
@@ -260,12 +287,15 @@ impl ComposerDockView {
             active_elicitation_idx: 0,
             steer_override: false,
             elicitation_attempted_submit: HashSet::new(),
+            elicitation_opened_urls: HashSet::new(),
+            copied_url_card_id: None,
+            _copied_url_task: None,
             elicitation_inputs: HashMap::new(),
             elicitation_custom_inputs: HashMap::new(),
             _nav_watch_task: nav_watch_task,
             _ws_watch_task: ws_watch_task,
             _elicit_watch_task: elicit_watch_task,
-            _subscriptions: vec![sub_textarea, sub_model_search],
+            _subscriptions: vec![sub_textarea, sub_model_search, sub_branch_search],
         };
         view.sync_from_controller(Some(window), cx);
         view
@@ -320,6 +350,10 @@ impl ComposerDockView {
         // Load SQLite per-task draft when switching task or when an external quote/action updated it
         let next_key = self.current_draft_key();
         if next_key != self.draft_key {
+            // Flush any pending debounced draft edit for the previous task before switching!
+            if self._draft_save_task.take().is_some() {
+                self.persist_draft_now();
+            }
             self.steer_override = false;
             self.last_escape_at = None;
             self.draft_key = next_key.clone();
@@ -344,7 +378,7 @@ impl ComposerDockView {
             } else {
                 self.pending_textarea_sync = Some(next_text);
             }
-            self.refresh_popups();
+            self.refresh_popups(cx);
         } else if let Some((profile_id, project_id, task_id)) = &self.draft_key
             && let Ok(persisted) =
                 self.controller
@@ -366,7 +400,8 @@ impl ComposerDockView {
             if persisted_atts != self.model.attachments {
                 self.model.attachments = persisted_atts;
             }
-            if persisted.text != self.last_synced_draft_text
+            if self._draft_save_task.is_none()
+                && persisted.text != self.last_synced_draft_text
                 && persisted.text != self.model.assemble_submission_text().0
             {
                 self.model.text = persisted.text.clone();
@@ -376,7 +411,7 @@ impl ComposerDockView {
                 } else {
                     self.pending_textarea_sync = Some(persisted.text);
                 }
-                self.refresh_popups();
+                self.refresh_popups(cx);
             }
         }
 
@@ -485,7 +520,7 @@ impl ComposerDockView {
                         .load_from_json(&val, remembered_model.as_ref());
                 }
                 this.code_root_files = files;
-                this.refresh_popups();
+                this.refresh_popups(cx);
                 cx.notify();
             });
         })
@@ -500,6 +535,10 @@ impl ComposerDockView {
         self.suppress_textarea_change = false;
     }
 
+    fn focus_textarea(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.textarea.update(cx, |s, cx| s.focus(window, cx));
+    }
+
     fn on_textarea_changed(&mut self, next_text: String, cx: &mut Context<Self>) {
         if self.suppress_textarea_change || next_text == self.model.text {
             return;
@@ -508,13 +547,26 @@ impl ComposerDockView {
         if let Some(restored_text) = self.model.apply_text_edit(next_text) {
             self.pending_textarea_sync = Some(restored_text);
         }
-        self.refresh_popups();
-        self.persist_draft_now();
+        self.refresh_popups(cx);
+        self.schedule_debounced_draft_persist(cx);
         self.sync_elicitations();
         cx.notify();
     }
 
+    fn schedule_debounced_draft_persist(&mut self, cx: &mut Context<Self>) {
+        self._draft_save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |this, _cx| {
+                this._draft_save_task = None;
+                this.persist_draft_now();
+            });
+        }));
+    }
+
     fn persist_draft_now(&mut self) {
+        self._draft_save_task = None;
         let Some((profile_id, project_id, task_id)) = &self.draft_key else {
             return;
         };
@@ -525,8 +577,17 @@ impl ComposerDockView {
             .save_draft(profile_id.as_deref(), project_id, task_id, &draft);
     }
 
-    fn refresh_popups(&mut self) {
-        let caret = self.model.text.len();
+    fn refresh_popups(&mut self, cx: &App) {
+        let caret = if self.pending_textarea_sync.is_some() {
+            self.model.text.len()
+        } else {
+            let raw = self.textarea.read(cx).cursor();
+            if raw <= self.model.text.len() && self.model.text.is_char_boundary(raw) {
+                raw
+            } else {
+                self.model.text.len()
+            }
+        };
         if let Some(trigger) = detect_slash_trigger(&self.model.text, caret) {
             let items =
                 filter_slash_commands(self.is_general_project(), &self.skills, &trigger.query);
@@ -575,6 +636,7 @@ impl ComposerDockView {
         };
         if entry.id == "clear" {
             self.clear_draft(window, cx);
+            self.focus_textarea(window, cx);
             return;
         }
         let (next_text, skill_name) = apply_slash_selection(&self.model.text, &trigger, entry);
@@ -584,7 +646,9 @@ impl ComposerDockView {
         }
         self.apply_textarea_value(next_text, window, cx);
         self.active_slash = None;
+        self.slash_selected_idx = 0;
         self.persist_draft_now();
+        self.focus_textarea(window, cx);
         self.sync_elicitations();
         cx.notify();
     }
@@ -598,12 +662,15 @@ impl ComposerDockView {
         self.model.add_mention(mention);
         self.apply_textarea_value(next_text, window, cx);
         self.active_mention = None;
+        self.mention_selected_idx = 0;
         self.persist_draft_now();
+        self.focus_textarea(window, cx);
         self.sync_elicitations();
         cx.notify();
     }
 
     fn clear_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._draft_save_task = None;
         self.model.clear_after_send();
         self.last_synced_draft_text.clear();
         self.active_slash = None;
@@ -632,11 +699,11 @@ impl ComposerDockView {
             cx.notify();
             return;
         };
-        let profile_id = self.snapshot.navigation.selected_profile_id.clone();
-        let (assembled_text, paste_blocks) = self.model.assemble_submission_text();
-        if assembled_text.trim().is_empty() && self.model.attachments.is_empty() {
+        if !self.model.has_sendable_content() {
             return;
         }
+        let profile_id = self.snapshot.navigation.selected_profile_id.clone();
+        let (assembled_text, paste_blocks) = self.model.assemble_submission_text();
         let paste_block_hints: Option<Vec<Value>> = (!paste_blocks.is_empty()).then(|| {
             paste_blocks
                 .iter()
@@ -650,6 +717,7 @@ impl ComposerDockView {
         let effective_skill = match &parsed {
             ParsedSlashInvocation::ClearDraft => {
                 self.clear_draft(window, cx);
+                self.focus_textarea(window, cx);
                 return;
             }
             ParsedSlashInvocation::Skill { skill_name, .. } => Some(skill_name.clone()),
@@ -657,8 +725,6 @@ impl ComposerDockView {
         };
 
         let target = self.model_picker.to_target_json();
-        // Match Tauri React (`Composer.tsx`): normal turns execute autonomously (`auto`);
-        // Plan mode is entered per-turn via `/plan`.
         let mode_str = Some(
             if matches!(
                 parsed,
@@ -669,7 +735,7 @@ impl ComposerDockView {
             ) {
                 "plan".to_string()
             } else {
-                "auto".to_string()
+                self.model_picker.mode_api_str().to_string()
             },
         );
         let attachments = self.model.attachments_json();
@@ -758,11 +824,17 @@ impl ComposerDockView {
             });
         }
 
-        // Optimistically clear textarea and SQLite draft; restore text, paste chips & textarea on failure.
+        // Optimistically clear textarea and SQLite draft; restore ALL draft fields on failure.
         let prev_text = self.model.text.clone();
         let prev_paste_chips = self.model.paste_chips.clone();
+        let prev_attachments = self.model.attachments.clone();
+        let prev_mentions = self.model.mentions.clone();
+        let prev_skill_name = self.model.skill_name.clone();
+        let prev_plan_quotes = self.model.plan_quotes.clone();
+        let prev_diff_comments = self.model.diff_comments.clone();
         let expected_draft_key = self.draft_key.clone();
         self.clear_draft(window, cx);
+        self.focus_textarea(window, cx);
 
         cx.spawn(async move |this, cx| {
             let Ok(res) = rx.recv().await else {
@@ -775,6 +847,11 @@ impl ComposerDockView {
                     if this.draft_key == expected_draft_key && this.model.is_empty() {
                         this.model.text = prev_text.clone();
                         this.model.paste_chips = prev_paste_chips;
+                        this.model.attachments = prev_attachments;
+                        this.model.mentions = prev_mentions;
+                        this.model.skill_name = prev_skill_name;
+                        this.model.plan_quotes = prev_plan_quotes;
+                        this.model.diff_comments = prev_diff_comments;
                         this.pending_textarea_sync = Some(prev_text);
                         this.persist_draft_now();
                     }
@@ -863,6 +940,15 @@ impl ComposerDockView {
                 next_cards.push(ElicitationCardModel::new(item));
             }
         }
+        let live_ids: HashSet<String> = next_cards
+            .iter()
+            .map(|c| c.item.elicitation_id.clone())
+            .collect();
+        self.elicitation_attempted_submit
+            .retain(|id| live_ids.contains(id));
+        self.elicitation_opened_urls
+            .retain(|id| live_ids.contains(id));
+
         let live_keys: HashSet<String> = next_cards
             .iter()
             .flat_map(|c| {
@@ -890,6 +976,55 @@ impl ComposerDockView {
         !self.elicitation_cards.is_empty() && !self.steer_override
     }
 
+    fn has_focused_elicitation_input(&self, window: &Window, cx: &App) -> bool {
+        self.elicitation_inputs
+            .values()
+            .chain(self.elicitation_custom_inputs.values())
+            .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn has_composing_elicitation_input(&self, cx: &App) -> bool {
+        self.elicitation_inputs
+            .values()
+            .chain(self.elicitation_custom_inputs.values())
+            .any(|input| input.read(cx).is_composing())
+    }
+
+    fn clear_elicitation_custom_input_widget(
+        &mut self,
+        card_id: &str,
+        field_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let map_key = format!("{card_id}::{field_key}");
+        if let Some(custom_entity) = self.elicitation_custom_inputs.get(&map_key).cloned() {
+            custom_entity.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
+    fn copy_elicitation_url_with_feedback(
+        &mut self,
+        card_id: String,
+        url: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.copied_url_card_id = Some(card_id.clone());
+        cx.notify();
+        self._copied_url_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied_url_card_id.as_deref() == Some(card_id.as_str()) {
+                    this.copied_url_card_id = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn ensure_elicitation_input(
         &mut self,
         card_id: &str,
@@ -903,11 +1038,20 @@ impl ComposerDockView {
         if let Some(existing) = self.elicitation_inputs.get(&map_key) {
             return existing.clone();
         }
+        let initial = self
+            .elicitation_cards
+            .iter()
+            .find(|c| c.item.elicitation_id == card_id)
+            .map(|c| c.initial_input_text(field_key))
+            .unwrap_or_default();
         let ph = placeholder.to_string();
         let entity = cx.new(|cx| {
             let state = InputState::new(window, cx).placeholder(ph);
             if is_secret { state.masked(true) } else { state }
         });
+        if !initial.is_empty() {
+            entity.update(cx, |s, cx| s.set_value(initial, window, cx));
+        }
         let cid = card_id.to_string();
         let fkey = field_key.to_string();
         let sub = cx.subscribe_in(
@@ -955,11 +1099,21 @@ impl ComposerDockView {
         if let Some(existing) = self.elicitation_custom_inputs.get(&map_key) {
             return existing.clone();
         }
+        let initial = self
+            .elicitation_cards
+            .iter()
+            .find(|c| c.item.elicitation_id == card_id)
+            .and_then(|c| c.drafts.get(field_key))
+            .map(|d| d.custom_text.clone())
+            .unwrap_or_default();
         let ph = placeholder.to_string();
         let entity = cx.new(|cx| {
             let state = InputState::new(window, cx).placeholder(ph);
             if is_secret { state.masked(true) } else { state }
         });
+        if !initial.is_empty() {
+            entity.update(cx, |s, cx| s.set_value(initial, window, cx));
+        }
         let cid = card_id.to_string();
         let fkey = field_key.to_string();
         let sub = cx.subscribe_in(
@@ -1006,6 +1160,14 @@ impl ComposerDockView {
         if action == ElicitationAction::Accept {
             self.elicitation_attempted_submit.insert(eid.clone());
         }
+        let url_to_open = if action == ElicitationAction::Accept
+            && card.is_url_mode()
+            && !self.elicitation_opened_urls.contains(&eid)
+        {
+            card.safe_url()
+        } else {
+            None
+        };
         let req = match card.to_answer_request(profile_id, action) {
             Ok(req) => req,
             Err(validation) => {
@@ -1014,6 +1176,10 @@ impl ComposerDockView {
                 return;
             }
         };
+        if let Some(safe_url) = url_to_open {
+            cx.open_url(&safe_url);
+            self.elicitation_opened_urls.insert(eid.clone());
+        }
         card.submitting = true;
         card.last_submit_error = None;
         let controller = Arc::clone(&self.controller);
@@ -1056,6 +1222,23 @@ impl ComposerDockView {
             || self.active_mention.is_some()
     }
 
+    fn close_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model_picker.open = false;
+        self.model_selected_idx = 0;
+        self.model_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.focus_textarea(window, cx);
+    }
+
+    fn close_branch_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.branch_picker.open = false;
+        self.branch_picker.query.clear();
+        self.branch_selected_idx = 0;
+        self.branch_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.focus_textarea(window, cx);
+    }
+
     fn handle_capture_key_down(
         &mut self,
         ev: &KeyDownEvent,
@@ -1066,7 +1249,103 @@ impl ComposerDockView {
         let mods = &ev.keystroke.modifiers;
         let plain = !mods.shift && !mods.platform && !mods.control && !mods.alt;
 
-        if let Some((_, entries)) = self.active_slash.clone() {
+        // Model Picker keyboard navigation (Up/Down/Enter/Esc) when search input is not IME-composing
+        if self.model_picker.open && !self.model_search_input.read(cx).is_composing() {
+            let query = self.model_search_input.read(cx).value().to_string();
+            let flat = self.model_picker.flat_filtered_options(&query);
+            let count = flat.len();
+            match key {
+                "down" if count > 0 => {
+                    self.model_selected_idx = (self.model_selected_idx + 1) % count;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "up" if count > 0 => {
+                    self.model_selected_idx = (self.model_selected_idx + count - 1) % count;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" if plain && count > 0 => {
+                    let chosen = flat[self.model_selected_idx.min(count - 1)].clone();
+                    let choice = self.model_picker.select_option(&chosen);
+                    if let Some(pid) = self.snapshot.navigation.selected_project_id.as_deref() {
+                        self.controller.remember_last_model(
+                            self.snapshot.navigation.selected_profile_id.as_deref(),
+                            pid,
+                            choice,
+                        );
+                    }
+                    self.close_model_picker(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "escape" => {
+                    self.close_model_picker(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Branch Picker keyboard navigation (Up/Down/Enter/Esc) when search input is not IME-composing
+        if self.branch_picker.open && !self.branch_search_input.read(cx).is_composing() {
+            let flat = self.branch_picker.flat_filtered_options();
+            let count = flat.len();
+            match key {
+                "down" if count > 0 => {
+                    self.branch_selected_idx = (self.branch_selected_idx + 1) % count;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "up" if count > 0 => {
+                    self.branch_selected_idx = (self.branch_selected_idx + count - 1) % count;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" if plain && count > 0 => {
+                    let opt = flat[self.branch_selected_idx.min(count - 1)].clone();
+                    match self.branch_picker.select_branch(&opt) {
+                        BranchSelectOutcome::Selected { selection, notice } => {
+                            self.notice = notice;
+                            if let Some(pid) =
+                                self.snapshot.navigation.selected_project_id.as_deref()
+                            {
+                                self.controller.remember_last_branch(
+                                    self.snapshot.navigation.selected_profile_id.as_deref(),
+                                    pid,
+                                    selection.to_last_branch_choice(),
+                                );
+                            }
+                            self.close_branch_picker(window, cx);
+                        }
+                        BranchSelectOutcome::Blocked { reason } => {
+                            self.notice = Some(reason);
+                        }
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "escape" => {
+                    self.close_branch_picker(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let textarea_composing = self.textarea.read(cx).is_composing();
+
+        if !textarea_composing && let Some((_, entries)) = self.active_slash.clone() {
             let count = entries.len().min(8);
             if count > 0 {
                 match key {
@@ -1097,6 +1376,7 @@ impl ComposerDockView {
                     "escape" => {
                         self.active_slash = None;
                         self.slash_selected_idx = 0;
+                        self.focus_textarea(window, cx);
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -1106,7 +1386,7 @@ impl ComposerDockView {
             }
         }
 
-        if let Some((_, candidates)) = self.active_mention.clone() {
+        if !textarea_composing && let Some((_, candidates)) = self.active_mention.clone() {
             let count = candidates.len();
             if count > 0 {
                 match key {
@@ -1141,6 +1421,7 @@ impl ComposerDockView {
                     "escape" => {
                         self.active_mention = None;
                         self.mention_selected_idx = 0;
+                        self.focus_textarea(window, cx);
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -1151,52 +1432,97 @@ impl ComposerDockView {
         }
 
         if key == "escape" && self.has_any_open_popup() {
-            self.close_all_popups(cx);
+            self.close_all_popups(window, cx);
             cx.stop_propagation();
             return;
         }
 
-        // In-place approval mode: 1-9 quick-select option when active field is select/boolean.
-        if plain
-            && self.is_in_approval_mode()
-            && key.len() == 1
-            && let Some(digit) = key.chars().next().and_then(|c| c.to_digit(10))
-            && (1..=9).contains(&digit)
+        // Shift+Tab toggles Auto / Plan mode when in normal composer mode and not composing IME
+        if !self.is_in_approval_mode()
+            && !textarea_composing
+            && key == "tab"
+            && mods.shift
+            && !mods.platform
+            && !mods.control
+            && !mods.alt
         {
-            let opt_idx = (digit - 1) as usize;
+            self.model_picker.toggle_interaction_mode();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        // In-place approval mode shortcuts:
+        // - Cmd/Ctrl+Enter submits active approval (unless IME composing)
+        // - Esc declines active approval (unless IME composing)
+        // - 1-9 quick-select option ONLY when no elicitation text/custom input is focused
+        if self.is_in_approval_mode() {
+            let composing = self.has_composing_elicitation_input(cx);
             let idx = self
                 .active_elicitation_idx
                 .min(self.elicitation_cards.len().saturating_sub(1));
-            if let Some(card) = self.elicitation_cards.get_mut(idx)
-                && let Some(field) = card.active_field().cloned()
+
+            if !composing && key == "enter" && (mods.platform || mods.control) {
+                self.submit_elicitation(idx, ElicitationAction::Accept, false, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if !composing && key == "escape" {
+                self.submit_elicitation(idx, ElicitationAction::Decline, false, cx);
+                cx.stop_propagation();
+                return;
+            }
+
+            if plain
+                && !self.has_focused_elicitation_input(window, cx)
+                && key.len() == 1
+                && let Some(digit) = key.chars().next().and_then(|c| c.to_digit(10))
+                && (1..=9).contains(&digit)
             {
-                match field.kind {
-                    ElicitationFieldKind::SingleSelect => {
-                        if let Some(opt) = field.options.as_ref().and_then(|o| o.get(opt_idx)) {
-                            card.set_single_select(&field.key, opt.value.clone());
-                            if let Some(next_i) = card.next_unanswered_field_index() {
-                                card.select_field_index(next_i);
+                let opt_idx = (digit - 1) as usize;
+                let mut clear_custom: Option<(String, String)> = None;
+                let mut handled = false;
+                if let Some(card) = self.elicitation_cards.get_mut(idx)
+                    && let Some(field) = card.active_field().cloned()
+                {
+                    match field.kind {
+                        ElicitationFieldKind::SingleSelect => {
+                            if let Some(opt) = field.options.as_ref().and_then(|o| o.get(opt_idx)) {
+                                card.set_single_select(&field.key, opt.value.clone());
+                                if card
+                                    .drafts
+                                    .get(&field.key)
+                                    .is_some_and(|d| d.custom_text.is_empty())
+                                {
+                                    clear_custom =
+                                        Some((card.item.elicitation_id.clone(), field.key.clone()));
+                                }
+                                if let Some(next_i) = card.next_unanswered_field_index() {
+                                    card.select_field_index(next_i);
+                                }
+                                handled = true;
                             }
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
                         }
-                    }
-                    ElicitationFieldKind::MultiSelect => {
-                        if let Some(opt) = field.options.as_ref().and_then(|o| o.get(opt_idx)) {
-                            card.toggle_multi_select(&field.key, &opt.value);
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
+                        ElicitationFieldKind::MultiSelect => {
+                            if let Some(opt) = field.options.as_ref().and_then(|o| o.get(opt_idx)) {
+                                card.toggle_multi_select(&field.key, &opt.value);
+                                handled = true;
+                            }
                         }
+                        ElicitationFieldKind::Boolean if opt_idx <= 1 => {
+                            card.set_boolean(&field.key, opt_idx == 0);
+                            handled = true;
+                        }
+                        _ => {}
                     }
-                    ElicitationFieldKind::Boolean if opt_idx <= 1 => {
-                        card.set_boolean(&field.key, opt_idx == 0);
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    _ => {}
+                }
+                if let Some((cid, fk)) = clear_custom {
+                    self.clear_elicitation_custom_input_widget(&cid, &fk, window, cx);
+                }
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
                 }
             }
         }
@@ -1217,14 +1543,28 @@ impl ComposerDockView {
         }
     }
 
-    fn close_all_popups(&mut self, cx: &mut Context<Self>) {
+    fn close_all_popups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.has_any_open_popup() {
             return;
         }
-        self.branch_picker.open = false;
-        self.model_picker.open = false;
+        if self.branch_picker.open {
+            self.branch_picker.open = false;
+            self.branch_picker.query.clear();
+            self.branch_selected_idx = 0;
+            self.branch_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if self.model_picker.open {
+            self.model_picker.open = false;
+            self.model_selected_idx = 0;
+            self.model_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
         self.active_slash = None;
+        self.slash_selected_idx = 0;
         self.active_mention = None;
+        self.mention_selected_idx = 0;
+        self.focus_textarea(window, cx);
         self.sync_elicitations();
         cx.notify();
     }
@@ -1322,6 +1662,7 @@ impl ComposerDockView {
         let card = self.elicitation_cards[idx].clone();
         let card_id = card.item.elicitation_id.clone();
         let validation = card.validate();
+        let show_validation = self.elicitation_attempted_submit.contains(&card_id);
         let can_recommended = card.can_apply_recommended();
         let p = tokens.palette;
         let r = tokens.radius;
@@ -1392,91 +1733,12 @@ impl ComposerDockView {
             "待确认".to_string()
         };
 
-        let mut card_box = v_flex()
+        let mut body_col = v_flex()
+            .id("elicit-body-scroll")
             .w_full()
-            .p_4()
+            .max_h(px(360.0))
+            .overflow_y_scroll()
             .gap_3()
-            .rounded(px(r.panel))
-            .bg(p.surface_raised.to_hsla())
-            .border_1()
-            .border_color(if is_danger {
-                p.danger.raw.to_hsla()
-            } else {
-                p.brand.to_hsla()
-            })
-            .shadow(composer_card_shadows(tokens.mode.is_dark()))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(status_pill(
-                                badge_label,
-                                badge_bg,
-                                badge_fg,
-                                Some(badge_dot),
-                            ))
-                            .when_some(card.item.server_name.clone(), |row, srv| {
-                                row.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_tertiary.to_hsla())
-                                        .child(srv),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .when(total > 1, |row| {
-                                row.child(
-                                    native_icon_button("elicit-prev", 24.0, false, tokens)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.active_elicitation_idx > 0 {
-                                                this.active_elicitation_idx -= 1;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(icon(
-                                            LucideIcon::ChevronLeft,
-                                            IconSize::Sm,
-                                            p.text_secondary.to_hsla(),
-                                        )),
-                                )
-                                .child(
-                                    native_icon_button("elicit-next", 24.0, false, tokens)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.active_elicitation_idx + 1
-                                                < this.elicitation_cards.len()
-                                            {
-                                                this.active_elicitation_idx += 1;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(icon(
-                                            LucideIcon::ChevronRight,
-                                            IconSize::Sm,
-                                            p.text_secondary.to_hsla(),
-                                        )),
-                                )
-                            })
-                            .child(
-                                Button::new("elicit-switch-steer")
-                                    .small()
-                                    .ghost()
-                                    .label("自由介入")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.steer_override = true;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
             .child(
                 div()
                     .text_sm()
@@ -1486,18 +1748,103 @@ impl ComposerDockView {
 
         if card.is_url_mode() {
             if let Some(safe) = card.safe_url() {
-                card_box = card_box.child(
+                let open_url = safe.clone();
+                let open_btn_url = safe.clone();
+                let copy_url = safe.clone();
+                let tip_url = safe.clone();
+                let cid_link = card_id.clone();
+                let cid_btn = card_id.clone();
+                let cid_copy = card_id.clone();
+                let url_copied = self.copied_url_card_id.as_deref() == Some(card_id.as_str());
+                let hover_bg = p.accent.to_hsla();
+                body_col = body_col.child(
                     h_flex()
-                        .p_2()
-                        .rounded(px(r.sm))
+                        .w_full()
+                        .px_2p5()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(r.control))
                         .bg(p.surface_sunken.to_hsla())
+                        .border_1()
+                        .border_color(p.border.to_hsla())
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.brand_text.to_hsla())
-                                .child(card.url_host().unwrap_or(safe)),
+                            h_flex()
+                                .id(SharedString::from(format!("elicit-url-link-{card_id}")))
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1p5()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(r.sm))
+                                .items_center()
+                                .hover(move |s| s.bg(hover_bg))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip_url.clone()).build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.open_url(&open_url);
+                                    this.elicitation_opened_urls.insert(cid_link.clone());
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    LucideIcon::ExternalLink,
+                                    IconSize::Xs,
+                                    p.brand_text.to_hsla(),
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.brand_text.to_hsla())
+                                        .child(safe),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "elicit-url-copy-{card_id}"
+                                    )))
+                                    .small()
+                                    .ghost()
+                                    .label(if url_copied { "已复制" } else { "复制" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_elicitation_url_with_feedback(
+                                            cid_copy.clone(),
+                                            copy_url.clone(),
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "elicit-url-open-{card_id}"
+                                    )))
+                                    .small()
+                                    .outline()
+                                    .label("打开链接")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.open_url(&open_btn_url);
+                                        this.elicitation_opened_urls.insert(cid_btn.clone());
+                                        cx.notify();
+                                    })),
+                                ),
                         ),
                 );
+            } else {
+                let err_msg = validation
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "无效或不安全的授权链接（仅支持 http/https）".to_string());
+                body_col = body_col.child(inline_banner(InlineBannerTone::Danger, err_msg, tokens));
             }
         } else {
             if card.is_multi_question() {
@@ -1509,14 +1856,22 @@ impl ComposerDockView {
                         .unwrap_or_else(|| format!("问题 {}", f_idx + 1));
                     let is_active = f_idx == card.active_field_index;
                     let answered = card.is_field_answered(f);
+                    let has_err = show_validation
+                        && validation
+                            .field_errors
+                            .as_ref()
+                            .is_some_and(|errs| errs.contains_key(&f.key));
+                    let tab_label = if has_err {
+                        format!("{label} !")
+                    } else if answered {
+                        format!("{label} ✓")
+                    } else {
+                        label
+                    };
                     tab_row = tab_row.child(
                         Button::new(SharedString::from(format!("elicit-tab-{card_id}-{f_idx}")))
                             .small()
-                            .label(if answered {
-                                format!("{label} ✓")
-                            } else {
-                                label
-                            })
+                            .label(tab_label)
                             .when(is_active, |b| b.primary())
                             .when(!is_active, |b| b.outline())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1527,7 +1882,7 @@ impl ComposerDockView {
                             })),
                     );
                 }
-                card_box = card_box.child(tab_row);
+                body_col = body_col.child(tab_row);
             }
 
             if let Some(field) = active_field {
@@ -1567,6 +1922,7 @@ impl ComposerDockView {
                             for (o_idx, opt) in options.iter().enumerate() {
                                 let opt_val = opt.value.clone();
                                 let fk = fkey.clone();
+                                let cid_click = card_id.clone();
                                 let selected = matches!(
                                     &draft.value,
                                     Some(mgs_protocol::runs::ElicitationValue::String(s))
@@ -1587,16 +1943,26 @@ impl ComposerDockView {
                                         tokens,
                                     )
                                     .on_click(cx.listener(
-                                        move |this, _, _, cx| {
+                                        move |this, _, window, cx| {
+                                            let mut should_clear_custom = false;
                                             if let Some(c) = this.elicitation_cards.get_mut(idx) {
                                                 c.set_single_select(&fk, opt_val.clone());
+                                                should_clear_custom = c
+                                                    .drafts
+                                                    .get(&fk)
+                                                    .is_some_and(|d| d.custom_text.is_empty());
                                                 if let Some(next_i) =
                                                     c.next_unanswered_field_index()
                                                 {
                                                     c.select_field_index(next_i);
                                                 }
-                                                cx.notify();
                                             }
+                                            if should_clear_custom {
+                                                this.clear_elicitation_custom_input_widget(
+                                                    &cid_click, &fk, window, cx,
+                                                );
+                                            }
+                                            cx.notify();
                                         },
                                     )),
                                 );
@@ -1733,7 +2099,6 @@ impl ComposerDockView {
                     field_box = field_box.child(custom_el);
                 }
 
-                let show_validation = self.elicitation_attempted_submit.contains(&card_id);
                 if show_validation && let Some(err_msg) = field_err {
                     field_box = field_box.child(
                         div()
@@ -1742,78 +2107,182 @@ impl ComposerDockView {
                             .child(err_msg),
                     );
                 }
-                card_box = card_box.child(field_box);
+                body_col = body_col.child(field_box);
+            }
+
+            // Summary validation hint when attempted and invalid (e.g. errors on other tabs or missing required fields)
+            if show_validation && !validation.ok {
+                let err_count = validation
+                    .field_errors
+                    .as_ref()
+                    .map(std::collections::BTreeMap::len)
+                    .unwrap_or(0);
+                let summary_msg = if err_count > 1 {
+                    format!("还有 {err_count} 项必填或格式有误，请检查后重新提交")
+                } else {
+                    validation
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "请先完成所有必填项后再提交".to_string())
+                };
+                body_col =
+                    body_col.child(inline_banner(InlineBannerTone::Danger, summary_msg, tokens));
             }
         }
 
-        if let Some(err) = card.last_submit_error.clone() {
-            card_box = card_box.child(
-                div()
-                    .text_xs()
-                    .text_color(p.danger.text.to_hsla())
-                    .child(err),
-            );
+        if let Some(err) = card.last_submit_error.clone()
+            && !(show_validation
+                && !validation.ok
+                && validation.error.as_deref() == Some(err.as_str()))
+        {
+            body_col = body_col.child(inline_banner(InlineBannerTone::Danger, err, tokens));
         }
 
-        card_box = card_box.child(
-            h_flex()
-                .pt_2()
-                .border_t_1()
-                .border_color(p.border.to_hsla())
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .child(
-                    Button::new("elicit-decline")
-                        .ghost()
-                        .label("跳过")
-                        .disabled(card.submitting)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.submit_elicitation(idx, ElicitationAction::Decline, false, cx);
-                        })),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .when(can_recommended, |row| {
-                            row.child(
-                                Button::new("elicit-recommended")
-                                    .outline()
-                                    .label("采纳推荐项")
+        let card_box = v_flex()
+            .w_full()
+            .p_4()
+            .gap_3()
+            .rounded(px(r.panel))
+            .bg(p.surface_raised.to_hsla())
+            .border_1()
+            .border_color(if is_danger {
+                p.danger.raw.to_hsla()
+            } else {
+                p.brand.to_hsla()
+            })
+            .shadow(composer_card_shadows(tokens.mode.is_dark()))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(status_pill(
+                                badge_label,
+                                badge_bg,
+                                badge_fg,
+                                Some(badge_dot),
+                            ))
+                            .when_some(card.item.server_name.clone(), |row, srv| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_tertiary.to_hsla())
+                                        .child(srv),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .when(total > 1, |row| {
+                                row.child(
+                                    native_icon_button("elicit-prev", 24.0, false, tokens)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.active_elicitation_idx > 0 {
+                                                this.active_elicitation_idx -= 1;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(icon(
+                                            LucideIcon::ChevronLeft,
+                                            IconSize::Sm,
+                                            p.text_secondary.to_hsla(),
+                                        )),
+                                )
+                                .child(
+                                    native_icon_button("elicit-next", 24.0, false, tokens)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.active_elicitation_idx + 1
+                                                < this.elicitation_cards.len()
+                                            {
+                                                this.active_elicitation_idx += 1;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(icon(
+                                            LucideIcon::ChevronRight,
+                                            IconSize::Sm,
+                                            p.text_secondary.to_hsla(),
+                                        )),
+                                )
+                            })
+                            .child(
+                                Button::new("elicit-switch-steer")
+                                    .small()
+                                    .ghost()
+                                    .label("自由介入")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.steer_override = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(body_col)
+            .child(
+                h_flex()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(p.border.to_hsla())
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("elicit-decline")
+                            .ghost()
+                            .label("跳过 (Esc)")
+                            .disabled(card.submitting)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.submit_elicitation(idx, ElicitationAction::Decline, false, cx);
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .when(can_recommended, |row| {
+                                row.child(
+                                    Button::new("elicit-recommended")
+                                        .outline()
+                                        .label("采纳推荐项")
+                                        .disabled(card.submitting)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.submit_elicitation(
+                                                idx,
+                                                ElicitationAction::Accept,
+                                                true,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("elicit-accept")
+                                    .primary()
+                                    .label(if card.submitting {
+                                        "提交中…"
+                                    } else if card.is_url_mode() {
+                                        "继续授权"
+                                    } else {
+                                        "确认提交"
+                                    })
                                     .disabled(card.submitting)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.submit_elicitation(
                                             idx,
                                             ElicitationAction::Accept,
-                                            true,
+                                            false,
                                             cx,
                                         );
                                     })),
-                            )
-                        })
-                        .child(
-                            Button::new("elicit-accept")
-                                .primary()
-                                .label(if card.submitting {
-                                    "提交中…"
-                                } else if card.is_url_mode() {
-                                    "继续授权"
-                                } else {
-                                    "确认提交"
-                                })
-                                .disabled(card.submitting || !validation.ok)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.submit_elicitation(
-                                        idx,
-                                        ElicitationAction::Accept,
-                                        false,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                ),
-        );
+                            ),
+                    ),
+            );
 
         v_flex()
             .id("mgs-composer-dock")
@@ -1849,7 +2318,7 @@ impl Render for ComposerDockView {
         let reading_col_w = tokens.density.reading_column_width;
         let is_general = self.is_general_project();
         let is_new_task = self.is_new_task_mode();
-        let can_send = !self.submitting && !self.model.is_empty();
+        let can_send = !self.submitting && self.model.has_sendable_content();
         let pending_elicit_count = self.elicitation_cards.len();
         let accent = p.accent.to_hsla();
         let active_tint = p.active_tint.to_hsla();
@@ -1869,7 +2338,7 @@ impl Render for ComposerDockView {
                 .max_w(px(reading_col_w))
                 .p_1p5()
                 .gap_0p5()
-                .rounded(px(14.0))
+                .rounded(px(r.panel))
                 .bg(p.surface_floating.to_hsla())
                 .border_1()
                 .border_color(p.border_strong.to_hsla())
@@ -1929,7 +2398,7 @@ impl Render for ComposerDockView {
                             div()
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded_md()
+                                .rounded(px(r.sm))
                                 .bg(p.surface_sunken.to_hsla())
                                 .text_xs()
                                 .text_color(text_tertiary)
@@ -1949,7 +2418,7 @@ impl Render for ComposerDockView {
                 .max_w(px(reading_col_w))
                 .p_1p5()
                 .gap_0p5()
-                .rounded(px(14.0))
+                .rounded(px(r.panel))
                 .bg(p.surface_floating.to_hsla())
                 .border_1()
                 .border_color(p.border_strong.to_hsla())
@@ -1997,135 +2466,241 @@ impl Render for ComposerDockView {
             }
             Some(popup.into_any_element())
         } else if self.branch_picker.open && is_new_task && !is_general {
-            let buckets = self.branch_picker.filtered_buckets();
+            let flat_branches = self.branch_picker.flat_filtered_options();
+            let kb_idx = self
+                .branch_selected_idx
+                .min(flat_branches.len().saturating_sub(1));
             let active_mode = self.branch_picker.active_mode;
             let mut picker_panel = v_flex()
                 .id("composer-branch-popup")
-                .w(px(360.0))
+                .w(px(380.0))
                 .max_w(px(reading_col_w))
-                .p_3()
-                .gap_2p5()
-                .rounded(px(14.0))
+                .rounded(px(r.panel))
                 .bg(p.surface_floating.to_hsla())
                 .border_1()
                 .border_color(p.border_strong.to_hsla())
                 .shadow(floating_shadows(is_dark))
+                .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                     if this.branch_picker.open {
-                        this.branch_picker.open = false;
+                        this.close_branch_picker(window, cx);
                         this.dismissed_popup_guard =
                             Some((ComposerPopupKind::Branch, Instant::now()));
                         cx.notify();
                     }
                 }))
                 .child(
-                    recessed_segment_track(&tokens)
-                        .w_full()
+                    v_flex()
+                        .p_3()
+                        .pb_2()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(p.border.to_hsla())
                         .child(
-                            recessed_segment_item(
-                                "branch-mode-spawn",
-                                "独立工作区",
-                                active_mode == TaskBranchMode::Spawn,
-                                &tokens,
-                            )
-                            .flex_1()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(sel) =
-                                    this.branch_picker.switch_mode(TaskBranchMode::Spawn)
-                                    && let Some(pid) =
-                                        this.snapshot.navigation.selected_project_id.as_deref()
-                                {
-                                    this.controller.remember_last_branch(
-                                        this.snapshot.navigation.selected_profile_id.as_deref(),
-                                        pid,
-                                        sel.to_last_branch_choice(),
-                                    );
-                                }
-                                cx.notify();
-                            })),
+                            recessed_segment_track(&tokens)
+                                .w_full()
+                                .child(
+                                    recessed_segment_item(
+                                        "branch-mode-spawn",
+                                        "独立工作区",
+                                        active_mode == TaskBranchMode::Spawn,
+                                        &tokens,
+                                    )
+                                    .flex_1()
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if let Some(sel) = this
+                                                .branch_picker
+                                                .switch_mode(TaskBranchMode::Spawn)
+                                                && let Some(pid) = this
+                                                    .snapshot
+                                                    .navigation
+                                                    .selected_project_id
+                                                    .as_deref()
+                                            {
+                                                this.controller.remember_last_branch(
+                                                    this.snapshot
+                                                        .navigation
+                                                        .selected_profile_id
+                                                        .as_deref(),
+                                                    pid,
+                                                    sel.to_last_branch_choice(),
+                                                );
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    recessed_segment_item(
+                                        "branch-mode-attach",
+                                        "续写分支",
+                                        active_mode == TaskBranchMode::Attach,
+                                        &tokens,
+                                    )
+                                    .flex_1()
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let _ = this
+                                                .branch_picker
+                                                .switch_mode(TaskBranchMode::Attach);
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    recessed_segment_item(
+                                        "branch-mode-maindir",
+                                        "主目录直跑",
+                                        active_mode == TaskBranchMode::MainDir,
+                                        &tokens,
+                                    )
+                                    .flex_1()
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let _ = this
+                                                .branch_picker
+                                                .switch_mode(TaskBranchMode::MainDir);
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
                         )
                         .child(
-                            recessed_segment_item(
-                                "branch-mode-attach",
-                                "续写分支",
-                                active_mode == TaskBranchMode::Attach,
-                                &tokens,
-                            )
-                            .flex_1()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let _ = this.branch_picker.switch_mode(TaskBranchMode::Attach);
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            recessed_segment_item(
-                                "branch-mode-maindir",
-                                "主目录直跑",
-                                active_mode == TaskBranchMode::MainDir,
-                                &tokens,
-                            )
-                            .flex_1()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let _ = this.branch_picker.switch_mode(TaskBranchMode::MainDir);
-                                cx.notify();
-                            })),
+                            h_flex()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .rounded(px(r.control))
+                                .bg(p.surface_sunken.to_hsla())
+                                .child(icon(LucideIcon::Search, IconSize::Xs, text_tertiary))
+                                .child(
+                                    div().flex_1().child(
+                                        Input::new(&self.branch_search_input)
+                                            .appearance(false)
+                                            .bordered(false),
+                                    ),
+                                ),
                         ),
                 );
 
-            let mut branch_list = v_flex().gap_0p5();
-            for (idx, item) in buckets
-                .pinned_local
-                .iter()
-                .chain(buckets.other_local.iter())
-                .chain(buckets.remote.iter())
-                .take(10)
-                .enumerate()
-            {
-                let opt = item.clone();
-                let label = if opt.source == mgs_protocol::task::BranchRefSource::Remote {
-                    format!("origin/{}", opt.name)
-                } else {
-                    opt.name.clone()
-                };
+            let mut branch_list = v_flex()
+                .id("composer-branch-list-scroll")
+                .w_full()
+                .max_h(px(260.0))
+                .overflow_y_scroll()
+                .p_1p5()
+                .gap_0p5();
+            if flat_branches.is_empty() {
                 branch_list = branch_list.child(
-                    native_list_row(
-                        SharedString::from(format!("branch-opt-{idx}")),
-                        28.0,
-                        false,
-                        &tokens,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match this.branch_picker.select_branch(&opt) {
-                            BranchSelectOutcome::Selected { selection, notice } => {
-                                this.notice = notice;
-                                if let Some(pid) =
-                                    this.snapshot.navigation.selected_project_id.as_deref()
-                                {
-                                    this.controller.remember_last_branch(
-                                        this.snapshot.navigation.selected_profile_id.as_deref(),
-                                        pid,
-                                        selection.to_last_branch_choice(),
-                                    );
+                    div()
+                        .py_6()
+                        .text_center()
+                        .text_xs()
+                        .text_color(text_tertiary)
+                        .child("未找到匹配的分支"),
+                );
+            } else {
+                for (idx, item) in flat_branches.iter().enumerate() {
+                    let opt = item.clone();
+                    let is_chosen = self.branch_picker.is_selected(item);
+                    let is_highlighted = is_chosen || idx == kb_idx;
+                    let label = if opt.source == mgs_protocol::task::BranchRefSource::Remote {
+                        format!("origin/{}", opt.name)
+                    } else {
+                        opt.name.clone()
+                    };
+                    branch_list = branch_list.child(
+                        native_list_row(
+                            SharedString::from(format!("branch-opt-{idx}")),
+                            30.0,
+                            is_highlighted,
+                            &tokens,
+                        )
+                        .justify_between()
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered && this.branch_selected_idx != idx {
+                                this.branch_selected_idx = idx;
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            match this.branch_picker.select_branch(&opt) {
+                                BranchSelectOutcome::Selected { selection, notice } => {
+                                    this.notice = notice;
+                                    if let Some(pid) =
+                                        this.snapshot.navigation.selected_project_id.as_deref()
+                                    {
+                                        this.controller.remember_last_branch(
+                                            this.snapshot.navigation.selected_profile_id.as_deref(),
+                                            pid,
+                                            selection.to_last_branch_choice(),
+                                        );
+                                    }
+                                    this.close_branch_picker(window, cx);
+                                }
+                                BranchSelectOutcome::Blocked { reason } => {
+                                    this.notice = Some(reason);
                                 }
                             }
-                            BranchSelectOutcome::Blocked { reason } => {
-                                this.notice = Some(reason);
-                            }
-                        }
-                        cx.notify();
-                    }))
-                    .child(icon(LucideIcon::GitBranch, IconSize::Xs, text_tertiary))
-                    .child(div().text_xs().text_color(text_primary).child(label)),
-                );
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(icon(
+                                    LucideIcon::GitBranch,
+                                    IconSize::Xs,
+                                    if is_chosen {
+                                        p.brand_text.to_hsla()
+                                    } else {
+                                        text_tertiary
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(if is_chosen {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_chosen {
+                                            p.brand_text.to_hsla()
+                                        } else {
+                                            text_primary
+                                        })
+                                        .child(label),
+                                ),
+                        )
+                        .when(is_chosen, |row| {
+                            row.child(icon(
+                                LucideIcon::Check,
+                                IconSize::Xs,
+                                p.brand_text.to_hsla(),
+                            ))
+                        }),
+                    );
+                }
             }
             picker_panel = picker_panel.child(branch_list);
             Some(picker_panel.into_any_element())
-        } else if self.model_picker.open && !self.model_picker.options.is_empty() {
+        } else if self.model_picker.open {
             let query = self.model_search_input.read(cx).value().to_string();
             let groups = self.model_picker.grouped_filtered_options(&query);
+            let total_filtered: usize = groups.iter().map(|(_, _, items)| items.len()).sum();
+            let kb_idx = self
+                .model_selected_idx
+                .min(total_filtered.saturating_sub(1));
             let selected_pair = self
                 .model_picker
                 .selected
@@ -2147,7 +2722,17 @@ impl Render for ComposerDockView {
                 .p_1p5()
                 .gap_2();
 
-            if groups.is_empty() {
+            if self.model_picker.options.is_empty() {
+                model_list = model_list.child(
+                    div()
+                        .py_6()
+                        .px_3()
+                        .text_center()
+                        .text_xs()
+                        .text_color(text_tertiary)
+                        .child("暂无可用模型，请检查引擎安装与配置"),
+                );
+            } else if groups.is_empty() {
                 model_list = model_list.child(
                     div()
                         .py_6()
@@ -2174,6 +2759,7 @@ impl Render for ComposerDockView {
                         row_idx += 1;
                         let is_selected =
                             selected_pair == Some((opt.harness.as_str(), opt.model.as_str()));
+                        let is_highlighted = is_selected || idx == kb_idx;
                         let vendor = opt.vendor();
                         let opt_clone = opt.clone();
                         let show_id_sub = opt.display_name != opt.model;
@@ -2181,15 +2767,18 @@ impl Render for ComposerDockView {
                             native_list_row(
                                 SharedString::from(format!("model-opt-{idx}")),
                                 34.0,
-                                is_selected,
+                                is_highlighted,
                                 &tokens,
                             )
                             .justify_between()
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered && this.model_selected_idx != idx {
+                                    this.model_selected_idx = idx;
+                                    cx.notify();
+                                }
+                            }))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let choice = this.model_picker.select_option(&opt_clone);
-                                this.model_search_input.update(cx, |s, cx| {
-                                    s.set_value("", window, cx);
-                                });
                                 if let Some(pid) =
                                     this.snapshot.navigation.selected_project_id.as_deref()
                                 {
@@ -2199,6 +2788,7 @@ impl Render for ComposerDockView {
                                         choice,
                                     );
                                 }
+                                this.close_model_picker(window, cx);
                                 cx.notify();
                             }))
                             .child(
@@ -2263,7 +2853,7 @@ impl Render for ComposerDockView {
                 .id("composer-model-popup")
                 .w(px(400.0))
                 .max_w(px(reading_col_w))
-                .rounded(px(14.0))
+                .rounded(px(r.panel))
                 .bg(p.surface_floating.to_hsla())
                 .border_1()
                 .border_color(p.border_strong.to_hsla())
@@ -2272,9 +2862,9 @@ impl Render for ComposerDockView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                     if this.model_picker.open {
-                        this.model_picker.open = false;
+                        this.close_model_picker(window, cx);
                         this.dismissed_popup_guard =
                             Some((ComposerPopupKind::Model, Instant::now()));
                         cx.notify();
@@ -2379,6 +2969,13 @@ impl Render for ComposerDockView {
             None
         };
 
+        let is_plan_mode = self.model_picker.interaction_mode == TaskInteractionMode::Plan;
+        let send_shortcut_hint = if cfg!(target_os = "macos") {
+            "⌘↵ 发送"
+        } else {
+            "Ctrl+Enter 发送"
+        };
+
         v_flex()
             .id("mgs-composer-dock")
             .w_full()
@@ -2405,7 +3002,7 @@ impl Render for ComposerDockView {
                                         .snap_to_window()
                                         .child(overlay),
                                 )
-                                .with_priority(10),
+                                .with_priority(tokens.z_index.popover as usize),
                             ),
                         )
                     })
@@ -2452,13 +3049,14 @@ impl Render for ComposerDockView {
                                 ),
                         )
                     })
-                    // 5. Attachment, Mention, Quote & Paste-block chips strip
+                    // 5. Attachment, Mention, Quote, Diff Comment & Paste-block chips strip
                     .when(
                         self.model.skill_name.is_some()
                             || !self.model.mentions.is_empty()
                             || !self.model.attachments.is_empty()
                             || !self.model.paste_chips.is_empty()
-                            || !self.model.plan_quotes.is_empty(),
+                            || !self.model.plan_quotes.is_empty()
+                            || !self.model.diff_comments.is_empty(),
                         |col| {
                             let mut chips = h_flex().gap_1p5().flex_wrap().items_center().px_1();
                             if let Some(sk) = self.model.skill_name.clone() {
@@ -2615,10 +3213,53 @@ impl Render for ComposerDockView {
                                         .child(icon(LucideIcon::X, IconSize::Xs, p.brand_text.to_hsla())),
                                 );
                             }
+                            for (i, dc) in self.model.diff_comments.iter().enumerate() {
+                                let cid = dc.id.clone();
+                                let file_short = dc
+                                    .file_path
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or(&dc.file_path);
+                                let body_preview =
+                                    crate::views::chat::collapse_one_line(&dc.body, 28);
+                                let chip_label =
+                                    format!("{file_short}:{} · {body_preview}", dc.line);
+                                chips = chips.child(
+                                    h_flex()
+                                        .id(SharedString::from(format!("chip-diff-comment-{i}")))
+                                        .h(px(24.0))
+                                        .px_2()
+                                        .gap_1()
+                                        .rounded_full()
+                                        .bg(p.info.soft.to_hsla())
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.model.remove_diff_comment(&cid);
+                                            this.persist_draft_now();
+                                            cx.notify();
+                                        }))
+                                        .child(icon(
+                                            LucideIcon::FileDiff,
+                                            IconSize::Xs,
+                                            p.info.text.to_hsla(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.info.text.to_hsla())
+                                                .child(chip_label),
+                                        )
+                                        .child(icon(
+                                            LucideIcon::X,
+                                            IconSize::Xs,
+                                            p.info.text.to_hsla(),
+                                        )),
+                                );
+                            }
                             col.child(chips)
                         },
                     )
-                    // 6. Elevated Floating Composer Card (`--surface-raised`, 16px concentric outer radius,
+                    // 6. Elevated Floating Composer Card (`--surface-raised`, semantic panel radius,
                     //    zero inner Textarea border/box-in-box, crisp ambient+specular shadow)
                     .child(
                         v_flex()
@@ -2627,7 +3268,7 @@ impl Render for ComposerDockView {
                             .pt_3()
                             .pb_2p5()
                             .gap_1p5()
-                            .rounded(px(16.0))
+                            .rounded(px(r.panel))
                             .bg(p.surface_raised.to_hsla())
                             .border_1()
                             .border_color(p.input_border.to_hsla())
@@ -2646,7 +3287,7 @@ impl Render for ComposerDockView {
                                     .items_center()
                                     .flex_wrap()
                                     .gap_2()
-                                    // Left quiet control chips: Attach + Branch + Unified Model & Thinking Depth Picker
+                                    // Left quiet control chips: Attach + Branch + Model & Effort + Auto/Plan Mode
                                     .child(
                                         h_flex()
                                             .items_center()
@@ -2659,8 +3300,8 @@ impl Render for ComposerDockView {
                                                     self.uploading_attachments,
                                                     &tokens,
                                                 )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.close_all_popups(cx);
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.close_all_popups(window, cx);
                                                     this.open_attachment_picker(cx);
                                                 }))
                                                 .child(icon(
@@ -2684,7 +3325,7 @@ impl Render for ComposerDockView {
                                                         .h(px(28.0))
                                                         .px_2()
                                                         .gap_1p5()
-                                                        .rounded(px(9.0))
+                                                        .rounded(px(r.control))
                                                         .items_center()
                                                         .bg(if self.branch_picker.open {
                                                             accent
@@ -2693,20 +3334,43 @@ impl Render for ComposerDockView {
                                                         })
                                                         .hover(move |s| s.bg(accent))
                                                         .active(move |s| s.bg(active_tint))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            if this
-                                                                .was_just_dismissed_by_mouse_down(
-                                                                    ComposerPopupKind::Branch,
-                                                                )
-                                                            {
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                if this
+                                                                    .was_just_dismissed_by_mouse_down(
+                                                                        ComposerPopupKind::Branch,
+                                                                    )
+                                                                {
+                                                                    cx.notify();
+                                                                    return;
+                                                                }
+                                                                if this.branch_picker.open {
+                                                                    this.close_branch_picker(
+                                                                        window, cx,
+                                                                    );
+                                                                } else {
+                                                                    if this.model_picker.open {
+                                                                        this.model_picker.open =
+                                                                            false;
+                                                                        this.model_search_input
+                                                                            .update(cx, |s, cx| {
+                                                                                s.set_value(
+                                                                                    "", window, cx,
+                                                                                );
+                                                                            });
+                                                                    }
+                                                                    this.active_slash = None;
+                                                                    this.active_mention = None;
+                                                                    this.branch_picker.open = true;
+                                                                    this.branch_selected_idx = 0;
+                                                                    this.branch_search_input
+                                                                        .update(cx, |s, cx| {
+                                                                            s.focus(window, cx);
+                                                                        });
+                                                                }
                                                                 cx.notify();
-                                                                return;
-                                                            }
-                                                            this.branch_picker.open =
-                                                                !this.branch_picker.open;
-                                                            this.model_picker.open = false;
-                                                            cx.notify();
-                                                        }))
+                                                            },
+                                                        ))
                                                         .child(icon(
                                                             LucideIcon::GitBranch,
                                                             IconSize::Sm,
@@ -2747,7 +3411,7 @@ impl Render for ComposerDockView {
                                                     .h(px(28.0))
                                                     .px_2()
                                                     .gap_1p5()
-                                                    .rounded(px(9.0))
+                                                    .rounded(px(r.control))
                                                     .items_center()
                                                     .bg(if self.model_picker.open {
                                                         accent
@@ -2756,18 +3420,49 @@ impl Render for ComposerDockView {
                                                     })
                                                     .hover(move |s| s.bg(accent))
                                                     .active(move |s| s.bg(active_tint))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        if this.was_just_dismissed_by_mouse_down(
-                                                            ComposerPopupKind::Model,
-                                                        ) {
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            if this
+                                                                .was_just_dismissed_by_mouse_down(
+                                                                    ComposerPopupKind::Model,
+                                                                )
+                                                            {
+                                                                cx.notify();
+                                                                return;
+                                                            }
+                                                            if this.model_picker.open {
+                                                                this.close_model_picker(window, cx);
+                                                            } else {
+                                                                if this.branch_picker.open {
+                                                                    this.branch_picker.open = false;
+                                                                    this.branch_picker
+                                                                        .query
+                                                                        .clear();
+                                                                    this.branch_search_input
+                                                                        .update(cx, |s, cx| {
+                                                                            s.set_value(
+                                                                                "", window, cx,
+                                                                            );
+                                                                        });
+                                                                }
+                                                                this.active_slash = None;
+                                                                this.active_mention = None;
+                                                                this.model_picker.open = true;
+                                                                this.model_selected_idx = 0;
+                                                                if this.model_picker.options.len()
+                                                                    > 4
+                                                                {
+                                                                    this.model_search_input.update(
+                                                                        cx,
+                                                                        |s, cx| {
+                                                                            s.focus(window, cx);
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }
                                                             cx.notify();
-                                                            return;
-                                                        }
-                                                        this.model_picker.open =
-                                                            !this.model_picker.open;
-                                                        this.branch_picker.open = false;
-                                                        cx.notify();
-                                                    }))
+                                                        },
+                                                    ))
                                                     .child(model_vendor_icon(
                                                         vendor,
                                                         15.0,
@@ -2813,7 +3508,65 @@ impl Render for ComposerDockView {
                                                         IconSize::Xs,
                                                         text_tertiary,
                                                     ))
-                                            }),
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .id("composer-mode-toggle")
+                                                    .h(px(28.0))
+                                                    .px_2()
+                                                    .gap_1()
+                                                    .rounded(px(r.control))
+                                                    .items_center()
+                                                    .bg(if is_plan_mode {
+                                                        p.brand_soft.to_hsla()
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .hover(move |s| s.bg(accent))
+                                                    .active(move |s| s.bg(active_tint))
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new(
+                                                            "切换自动 / 规划模式 (Shift+Tab)",
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.model_picker.toggle_interaction_mode();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon(
+                                                        if is_plan_mode {
+                                                            LucideIcon::ClipboardList
+                                                        } else {
+                                                            LucideIcon::Zap
+                                                        },
+                                                        IconSize::Xs,
+                                                        if is_plan_mode {
+                                                            p.brand_text.to_hsla()
+                                                        } else {
+                                                            text_tertiary
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(if is_plan_mode {
+                                                                FontWeight::MEDIUM
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(if is_plan_mode {
+                                                                p.brand_text.to_hsla()
+                                                            } else {
+                                                                text_secondary
+                                                            })
+                                                            .child(if is_plan_mode {
+                                                                "规划"
+                                                            } else {
+                                                                "自动"
+                                                            }),
+                                                    ),
+                                            ),
                                     )
                                     // Right action cluster: circular monochrome Send OR Stop/Steer/Queue
                                     .child(
@@ -2913,6 +3666,12 @@ impl Render for ComposerDockView {
                                             })
                                             .when(!self.is_running, |row| {
                                                 row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(text_tertiary)
+                                                        .child(send_shortcut_hint),
+                                                )
+                                                .child(
                                                     div()
                                                         .id("composer-send")
                                                         .flex()

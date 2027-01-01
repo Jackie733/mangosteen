@@ -91,6 +91,7 @@ impl SettingsTab {
             SettingsSection::Mcp => Self::Mcp,
             SettingsSection::Nodes => Self::Nodes,
             SettingsSection::Channels => Self::Feishu,
+            SettingsSection::MobileExport => Self::MobileExport,
             SettingsSection::About => Self::About,
         }
     }
@@ -104,7 +105,7 @@ impl SettingsTab {
             Self::Mcp => SettingsSection::Mcp,
             Self::Nodes => SettingsSection::Nodes,
             Self::Feishu => SettingsSection::Channels,
-            Self::MobileExport => SettingsSection::Connections,
+            Self::MobileExport => SettingsSection::MobileExport,
             Self::About => SettingsSection::About,
         }
     }
@@ -132,6 +133,7 @@ pub struct GeneralSettingsForm {
     pub motion_preference: MotionPreference,
     pub quick_bar_shortcut: String,
     pub close_to_tray: bool,
+    pub preferred_editor: Option<String>,
 }
 
 impl Default for GeneralSettingsForm {
@@ -147,6 +149,7 @@ impl Default for GeneralSettingsForm {
             motion_preference: MotionPreference::Full,
             quick_bar_shortcut: crate::platform::DEFAULT_SHORTCUT.to_string(),
             close_to_tray: true,
+            preferred_editor: None,
         }
     }
 }
@@ -174,6 +177,7 @@ impl GeneralSettingsForm {
             motion_preference,
             quick_bar_shortcut: quick_bar_shortcut.into(),
             close_to_tray: true,
+            preferred_editor: None,
         }
     }
 
@@ -369,9 +373,31 @@ impl ModelsSettingsState {
             }
         }
 
+        if let Some(dt) = value.get("defaultTarget") {
+            self.default_target = dt
+                .get("harness")
+                .and_then(Value::as_str)
+                .zip(dt.get("model").and_then(Value::as_str))
+                .filter(|(h, m)| !h.trim().is_empty() && !m.trim().is_empty())
+                .map(|(h, m)| (h.trim().to_string(), m.trim().to_string()));
+        }
+
         self.harnesses = parsed;
         self.dirty = false;
         self.error = None;
+    }
+
+    #[must_use]
+    pub fn is_default_model(&self, harness_id: &str, model_id: &str) -> bool {
+        if let Some((ref dh, ref dm)) = self.default_target {
+            dh == harness_id && dm == model_id
+        } else {
+            self.harnesses
+                .iter()
+                .find(|h| h.harness_id == harness_id)
+                .and_then(|h| h.default_model.as_deref())
+                == Some(model_id)
+        }
     }
 
     pub fn toggle_model_visibility(&mut self, harness_id: &str, model_id: &str) -> bool {
@@ -855,13 +881,17 @@ impl MobileExportSettingsState {
             .get("hubUrl")
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        self.error = None;
     }
 
     pub fn hydrate_mobile_status(&mut self, value: &Value) {
         self.pairing = parse_mobile_status_json(value);
         if !self.pairing.bark_url.is_empty() {
             self.bark_server_url = self.pairing.bark_url.clone();
+        } else if value.get("barkUrl").is_some() {
+            self.bark_server_url.clear();
         }
+        self.error = None;
     }
 
     pub fn validate_bark_url(&self) -> Result<(), String> {
@@ -1060,6 +1090,62 @@ impl Default for AutomationFormState {
 
 impl AutomationFormState {
     #[must_use]
+    pub fn from_rule(rule: &AutomationRuleSummary) -> Self {
+        let sched = rule.schedule_raw.as_object();
+        let time_hhmm = sched
+            .and_then(|s| s.get("time"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("09:00")
+            .to_string();
+        let time_zone = sched
+            .and_then(|s| s.get("timeZone"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Asia/Shanghai")
+            .to_string();
+        let interval_hours = sched
+            .and_then(|s| s.get("hours"))
+            .and_then(Value::as_u64)
+            .map(|h| h.to_string())
+            .unwrap_or_else(|| "4".to_string());
+        let cron_expr = sched
+            .and_then(|s| s.get("expression"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("0 9 * * 1-5")
+            .to_string();
+        let schedule_kind = if sched
+            .and_then(|s| s.get("weekdays"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            AutomationScheduleKind::Weekdays
+        } else {
+            rule.schedule_kind
+        };
+
+        Self {
+            editing_id: Some(rule.id.clone()),
+            name: rule.name.clone(),
+            enabled: rule.enabled,
+            notify: rule.notify,
+            action_kind: rule.action_kind,
+            schedule_kind,
+            time_hhmm,
+            time_zone,
+            interval_hours,
+            cron_expr,
+            gitee_repos: rule.repos.join(", "),
+            // Write-only token is never pre-populated from an existing rule.
+            gitee_token: String::new(),
+            ask_project_id: rule.ask_project_id.clone().unwrap_or_default(),
+            ask_task_id: rule.ask_task_id.clone().unwrap_or_default(),
+            ask_prompt: rule.ask_prompt.clone().unwrap_or_default(),
+        }
+    }
+
+    #[must_use]
     pub fn schedule_label(&self) -> String {
         match self.schedule_kind {
             AutomationScheduleKind::Manual => "仅手动".to_string(),
@@ -1112,20 +1198,20 @@ impl AutomationFormState {
             }
         };
 
-        let action_json = match self.action_kind {
+        let (action_json, top_level_token) = match self.action_kind {
             AutomationActionKind::Digest | AutomationActionKind::Changes => {
                 let repos = parse_gitee_repos(&self.gitee_repos)?;
-                let mut obj = serde_json::Map::new();
-                obj.insert(
-                    "kind".into(),
-                    Value::String(self.action_kind.as_str().to_string()),
-                );
-                obj.insert("repos".into(), json!(repos));
+                let action = json!({
+                    "kind": self.action_kind.as_str(),
+                    "repos": repos,
+                });
                 let tok = self.gitee_token.trim();
-                if !tok.is_empty() {
-                    obj.insert("token".into(), Value::String(tok.to_string()));
-                }
-                Value::Object(obj)
+                let token = if tok.is_empty() {
+                    None
+                } else {
+                    Some(tok.to_string())
+                };
+                (action, token)
             }
             AutomationActionKind::Ask => {
                 let project_id = self.ask_project_id.trim();
@@ -1137,22 +1223,29 @@ impl AutomationFormState {
                 if question.is_empty() {
                     return Err("/ask 自动化提问内容不能为空".to_string());
                 }
-                json!({
-                    "kind": "ask",
-                    "projectId": project_id,
-                    "taskId": task_id,
-                    "question": question,
-                })
+                (
+                    json!({
+                        "kind": "ask",
+                        "projectId": project_id,
+                        "taskId": task_id,
+                        "question": question,
+                    }),
+                    None,
+                )
             }
         };
 
-        Ok(json!({
-            "name": name,
-            "enabled": self.enabled,
-            "notify": self.notify,
-            "schedule": schedule_json,
-            "action": action_json,
-        }))
+        let mut payload = serde_json::Map::new();
+        payload.insert("name".into(), Value::String(name));
+        payload.insert("enabled".into(), Value::Bool(self.enabled));
+        payload.insert("notify".into(), Value::Bool(self.notify));
+        payload.insert("schedule".into(), schedule_json);
+        payload.insert("action".into(), action_json);
+        if let Some(tok) = top_level_token {
+            payload.insert("token".into(), Value::String(tok));
+        }
+
+        Ok(Value::Object(payload))
     }
 }
 
@@ -1190,6 +1283,88 @@ fn parse_gitee_repos(raw: &str) -> Result<Vec<String>, String> {
         }
     }
     Ok(repos)
+}
+
+fn parse_automation_run_json(r: &Value) -> AutomationRunRecord {
+    AutomationRunRecord {
+        at: r.get("at").and_then(Value::as_i64).unwrap_or(0),
+        trigger: r
+            .get("trigger")
+            .and_then(Value::as_str)
+            .unwrap_or("scheduled")
+            .to_string(),
+        status: r
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("success")
+            .to_string(),
+        summary: r
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        text: r
+            .get("text")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+    }
+}
+
+/// Parses `/api/hub/automations/:id/history` JSON response into [`AutomationRunRecord`] items.
+#[must_use]
+pub fn parse_automation_history_json(value: &Value) -> Vec<AutomationRunRecord> {
+    let arr = value
+        .get("runs")
+        .or_else(|| value.get("history"))
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array());
+    let Some(list) = arr else {
+        return Vec::new();
+    };
+    list.iter().map(parse_automation_run_json).collect()
+}
+
+/// Localizes automation run trigger identifiers (`manual`, `scheduled`, etc.) to Chinese.
+#[must_use]
+pub fn format_automation_trigger_zh(raw: &str) -> &str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "manual" => "手动",
+        "scheduled" | "schedule" => "定时",
+        "preview" => "预览",
+        _ => raw,
+    }
+}
+
+/// Localizes automation run status identifiers (`success`, `error`, etc.) to Chinese.
+#[must_use]
+pub fn format_automation_status_zh(raw: &str) -> &str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "success" | "ok" | "completed" => "成功",
+        "error" | "failed" | "failure" => "失败",
+        "running" => "运行中",
+        "skipped" | "noop" | "unchanged" => "无变更",
+        "cancelled" | "canceled" => "已取消",
+        _ => raw,
+    }
+}
+
+/// Formats a Unix epoch timestamp (milliseconds or seconds) in local time (`MM-DD HH:MM`).
+#[must_use]
+pub fn format_automation_timestamp_zh(raw_ts: i64) -> String {
+    if raw_ts <= 0 {
+        return String::new();
+    }
+    let dt = if raw_ts > 10_000_000_000 {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(raw_ts)
+    } else {
+        chrono::DateTime::<chrono::Utc>::from_timestamp(raw_ts, 0)
+    };
+    dt.map(|utc| {
+        utc.with_timezone(&chrono::Local)
+            .format("%m-%d %H:%M")
+            .to_string()
+    })
+    .unwrap_or_default()
 }
 
 /// Parses `/api/hub/automations` JSON response into [`AutomationRuleSummary`] items.
@@ -1259,28 +1434,7 @@ pub fn parse_automations_json(value: &Value) -> Vec<AutomationRuleSummary> {
                 .unwrap_or_else(|| json!({ "kind": "manual" }));
             let action_raw = action_obj.cloned().unwrap_or_else(|| json!({}));
 
-            let last_run = item.get("lastRun").map(|r| AutomationRunRecord {
-                at: r.get("at").and_then(Value::as_i64).unwrap_or(0),
-                trigger: r
-                    .get("trigger")
-                    .and_then(Value::as_str)
-                    .unwrap_or("scheduled")
-                    .to_string(),
-                status: r
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("success")
-                    .to_string(),
-                summary: r
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                text: r
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-            });
+            let last_run = item.get("lastRun").map(parse_automation_run_json);
 
             Some(AutomationRuleSummary {
                 id,

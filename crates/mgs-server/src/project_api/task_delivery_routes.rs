@@ -63,7 +63,18 @@ pub async fn handle_task_delivery_routes(
     let sub = caps.get(2).map(|m| m.as_str()).unwrap_or("");
 
     if *method == Method::GET && sub == "diff" {
-        let diff = get_task_diff(base, task_id, GetTaskDiffOptions::default()).await?;
+        let scope = query_param(url, "scope");
+        let commit = query_param(url, "commit");
+        let diff = get_task_diff(
+            base,
+            task_id,
+            GetTaskDiffOptions {
+                sync_index: true,
+                scope,
+                commit,
+            },
+        )
+        .await?;
         return Ok(Some(json_response(diff, StatusCode::OK)));
     }
 

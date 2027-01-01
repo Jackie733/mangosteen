@@ -380,3 +380,15 @@ fn latest_model_badge(runs: &[AgentRunRecord]) -> Option<ModelBadgeModel> {
         reasoning_effort: run.reasoning_effort.clone(),
     })
 }
+
+/// Returns the OS-appropriate Chinese label for revealing a worktree folder in the file manager.
+#[must_use]
+pub const fn reveal_in_folder_label_zh() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "在访达中显示"
+    } else if cfg!(target_os = "windows") {
+        "在资源管理器中显示"
+    } else {
+        "在文件管理器中显示"
+    }
+}

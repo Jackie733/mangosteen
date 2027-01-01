@@ -94,6 +94,32 @@ fn static_guard_zero_cursor_pointer_xsmall_and_raw_lucide() {
                     line_no + 1
                 ));
             }
+            if !rel.starts_with("theme/")
+                && code.match_indices("hsla(").any(|(idx, _)| {
+                    idx == 0
+                        || (!code.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                            && code.as_bytes()[idx - 1] != b'_')
+                })
+            {
+                violations.push(format!(
+                    "{rel}:{}: hardcoded hsla(...) outside theme/ — use current_tokens(cx) palette",
+                    line_no + 1
+                ));
+            }
+            if code.contains(".text_color(theme.danger")
+                || code.contains(".text_color(cx.theme().danger")
+            {
+                violations.push(format!(
+                    "{rel}:{}: forbidden low-contrast .text_color(theme.danger) — use p.danger.text.to_hsla()",
+                    line_no + 1
+                ));
+            }
+            if code.contains("\"[✓]\"") || code.contains("\"[ ]\"") {
+                violations.push(format!(
+                    "{rel}:{}: forbidden ASCII checkbox — use ui_kit::checkbox_row",
+                    line_no + 1
+                ));
+            }
             for banned_px in [
                 "text_size(px(10.5",
                 "text_size(px(11.0",
@@ -409,4 +435,154 @@ async fn stream_delta_flushes_do_not_wake_nav_or_workspace_channels() {
     );
 
     ctrl.shutdown().await;
+}
+
+#[test]
+fn phase0_shortcut_format_for_non_macos_os() {
+    assert_eq!(
+        mgs_desktop::platform::tray::format_shortcut_for_os("CommandOrControl+Shift+M", false),
+        "Ctrl+Shift+M"
+    );
+    assert_eq!(
+        mgs_desktop::platform::tray::format_shortcut_for_os("CommandOrControl+Shift+M", true),
+        "⌘⇧M"
+    );
+}
+
+#[test]
+fn phase0_gitee_automation_token_lives_at_top_level() {
+    use mgs_desktop::views::settings::{AutomationActionKind, AutomationFormState};
+
+    let form = AutomationFormState {
+        name: "每日巡检".to_string(),
+        action_kind: AutomationActionKind::Digest,
+        gitee_repos: "org/repo-a, org/repo-b".to_string(),
+        gitee_token: "secret-gitee-token".to_string(),
+        ..AutomationFormState::default()
+    };
+    let payload = form
+        .validate_and_build_payload()
+        .expect("valid gitee automation payload");
+    assert_eq!(
+        payload.get("token").and_then(serde_json::Value::as_str),
+        Some("secret-gitee-token"),
+        "Gitee token must be serialized at top-level payload[\"token\"]"
+    );
+    assert!(
+        payload.get("action").and_then(|a| a.get("token")).is_none(),
+        "Gitee token must NOT be nested inside payload[\"action\"][\"token\"]"
+    );
+}
+
+#[test]
+fn phase0_elicitation_url_mode_rejects_unsafe_or_missing_urls() {
+    use mgs_desktop::views::chat::ElicitationCardModel;
+    use mgs_protocol::{
+        AgentAction, ElicitationAction, ElicitationMode, ElicitationSource, PendingElicitationItem,
+    };
+
+    let make_item = |url: Option<&str>| PendingElicitationItem {
+        elicitation_id: "el-url-1".to_string(),
+        run_id: "run-1".to_string(),
+        root: "/tmp/repo".to_string(),
+        project_id: Some("proj-1".to_string()),
+        task_id: "task-1".to_string(),
+        action: AgentAction::Turn,
+        harness: "codex".to_string(),
+        tool_call_id: None,
+        mode: Some(ElicitationMode::Url),
+        source: Some(ElicitationSource::CodexMcpElicitation),
+        url: url.map(ToString::to_string),
+        server_name: Some("oauth-server".to_string()),
+        message: "请打开链接完成授权".to_string(),
+        fields: vec![],
+        requested_at: 1000,
+    };
+
+    let missing = ElicitationCardModel::new(make_item(None));
+    assert!(!missing.validate().ok);
+    assert!(
+        missing
+            .to_answer_request(None, ElicitationAction::Accept)
+            .is_err()
+    );
+
+    let unsafe_js = ElicitationCardModel::new(make_item(Some("javascript:alert(1)")));
+    assert!(!unsafe_js.validate().ok);
+    assert!(
+        unsafe_js
+            .to_answer_request(None, ElicitationAction::Accept)
+            .is_err()
+    );
+
+    let valid = ElicitationCardModel::new(make_item(Some("https://example.com/oauth")));
+    assert!(valid.validate().ok);
+    assert!(
+        valid
+            .to_answer_request(None, ElicitationAction::Accept)
+            .is_ok()
+    );
+}
+
+#[test]
+fn phase0_settings_mobile_export_section_round_trip() {
+    use mgs_desktop::state::SettingsSection;
+    use mgs_desktop::views::settings::SettingsTab;
+
+    let tab = SettingsTab::from_section(SettingsSection::MobileExport);
+    assert_eq!(tab, SettingsTab::MobileExport);
+    assert_eq!(tab.to_section(), SettingsSection::MobileExport);
+}
+
+#[test]
+fn phase0_overlay_hides_right_panel_webview_until_cleared() {
+    use mgs_desktop::state::ActiveView;
+    use mgs_desktop::views::shell::ShellLayoutCoordinator;
+
+    let mut coord = ShellLayoutCoordinator::new();
+    let mut snap = DesktopUiSnapshot {
+        revision: 1,
+        navigation: NavigationState {
+            active_view: ActiveView::TaskWorkspace,
+            selected_task_id: Some("task-1".to_string()),
+            right_panel_open: true,
+            ..NavigationState::default()
+        },
+        theme_mode: MangosteenThemeMode::System,
+        motion_preference: MotionPreference::Full,
+        oob_state: OobStateSnapshot {
+            state: "ready".to_string(),
+            message: None,
+        },
+        active_profile_id: Some("local".to_string()),
+        default_general_profile_id: Some("local".to_string()),
+        local_profile_id: "local".to_string(),
+        local_runtime_id: "rt-local".to_string(),
+        profiles: vec![],
+        badge_count: 0,
+        workspace: WorkspaceSnapshot::default(),
+        pending_deeplink_notice: None,
+        last_stream_flush_ms: 0,
+    };
+
+    assert_eq!(
+        coord.next_right_panel_visibility_transition_with_overlay(&snap, false),
+        Some(true)
+    );
+    // Toast or overlay active must hide native WebView.
+    assert_eq!(
+        coord.next_right_panel_visibility_transition_with_overlay(&snap, true),
+        Some(false)
+    );
+    // Clearing overlay restores WebView visibility.
+    assert_eq!(
+        coord.next_right_panel_visibility_transition_with_overlay(&snap, false),
+        Some(true)
+    );
+    // QuickBar open also hides native WebView.
+    snap.navigation.quickbar_open = true;
+    assert_eq!(
+        coord.next_right_panel_visibility_transition_with_overlay(&snap, false),
+        Some(false)
+    );
 }

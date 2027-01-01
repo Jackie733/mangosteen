@@ -13,17 +13,20 @@ use serde_json::json;
 
 use crate::state::DesktopAppController;
 use crate::theme::ui_kit::{
-    IconSize, current_tokens, empty_state, icon, recessed_segment_item, recessed_segment_track,
-    settings_field_row, settings_group, settings_row, status_pill,
+    IconSize, InlineBannerTone, current_tokens, dark_specular_shadows, empty_state, icon,
+    inline_banner, recessed_segment_item, recessed_segment_track, settings_field_row,
+    settings_group, settings_row, status_pill,
 };
 
 use super::viewmodel::{
     AutomationActionKind, AutomationFormState, AutomationRuleSummary, AutomationScheduleKind,
-    AutomationViewState, parse_automations_json,
+    AutomationViewState, format_automation_status_zh, format_automation_timestamp_zh,
+    format_automation_trigger_zh, parse_automation_history_json, parse_automations_json,
 };
 
 pub struct AutomationView {
     controller: Arc<DesktopAppController>,
+    focus_handle: FocusHandle,
     state: AutomationViewState,
     name_input: Entity<InputState>,
     time_input: Entity<InputState>,
@@ -34,8 +37,17 @@ pub struct AutomationView {
     ask_project_input: Entity<InputState>,
     ask_task_input: Entity<InputState>,
     ask_prompt_input: Entity<TextareaState>,
+    history_loading: bool,
+    history_error: Option<String>,
+    confirm_delete_rule_id: Option<String>,
     busy: bool,
     feedback: Option<(String, bool)>,
+}
+
+impl Focusable for AutomationView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl AutomationView {
@@ -44,6 +56,7 @@ impl AutomationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("自动化任务名称"));
         let time_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("HH:MM (如 09:00)");
@@ -65,7 +78,8 @@ impl AutomationView {
         });
         let gitee_token_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Gitee Access Token（可选，私有仓库填写，只写不回显）")
+                .placeholder("新建 Gitee 规则必填；编辑时留空保持现有令牌不变")
+                .masked(true)
         });
         let ask_project_input = cx.new(|cx| InputState::new(window, cx).placeholder("目标项目 ID"));
         let ask_task_input = cx.new(|cx| InputState::new(window, cx).placeholder("目标任务 ID"));
@@ -77,6 +91,7 @@ impl AutomationView {
 
         let mut this = Self {
             controller,
+            focus_handle,
             state: AutomationViewState::default(),
             name_input,
             time_input,
@@ -87,6 +102,9 @@ impl AutomationView {
             ask_project_input,
             ask_task_input,
             ask_prompt_input,
+            history_loading: false,
+            history_error: None,
+            confirm_delete_rule_id: None,
             busy: false,
             feedback: None,
         };
@@ -130,47 +148,67 @@ impl AutomationView {
         self.state.form.ask_prompt = self.ask_prompt_input.read(cx).value().to_string();
     }
 
-    fn load_rule_into_editor(
-        &mut self,
-        rule: &AutomationRuleSummary,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.state.form = AutomationFormState {
-            editing_id: Some(rule.id.clone()),
-            name: rule.name.clone(),
-            enabled: rule.enabled,
-            notify: rule.notify,
-            action_kind: rule.action_kind,
-            schedule_kind: rule.schedule_kind,
-            gitee_repos: rule.repos.join(", "),
-            ask_project_id: rule.ask_project_id.clone().unwrap_or_default(),
-            ask_task_id: rule.ask_task_id.clone().unwrap_or_default(),
-            ask_prompt: rule.ask_prompt.clone().unwrap_or_default(),
-            ..AutomationFormState::default()
-        };
-        let name = rule.name.clone();
+    fn hydrate_inputs_from_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.state.form.name.clone();
+        let time_hhmm = self.state.form.time_hhmm.clone();
+        let interval_hours = self.state.form.interval_hours.clone();
+        let cron_expr = self.state.form.cron_expr.clone();
         let repos = self.state.form.gitee_repos.clone();
         let proj = self.state.form.ask_project_id.clone();
         let tid = self.state.form.ask_task_id.clone();
         let prompt = self.state.form.ask_prompt.clone();
+
         self.name_input
             .update(cx, |s, cx| s.set_value(name, window, cx));
+        self.time_input
+            .update(cx, |s, cx| s.set_value(time_hhmm, window, cx));
+        self.interval_input
+            .update(cx, |s, cx| s.set_value(interval_hours, window, cx));
+        self.cron_input
+            .update(cx, |s, cx| s.set_value(cron_expr, window, cx));
         self.repos_input
             .update(cx, |s, cx| s.set_value(repos, window, cx));
+        // Always clear write-only token input so a prior rule's token never leaks.
+        self.gitee_token_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.ask_project_input
             .update(cx, |s, cx| s.set_value(proj, window, cx));
         self.ask_task_input
             .update(cx, |s, cx| s.set_value(tid, window, cx));
         self.ask_prompt_input
             .update(cx, |s, cx| s.set_value(prompt, window, cx));
+    }
+
+    fn reset_editor_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.form = AutomationFormState::default();
+        self.state.preview_summary = None;
+        self.hydrate_inputs_from_form(window, cx);
+    }
+
+    fn load_rule_into_editor(
+        &mut self,
+        rule: &AutomationRuleSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.form = AutomationFormState::from_rule(rule);
+        self.hydrate_inputs_from_form(window, cx);
         self.state.editor_open = true;
         self.state.preview_summary = None;
+        self.confirm_delete_rule_id = None;
         cx.notify();
     }
 
     fn preview_current_form(&mut self, cx: &mut Context<Self>) {
         self.sync_form_from_inputs(cx);
+        if self.state.form.action_kind != AutomationActionKind::Ask
+            && self.state.form.editing_id.is_none()
+            && self.state.form.gitee_token.trim().is_empty()
+        {
+            self.feedback = Some(("请填写 Gitee 私人令牌".to_string(), true));
+            cx.notify();
+            return;
+        }
         let payload = match self.state.form.validate_and_build_payload() {
             Ok(p) => p,
             Err(err) => {
@@ -211,8 +249,16 @@ impl AutomationView {
         .detach();
     }
 
-    fn submit_form(&mut self, cx: &mut Context<Self>) {
+    fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_form_from_inputs(cx);
+        if self.state.form.action_kind != AutomationActionKind::Ask
+            && self.state.form.editing_id.is_none()
+            && self.state.form.gitee_token.trim().is_empty()
+        {
+            self.feedback = Some(("请填写 Gitee 私人令牌".to_string(), true));
+            cx.notify();
+            return;
+        }
         let payload = match self.state.form.validate_and_build_payload() {
             Ok(p) => p,
             Err(err) => {
@@ -226,7 +272,7 @@ impl AutomationView {
         let profile_id = self.state.selected_profile_id.clone();
         self.busy = true;
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let res = if let Some(rule_id) = editing_id {
                 controller
                     .update_automation(profile_id.as_deref(), &rule_id, payload)
@@ -236,12 +282,12 @@ impl AutomationView {
                     .create_automation(profile_id.as_deref(), payload)
                     .await
             };
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match res {
                     Ok(_) => {
                         this.state.editor_open = false;
-                        this.state.form = AutomationFormState::default();
+                        this.reset_editor_inputs(window, cx);
                         this.feedback = Some(("自动化规则已保存".to_string(), false));
                         this.refresh_rules(cx);
                     }
@@ -281,6 +327,48 @@ impl AutomationView {
         .detach();
     }
 
+    fn toggle_rule_history(&mut self, rule_id: String, cx: &mut Context<Self>) {
+        if self.state.history_rule_id.as_deref() == Some(rule_id.as_str()) {
+            self.state.history_rule_id = None;
+            self.state.history_runs.clear();
+            self.history_loading = false;
+            self.history_error = None;
+            cx.notify();
+            return;
+        }
+        self.state.history_rule_id = Some(rule_id.clone());
+        self.state.history_runs.clear();
+        self.history_loading = true;
+        self.history_error = None;
+        cx.notify();
+
+        let controller = Arc::clone(&self.controller);
+        let profile_id = self.state.selected_profile_id.clone();
+        let target_id = rule_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = controller
+                .get_automation_history(profile_id.as_deref(), &rule_id)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.state.history_rule_id.as_deref() != Some(target_id.as_str()) {
+                    return;
+                }
+                this.history_loading = false;
+                match res {
+                    Ok(val) => {
+                        this.state.history_runs = parse_automation_history_json(&val);
+                        this.history_error = None;
+                    }
+                    Err(err) => {
+                        this.history_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn toggle_rule_enabled(&mut self, rule_id: String, next_enabled: bool, cx: &mut Context<Self>) {
         let Some(rule) = self.state.rules.iter().find(|r| r.id == rule_id).cloned() else {
             self.feedback = Some((format!("未找到自动化规则：{rule_id}"), true));
@@ -312,6 +400,7 @@ impl AutomationView {
     }
 
     fn delete_rule(&mut self, rule_id: String, cx: &mut Context<Self>) {
+        self.confirm_delete_rule_id = None;
         let controller = Arc::clone(&self.controller);
         let profile_id = self.state.selected_profile_id.clone();
         cx.spawn(async move |this, cx| {
@@ -320,6 +409,10 @@ impl AutomationView {
                 .await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(_) => {
+                    if this.state.history_rule_id.as_deref() == Some(rule_id.as_str()) {
+                        this.state.history_rule_id = None;
+                        this.state.history_runs.clear();
+                    }
                     this.feedback = Some(("已删除自动化规则".to_string(), false));
                     this.refresh_rules(cx);
                 }
@@ -337,6 +430,8 @@ impl Render for AutomationView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = current_tokens(cx);
         let p = tokens.palette;
+        let r = tokens.radius;
+        let is_dark = tokens.mode.is_dark();
         let bg = p.surface_paper.to_hsla();
         let card_bg = p.surface_raised.to_hsla();
         let sunken = p.surface_sunken.to_hsla();
@@ -347,11 +442,18 @@ impl Render for AutomationView {
 
         let sched = self.state.form.schedule_kind;
         let action = self.state.form.action_kind;
+        let is_editing = self.state.form.editing_id.is_some();
 
         v_flex()
             .id("automations-scroll")
             .size_full()
             .bg(bg)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, _cx| {
+                if ev.keystroke.key == "escape" {
+                    this.controller.return_to_workspace();
+                }
+            }))
             .overflow_y_scroll()
             .child(
                 v_flex()
@@ -365,6 +467,7 @@ impl Render for AutomationView {
                         h_flex()
                             .justify_between()
                             .items_center()
+                            .gap_3()
                             .child(
                                 v_flex()
                                     .gap_1()
@@ -385,6 +488,15 @@ impl Render for AutomationView {
                             .child(
                                 h_flex()
                                     .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("auto-back-btn")
+                                            .ghost()
+                                            .label("返回工作区")
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.controller.return_to_workspace();
+                                            })),
+                                    )
                                     .child(
                                         Button::new("auto-refresh-btn")
                                             .outline()
@@ -401,11 +513,10 @@ impl Render for AutomationView {
                                             } else {
                                                 "新建自动化"
                                             })
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.state.editor_open = !this.state.editor_open;
                                                 if this.state.editor_open {
-                                                    this.state.form =
-                                                        AutomationFormState::default();
+                                                    this.reset_editor_inputs(window, cx);
                                                 }
                                                 cx.notify();
                                             })),
@@ -413,25 +524,22 @@ impl Render for AutomationView {
                             ),
                     )
                     .when_some(self.feedback.clone(), |col, (msg, is_err)| {
-                        col.child(
-                            div()
-                                .px_3p5()
-                                .py_2()
-                                .rounded_xl()
-                                .bg(if is_err {
-                                    p.danger.soft.to_hsla()
-                                } else {
-                                    p.success.soft.to_hsla()
-                                })
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_err {
-                                    p.danger.text.to_hsla()
-                                } else {
-                                    p.success.text.to_hsla()
-                                })
-                                .child(msg),
-                        )
+                        col.child(inline_banner(
+                            if is_err {
+                                InlineBannerTone::Danger
+                            } else {
+                                InlineBannerTone::Success
+                            },
+                            msg,
+                            &tokens,
+                        ))
+                    })
+                    .when_some(self.state.error.clone(), |col, err| {
+                        col.child(inline_banner(
+                            InlineBannerTone::Danger,
+                            format!("加载自动化规则失败：{err}"),
+                            &tokens,
+                        ))
                     })
                     .when(self.state.editor_open, |col| {
                         let action_segment = recessed_segment_track(&tokens)
@@ -519,9 +627,17 @@ impl Render for AutomationView {
                                 &tokens,
                             ));
                             rows.push(settings_field_row(
-                                "Gitee Access Token",
-                                Some("可选，私有仓库填写，保存后绝不回显".into()),
-                                Input::new(&self.gitee_token_input).into_any_element(),
+                                "Gitee 私人令牌 (Personal Access Token)",
+                                Some(if is_editing {
+                                    "编辑时留空保持已存令牌不变，填写则覆盖（保存后绝不回显）"
+                                        .into()
+                                } else {
+                                    "新建 Gitee 规则必填，用于调用 Gitee API（保存后绝不回显）"
+                                        .into()
+                                }),
+                                Input::new(&self.gitee_token_input)
+                                    .mask_toggle()
+                                    .into_any_element(),
                                 &tokens,
                             ));
                         } else {
@@ -545,7 +661,7 @@ impl Render for AutomationView {
                             ));
                         }
 
-                        let group_title = if self.state.form.editing_id.is_some() {
+                        let group_title = if is_editing {
                             "编辑自动化规则"
                         } else {
                             "新建自动化规则"
@@ -559,8 +675,10 @@ impl Render for AutomationView {
                                     f.child(
                                         div()
                                             .p_3()
-                                            .rounded_xl()
+                                            .rounded(px(r.card))
                                             .bg(sunken)
+                                            .border_1()
+                                            .border_color(border)
                                             .text_xs()
                                             .text_color(muted)
                                             .child(format!("预览结果：{preview}")),
@@ -584,43 +702,61 @@ impl Render for AutomationView {
                                                 .primary()
                                                 .disabled(self.busy)
                                                 .label("保存规则")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.submit_form(cx);
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.submit_form(window, cx);
                                                 })),
                                         ),
                                 ),
                         )
                     })
-                    .when(self.state.rules.is_empty() && !self.state.loading, |col| {
-                        col.child(empty_state(
-                            icon(LucideIcon::Clock, IconSize::Md, tertiary).into_any_element(),
-                            "暂无自动化规则",
-                            None,
-                            &tokens,
-                        ))
-                    })
+                    .when(
+                        self.state.rules.is_empty()
+                            && !self.state.loading
+                            && self.state.error.is_none(),
+                        |col| {
+                            col.child(empty_state(
+                                icon(LucideIcon::Clock, IconSize::Md, tertiary).into_any_element(),
+                                "暂无自动化规则",
+                                None,
+                                &tokens,
+                            ))
+                        },
+                    )
                     .children(self.state.rules.iter().map(|rule| {
                         let rule_clone = rule.clone();
                         let id_run = rule.id.clone();
+                        let id_hist = rule.id.clone();
                         let id_toggle = rule.id.clone();
                         let id_del = rule.id.clone();
+                        let id_confirm = rule.id.clone();
                         let next_enabled = !rule.enabled;
+                        let is_history_open =
+                            self.state.history_rule_id.as_deref() == Some(rule.id.as_str());
+                        let is_confirming_del =
+                            self.confirm_delete_rule_id.as_deref() == Some(rule.id.as_str());
+                        let next_run_str = rule
+                            .next_at
+                            .map(format_automation_timestamp_zh)
+                            .filter(|s| !s.is_empty());
 
                         v_flex()
                             .p_4()
-                            .rounded_xl()
+                            .rounded(px(r.panel))
                             .bg(card_bg)
                             .border_1()
                             .border_color(border)
+                            .shadow(dark_specular_shadows(is_dark))
                             .gap_2()
                             .child(
                                 h_flex()
                                     .justify_between()
                                     .items_center()
+                                    .gap_2()
                                     .child(
                                         h_flex()
                                             .gap_2()
                                             .items_center()
+                                            .flex_wrap()
                                             .child(
                                                 div()
                                                     .text_sm()
@@ -645,11 +781,28 @@ impl Render for AutomationView {
                                                 } else {
                                                     None
                                                 },
-                                            )),
+                                            ))
+                                            .when(rule.running, |row| {
+                                                row.child(status_pill(
+                                                    "运行中",
+                                                    p.info.soft.to_hsla(),
+                                                    p.info.text.to_hsla(),
+                                                    Some(p.info.raw.to_hsla()),
+                                                ))
+                                            })
+                                            .when_some(next_run_str, |row, next_str| {
+                                                row.child(status_pill(
+                                                    format!("下次 {next_str}"),
+                                                    sunken,
+                                                    muted,
+                                                    None,
+                                                ))
+                                            }),
                                     )
                                     .child(
                                         h_flex()
                                             .gap_1()
+                                            .items_center()
                                             .child(
                                                 Button::new(SharedString::from(format!(
                                                     "auto-run-{}",
@@ -661,6 +814,19 @@ impl Render for AutomationView {
                                                 .label("立即运行")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.run_rule_now(id_run.clone(), cx);
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "auto-hist-{}",
+                                                    rule.id
+                                                )))
+                                                .small()
+                                                .when(is_history_open, |b| b.outline())
+                                                .when(!is_history_open, |b| b.ghost())
+                                                .label("历史")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_rule_history(id_hist.clone(), cx);
                                                 })),
                                             )
                                             .child(
@@ -697,18 +863,49 @@ impl Render for AutomationView {
                                                     );
                                                 })),
                                             )
-                                            .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "auto-del-{}",
-                                                    rule.id
-                                                )))
-                                                .small()
-                                                .ghost()
-                                                .label("删除")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.delete_rule(id_del.clone(), cx);
-                                                })),
-                                            ),
+                                            .when(!is_confirming_del, |row| {
+                                                row.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "auto-del-{}",
+                                                        rule.id
+                                                    )))
+                                                    .small()
+                                                    .ghost()
+                                                    .label("删除")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.confirm_delete_rule_id =
+                                                            Some(id_confirm.clone());
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                            })
+                                            .when(is_confirming_del, |row| {
+                                                row.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "auto-del-ok-{}",
+                                                        rule.id
+                                                    )))
+                                                    .small()
+                                                    .danger()
+                                                    .label("确认删除？")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.delete_rule(id_del.clone(), cx);
+                                                    })),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "auto-del-cancel-{}",
+                                                        rule.id
+                                                    )))
+                                                    .small()
+                                                    .ghost()
+                                                    .label("取消")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.confirm_delete_rule_id = None;
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                            }),
                                     ),
                             )
                             .child(div().text_xs().text_color(muted).child(format!(
@@ -716,11 +913,149 @@ impl Render for AutomationView {
                                 rule.action_kind.label(),
                                 rule.schedule_summary
                             )))
+                            .when_some(rule.attention.clone(), |card, attn| {
+                                card.child(inline_banner(InlineBannerTone::Warning, attn, &tokens))
+                            })
                             .when_some(rule.last_run.clone(), |card, run| {
-                                card.child(div().text_xs().text_color(tertiary).child(format!(
-                                    "上次运行 [{} / {}]：{}",
-                                    run.trigger, run.status, run.summary
-                                )))
+                                let trig_zh = format_automation_trigger_zh(&run.trigger);
+                                let status_zh = format_automation_status_zh(&run.status);
+                                let ts = format_automation_timestamp_zh(run.at);
+                                let meta = if ts.is_empty() {
+                                    format!("上次运行 [{trig_zh} / {status_zh}]：{}", run.summary)
+                                } else {
+                                    format!(
+                                        "上次运行 [{trig_zh} / {status_zh} · {ts}]：{}",
+                                        run.summary
+                                    )
+                                };
+                                card.child(div().text_xs().text_color(tertiary).child(meta))
+                            })
+                            .when(is_history_open, |card| {
+                                card.child(
+                                    v_flex()
+                                        .mt_1()
+                                        .p_3()
+                                        .rounded(px(r.card))
+                                        .bg(sunken)
+                                        .border_1()
+                                        .border_color(border)
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(fg)
+                                                        .child("运行历史"),
+                                                )
+                                                .child(
+                                                    div().text_xs().text_color(tertiary).child(
+                                                        format!(
+                                                            "{} 条记录",
+                                                            self.state.history_runs.len()
+                                                        ),
+                                                    ),
+                                                ),
+                                        )
+                                        .when(self.history_loading, |box_| {
+                                            box_.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(tertiary)
+                                                    .child("正在加载运行历史…"),
+                                            )
+                                        })
+                                        .when_some(self.history_error.clone(), |box_, err| {
+                                            box_.child(inline_banner(
+                                                InlineBannerTone::Danger,
+                                                format!("加载历史失败：{err}"),
+                                                &tokens,
+                                            ))
+                                        })
+                                        .when(
+                                            !self.history_loading
+                                                && self.history_error.is_none()
+                                                && self.state.history_runs.is_empty(),
+                                            |box_| {
+                                                box_.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(tertiary)
+                                                        .child("暂无运行记录"),
+                                                )
+                                            },
+                                        )
+                                        .children(self.state.history_runs.iter().map(|run| {
+                                            let trig_zh =
+                                                format_automation_trigger_zh(&run.trigger);
+                                            let status_zh =
+                                                format_automation_status_zh(&run.status);
+                                            let is_failed = matches!(
+                                                run.status.trim().to_ascii_lowercase().as_str(),
+                                                "error" | "failed" | "failure"
+                                            );
+                                            let ts = format_automation_timestamp_zh(run.at);
+                                            v_flex()
+                                                .pt_2()
+                                                .border_t_1()
+                                                .border_color(border)
+                                                .gap_1()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .flex_wrap()
+                                                        .child(status_pill(
+                                                            status_zh.to_string(),
+                                                            if is_failed {
+                                                                p.danger.soft.to_hsla()
+                                                            } else {
+                                                                p.success.soft.to_hsla()
+                                                            },
+                                                            if is_failed {
+                                                                p.danger.text.to_hsla()
+                                                            } else {
+                                                                p.success.text.to_hsla()
+                                                            },
+                                                            None,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(tertiary)
+                                                                .child(if ts.is_empty() {
+                                                                    trig_zh.to_string()
+                                                                } else {
+                                                                    format!("{trig_zh} · {ts}")
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(fg)
+                                                                .child(run.summary.clone()),
+                                                        ),
+                                                )
+                                                .when_some(
+                                                    run.text
+                                                        .as_deref()
+                                                        .map(str::trim)
+                                                        .filter(|t| !t.is_empty())
+                                                        .map(ToString::to_string),
+                                                    |row, text| {
+                                                        row.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(muted)
+                                                                .child(text),
+                                                        )
+                                                    },
+                                                )
+                                        })),
+                                )
                             })
                     })),
             )

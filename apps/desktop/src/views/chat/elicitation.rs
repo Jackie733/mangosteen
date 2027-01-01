@@ -33,6 +33,70 @@ pub enum ApprovalRiskTone {
     Danger,
 }
 
+/// Checks whether `word` appears in `hay_lower` on ASCII word boundaries
+/// (neither preceded nor followed by an ASCII alphanumeric character).
+fn contains_ascii_word(hay_lower: &str, word: &str) -> bool {
+    let bytes = hay_lower.as_bytes();
+    let wlen = word.len();
+    let mut start = 0usize;
+    while let Some(rel) = hay_lower[start..].find(word) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_idx = idx + wlen;
+        let after_ok = after_idx >= bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Checks whether `remove` appears on word boundaries in a destructive context
+/// (ignoring benign editing phrases like `"remove trailing spaces"`, `"remove unused imports"`).
+fn contains_destructive_remove(hay_lower: &str) -> bool {
+    const BENIGN_FOLLOWUPS: &[&str] = &[
+        "trailing",
+        "whitespace",
+        "space",
+        "spaces",
+        "blank",
+        "empty",
+        "unused",
+        "comment",
+        "comments",
+        "import",
+        "imports",
+        "debug",
+        "warning",
+        "warnings",
+        "duplicate",
+        "extra",
+    ];
+    let bytes = hay_lower.as_bytes();
+    let word = "remove";
+    let wlen = word.len();
+    let mut start = 0usize;
+    while let Some(rel) = hay_lower[start..].find(word) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_idx = idx + wlen;
+        let after_ok = after_idx >= bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            let next_word = hay_lower[after_idx..]
+                .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("");
+            if !BENIGN_FOLLOWUPS.contains(&next_word) {
+                return true;
+            }
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 /// Detects whether a pending elicitation carries elevated risk (secret inputs or destructive keywords).
 #[must_use]
 pub fn detect_approval_risk(item: &PendingElicitationItem) -> ApprovalRiskTone {
@@ -44,8 +108,7 @@ pub fn detect_approval_risk(item: &PendingElicitationItem) -> ApprovalRiskTone {
         item.server_name.as_deref().unwrap_or(""),
         item.message
     );
-    let lower = hay.to_ascii_lowercase();
-    const KEYWORDS: &[&str] = &[
+    const CJK_KEYWORDS: &[&str] = &[
         "删除",
         "清理",
         "强制",
@@ -54,8 +117,19 @@ pub fn detect_approval_risk(item: &PendingElicitationItem) -> ApprovalRiskTone {
         "重置",
         "高风险",
         "危险",
+    ];
+    if CJK_KEYWORDS.iter().any(|kw| hay.contains(kw)) {
+        return ApprovalRiskTone::Danger;
+    }
+
+    let lower = hay.to_ascii_lowercase();
+    const PHRASE_KEYWORDS: &[&str] = &["rm -rf", "push --force", "--hard"];
+    if PHRASE_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        return ApprovalRiskTone::Danger;
+    }
+
+    const ASCII_WORD_KEYWORDS: &[&str] = &[
         "delete",
-        "remove",
         "force",
         "drop",
         "reset",
@@ -63,11 +137,12 @@ pub fn detect_approval_risk(item: &PendingElicitationItem) -> ApprovalRiskTone {
         "destroy",
         "purge",
         "wipe",
-        "rm -rf",
-        "push --force",
-        "--hard",
     ];
-    if KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+    if ASCII_WORD_KEYWORDS
+        .iter()
+        .any(|kw| contains_ascii_word(&lower, kw))
+        || contains_destructive_remove(&lower)
+    {
         ApprovalRiskTone::Danger
     } else {
         ApprovalRiskTone::Info
@@ -368,10 +443,31 @@ impl ElicitationCardModel {
         content
     }
 
+    /// Returns raw unmasked draft string suitable for seeding a text/number input widget.
+    #[must_use]
+    pub fn initial_input_text(&self, key: &str) -> String {
+        let Some(draft) = self.drafts.get(key) else {
+            return String::new();
+        };
+        match &draft.value {
+            Some(ElicitationValue::String(s)) => s.clone(),
+            Some(ElicitationValue::Int(n)) => n.to_string(),
+            Some(ElicitationValue::Number(v)) => v.to_string(),
+            _ => String::new(),
+        }
+    }
+
     /// Validates current drafts via `mgs_core::elicitation::validate_elicitation_response_content`.
     #[must_use]
     pub fn validate(&self) -> ElicitationValidationResult {
         if self.is_url_mode() {
+            if self.safe_url().is_none() {
+                return ElicitationValidationResult {
+                    ok: false,
+                    error: Some("无效或不安全的授权链接（仅支持 http/https）".to_string()),
+                    field_errors: None,
+                };
+            }
             return ElicitationValidationResult {
                 ok: true,
                 error: None,
@@ -473,7 +569,7 @@ impl ElicitationCardModel {
     }
 
     /// Builds an [`AnswerElicitationRequest`] suitable for `DesktopAppController::answer_elicitation`.
-    /// Validates form drafts on `Accept` (returning `Err(validation)` when invalid).
+    /// Validates form drafts (and safe URL in URL mode) on `Accept`, returning `Err(validation)` when invalid.
     pub fn to_answer_request(
         &self,
         profile_id: Option<String>,
@@ -485,18 +581,22 @@ impl ElicitationCardModel {
             ElicitationAction::Cancel => "cancel",
         };
 
-        let content_value = if action == ElicitationAction::Accept && !self.is_url_mode() {
+        let content_value = if action == ElicitationAction::Accept {
             let validation = self.validate();
             if !validation.ok {
                 return Err(validation);
             }
-            let content = self.build_response_content();
-            if content.is_empty() && self.item.fields.is_empty() {
+            if self.is_url_mode() {
                 None
             } else {
-                serde_json::to_value(content)
-                    .ok()
-                    .filter(|v| !matches!(v, Value::Null))
+                let content = self.build_response_content();
+                if content.is_empty() && self.item.fields.is_empty() {
+                    None
+                } else {
+                    serde_json::to_value(content)
+                        .ok()
+                        .filter(|v| !matches!(v, Value::Null))
+                }
             }
         } else {
             None

@@ -1,6 +1,6 @@
 //! GPUI Action Modals:
 //! - [`TaskDeliveryDialog`]: squash/merge, branch commit, push, PR create/sync, AI suggestion,
-//!   cascade fast-forward results.
+//!   worktree sync, clickable PR link, and localized cascade fast-forward results.
 //! - [`TaskRewindDialog`]: rewind preview (files/commits/messages affected), mode selector,
 //!   execute, and undo durable backup.
 //! - [`TaskHandoffDialog`]: handoff (`base` / `current_branch` / `current_state`) to 0%-context task.
@@ -8,15 +8,20 @@
 
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_protocol::{CascadeSyncStatus, TaskRewindMode};
 
 use crate::state::DesktopAppController;
-use crate::theme::ui_kit::floating_shadows;
+use crate::theme::ui_kit::{
+    IconSize, InlineBannerTone, checkbox_row, current_tokens, format_display_path, icon,
+    inline_banner, modal_dialog_shell_with_header_action, native_icon_button,
+    recessed_segment_item, recessed_segment_track, status_pill,
+};
 
 use super::model::{
     DeliveryActionMode, DeliveryDialogForm, DeliveryMergeStrategy, HandoffDialogForm,
@@ -24,6 +29,16 @@ use super::model::{
 };
 
 pub type ModalCloseCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
+
+fn cascade_status_label(status: CascadeSyncStatus) -> &'static str {
+    match status {
+        CascadeSyncStatus::Synced => "已同步",
+        CascadeSyncStatus::UpToDate => "已是最新",
+        CascadeSyncStatus::Drifted => "存在偏移",
+        CascadeSyncStatus::Conflict => "存在冲突",
+        CascadeSyncStatus::Error => "同步失败",
+    }
+}
 
 // ============================================================================
 // TaskDeliveryDialog
@@ -35,13 +50,24 @@ pub struct TaskDeliveryDialog {
     project_id: String,
     task_id: String,
     form: DeliveryDialogForm,
+    focus_handle: FocusHandle,
     subject_input: Entity<InputState>,
     body_input: Entity<TextareaState>,
     pr_body_input: Entity<TextareaState>,
     pr_base_input: Entity<InputState>,
+    syncing_worktree: bool,
     on_close: Option<ModalCloseCallback>,
     _subs: Vec<Subscription>,
-    _task: Option<Task<()>>,
+    _context_task: Option<Task<()>>,
+    _suggest_task: Option<Task<()>>,
+    _submit_task: Option<Task<()>>,
+    _sync_task: Option<Task<()>>,
+}
+
+impl Focusable for TaskDeliveryDialog {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl TaskDeliveryDialog {
@@ -57,6 +83,7 @@ impl TaskDeliveryDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let form = DeliveryDialogForm::new(mode);
+        let focus_handle = cx.focus_handle();
         let subject_input = cx.new(|cx| InputState::new(window, cx).placeholder("提交 / PR 标题"));
         let body_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -77,10 +104,17 @@ impl TaskDeliveryDialog {
         let s1 = cx.subscribe_in(
             &subject_input,
             window,
-            |this, st, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
+            |this, st, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Change => {
                     this.form.subject = st.read(cx).value().to_string();
                 }
+                InputEvent::PressEnter { .. } => {
+                    this.form.subject = st.read(cx).value().to_string();
+                    if !this.form.submitting && !this.form.suggesting && !this.syncing_worktree {
+                        this.submit(cx);
+                    }
+                }
+                _ => {}
             },
         );
         let s2 = cx.subscribe_in(&body_input, window, |this, st, ev: &InputEvent, _, cx| {
@@ -100,12 +134,29 @@ impl TaskDeliveryDialog {
         let s4 = cx.subscribe_in(
             &pr_base_input,
             window,
-            |this, st, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
+            |this, st, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Change => {
                     this.form.pr_base_branch = st.read(cx).value().to_string();
                 }
+                InputEvent::PressEnter { .. } => {
+                    this.form.pr_base_branch = st.read(cx).value().to_string();
+                    if !this.form.submitting && !this.form.suggesting && !this.syncing_worktree {
+                        this.submit(cx);
+                    }
+                }
+                _ => {}
             },
         );
+
+        if matches!(
+            mode,
+            DeliveryActionMode::Merge | DeliveryActionMode::Commit | DeliveryActionMode::Pr
+        ) {
+            let input_focus = subject_input.read(cx).focus_handle(cx);
+            window.focus(&input_focus, cx);
+        } else {
+            window.focus(&focus_handle, cx);
+        }
 
         let mut dlg = Self {
             controller,
@@ -113,13 +164,18 @@ impl TaskDeliveryDialog {
             project_id,
             task_id,
             form,
+            focus_handle,
             subject_input,
             body_input,
             pr_body_input,
             pr_base_input,
+            syncing_worktree: false,
             on_close,
             _subs: vec![s1, s2, s3, s4],
-            _task: None,
+            _context_task: None,
+            _suggest_task: None,
+            _submit_task: None,
+            _sync_task: None,
         };
         dlg.load_context(window, cx);
         dlg
@@ -155,7 +211,45 @@ impl TaskDeliveryDialog {
                 }
             });
         });
-        self._task = Some(task);
+        self._context_task = Some(task);
+    }
+
+    fn sync_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.syncing_worktree || self.form.submitting {
+            return;
+        }
+        let controller = Arc::clone(&self.controller);
+        let pid = self.profile_id.clone();
+        let proj = self.project_id.clone();
+        let tid = self.task_id.clone();
+
+        self.syncing_worktree = true;
+        self.form.submit_error = None;
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let ctrl = Arc::clone(&controller);
+            let res = controller
+                .local_hub()
+                .run_on_hub(async move { ctrl.sync_worktree(pid.as_deref(), &proj, &tid).await })
+                .await
+                .and_then(|inner| inner);
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.syncing_worktree = false;
+                match res {
+                    Ok(_) => {
+                        this.form.success_notice = Some("已同步主干最新提交".to_string());
+                        this.load_context(window, cx);
+                    }
+                    Err(err) => {
+                        this.form.submit_error = Some(format!("同步主干失败: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._sync_task = Some(task);
     }
 
     fn run_ai_suggest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -198,7 +292,7 @@ impl TaskDeliveryDialog {
                 cx.notify();
             });
         });
-        self._task = Some(task);
+        self._suggest_task = Some(task);
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -259,10 +353,13 @@ impl TaskDeliveryDialog {
                 cx.notify();
             });
         });
-        self._task = Some(task);
+        self._submit_task = Some(task);
     }
 
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.submitting {
+            return;
+        }
         if let Some(cb) = &self.on_close {
             cb(window, cx);
         }
@@ -271,369 +368,456 @@ impl TaskDeliveryDialog {
 
 impl Render for TaskDeliveryDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let bg = theme.popover;
-        let sunken = theme.secondary;
-        let muted = theme.muted_foreground;
-        let fg = theme.foreground;
-        let green = theme.green;
-        let red = theme.red;
-        let warning = theme.warning;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let r = tokens.radius;
+        let border = p.border.to_hsla();
+        let sunken = p.surface_sunken.to_hsla();
+        let fg = p.text_primary.to_hsla();
+        let muted = p.text_secondary.to_hsla();
+        let tertiary = p.text_tertiary.to_hsla();
+        let success_text = p.success.text.to_hsla();
+        let warning_text = p.warning.text.to_hsla();
+        let danger_text = p.danger.text.to_hsla();
 
         let mode = self.form.mode;
-        let busy = self.form.submitting || self.form.suggesting;
+        let busy = self.form.submitting || self.form.suggesting || self.syncing_worktree;
+        let source_branch = self
+            .form
+            .source_branch
+            .as_deref()
+            .unwrap_or("worktree")
+            .to_string();
+        let target_branch = self
+            .form
+            .target_branch
+            .as_deref()
+            .unwrap_or("main")
+            .to_string();
 
-        v_flex()
-            .w(px(560.0))
-            .max_w_full()
-            .max_h(px(660.0))
-            .rounded_2xl()
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .shadow(floating_shadows(theme.is_dark()))
-            .overflow_hidden()
-            // Header
+        let header_close = native_icon_button("delivery-dlg-close", 28.0, false, &tokens)
+            .when(!self.form.submitting, |btn| {
+                btn.on_click(cx.listener(|this, _, window, cx| {
+                    this.close(window, cx);
+                }))
+            })
+            .when(self.form.submitting, |btn| btn.opacity(0.45))
+            .child(icon(LucideIcon::X, IconSize::Sm, muted))
+            .into_any_element();
+
+        let mode_track = recessed_segment_track(&tokens)
+            .w_full()
+            .flex_wrap()
+            .children(
+                [
+                    DeliveryActionMode::Merge,
+                    DeliveryActionMode::Commit,
+                    DeliveryActionMode::Pr,
+                    DeliveryActionMode::Push,
+                    DeliveryActionMode::SyncPr,
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(ix, m)| {
+                    recessed_segment_item(("delivery-mode-tab", ix), m.label(), mode == m, &tokens)
+                        .flex_1()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.form.mode = m;
+                            this.form.submit_error = None;
+                            cx.notify();
+                        }))
+                }),
+            );
+
+        let body = v_flex()
+            .id("delivery-dlg-body")
+            .w_full()
+            .max_h(px(520.0))
+            .overflow_y_scroll()
+            .p_4()
+            .gap_3()
+            // Mode switcher track
+            .child(mode_track)
+            // Branch summary + Sync with main CTA
             .child(
                 h_flex()
-                    .w_full()
-                    .px_5()
-                    .py_3p5()
-                    .border_b_1()
-                    .border_color(border)
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("任务交付 · {}", mode.label())),
-                    )
-                    .child(
-                        Button::new("delivery-dlg-close")
-                            .small()
-                            .ghost()
-                            .disabled(self.form.submitting)
-                            .label("关闭")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close(window, cx);
-                            })),
-                    ),
-            )
-            // Mode Switcher Row
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_4()
+                    .px_3()
                     .py_2()
-                    .gap_1()
+                    .gap_2()
+                    .rounded(px(r.card))
                     .bg(sunken)
-                    .border_b_1()
+                    .border_1()
                     .border_color(border)
-                    .flex_wrap()
-                    .children(
-                        [
-                            DeliveryActionMode::Merge,
-                            DeliveryActionMode::Commit,
-                            DeliveryActionMode::Pr,
-                            DeliveryActionMode::Push,
-                            DeliveryActionMode::SyncPr,
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(ix, m)| {
-                            Button::new(("delivery-mode-tab", ix))
-                                .small()
-                                .when_else(mode == m, |b| b.primary(), |b| b.ghost())
-                                .label(m.label())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.form.mode = m;
-                                    this.form.submit_error = None;
-                                    cx.notify();
-                                }))
-                        }),
-                    ),
-            )
-            // Body
-            .child(
-                v_flex()
-                    .id("delivery-dlg-body")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p_4()
-                    .gap_3()
-                    // Branch summary
+                    .items_center()
+                    .justify_between()
                     .child(
                         h_flex()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(sunken)
-                            .border_1()
-                            .border_color(border)
-                            .justify_between()
-                            .text_xs()
-                            .child(div().text_color(fg).child(format!(
-                                "{} → {}",
-                                self.form.source_branch.as_deref().unwrap_or("worktree"),
-                                self.form.target_branch.as_deref().unwrap_or("main")
-                            )))
-                            .when(self.form.behind_commits > 0, |r| {
-                                r.child(
-                                    div().text_color(warning).child(format!(
-                                        "落后主干 {} 提交",
-                                        self.form.behind_commits
-                                    )),
-                                )
-                            }),
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(icon(LucideIcon::GitBranch, IconSize::Xs, tertiary))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .truncate()
+                                    .child(format!("{source_branch} → {target_branch}")),
+                            ),
                     )
-                    // Dirty target warning
-                    .when(
-                        mode == DeliveryActionMode::Merge && self.form.target_worktree_dirty,
-                        |col| {
-                            col.child(div().text_xs().text_color(warning).child(format!(
-                                "目标工作区存在 {} 个未提交改动，暂无法直接合入。",
-                                self.form.target_worktree_dirty_files
-                            )))
-                        },
-                    )
-                    // Strategy toggle for Merge
-                    .when(mode == DeliveryActionMode::Merge, |col| {
-                        col.child(
+                    .when(self.form.behind_commits > 0, |row| {
+                        row.child(
                             h_flex()
                                 .items_center()
-                                .gap_2()
-                                .child(div().text_xs().text_color(muted).child("合入策略："))
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .child(status_pill(
+                                    format!("落后 {} 提交", self.form.behind_commits),
+                                    p.warning.soft.to_hsla(),
+                                    warning_text,
+                                    None,
+                                ))
                                 .child(
-                                    Button::new("delivery-strat-squash")
+                                    Button::new("delivery-sync-main")
                                         .small()
-                                        .when_else(
-                                            self.form.strategy == DeliveryMergeStrategy::Squash,
-                                            |b| b.primary(),
-                                            |b| b.outline(),
-                                        )
-                                        .label("Squash Merge")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.form.strategy = DeliveryMergeStrategy::Squash;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("delivery-strat-merge")
-                                        .small()
-                                        .when_else(
-                                            self.form.strategy == DeliveryMergeStrategy::Merge,
-                                            |b| b.primary(),
-                                            |b| b.outline(),
-                                        )
-                                        .label("Standard Merge")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.form.strategy = DeliveryMergeStrategy::Merge;
-                                            cx.notify();
+                                        .outline()
+                                        .disabled(busy)
+                                        .label(if self.syncing_worktree {
+                                            "同步中…"
+                                        } else {
+                                            "同步主干"
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.sync_worktree(window, cx);
                                         })),
                                 ),
                         )
-                    })
-                    // Inputs for Merge / Commit / PR
-                    .when(
-                        matches!(
-                            mode,
-                            DeliveryActionMode::Merge
-                                | DeliveryActionMode::Commit
-                                | DeliveryActionMode::Pr
-                        ),
-                        |col| {
-                            col.child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(div().text_xs().text_color(muted).child("标题"))
-                                            .child(
-                                                Button::new("delivery-ai-suggest")
-                                                    .small()
-                                                    .outline()
-                                                    .disabled(busy)
-                                                    .label(if self.form.suggesting {
-                                                        "AI 生成中…"
-                                                    } else if self.form.suggest_done {
-                                                        "重新 AI 生成摘要"
-                                                    } else {
-                                                        "AI 生成交付摘要"
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.run_ai_suggest(window, cx);
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(Input::new(&self.subject_input)),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(div().text_xs().text_color(muted).child("提交正文"))
-                                    .child(Textarea::new(&self.body_input)),
-                            )
-                        },
-                    )
-                    .when(mode == DeliveryActionMode::Pr, |col| {
-                        col.child(
-                            v_flex()
-                                .gap_1()
-                                .child(div().text_xs().text_color(muted).child("PR 目标分支"))
-                                .child(Input::new(&self.pr_base_input)),
-                        )
+                    }),
+            )
+            // Clickable PR link when available
+            .when_some(self.form.pr_url.clone(), |col, pr_url| {
+                let open_url = pr_url.clone();
+                let pr_label = match self.form.pr_number {
+                    Some(num) => format!("关联 PR #{num}"),
+                    None => "关联 PR 链接".to_string(),
+                };
+                col.child(
+                    h_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .rounded(px(r.card))
+                        .bg(p.info.soft.to_hsla())
+                        .border_1()
+                        .border_color(border)
+                        .items_center()
+                        .justify_between()
                         .child(
                             v_flex()
-                                .gap_1()
-                                .child(div().text_xs().text_color(muted).child("PR 描述正文"))
-                                .child(Textarea::new(&self.pr_body_input)),
-                        )
-                    })
-                    // Checkboxes
-                    .when(
-                        matches!(mode, DeliveryActionMode::Merge | DeliveryActionMode::Commit)
-                            && self.form.has_origin_remote,
-                        |col| {
-                            col.child(
-                                Button::new("delivery-toggle-push")
-                                    .small()
-                                    .ghost()
-                                    .label(format!(
-                                        "{} 完成后自动推送到 origin",
-                                        if self.form.push_after_merge {
-                                            "[✓]"
-                                        } else {
-                                            "[ ]"
-                                        }
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.form.push_after_merge = !this.form.push_after_merge;
-                                        cx.notify();
-                                    })),
-                            )
-                        },
-                    )
-                    .when(mode == DeliveryActionMode::Commit, |col| {
-                        col.child(
-                            Button::new("delivery-toggle-release-commit")
-                                .small()
-                                .ghost()
-                                .label(format!(
-                                    "{} 提交后释放本地 Worktree",
-                                    if self.form.release_after_commit {
-                                        "[✓]"
-                                    } else {
-                                        "[ ]"
-                                    }
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.form.release_after_commit =
-                                        !this.form.release_after_commit;
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(mode == DeliveryActionMode::Pr, |col| {
-                        col.child(
-                            Button::new("delivery-toggle-release-pr")
-                                .small()
-                                .ghost()
-                                .label(format!(
-                                    "{} 推送后释放本地 Worktree",
-                                    if self.form.release_after_pr {
-                                        "[✓]"
-                                    } else {
-                                        "[ ]"
-                                    }
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.form.release_after_pr = !this.form.release_after_pr;
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    // Cascade Fast-Forward Results
-                    .when(!self.form.cascade_results.is_empty(), |col| {
-                        col.child(
-                            v_flex()
-                                .p_2()
-                                .gap_1()
-                                .rounded_md()
-                                .bg(sunken)
-                                .border_1()
-                                .border_color(border)
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("级联快进同步结果 (Cascade Fast-Forward)"),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.info.text.to_hsla())
+                                        .child(pr_label),
                                 )
-                                .children(self.form.cascade_results.iter().map(|c| {
-                                    let status_color =
-                                        match c.status {
-                                            CascadeSyncStatus::Synced
-                                            | CascadeSyncStatus::UpToDate => green,
-                                            CascadeSyncStatus::Drifted => warning,
-                                            CascadeSyncStatus::Conflict
-                                            | CascadeSyncStatus::Error => red,
-                                        };
-                                    h_flex()
-                                        .justify_between()
-                                        .text_xs()
-                                        .child(div().text_color(fg).child(c.task_id.clone()))
-                                        .child(div().text_color(status_color).child(format!(
-                                            "{:?} (behind {})",
-                                            c.status, c.behind_count
-                                        )))
-                                })),
+                                .child(div().text_xs().text_color(muted).truncate().child(pr_url)),
                         )
-                    })
-                    .when_some(self.form.submit_error.clone(), |col, err| {
-                        col.child(div().text_xs().text_color(red).child(err))
-                    })
-                    .when_some(self.form.success_notice.clone(), |col, ok| {
-                        col.child(div().text_xs().text_color(green).child(ok))
-                    }),
+                        .child(
+                            Button::new("delivery-open-pr-url")
+                                .small()
+                                .outline()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(icon(LucideIcon::ExternalLink, IconSize::Xs, fg))
+                                        .child("打开 PR"),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    cx.open_url(&open_url);
+                                }),
+                        ),
+                )
+            })
+            // Dirty target warning
+            .when(
+                mode == DeliveryActionMode::Merge && self.form.target_worktree_dirty,
+                |col| {
+                    col.child(inline_banner(
+                        InlineBannerTone::Warning,
+                        format!(
+                            "目标工作区存在 {} 个未提交改动，暂无法直接合入。",
+                            self.form.target_worktree_dirty_files
+                        ),
+                        &tokens,
+                    ))
+                },
             )
-            // Footer
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(border)
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("delivery-cancel")
-                            .ghost()
-                            .disabled(self.form.submitting)
-                            .label("取消")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close(window, cx);
-                            })),
+            // Strategy switcher for Merge
+            .when(mode == DeliveryActionMode::Merge, |col| {
+                col.child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_xs().text_color(muted).child("合入策略"))
+                        .child(
+                            recessed_segment_track(&tokens)
+                                .child(
+                                    recessed_segment_item(
+                                        "delivery-strat-squash",
+                                        "Squash Merge",
+                                        self.form.strategy == DeliveryMergeStrategy::Squash,
+                                        &tokens,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.form.strategy = DeliveryMergeStrategy::Squash;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    recessed_segment_item(
+                                        "delivery-strat-merge",
+                                        "Standard Merge",
+                                        self.form.strategy == DeliveryMergeStrategy::Merge,
+                                        &tokens,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.form.strategy = DeliveryMergeStrategy::Merge;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+            })
+            // Inputs for Merge / Commit / PR
+            .when(
+                matches!(
+                    mode,
+                    DeliveryActionMode::Merge | DeliveryActionMode::Commit | DeliveryActionMode::Pr
+                ),
+                |col| {
+                    col.child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(div().text_xs().text_color(muted).child("标题"))
+                                    .child(
+                                        Button::new("delivery-ai-suggest")
+                                            .small()
+                                            .outline()
+                                            .disabled(busy)
+                                            .label(if self.form.suggesting {
+                                                "AI 生成中…"
+                                            } else if self.form.suggest_done {
+                                                "重新 AI 生成摘要"
+                                            } else {
+                                                "AI 生成交付摘要"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.run_ai_suggest(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(Input::new(&self.subject_input)),
                     )
                     .child(
-                        Button::new("delivery-submit")
-                            .primary()
-                            .disabled(busy)
-                            .label(if self.form.submitting {
-                                "执行中…"
-                            } else {
-                                "确认执行"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit(cx);
-                            })),
-                    ),
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child("提交正文"))
+                            .child(Textarea::new(&self.body_input)),
+                    )
+                },
             )
+            .when(mode == DeliveryActionMode::Pr, |col| {
+                col.child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().text_color(muted).child("PR 目标分支"))
+                        .child(Input::new(&self.pr_base_input)),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().text_color(muted).child("PR 描述正文"))
+                        .child(Textarea::new(&self.pr_body_input)),
+                )
+            })
+            // Native vector checkboxes
+            .when(
+                matches!(mode, DeliveryActionMode::Merge | DeliveryActionMode::Commit)
+                    && self.form.has_origin_remote,
+                |col| {
+                    col.child(
+                        checkbox_row(
+                            "delivery-toggle-push",
+                            self.form.push_after_merge,
+                            "完成后自动推送到 origin",
+                            None,
+                            &tokens,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.form.push_after_merge = !this.form.push_after_merge;
+                            cx.notify();
+                        })),
+                    )
+                },
+            )
+            .when(mode == DeliveryActionMode::Commit, |col| {
+                col.child(
+                    checkbox_row(
+                        "delivery-toggle-release-commit",
+                        self.form.release_after_commit,
+                        "提交后释放本地 Worktree",
+                        None,
+                        &tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.form.release_after_commit = !this.form.release_after_commit;
+                        cx.notify();
+                    })),
+                )
+            })
+            .when(mode == DeliveryActionMode::Pr, |col| {
+                col.child(
+                    checkbox_row(
+                        "delivery-toggle-release-pr",
+                        self.form.release_after_pr,
+                        "推送后释放本地 Worktree",
+                        None,
+                        &tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.form.release_after_pr = !this.form.release_after_pr;
+                        cx.notify();
+                    })),
+                )
+            })
+            // Cascade Fast-Forward Results (localized, no Debug formatting)
+            .when(!self.form.cascade_results.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_1p5()
+                        .rounded(px(r.card))
+                        .bg(sunken)
+                        .border_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child("级联快进同步结果"),
+                        )
+                        .children(self.form.cascade_results.iter().map(|c| {
+                            let (pill_bg, pill_fg) = match c.status {
+                                CascadeSyncStatus::Synced | CascadeSyncStatus::UpToDate => {
+                                    (p.success.soft.to_hsla(), success_text)
+                                }
+                                CascadeSyncStatus::Drifted => {
+                                    (p.warning.soft.to_hsla(), warning_text)
+                                }
+                                CascadeSyncStatus::Conflict | CascadeSyncStatus::Error => {
+                                    (p.danger.soft.to_hsla(), danger_text)
+                                }
+                            };
+                            let status_text = if c.behind_count > 0 {
+                                format!(
+                                    "{}（落后 {} 提交）",
+                                    cascade_status_label(c.status),
+                                    c.behind_count
+                                )
+                            } else {
+                                cascade_status_label(c.status).to_string()
+                            };
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(fg)
+                                        .truncate()
+                                        .child(c.task_id.clone()),
+                                )
+                                .child(status_pill(status_text, pill_bg, pill_fg, None))
+                        })),
+                )
+            })
+            .when_some(self.form.submit_error.clone(), |col, err| {
+                col.child(inline_banner(InlineBannerTone::Danger, err, &tokens))
+            })
+            .when_some(self.form.success_notice.clone(), |col, ok| {
+                col.child(inline_banner(InlineBannerTone::Success, ok, &tokens))
+            })
+            .into_any_element();
+
+        let footer = h_flex()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(
+                Button::new("delivery-cancel")
+                    .ghost()
+                    .disabled(self.form.submitting)
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("delivery-submit")
+                    .primary()
+                    .disabled(busy)
+                    .label(if self.form.submitting {
+                        "执行中…"
+                    } else {
+                        "确认执行"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.submit(cx);
+                    })),
+            )
+            .into_any_element();
+
+        modal_dialog_shell_with_header_action(
+            "mgs-delivery-modal",
+            580.0,
+            format!("任务交付 · {}", mode.label()),
+            Some(SharedString::from(format!(
+                "{source_branch} → {target_branch}"
+            ))),
+            Some(header_close),
+            body,
+            Some(footer),
+            &tokens,
+        )
+        .max_h(px(680.0))
+        .track_focus(&self.focus_handle)
+        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            if ev.keystroke.key.as_str() == "escape" {
+                cx.stop_propagation();
+                this.close(window, cx);
+            }
+        }))
     }
 }
 
@@ -647,11 +831,19 @@ pub struct TaskRewindDialog {
     project_id: String,
     task_id: String,
     form: RewindDialogForm,
+    focus_handle: FocusHandle,
     on_close: Option<ModalCloseCallback>,
     _task: Option<Task<()>>,
 }
 
+impl Focusable for TaskRewindDialog {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl TaskRewindDialog {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         controller: Arc<DesktopAppController>,
         profile_id: Option<String>,
@@ -659,15 +851,19 @@ impl TaskRewindDialog {
         task_id: String,
         message_id: Option<String>,
         on_close: Option<ModalCloseCallback>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let form = RewindDialogForm::for_message(message_id.unwrap_or_default(), "");
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let mut dlg = Self {
             controller,
             profile_id,
             project_id,
             task_id,
             form,
+            focus_handle,
             on_close,
             _task: None,
         };
@@ -841,267 +1037,343 @@ impl TaskRewindDialog {
         });
         self._task = Some(task);
     }
+
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.submitting || self.form.undoing {
+            return;
+        }
+        if let Some(cb) = &self.on_close {
+            cb(window, cx);
+        }
+    }
 }
 
 impl Render for TaskRewindDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let bg = theme.popover;
-        let sunken = theme.secondary;
-        let muted = theme.muted_foreground;
-        let fg = theme.foreground;
-        let green = theme.green;
-        let red = theme.red;
-        let warning = theme.warning;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let r = tokens.radius;
+        let border = p.border.to_hsla();
+        let sunken = p.surface_sunken.to_hsla();
+        let hover_bg = p.accent.to_hsla();
+        let fg = p.text_primary.to_hsla();
+        let muted = p.text_secondary.to_hsla();
+        let tertiary = p.text_tertiary.to_hsla();
+        let brand = p.brand.to_hsla();
+        let brand_soft = p.brand_soft.to_hsla();
 
         let mode = self.form.mode;
         let can_restore = self.form.can_restore_code_or_plan();
+        let busy = self.form.submitting || self.form.undoing;
 
-        v_flex()
-            .w(px(520.0))
-            .max_w_full()
-            .rounded_2xl()
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .shadow(floating_shadows(theme.is_dark()))
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_5()
-                    .py_3p5()
-                    .border_b_1()
-                    .border_color(border)
-                    .justify_between()
-                    .items_center()
-                    .child(
+        let header_close = native_icon_button("rewind-close", 28.0, false, &tokens)
+            .when(!busy, |btn| {
+                btn.on_click(cx.listener(|this, _, window, cx| {
+                    this.close(window, cx);
+                }))
+            })
+            .when(busy, |btn| btn.opacity(0.45))
+            .child(icon(LucideIcon::X, IconSize::Sm, muted))
+            .into_any_element();
+
+        let mode_track = recessed_segment_track(&tokens).w_full().children(
+            [
+                (TaskRewindMode::ConversationAndCode, "对话与代码", true),
+                (TaskRewindMode::ConversationOnly, "仅回退对话", true),
+                (TaskRewindMode::CodeOnly, "仅恢复代码", can_restore),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (m, label, enabled))| {
+                recessed_segment_item(("rewind-mode", ix), label, mode == m, &tokens)
+                    .flex_1()
+                    .when(!enabled, |el| el.opacity(0.45))
+                    .when(enabled, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.form.mode = m;
+                            cx.notify();
+                        }))
+                    })
+            }),
+        );
+
+        let body = v_flex()
+            .id("rewind-dlg-body")
+            .w_full()
+            .max_h(px(520.0))
+            .overflow_y_scroll()
+            .p_4()
+            .gap_3()
+            .when(!self.form.checkpoints.is_empty(), |col| {
+                let selected_mid = self.form.message_id.clone();
+                col.child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("选择要回退到的对话节点（最新在前）"),
+                        )
+                        .child(
+                            v_flex()
+                                .id("rewind-checkpoint-list")
+                                .max_h(px(160.0))
+                                .overflow_y_scroll()
+                                .gap_1()
+                                .children(self.form.checkpoints.iter().enumerate().map(
+                                    |(ix, cp)| {
+                                        let active = selected_mid == cp.message_id;
+                                        let mid = cp.message_id.clone();
+                                        let (badge_label, badge_bg, badge_fg) =
+                                            if cp.has_git_checkpoint {
+                                                (
+                                                    "代码+对话",
+                                                    p.info.soft.to_hsla(),
+                                                    p.info.text.to_hsla(),
+                                                )
+                                            } else {
+                                                ("对话", sunken, muted)
+                                            };
+                                        h_flex()
+                                            .id(("rewind-cp-opt", ix))
+                                            .w_full()
+                                            .px_2p5()
+                                            .py_2()
+                                            .gap_2()
+                                            .rounded(px(r.card))
+                                            .items_center()
+                                            .bg(if active { brand_soft } else { sunken })
+                                            .border_1()
+                                            .border_color(if active { brand } else { border })
+                                            .when(!active && !busy, move |el| {
+                                                el.hover(move |s| s.bg(hover_bg))
+                                            })
+                                            .when(busy, |el| el.opacity(0.6))
+                                            .when(!busy, |el| {
+                                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_checkpoint(&mid, cx);
+                                                }))
+                                            })
+                                            .child(status_pill(
+                                                badge_label,
+                                                badge_bg,
+                                                badge_fg,
+                                                None,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_weight(if active {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(fg)
+                                                    .truncate()
+                                                    .child(cp.snippet.clone()),
+                                            )
+                                    },
+                                )),
+                        ),
+                )
+            })
+            .when(
+                self.form.checkpoints.is_empty()
+                    && !self.form.loading
+                    && !self.form.has_target_message(),
+                |col| {
+                    col.child(
                         div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("回退检查点"),
+                            .p_3()
+                            .rounded(px(r.card))
+                            .bg(sunken)
+                            .border_1()
+                            .border_color(border)
+                            .text_xs()
+                            .text_color(muted)
+                            .child("当前任务暂无可回退的用户消息节点。"),
                     )
-                    .child(
-                        Button::new("rewind-close")
-                            .small()
-                            .ghost()
-                            .label("关闭")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(cb) = &this.on_close {
-                                    cb(window, cx);
-                                }
-                            })),
-                    ),
+                },
             )
+            .when(
+                self.form.checkpoints.is_empty() && !self.form.message_snippet.is_empty(),
+                |col| {
+                    col.child(
+                        div()
+                            .p_2p5()
+                            .rounded(px(r.card))
+                            .bg(sunken)
+                            .border_1()
+                            .border_color(border)
+                            .text_xs()
+                            .text_color(fg)
+                            .child(self.form.message_snippet.clone()),
+                    )
+                },
+            )
+            // Mode selector
             .child(
                 v_flex()
-                    .p_4()
-                    .gap_3()
-                    .when(!self.form.checkpoints.is_empty(), |col| {
-                        let selected_mid = self.form.message_id.clone();
-                        col.child(
-                            v_flex()
-                                .gap_1()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child("回退模式"))
+                    .child(mode_track),
+            )
+            // Loading indicator
+            .when(self.form.loading, |col| {
+                col.child(inline_banner(
+                    InlineBannerTone::Info,
+                    "正在加载检查点与回退影响预览…",
+                    &tokens,
+                ))
+            })
+            // Preview box
+            .when_some(self.form.preview.clone(), |col, preview| {
+                let total_files = preview.affected_files.len();
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(r.card))
+                        .bg(sunken)
+                        .border_1()
+                        .border_color(border)
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .flex_wrap()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .child(format!("将撤回 {} 条消息", preview.messages_to_remove))
+                                .child(format!(
+                                    "影响 {} 个文件 (+{} -{})",
+                                    preview.diff_stats.files_changed,
+                                    preview.diff_stats.additions,
+                                    preview.diff_stats.deletions
+                                )),
+                        )
+                        .children(preview.affected_files.iter().take(6).map(|f| {
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("选择要回退到的对话节点（最新在前）"),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(fg)
+                                        .truncate()
+                                        .child(format!("[{}] {}", f.status, f.path)),
                                 )
                                 .child(
-                                    v_flex()
-                                        .id("rewind-checkpoint-list")
-                                        .max_h(px(140.0))
-                                        .overflow_y_scroll()
-                                        .gap_1()
-                                        .children(self.form.checkpoints.iter().enumerate().map(
-                                            |(ix, cp)| {
-                                                let active = selected_mid == cp.message_id;
-                                                let mid = cp.message_id.clone();
-                                                let badge = if cp.has_git_checkpoint {
-                                                    "[代码+对话] "
-                                                } else {
-                                                    "[对话] "
-                                                };
-                                                Button::new(("rewind-cp-opt", ix))
-                                                    .small()
-                                                    .disabled(self.form.submitting)
-                                                    .when_else(
-                                                        active,
-                                                        |b| b.primary(),
-                                                        |b| b.outline(),
-                                                    )
-                                                    .label(format!("{badge}{}", cp.snippet))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.select_checkpoint(&mid, cx);
-                                                    }))
-                                            },
-                                        )),
-                                ),
-                        )
-                    })
-                    .when(
-                        self.form.checkpoints.is_empty()
-                            && !self.form.loading
-                            && !self.form.has_target_message(),
-                        |col| {
-                            col.child(
-                                div()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(sunken)
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("当前任务暂无可回退的用户消息节点。"),
-                            )
-                        },
-                    )
-                    .when(
-                        self.form.checkpoints.is_empty() && !self.form.message_snippet.is_empty(),
-                        |col| {
-                            col.child(
-                                div()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(sunken)
-                                    .text_xs()
-                                    .text_color(fg)
-                                    .child(self.form.message_snippet.clone()),
-                            )
-                        },
-                    )
-                    // Mode selector
-                    .child(
-                        h_flex().gap_1p5().flex_wrap().children(
-                            [
-                                (TaskRewindMode::ConversationAndCode, "对话与代码"),
-                                (TaskRewindMode::ConversationOnly, "仅回退对话"),
-                                (TaskRewindMode::CodeOnly, "仅恢复代码"),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(ix, (m, label))| {
-                                Button::new(("rewind-mode", ix))
-                                    .small()
-                                    .disabled(m == TaskRewindMode::CodeOnly && !can_restore)
-                                    .when_else(mode == m, |b| b.primary(), |b| b.outline())
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.form.mode = m;
-                                        cx.notify();
-                                    }))
-                            }),
-                        ),
-                    )
-                    // Preview box
-                    .when_some(self.form.preview.clone(), |col, preview| {
-                        col.child(
-                            v_flex()
-                                .p_3()
-                                .gap_2()
-                                .rounded_md()
-                                .bg(sunken)
-                                .border_1()
-                                .border_color(border)
-                                .child(
-                                    h_flex()
-                                        .gap_3()
-                                        .text_xs()
-                                        .child(format!(
-                                            "将撤回 {} 条消息",
-                                            preview.messages_to_remove
-                                        ))
-                                        .child(format!(
-                                            "影响 {} 个文件 (+{} -{})",
-                                            preview.diff_stats.files_changed,
-                                            preview.diff_stats.additions,
-                                            preview.diff_stats.deletions
-                                        )),
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(tertiary)
+                                        .child(format!("+{} -{}", f.additions, f.deletions)),
                                 )
-                                .children(preview.affected_files.iter().take(6).map(|f| {
-                                    h_flex()
-                                        .justify_between()
-                                        .text_xs()
-                                        .child(
-                                            div()
-                                                .text_color(fg)
-                                                .child(format!("[{}] {}", f.status, f.path)),
-                                        )
-                                        .child(
-                                            div().text_color(muted).child(format!(
-                                                "+{} -{}",
-                                                f.additions, f.deletions
-                                            )),
-                                        )
-                                }))
-                                .when(preview.has_delivery || preview.has_open_pr, |box_| {
-                                    box_.child(
-                                        div().text_xs().text_color(warning).child(
-                                            "提示：仅回退本地状态，不影响已合入提交或远端 PR",
-                                        ),
-                                    )
-                                }),
-                        )
+                        }))
+                        .when(total_files > 6, |box_| {
+                            box_.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(tertiary)
+                                    .child(format!("…等共 {total_files} 个文件")),
+                            )
+                        })
+                        .when(preview.has_delivery || preview.has_open_pr, |box_| {
+                            box_.child(inline_banner(
+                                InlineBannerTone::Warning,
+                                "提示：仅回退本地状态，不影响已合入提交或远端 PR",
+                                &tokens,
+                            ))
+                        }),
+                )
+            })
+            .when_some(self.form.error.clone(), |col, err| {
+                col.child(inline_banner(InlineBannerTone::Danger, err, &tokens))
+            })
+            .when_some(self.form.success_notice.clone(), |col, ok| {
+                col.child(inline_banner(InlineBannerTone::Success, ok, &tokens))
+            })
+            .into_any_element();
+
+        let footer = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                Button::new("rewind-undo-backup")
+                    .outline()
+                    .disabled(!self.form.can_undo() || self.form.undoing || self.form.submitting)
+                    .label(if self.form.undoing {
+                        "恢复备份中…"
+                    } else {
+                        "撤销上次回退 (恢复备份)"
                     })
-                    .when_some(self.form.error.clone(), |col, err| {
-                        col.child(div().text_xs().text_color(red).child(err))
-                    })
-                    .when_some(self.form.success_notice.clone(), |col, ok| {
-                        col.child(div().text_xs().text_color(green).child(ok))
-                    }),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.undo_backup(cx);
+                    })),
             )
             .child(
                 h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(border)
-                    .justify_between()
+                    .items_center()
+                    .gap_2()
                     .child(
-                        Button::new("rewind-undo-backup")
-                            .outline()
-                            .disabled(self.form.undoing || self.form.submitting)
-                            .label(if self.form.undoing {
-                                "恢复备份中…"
-                            } else {
-                                "撤销上次回退 (恢复备份)"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.undo_backup(cx);
+                        Button::new("rewind-cancel")
+                            .ghost()
+                            .disabled(busy)
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close(window, cx);
                             })),
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(Button::new("rewind-cancel").ghost().label("取消").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    if let Some(cb) = &this.on_close {
-                                        cb(window, cx);
-                                    }
-                                }),
-                            ))
-                            .child(
-                                Button::new("rewind-confirm")
-                                    .primary()
-                                    .disabled(
-                                        self.form.submitting
-                                            || self.form.loading
-                                            || !self.form.has_target_message()
-                                            || self.form.is_task_busy,
-                                    )
-                                    .label(if self.form.submitting {
-                                        "回退中…"
-                                    } else {
-                                        "确认回退"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.execute(cx);
-                                    })),
-                            ),
+                        Button::new("rewind-confirm")
+                            .danger()
+                            .disabled(
+                                self.form.submitting
+                                    || self.form.undoing
+                                    || self.form.loading
+                                    || !self.form.has_target_message()
+                                    || self.form.is_task_busy,
+                            )
+                            .label(if self.form.submitting {
+                                "回退中…"
+                            } else {
+                                "确认回退"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.execute(cx);
+                            })),
                     ),
             )
+            .into_any_element();
+
+        modal_dialog_shell_with_header_action(
+            "mgs-rewind-modal",
+            560.0,
+            "回退检查点",
+            Some(SharedString::from(
+                "回退前会自动创建可恢复备份，支持一键撤销",
+            )),
+            Some(header_close),
+            body,
+            Some(footer),
+            &tokens,
+        )
+        .max_h(px(680.0))
+        .track_focus(&self.focus_handle)
+        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            if ev.keystroke.key.as_str() == "escape" {
+                cx.stop_propagation();
+                this.close(window, cx);
+            }
+        }))
     }
 }
 
@@ -1115,12 +1387,19 @@ pub struct TaskHandoffDialog {
     project_id: String,
     task_id: String,
     form: HandoffDialogForm,
+    focus_handle: FocusHandle,
     title_input: Entity<InputState>,
     goal_input: Entity<TextareaState>,
     brief_input: Entity<TextareaState>,
     on_close: Option<ModalCloseCallback>,
     _subs: Vec<Subscription>,
     _task: Option<Task<()>>,
+}
+
+impl Focusable for TaskHandoffDialog {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl TaskHandoffDialog {
@@ -1136,6 +1415,7 @@ impl TaskHandoffDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let form = HandoffDialogForm::for_task(&task_id, &source_title);
+        let focus_handle = cx.focus_handle();
         let initial_title = form.title.clone();
         let title_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("新任务标题");
@@ -1153,11 +1433,22 @@ impl TaskHandoffDialog {
                 .placeholder("交接简报 Markdown…")
         });
 
-        let s1 = cx.subscribe_in(&title_input, window, |this, st, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.form.title = st.read(cx).value().to_string();
-            }
-        });
+        let s1 = cx.subscribe_in(
+            &title_input,
+            window,
+            |this, st, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    this.form.title = st.read(cx).value().to_string();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.form.title = st.read(cx).value().to_string();
+                    if !this.form.submitting && !this.form.loading {
+                        this.submit(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
         let s2 = cx.subscribe_in(&goal_input, window, |this, st, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.form.goal = st.read(cx).value().to_string();
@@ -1169,12 +1460,16 @@ impl TaskHandoffDialog {
             }
         });
 
+        let title_focus = title_input.read(cx).focus_handle(cx);
+        window.focus(&title_focus, cx);
+
         let mut dlg = Self {
             controller,
             profile_id,
             project_id,
             task_id,
             form,
+            focus_handle,
             title_input,
             goal_input,
             brief_input,
@@ -1269,194 +1564,185 @@ impl TaskHandoffDialog {
         });
         self._task = Some(task);
     }
+
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.submitting {
+            return;
+        }
+        if let Some(cb) = &self.on_close {
+            cb(window, cx);
+        }
+    }
 }
 
 impl Render for TaskHandoffDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let bg = theme.popover;
-        let muted = theme.muted_foreground;
-        let red = theme.red;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let muted = p.text_secondary.to_hsla();
 
         let origin = self.form.origin_mode;
 
-        v_flex()
-            .w(px(560.0))
-            .max_w_full()
-            .max_h(px(660.0))
-            .rounded_2xl()
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .shadow(floating_shadows(theme.is_dark()))
-            .overflow_hidden()
+        let header_close = native_icon_button("handoff-close", 28.0, false, &tokens)
+            .when(!self.form.submitting, |btn| {
+                btn.on_click(cx.listener(|this, _, window, cx| {
+                    this.close(window, cx);
+                }))
+            })
+            .when(self.form.submitting, |btn| btn.opacity(0.45))
+            .child(icon(LucideIcon::X, IconSize::Sm, muted))
+            .into_any_element();
+
+        let origin_track = recessed_segment_track(&tokens).w_full().children(
+            [
+                (HandoffOriginMode::Base, true),
+                (
+                    HandoffOriginMode::CurrentBranch,
+                    self.form.is_git_repo && self.form.can_carry_current_branch,
+                ),
+                (
+                    HandoffOriginMode::CurrentState,
+                    self.form.is_git_repo && self.form.can_carry_current_state,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (m, enabled))| {
+                recessed_segment_item(("handoff-origin", ix), m.label(), origin == m, &tokens)
+                    .flex_1()
+                    .when(!enabled, |el| el.opacity(0.45))
+                    .when(enabled, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.form.set_origin_mode(m);
+                            cx.notify();
+                        }))
+                    })
+            }),
+        );
+
+        let body = v_flex()
+            .id("handoff-dlg-body")
+            .w_full()
+            .max_h(px(520.0))
+            .overflow_y_scroll()
+            .p_4()
+            .gap_3()
+            .when(self.form.loading, |col| {
+                col.child(inline_banner(
+                    InlineBannerTone::Info,
+                    "正在生成交接简报与代码起点信息…",
+                    &tokens,
+                ))
+            })
             .child(
-                h_flex()
-                    .w_full()
-                    .px_5()
-                    .py_3p5()
-                    .border_b_1()
-                    .border_color(border)
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("交接至新任务"),
-                    )
-                    .child(
-                        Button::new("handoff-close")
-                            .small()
-                            .ghost()
-                            .label("关闭")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(cb) = &this.on_close {
-                                    cb(window, cx);
-                                }
-                            })),
-                    ),
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child("新任务标题"))
+                    .child(Input::new(&self.title_input)),
             )
             .child(
                 v_flex()
-                    .id("handoff-dlg-body")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p_4()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("新任务标题"))
-                            .child(Input::new(&self.title_input)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("下一步目标"))
-                            .child(Textarea::new(&self.goal_input)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1p5()
-                            .child(div().text_xs().text_color(muted).child("代码起点"))
-                            .child(
-                                h_flex().gap_1p5().flex_wrap().children(
-                                    [
-                                        (HandoffOriginMode::Base, true),
-                                        (
-                                            HandoffOriginMode::CurrentBranch,
-                                            self.form.is_git_repo
-                                                && self.form.can_carry_current_branch,
-                                        ),
-                                        (
-                                            HandoffOriginMode::CurrentState,
-                                            self.form.is_git_repo
-                                                && self.form.can_carry_current_state,
-                                        ),
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(
-                                        |(ix, (m, enabled))| {
-                                            Button::new(("handoff-origin", ix))
-                                                .small()
-                                                .disabled(!enabled)
-                                                .when_else(
-                                                    origin == m,
-                                                    |b| b.primary(),
-                                                    |b| b.outline(),
-                                                )
-                                                .label(m.label())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let _ = this.form.set_origin_mode(m);
-                                                    cx.notify();
-                                                }))
-                                        },
-                                    ),
-                                ),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("交接简报"))
-                            .child(Textarea::new(&self.brief_input)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .when(self.form.has_plan, |row| {
-                                row.child(
-                                    Button::new("handoff-copy-plan")
-                                        .small()
-                                        .ghost()
-                                        .label(format!(
-                                            "{} 携带 plan.md",
-                                            if self.form.copy_plan { "[✓]" } else { "[ ]" }
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.form.copy_plan = !this.form.copy_plan;
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("handoff-run-now")
-                                    .small()
-                                    .ghost()
-                                    .label(format!(
-                                        "{} 创建后立即执行",
-                                        if self.form.run_immediately {
-                                            "[✓]"
-                                        } else {
-                                            "[ ]"
-                                        }
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.form.run_immediately = !this.form.run_immediately;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when_some(self.form.error.clone(), |col, err| {
-                        col.child(div().text_xs().text_color(red).child(err))
-                    }),
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child("下一步目标"))
+                    .child(Textarea::new(&self.goal_input)),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(border)
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("handoff-cancel")
-                            .ghost()
-                            .label("取消")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(cb) = &this.on_close {
-                                    cb(window, cx);
-                                }
+                v_flex()
+                    .gap_1p5()
+                    .child(div().text_xs().text_color(muted).child("代码起点"))
+                    .child(origin_track),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child("交接简报"))
+                    .child(Textarea::new(&self.brief_input)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .when(self.form.has_plan, |col| {
+                        col.child(
+                            checkbox_row(
+                                "handoff-copy-plan",
+                                self.form.copy_plan,
+                                "携带 plan.md",
+                                None,
+                                &tokens,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.form.copy_plan = !this.form.copy_plan;
+                                cx.notify();
                             })),
-                    )
+                        )
+                    })
                     .child(
-                        Button::new("handoff-submit")
-                            .primary()
-                            .disabled(self.form.submitting || self.form.loading)
-                            .label(if self.form.submitting {
-                                "创建中…"
-                            } else {
-                                "创建交接任务"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit(window, cx);
-                            })),
+                        checkbox_row(
+                            "handoff-run-now",
+                            self.form.run_immediately,
+                            "创建后立即执行",
+                            None,
+                            &tokens,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.form.run_immediately = !this.form.run_immediately;
+                            cx.notify();
+                        })),
                     ),
             )
+            .when_some(self.form.error.clone(), |col, err| {
+                col.child(inline_banner(InlineBannerTone::Danger, err, &tokens))
+            })
+            .into_any_element();
+
+        let footer = h_flex()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(
+                Button::new("handoff-cancel")
+                    .ghost()
+                    .disabled(self.form.submitting)
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("handoff-submit")
+                    .primary()
+                    .disabled(self.form.submitting || self.form.loading)
+                    .label(if self.form.submitting {
+                        "创建中…"
+                    } else {
+                        "创建交接任务"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit(window, cx);
+                    })),
+            )
+            .into_any_element();
+
+        modal_dialog_shell_with_header_action(
+            "mgs-handoff-modal",
+            580.0,
+            "交接至新任务",
+            Some(SharedString::from(
+                "以全新 0% 上下文延续当前任务进度与交接简报",
+            )),
+            Some(header_close),
+            body,
+            Some(footer),
+            &tokens,
+        )
+        .max_h(px(680.0))
+        .track_focus(&self.focus_handle)
+        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            if ev.keystroke.key.as_str() == "escape" {
+                cx.stop_propagation();
+                this.close(window, cx);
+            }
+        }))
     }
 }
 
@@ -1469,11 +1755,18 @@ pub struct TaskPromoteDialog {
     profile_id: Option<String>,
     task_id: String,
     form: PromoteDialogForm,
+    focus_handle: FocusHandle,
     title_input: Entity<InputState>,
     prompt_input: Entity<TextareaState>,
     on_close: Option<ModalCloseCallback>,
     _subs: Vec<Subscription>,
     _task: Option<Task<()>>,
+}
+
+impl Focusable for TaskPromoteDialog {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl TaskPromoteDialog {
@@ -1505,6 +1798,7 @@ impl TaskPromoteDialog {
             .collect();
 
         let form = PromoteDialogForm::for_task(&task_id, &source_title, projects);
+        let focus_handle = cx.focus_handle();
         let initial_title = form.title.clone();
         let title_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("目标项目中的任务标题");
@@ -1517,22 +1811,37 @@ impl TaskPromoteDialog {
                 .placeholder("转入后的首条指令（可选）")
         });
 
-        let s1 = cx.subscribe_in(&title_input, window, |this, st, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.form.title = st.read(cx).value().to_string();
-            }
-        });
+        let s1 = cx.subscribe_in(
+            &title_input,
+            window,
+            |this, st, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    this.form.title = st.read(cx).value().to_string();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.form.title = st.read(cx).value().to_string();
+                    if !this.form.submitting && this.form.selected_project().is_some() {
+                        this.submit(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
         let s2 = cx.subscribe_in(&prompt_input, window, |this, st, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.form.initial_prompt = st.read(cx).value().to_string();
             }
         });
 
+        let title_focus = title_input.read(cx).focus_handle(cx);
+        window.focus(&title_focus, cx);
+
         Self {
             controller,
             profile_id,
             task_id,
             form,
+            focus_handle,
             title_input,
             prompt_input,
             on_close,
@@ -1603,198 +1912,262 @@ impl TaskPromoteDialog {
         });
         self._task = Some(task);
     }
+
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.submitting {
+            return;
+        }
+        if let Some(cb) = &self.on_close {
+            cb(window, cx);
+        }
+    }
 }
 
 impl Render for TaskPromoteDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let bg = theme.popover;
-        let sunken = theme.secondary;
-        let muted = theme.muted_foreground;
-        let red = theme.red;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let r = tokens.radius;
+        let border = p.border.to_hsla();
+        let sunken = p.surface_sunken.to_hsla();
+        let hover_bg = p.accent.to_hsla();
+        let fg = p.text_primary.to_hsla();
+        let muted = p.text_secondary.to_hsla();
+        let tertiary = p.text_tertiary.to_hsla();
+        let brand = p.brand.to_hsla();
+        let brand_soft = p.brand_soft.to_hsla();
 
         let selected_id = self.form.target_project_id.clone();
+        let close_source_blocked = self.form.close_source_blocked_reason();
 
-        v_flex()
-            .w(px(520.0))
-            .max_w_full()
-            .rounded_2xl()
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .shadow(floating_shadows(theme.is_dark()))
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_5()
-                    .py_3p5()
-                    .border_b_1()
-                    .border_color(border)
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("转入代码项目"),
-                    )
-                    .child(
-                        Button::new("promote-close")
-                            .small()
-                            .ghost()
-                            .label("关闭")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(cb) = &this.on_close {
-                                    cb(window, cx);
-                                }
-                            })),
-                    ),
-            )
+        let header_close = native_icon_button("promote-close", 28.0, false, &tokens)
+            .when(!self.form.submitting, |btn| {
+                btn.on_click(cx.listener(|this, _, window, cx| {
+                    this.close(window, cx);
+                }))
+            })
+            .when(self.form.submitting, |btn| btn.opacity(0.45))
+            .child(icon(LucideIcon::X, IconSize::Sm, muted))
+            .into_any_element();
+
+        let body = v_flex()
+            .id("promote-dlg-body")
+            .w_full()
+            .max_h(px(520.0))
+            .overflow_y_scroll()
+            .p_4()
+            .gap_3()
             .child(
                 v_flex()
-                    .p_4()
-                    .gap_3()
-                    .child(
+                    .gap_1p5()
+                    .child(div().text_xs().text_color(muted).child("选择目标项目"))
+                    .child(if self.form.projects.is_empty() {
+                        div()
+                            .p_3()
+                            .rounded(px(r.card))
+                            .bg(sunken)
+                            .border_1()
+                            .border_color(border)
+                            .text_xs()
+                            .text_color(muted)
+                            .child("暂无可转入的项目，请先在侧边栏添加本地或远端项目。")
+                            .into_any_element()
+                    } else {
                         v_flex()
+                            .id("promote-proj-list")
+                            .max_h(px(180.0))
+                            .overflow_y_scroll()
                             .gap_1p5()
-                            .child(div().text_xs().text_color(muted).child("选择目标项目"))
-                            .child(if self.form.projects.is_empty() {
-                                div()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(sunken)
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("暂无可转入的项目，请先在侧边栏添加本地或远端项目。")
-                                    .into_any_element()
-                            } else {
+                            .children(self.form.projects.iter().enumerate().map(|(ix, proj)| {
+                                let active = selected_id.as_deref() == Some(proj.id.as_str());
+                                let pid = proj.id.clone();
+                                let display_path = format_display_path(&proj.root);
+                                let node_label = proj
+                                    .node_name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string);
                                 v_flex()
-                                    .id("promote-proj-list")
-                                    .max_h(px(160.0))
-                                    .overflow_y_scroll()
-                                    .gap_1()
-                                    .children(self.form.projects.iter().enumerate().map(
-                                        |(ix, proj)| {
-                                            let active =
-                                                selected_id.as_deref() == Some(proj.id.as_str());
-                                            let pid = proj.id.clone();
-                                            Button::new(("promote-proj-opt", ix))
-                                                .small()
-                                                .disabled(!proj.online)
-                                                .when_else(active, |b| b.primary(), |b| b.outline())
-                                                .label(format!(
-                                                    "{} ({}){}",
-                                                    proj.name,
-                                                    proj.root,
-                                                    if proj.online { "" } else { " · 离线" }
-                                                ))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.form.select_project(&pid);
-                                                    cx.notify();
-                                                }))
-                                        },
-                                    ))
-                                    .into_any_element()
-                            }),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("任务标题"))
-                            .child(Input::new(&self.title_input)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .when(
-                                self.form.selected_project().is_some_and(|p| p.is_git_repo),
-                                |row| {
-                                    row.child(
-                                        Button::new("promote-wt-toggle")
-                                            .small()
-                                            .ghost()
-                                            .label(format!(
-                                                "{} 独立 Git Worktree",
-                                                if self.form.use_worktree {
-                                                    "[✓]"
-                                                } else {
-                                                    "[ ]"
-                                                }
-                                            ))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.form.use_worktree = !this.form.use_worktree;
-                                                cx.notify();
-                                            })),
-                                    )
-                                },
-                            )
-                            .when(!self.form.source_closed, |row| {
-                                row.child(
-                                    Button::new("promote-close-src-toggle")
-                                        .small()
-                                        .ghost()
-                                        .disabled(self.form.close_source_blocked_reason().is_some())
-                                        .label(format!(
-                                            "{} 转入后关闭原会话",
-                                            if self.form.effective_close_source() {
-                                                "[✓]"
-                                            } else {
-                                                "[ ]"
-                                            }
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.form.close_source = !this.form.close_source;
+                                    .id(("promote-proj-opt", ix))
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .gap_0p5()
+                                    .rounded(px(r.card))
+                                    .bg(if active { brand_soft } else { sunken })
+                                    .border_1()
+                                    .border_color(if active { brand } else { border })
+                                    .when(!proj.online, |el| el.opacity(0.5))
+                                    .when(proj.online && !active, move |el| {
+                                        el.hover(move |s| s.bg(hover_bg))
+                                    })
+                                    .when(proj.online, |el| {
+                                        el.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.form.select_project(&pid);
                                             cx.notify();
-                                        })),
-                                )
-                            }),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("首条指令（可选）"))
-                            .child(Textarea::new(&self.prompt_input)),
-                    )
-                    .when_some(self.form.error.clone(), |col, err| {
-                        col.child(div().text_xs().text_color(red).child(err))
+                                        }))
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_weight(if active {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(fg)
+                                                    .truncate()
+                                                    .child(proj.name.clone()),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .flex_shrink_0()
+                                                    .when_some(node_label, |row, node| {
+                                                        row.child(status_pill(
+                                                            node,
+                                                            p.surface_paper.to_hsla(),
+                                                            muted,
+                                                            None,
+                                                        ))
+                                                    })
+                                                    .when(!proj.online, |row| {
+                                                        row.child(status_pill(
+                                                            "离线",
+                                                            p.warning.soft.to_hsla(),
+                                                            p.warning.text.to_hsla(),
+                                                            None,
+                                                        ))
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(tertiary)
+                                            .truncate()
+                                            .child(display_path),
+                                    )
+                            }))
+                            .into_any_element()
                     }),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(border)
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("promote-cancel")
-                            .ghost()
-                            .label("取消")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(cb) = &this.on_close {
-                                    cb(window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("promote-submit")
-                            .primary()
-                            .disabled(
-                                self.form.submitting || self.form.selected_project().is_none(),
-                            )
-                            .label(if self.form.submitting {
-                                "转入中…"
-                            } else {
-                                "确认转入项目"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit(window, cx);
-                            })),
-                    ),
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child("任务标题"))
+                    .child(Input::new(&self.title_input)),
             )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .when(
+                        self.form.selected_project().is_some_and(|p| p.is_git_repo),
+                        |col| {
+                            col.child(
+                                checkbox_row(
+                                    "promote-wt-toggle",
+                                    self.form.use_worktree,
+                                    "独立 Git Worktree",
+                                    None,
+                                    &tokens,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.form.use_worktree = !this.form.use_worktree;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        },
+                    )
+                    .when(!self.form.source_closed, |col| {
+                        let is_blocked = close_source_blocked.is_some();
+                        col.child(
+                            checkbox_row(
+                                "promote-close-src-toggle",
+                                self.form.effective_close_source(),
+                                "转入后关闭原会话",
+                                close_source_blocked.map(SharedString::from),
+                                &tokens,
+                            )
+                            .when(is_blocked, |el| el.opacity(0.55))
+                            .when(!is_blocked, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.form.close_source = !this.form.close_source;
+                                    cx.notify();
+                                }))
+                            }),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child("首条指令（可选）"))
+                    .child(Textarea::new(&self.prompt_input)),
+            )
+            .when_some(self.form.error.clone(), |col, err| {
+                col.child(inline_banner(InlineBannerTone::Danger, err, &tokens))
+            })
+            .into_any_element();
+
+        let footer = h_flex()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(
+                Button::new("promote-cancel")
+                    .ghost()
+                    .disabled(self.form.submitting)
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("promote-submit")
+                    .primary()
+                    .disabled(self.form.submitting || self.form.selected_project().is_none())
+                    .label(if self.form.submitting {
+                        "转入中…"
+                    } else {
+                        "确认转入项目"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit(window, cx);
+                    })),
+            )
+            .into_any_element();
+
+        modal_dialog_shell_with_header_action(
+            "mgs-promote-modal",
+            560.0,
+            "转入代码项目",
+            Some(SharedString::from(
+                "将通用工作区会话上下文迁移到指定代码仓库继续推进",
+            )),
+            Some(header_close),
+            body,
+            Some(footer),
+            &tokens,
+        )
+        .max_h(px(680.0))
+        .track_focus(&self.focus_handle)
+        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            if ev.keystroke.key.as_str() == "escape" {
+                cx.stop_propagation();
+                this.close(window, cx);
+            }
+        }))
     }
 }

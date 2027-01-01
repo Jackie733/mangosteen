@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 pub const SANDBOX_SCHEME: &str = "mgs-sandbox";
 
-pub const SANDBOX_HTML_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
+pub const SANDBOX_HTML_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' mgs-sandbox: http://mgs-sandbox.localhost; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 
 pub const SANDBOX_OUTER_SHELL_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 
@@ -783,10 +783,16 @@ pub fn build_sandboxed_html_doc(raw_html: &str, opts: SandboxDocOptions<'_>) -> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let escaped_chart = escape_closing_script_tag(chart_js);
-        head_parts.push(format!(
-            "<script data-mgs-vendor=\"chartjs\">{escaped_chart}</script>"
-        ));
+        if is_sandbox_vendor_url(chart_js) {
+            head_parts.push(format!(
+                "<script data-mgs-vendor=\"chartjs\" src=\"{chart_js}\"></script>"
+            ));
+        } else {
+            let escaped_chart = escape_closing_script_tag(chart_js);
+            head_parts.push(format!(
+                "<script data-mgs-vendor=\"chartjs\">{escaped_chart}</script>"
+            ));
+        }
     }
 
     if let Some(mermaid_js) = opts
@@ -794,16 +800,29 @@ pub fn build_sandboxed_html_doc(raw_html: &str, opts: SandboxDocOptions<'_>) -> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let escaped_mermaid = escape_closing_script_tag(mermaid_js);
-        head_parts.push(format!(
-            "<script data-mgs-vendor=\"mermaid\">{escaped_mermaid}</script>"
-        ));
+        if is_sandbox_vendor_url(mermaid_js) {
+            head_parts.push(format!(
+                "<script data-mgs-vendor=\"mermaid\" src=\"{mermaid_js}\"></script>"
+            ));
+        } else {
+            let escaped_mermaid = escape_closing_script_tag(mermaid_js);
+            head_parts.push(format!(
+                "<script data-mgs-vendor=\"mermaid\">{escaped_mermaid}</script>"
+            ));
+        }
     }
 
     format!(
         "<!doctype html>\n<html data-theme=\"{theme_str}\">\n<head>\n{}\n</head>\n<body>\n{cleaned}\n</body>\n</html>",
         head_parts.join("\n")
     )
+}
+
+fn is_sandbox_vendor_url(value: &str) -> bool {
+    (value.starts_with("mgs-sandbox://")
+        || value.starts_with("http://mgs-sandbox.localhost/")
+        || value.starts_with("/vendor/"))
+        && !value.contains(['"', '\'', '<', '>', '\n', '\r'])
 }
 
 fn escape_closing_script_tag(src: &str) -> String {
@@ -975,12 +994,23 @@ pub struct SandboxProtocolResponse {
 /// Builds an HTTP custom-protocol response for `mgs-sandbox`:
 /// - `/index.html` (or `/`): serves `shell_html` with strict CSP
 /// - `/vendor/chart.umd.min.js`: serves optional local Chart.js asset with strict CSP
+/// - `/vendor/mermaid.min.js`: serves optional local Mermaid.js asset (or embedded fallback)
 /// - `/health.json`: protocol health probe
 /// - Any traversal (`..`, `\`) returns `400`; unknown paths return `404`.
 pub fn build_protocol_response(
     request_uri: &str,
     shell_html: &str,
     vendor_chart_js: Option<&str>,
+) -> SandboxProtocolResponse {
+    build_protocol_response_with_vendors(request_uri, shell_html, vendor_chart_js, None)
+}
+
+/// Extended protocol response builder supporting both Chart.js and Mermaid.js offline bundles.
+pub fn build_protocol_response_with_vendors(
+    request_uri: &str,
+    shell_html: &str,
+    vendor_chart_js: Option<&str>,
+    vendor_mermaid_js: Option<&str>,
 ) -> SandboxProtocolResponse {
     let Some(path) = normalize_request_path(request_uri) else {
         return SandboxProtocolResponse {
@@ -1015,6 +1045,30 @@ pub fn build_protocol_response(
                 }
             }
         }
+        "/vendor/mermaid.min.js" => {
+            if let Some(js) = vendor_mermaid_js.filter(|s| !s.is_empty()) {
+                SandboxProtocolResponse {
+                    status: 200,
+                    content_type: "application/javascript; charset=utf-8",
+                    csp: SANDBOX_PROTOCOL_CSP,
+                    body: Cow::Owned(js.as_bytes().to_vec()),
+                }
+            } else if !BUNDLED_MERMAID_JS.trim().is_empty() {
+                SandboxProtocolResponse {
+                    status: 200,
+                    content_type: "application/javascript; charset=utf-8",
+                    csp: SANDBOX_PROTOCOL_CSP,
+                    body: Cow::Borrowed(BUNDLED_MERMAID_JS.as_bytes()),
+                }
+            } else {
+                SandboxProtocolResponse {
+                    status: 404,
+                    content_type: "text/plain; charset=utf-8",
+                    csp: SANDBOX_PROTOCOL_CSP,
+                    body: Cow::Borrowed(b"404 Not Found: local mermaid.min.js unavailable"),
+                }
+            }
+        }
         "/health.json" => SandboxProtocolResponse {
             status: 200,
             content_type: "application/json; charset=utf-8",
@@ -1033,6 +1087,11 @@ pub fn build_protocol_response(
 /// Offline Chart.js bundle embedded directly into `mgs-desktop` so charts always render
 /// without network access or external `node_modules`.
 const BUNDLED_CHART_JS: &str = include_str!("../../assets/vendor/chart.umd.min.js");
+
+/// Offline Mermaid.js bundle embedded directly into `mgs-desktop` and served via
+/// `/vendor/mermaid.min.js` on the `mgs-sandbox` custom protocol so diagrams work offline
+/// without inflating `srcdoc` with megabytes of inline JS.
+const BUNDLED_MERMAID_JS: &str = include_str!("../../assets/vendor/mermaid.min.js");
 
 fn exe_vendor_search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
@@ -1074,7 +1133,8 @@ pub fn load_local_chart_js(search_roots: &[PathBuf]) -> Option<String> {
 }
 
 /// Attempts to locate and load a local offline `mermaid.min.js` bundle from app bundle resources
-/// or workspace asset directories.
+/// or workspace asset directories, falling back to the binary-embedded copy in
+/// `apps/desktop/assets/vendor/mermaid.min.js`.
 pub fn load_local_mermaid_js(search_roots: &[PathBuf]) -> Option<String> {
     const RELATIVE_CANDIDATES: &[&str] = &[
         "vendor/mermaid.min.js",
@@ -1092,7 +1152,11 @@ pub fn load_local_mermaid_js(search_roots: &[PathBuf]) -> Option<String> {
             }
         }
     }
-    None
+    if !BUNDLED_MERMAID_JS.trim().is_empty() {
+        Some(BUNDLED_MERMAID_JS.to_string())
+    } else {
+        None
+    }
 }
 
 /// Builds a self-contained HTML preview document for a Mermaid diagram block that renders

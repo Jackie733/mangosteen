@@ -208,6 +208,10 @@ impl SidebarView {
                 self.step_task_selection(-1, cx);
                 cx.stop_propagation();
             }
+            "enter" => {
+                self.step_task_selection(0, cx);
+                cx.stop_propagation();
+            }
             _ => {}
         }
     }
@@ -218,6 +222,8 @@ impl SidebarView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        use gpui_kit::component::tooltip::Tooltip;
+
         let tokens = current_tokens(cx);
         let p = tokens.palette;
         let r = tokens.radius;
@@ -251,6 +257,7 @@ impl SidebarView {
                         .h(px(row_h))
                         .w_full()
                         .px_2p5()
+                        .gap_1p5()
                         .rounded(px(r.sm))
                         .justify_between()
                         .items_center()
@@ -265,6 +272,7 @@ impl SidebarView {
                         }))
                         .child(
                             h_flex()
+                                .flex_1()
                                 .gap_1p5()
                                 .items_center()
                                 .min_w_0()
@@ -288,6 +296,8 @@ impl SidebarView {
                                 ))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(text_tertiary)
@@ -324,11 +334,17 @@ impl SidebarView {
                     let p_key = (profile_id.clone(), project_id.clone());
                     let p_new_prof = profile_id.clone();
                     let p_new_id = project_id.clone();
+                    let tip_label = if *is_general {
+                        "在通用对话新建任务".to_string()
+                    } else {
+                        format!("在「{name}」新建任务")
+                    };
                     h_flex()
                         .id(("sb-proj-row", ix))
                         .h(px(row_h))
                         .w_full()
                         .px_2p5()
+                        .gap_1()
                         .rounded(px(r.control))
                         .justify_between()
                         .items_center()
@@ -376,6 +392,8 @@ impl SidebarView {
                                 ))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(text_tertiary)
@@ -388,7 +406,10 @@ impl SidebarView {
                                 ),
                         )
                         .child(
-                            native_icon_button(("sb-proj-new", ix), 22.0, false, &tokens)
+                            native_icon_button(("sb-proj-new", ix), 24.0, false, &tokens)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip_label.clone()).build(window, cx)
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.controller.select_task(
@@ -409,17 +430,29 @@ impl SidebarView {
                     let tid = row.task_id.clone();
                     let (dot_color, halo_color) = Self::tone_dot_and_halo(row.tone, &tokens);
                     let rel_time = format_relative_time_zh(row.updated_at);
-                    let trailing = if !rel_time.is_empty() {
-                        rel_time
-                    } else if is_timeline {
-                        row.project_name.clone()
+                    let trailing = if is_timeline {
+                        match (!row.project_name.is_empty(), !rel_time.is_empty()) {
+                            (true, true) => format!("{} · {}", row.project_name, rel_time),
+                            (true, false) => row.project_name.clone(),
+                            (false, true) => rel_time,
+                            (false, false) => String::new(),
+                        }
                     } else {
-                        String::new()
+                        rel_time
+                    };
+                    let tip_title = if row.project_name.is_empty() {
+                        row.title.clone()
+                    } else {
+                        format!("{} — {}", row.title, row.project_name)
                     };
                     let is_urgent = row.needs_attention || row.waiting_elicitation_count > 0;
 
                     native_list_row(("sb-task-row", ix), row_h, row.selected, &tokens)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(tip_title.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.focus_handle, cx);
                             this.controller.select_task(
                                 Some(pid.clone()),
                                 Some(proj_id.clone()),
@@ -433,7 +466,7 @@ impl SidebarView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_sm()
+                                .text_size(px(tokens.typography.sm_size))
                                 .font_weight(if is_urgent {
                                     FontWeight::SEMIBOLD
                                 } else if row.selected {
@@ -452,9 +485,11 @@ impl SidebarView {
                         .when(!trailing.is_empty(), |r| {
                             r.child(
                                 div()
+                                    .max_w(px(110.0))
                                     .text_xs()
                                     .text_color(text_tertiary)
                                     .flex_shrink_0()
+                                    .truncate()
                                     .child(trailing),
                             )
                         })
@@ -469,6 +504,8 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::tooltip::Tooltip;
+
         let tokens = current_tokens(cx);
         let p = tokens.palette;
         let r = tokens.radius;
@@ -486,11 +523,19 @@ impl Render for SidebarView {
         let is_new_task_canvas = active_view == ActiveView::TaskWorkspace
             && self.snapshot.navigation.selected_task_id.is_none();
         let is_closed_filter = self.cached_vm.task_filter == TaskFilter::Closed;
-        let (conn_dot, _) = Self::tone_dot_and_halo(self.cached_vm.connection_pill.tone, &tokens);
-        let conn_degraded = matches!(
-            self.cached_vm.connection_pill.tone,
-            StatusTone::Warning | StatusTone::Danger
-        );
+        let conn_tone = self.cached_vm.connection_pill.tone;
+        let (conn_dot, _) = Self::tone_dot_and_halo(conn_tone, &tokens);
+        let conn_degraded = matches!(conn_tone, StatusTone::Warning | StatusTone::Danger);
+        let (conn_bg, conn_fg) = match conn_tone {
+            StatusTone::Danger => (p.danger.soft.to_hsla(), p.danger.text.to_hsla()),
+            StatusTone::Warning => (p.warning.soft.to_hsla(), p.warning.text.to_hsla()),
+            _ => (transparent_black(), text_tertiary),
+        };
+        let conn_label = if conn_degraded || self.snapshot.profiles.len() > 1 {
+            self.cached_vm.connection_pill.label.clone()
+        } else {
+            "本机 Hub".to_string()
+        };
         let show_macos_unified_top = cfg!(target_os = "macos");
         let row_count = self.cached_rows.len();
 
@@ -507,17 +552,25 @@ impl Render for SidebarView {
                         .h(px(40.0))
                         .w_full()
                         .pl(px(80.0))
-                        .pr_2p5()
+                        .pr_2()
                         .items_center()
                         .justify_between()
-                        .window_control_area(WindowControlArea::Drag)
-                        .child(div().flex_1().h_full())
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .window_control_area(WindowControlArea::Drag),
+                        )
                         .child(
                             h_flex()
                                 .gap_0p5()
                                 .items_center()
                                 .child(
                                     native_icon_button("sb-top-search", 28.0, false, &tokens)
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("全局搜索与快捷命令 (⌘K)")
+                                                .build(window, cx)
+                                        })
                                         .on_click(cx.listener(|_, _, _, cx| {
                                             cx.emit(SidebarEvent::OpenGlobalSearch);
                                         }))
@@ -528,36 +581,26 @@ impl Render for SidebarView {
                                         )),
                                 )
                                 .child(
-                                    native_icon_button("sb-top-new-task", 28.0, false, &tokens)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.controller.open_new_task();
-                                            this.rebuild_from_controller(cx);
-                                            cx.emit(SidebarEvent::NavigationChanged);
-                                        }))
-                                        .child(icon(
-                                            LucideIcon::SquarePen,
-                                            IconSize::Sm,
-                                            text_secondary,
-                                        )),
-                                )
-                                .child(
                                     native_icon_button("sb-top-collapse", 28.0, false, &tokens)
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("收起侧边栏 (⌘B)").build(window, cx)
+                                        })
                                         .on_click(cx.listener(|_, _, _, cx| {
                                             cx.emit(SidebarEvent::CollapseSidebar);
                                         }))
                                         .child(icon(
                                             LucideIcon::PanelLeftClose,
-                                            IconSize::Md,
+                                            IconSize::Sm,
                                             text_secondary,
                                         )),
                                 ),
                         ),
                 )
             })
-            // Primary navigation stack aligned to One Content Edge
+            // Primary navigation stack aligned to One Content Edge (`px_2` + row `px_2p5`)
             .child(
                 v_flex()
-                    .px_2p5()
+                    .px_2()
                     .pt_1()
                     .pb_2()
                     .gap_1()
@@ -580,7 +623,7 @@ impl Render for SidebarView {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_sm()
+                                    .text_size(px(tokens.typography.sm_size))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(text_primary)
                                     .child("新建任务"),
@@ -610,7 +653,7 @@ impl Render for SidebarView {
                         .child(
                             div()
                                 .flex_1()
-                                .text_sm()
+                                .text_size(px(tokens.typography.sm_size))
                                 .font_weight(if active_view == ActiveView::Automations {
                                     FontWeight::MEDIUM
                                 } else {
@@ -618,15 +661,7 @@ impl Render for SidebarView {
                                 })
                                 .text_color(text_primary)
                                 .child("自动化"),
-                        )
-                        .when(self.snapshot.badge_count > 0, |row| {
-                            row.child(status_pill(
-                                format!("{}", self.snapshot.badge_count),
-                                p.warning.soft.to_hsla(),
-                                p.warning.text.to_hsla(),
-                                None,
-                            ))
-                        }),
+                        ),
                     )
                     .when(is_closed_filter, |col| {
                         col.child(
@@ -674,7 +709,7 @@ impl Render for SidebarView {
             // Recessed Segmented Mode Bar (Projects / Timeline) + Add Device
             .child(
                 h_flex()
-                    .px_3()
+                    .px_2()
                     .py_2()
                     .gap_2()
                     .justify_between()
@@ -721,29 +756,63 @@ impl Render for SidebarView {
                     )
                     .child(
                         native_icon_button("sb-add-device", 26.0, false, &tokens)
+                            .tooltip(|window, cx| {
+                                Tooltip::new("添加设备 / 连接远程 Hub").build(window, cx)
+                            })
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(SidebarEvent::OpenAddDevice);
                             }))
                             .child(icon(LucideIcon::Plus, IconSize::Sm, text_secondary)),
                     ),
             )
-            // Virtualized uniform_list (32px fixed rows, O(visible) rendering)
+            // Virtualized uniform_list (32px fixed rows, O(visible) rendering) or quiet empty state
             .child(
-                div().flex_1().min_h_0().w_full().px_2().pb_2().child(
-                    uniform_list(
-                        "mgs-sidebar-uniform-list",
-                        row_count,
-                        cx.processor(Self::render_flat_rows),
-                    )
-                    .size_full()
-                    .track_scroll(&self.list_scroll_handle),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px_2()
+                    .pb_2()
+                    .child(if row_count == 0 {
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .px_4()
+                            .gap_2()
+                            .child(icon(
+                                if is_closed_filter {
+                                    LucideIcon::Archive
+                                } else {
+                                    LucideIcon::Inbox
+                                },
+                                IconSize::Md,
+                                text_tertiary,
+                            ))
+                            .child(div().text_xs().text_color(text_tertiary).child(
+                                if is_closed_filter {
+                                    "暂无已关闭任务"
+                                } else {
+                                    "暂无活跃任务"
+                                },
+                            ))
+                            .into_any_element()
+                    } else {
+                        uniform_list(
+                            "mgs-sidebar-uniform-list",
+                            row_count,
+                            cx.processor(Self::render_flat_rows),
+                        )
+                        .size_full()
+                        .track_scroll(&self.list_scroll_handle)
+                        .into_any_element()
+                    }),
             )
             // Quiet Native Sidebar Footer
             .child(
                 h_flex()
                     .h(px(40.0))
-                    .px_2p5()
+                    .px_2()
                     .justify_between()
                     .items_center()
                     .child(
@@ -757,6 +826,14 @@ impl Render for SidebarView {
                                     active_view == ActiveView::Settings,
                                     &tokens,
                                 )
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(if cfg!(target_os = "macos") {
+                                        "设置 (⌘,)"
+                                    } else {
+                                        "设置 (Ctrl+,)"
+                                    })
+                                    .build(window, cx)
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.controller.open_settings(SettingsSection::General);
                                     this.rebuild_from_controller(cx);
@@ -779,6 +856,14 @@ impl Render for SidebarView {
                                     is_closed_filter,
                                     &tokens,
                                 )
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(if is_closed_filter {
+                                        "切换回活跃任务"
+                                    } else {
+                                        "查看已关闭归档任务"
+                                    })
+                                    .build(window, cx)
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let next = match this.snapshot.navigation.task_filter {
                                         TaskFilter::Open => TaskFilter::Closed,
@@ -800,6 +885,14 @@ impl Render for SidebarView {
                             )
                             .child(
                                 native_icon_button("sb-theme-toggle", 28.0, false, &tokens)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(if is_dark {
+                                            "切换为浅色主题"
+                                        } else {
+                                            "切换为深色主题"
+                                        })
+                                        .build(window, cx)
+                                    })
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.emit(SidebarEvent::ToggleTheme);
                                     }))
@@ -822,10 +915,9 @@ impl Render for SidebarView {
                             .gap_1p5()
                             .rounded(px(r.sm))
                             .items_center()
-                            .bg(if conn_degraded {
-                                p.warning.soft.to_hsla()
-                            } else {
-                                transparent_black()
+                            .bg(conn_bg)
+                            .tooltip(|window, cx| {
+                                Tooltip::new("查看与管理设备连接").build(window, cx)
                             })
                             .hover(move |s| s.bg(accent))
                             .active(move |s| s.bg(active_tint))
@@ -839,16 +931,8 @@ impl Render for SidebarView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if conn_degraded {
-                                        p.warning.text.to_hsla()
-                                    } else {
-                                        text_tertiary
-                                    })
-                                    .child(if conn_degraded {
-                                        self.cached_vm.connection_pill.label.clone()
-                                    } else {
-                                        "本机 Hub".to_string()
-                                    }),
+                                    .text_color(conn_fg)
+                                    .child(conn_label),
                             ),
                     ),
             )

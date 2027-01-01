@@ -745,7 +745,19 @@ impl ShellLayoutCoordinator {
         &mut self,
         snapshot: &DesktopUiSnapshot,
     ) -> Option<bool> {
-        let next = self.effective_right_panel_visible(snapshot);
+        self.next_right_panel_visibility_transition_with_overlay(snapshot, false)
+    }
+
+    /// Overlay-aware variant that also hides the native WebView whenever a child modal,
+    /// notification toast, or QuickBar overlay is visible above the right inspector panel.
+    pub fn next_right_panel_visibility_transition_with_overlay(
+        &mut self,
+        snapshot: &DesktopUiSnapshot,
+        extra_overlay_active: bool,
+    ) -> Option<bool> {
+        let next = self.effective_right_panel_visible(snapshot)
+            && !extra_overlay_active
+            && !snapshot.navigation.quickbar_open;
         if self.last_reported_right_panel_visible == Some(next) {
             None
         } else {
@@ -790,7 +802,7 @@ impl GlobalQuickAction {
             Self::OpenAddDevice => "连接新设备 (Local / WSL / SSH / HTTP)",
             Self::OpenAutomations => "打开定时任务 / Automations",
             Self::OpenSettings => "打开全局设置",
-            Self::OpenShortcuts => "快捷键速查 (⌘/ / Ctrl+/)",
+            Self::OpenShortcuts => "快捷键速查 (⌘⇧/ / Ctrl+Shift+/)",
             Self::ToggleTheme => "切换明暗主题",
             Self::ToggleSidebar => "折叠 / 展开侧边栏",
         }

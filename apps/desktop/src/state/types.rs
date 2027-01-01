@@ -46,6 +46,7 @@ pub enum SettingsSection {
     Models,
     Mcp,
     Nodes,
+    MobileExport,
     About,
 }
 
@@ -69,6 +70,7 @@ pub struct NavigationState {
     pub selected_task_id: Option<String>,
     pub right_panel_open: bool,
     pub right_panel_tab: RightPanelTab,
+    pub right_panel_width: f32,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
     pub task_filter: TaskFilter,
@@ -87,6 +89,7 @@ impl Default for NavigationState {
             selected_task_id: None,
             right_panel_open: false,
             right_panel_tab: RightPanelTab::Diff,
+            right_panel_width: 480.0,
             sidebar_open: true,
             sidebar_width: LayoutMetrics::MANGOSTEEN.sidebar_default_width,
             task_filter: TaskFilter::Open,

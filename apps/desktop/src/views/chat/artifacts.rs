@@ -29,6 +29,8 @@ pub struct HtmlArtifactCard {
     pub title: String,
     pub language: String,
     pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_source: Option<String>,
     pub line_count: usize,
     pub auto_previewable: bool,
     pub manually_previewable: bool,
@@ -41,6 +43,12 @@ impl HtmlArtifactCard {
     #[must_use]
     pub fn is_mermaid(&self) -> bool {
         is_mermaid_language(&self.language)
+    }
+
+    /// Returns the copyable source code (raw Mermaid DSL for diagrams, raw HTML for HTML cards).
+    #[must_use]
+    pub fn copyable_source(&self) -> &str {
+        self.raw_source.as_deref().unwrap_or(&self.code)
     }
 }
 
@@ -225,6 +233,7 @@ fn build_artifact_card(
             title,
             language: "mermaid".to_string(),
             code: wrapped_html,
+            raw_source: Some(trimmed.to_string()),
             line_count,
             auto_previewable: true,
             manually_previewable: true,
@@ -249,7 +258,7 @@ fn build_artifact_card(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or_else(|| extract_html_document_title(code))
-        .unwrap_or_else(|| format!("HTML Artifact #{}", index + 1));
+        .unwrap_or_else(|| format!("HTML 产物 #{}", index + 1));
     let line_count = if code.is_empty() {
         0
     } else {
@@ -261,6 +270,7 @@ fn build_artifact_card(
         title,
         language: lang.to_string(),
         code: code.to_string(),
+        raw_source: None,
         line_count,
         auto_previewable,
         manually_previewable,

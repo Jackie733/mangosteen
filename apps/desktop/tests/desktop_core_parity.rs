@@ -407,7 +407,7 @@ fn platform_tray_hotkey_and_window_chrome_helpers_work_headlessly() {
     assert_eq!(format_shortcut_for_os("Alt+Shift+Space", true), "⌥⇧Space");
     assert_eq!(
         format_shortcut_for_os("CommandOrControl+Shift+M", false),
-        "CommandOrControl+Shift+M"
+        "Ctrl+Shift+M"
     );
     assert_eq!(format_tray_tooltip(0), "Mangosteen");
     assert_eq!(format_tray_tooltip(3), "Mangosteen · 3 项待处理");

@@ -16,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_client::editors::OpenInEditorRequest;
 use mgs_protocol::project::GENERAL_WORKSPACE_ID;
-use mgs_protocol::runs::RunStatus;
+use mgs_protocol::runs::{RunStatus, RunTraceEvent};
 use mgs_protocol::shared::AttachmentMeta;
 use mgs_protocol::task::{TaskDerivedStatus, TaskDetail, TaskMessageRole};
 
@@ -24,7 +24,7 @@ use crate::state::{DesktopAppController, DesktopUiSnapshot, RightPanelTab, Updat
 use crate::theme::ui_kit::{
     BannerTone, IconSize, action_menu_item, brand_mark_themed, composer_card_shadows,
     conditional_banner, empty_state, floating_popover_shell, floating_shadows, hairline_divider,
-    icon, native_icon_button, status_pill,
+    icon, native_icon_button, status_pill, worklog_summary_row,
 };
 use crate::theme::{
     MangosteenThemeGlobal, MangosteenThemeTokens, model_vendor_icon, resolve_model_vendor,
@@ -33,7 +33,7 @@ use crate::theme::{
 use super::artifacts::{
     HtmlArtifactCard, extract_html_artifacts_from_markdown, set_active_inspector_artifact,
 };
-use super::header::{StatusPillTone, TaskHeaderModel};
+use super::header::{StatusPillTone, TaskHeaderModel, reveal_in_folder_label_zh};
 use super::scroll::ScrollFollowState;
 use super::selection::SelectionIslandState;
 use super::timeline::{
@@ -44,6 +44,7 @@ use super::timeline::{
 
 struct FeedRowModel {
     key: String,
+    run_id: Option<String>,
     role: TaskMessageRole,
     model_label: Option<String>,
     streaming: bool,
@@ -92,6 +93,11 @@ pub struct ChatStageView {
     /// Invalidates persisted prefix cache only when `task_detail` actually updates.
     persisted_rows_dirty: bool,
     md_cache: HashMap<String, (String, Entity<TextViewState>)>,
+    /// On-demand cached trace events for historical persisted runs.
+    historical_traces: HashMap<String, Vec<RunTraceEvent>>,
+    loading_trace_runs: HashSet<String>,
+    /// Tracks total live worklog/prose blocks so 60Hz token ticks do not inflate unread counter.
+    last_live_block_count: usize,
     scroller_state: Entity<MessageScrollerState>,
     scroll_follow: ScrollFollowState,
     expanded_worklog_blocks: HashSet<String>,
@@ -100,6 +106,8 @@ pub struct ChatStageView {
     ask_input: Entity<InputState>,
     header_menu_open: bool,
     header_menu_dismissed_at: Option<std::time::Instant>,
+    copied_feedback_key: Option<String>,
+    _copied_feedback_task: Option<Task<()>>,
     error_notice: Option<String>,
     _nav_watch_task: Task<()>,
     _ws_watch_task: Task<()>,
@@ -123,7 +131,7 @@ impl ChatStageView {
             &title_input,
             window,
             |this, state, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
                     let val = state.read(cx).value().to_string();
                     this.commit_inline_title(&val, cx);
                 }
@@ -232,6 +240,9 @@ impl ChatStageView {
             persisted_rows_count: 0,
             persisted_rows_dirty: true,
             md_cache: HashMap::new(),
+            historical_traces: HashMap::new(),
+            loading_trace_runs: HashSet::new(),
+            last_live_block_count: 0,
             scroller_state,
             scroll_follow: ScrollFollowState::new(),
             expanded_worklog_blocks: HashSet::new(),
@@ -240,6 +251,8 @@ impl ChatStageView {
             ask_input,
             header_menu_open: false,
             header_menu_dismissed_at: None,
+            copied_feedback_key: None,
+            _copied_feedback_task: None,
             error_notice: None,
             _nav_watch_task: nav_watch_task,
             _ws_watch_task: ws_watch_task,
@@ -308,6 +321,11 @@ impl ChatStageView {
             self.header_model = None;
             self.header_menu_open = false;
             self.md_cache.clear();
+            self.historical_traces.clear();
+            self.loading_trace_runs.clear();
+            self.last_live_block_count = 0;
+            self.copied_feedback_key = None;
+            self._copied_feedback_task = None;
             self.feed_rows.clear();
             self.persisted_rows_count = 0;
             self.persisted_rows_dirty = true;
@@ -454,6 +472,82 @@ impl ChatStageView {
         }));
     }
 
+    fn fetch_historical_run_trace(
+        &mut self,
+        run_id: String,
+        row_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.historical_traces.contains_key(&run_id) || self.loading_trace_runs.contains(&run_id)
+        {
+            return;
+        }
+        let Some((profile_id, project_id, task_id)) = self.loaded_task_key.clone() else {
+            return;
+        };
+        self.loading_trace_runs.insert(run_id.clone());
+        let controller = Arc::clone(&self.controller);
+        let (tx, rx) = smol::channel::bounded(1);
+        let p_clone = profile_id.clone();
+        let proj_clone = project_id.clone();
+        let tid_clone = task_id.clone();
+        let rid_clone = run_id.clone();
+
+        self.controller.local_hub().spawn_on_hub(async move {
+            let res = controller
+                .get_task_run_trace(p_clone.as_deref(), &proj_clone, &tid_clone, &rid_clone)
+                .await;
+            let _ = tx.send(res).await;
+        });
+
+        let expected_key = (profile_id, project_id, task_id);
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.loaded_task_key.as_ref() != Some(&expected_key) {
+                    return;
+                }
+                this.loading_trace_runs.remove(&run_id);
+                let events: Vec<RunTraceEvent> = match res {
+                    Ok(val) => {
+                        let events_val = val.get("events").cloned().unwrap_or(val);
+                        serde_json::from_value(events_val).unwrap_or_default()
+                    }
+                    Err(_) => Vec::new(),
+                };
+                this.historical_traces.insert(run_id, events);
+                this.persisted_rows_dirty = true;
+                this.rebuild_header_and_feed(cx);
+                let len = this.feed_rows.len();
+                if row_ix < len {
+                    this.scroller_state
+                        .update(cx, |s, cx| s.remeasure_items(row_ix..row_ix + 1, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn copy_with_feedback(&mut self, feedback_key: String, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_feedback_key = Some(feedback_key.clone());
+        cx.notify();
+        self._copied_feedback_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied_feedback_key.as_deref() == Some(feedback_key.as_str()) {
+                    this.copied_feedback_key = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn rebuild_header_and_feed(&mut self, cx: &mut Context<Self>) {
         let Some((_, ref project_id, ref task_id)) = self.loaded_task_key else {
             return;
@@ -528,7 +622,11 @@ impl ChatStageView {
                 let trace_events = msg
                     .run_id
                     .as_deref()
-                    .and_then(|rid| live_traces.get(rid))
+                    .and_then(|rid| {
+                        live_traces
+                            .get(rid)
+                            .or_else(|| self.historical_traces.get(rid))
+                    })
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 let blocks = build_worklog_blocks_from_message(msg, trace_events, None, None);
@@ -548,6 +646,7 @@ impl ChatStageView {
                     .unwrap_or_default();
                 self.feed_rows.push(FeedRowModel {
                     key,
+                    run_id: msg.run_id.clone(),
                     role: msg.role,
                     model_label,
                     streaming: false,
@@ -566,6 +665,7 @@ impl ChatStageView {
         }
 
         // Append live 60Hz streaming runs as active feed rows with incremental `TextViewState::push_str`!
+        let mut current_live_blocks = 0usize;
         for run in &live_runs {
             let delta = live_deltas.get(&run.id);
             let traces = live_traces.get(&run.id).map(Vec::as_slice).unwrap_or(&[]);
@@ -574,6 +674,7 @@ impl ChatStageView {
 
             let mut blocks = Vec::new();
             if !nodes.is_empty() {
+                current_live_blocks = current_live_blocks.saturating_add(nodes.len());
                 blocks.push(WorklogTimelineBlock::Steps {
                     id: format!("live-steps-{}", run.id),
                     summary_line: format!("执行中 · {} 步", nodes.len()),
@@ -594,6 +695,9 @@ impl ChatStageView {
                     }
                 })
                 .unwrap_or_default();
+            if !markdown_text.trim().is_empty() {
+                current_live_blocks = current_live_blocks.saturating_add(1);
+            }
             let artifacts = extract_html_artifacts_from_markdown(&markdown_text, true);
             let key = format!("live:{}", run.id);
             let (md_state, changed) = self.upsert_markdown_state(&key, &markdown_text, cx);
@@ -603,6 +707,7 @@ impl ChatStageView {
 
             self.feed_rows.push(FeedRowModel {
                 key,
+                run_id: Some(run.id.clone()),
                 role: TaskMessageRole::Assistant,
                 model_label: Some(
                     run.effective_model
@@ -628,6 +733,7 @@ impl ChatStageView {
             .sync_from_scroller(scroller_following, Some(top_ix));
 
         if next_len != prev_len {
+            self.last_live_block_count = current_live_blocks;
             if next_len > prev_len {
                 let added = next_len - prev_len;
                 let should_follow = self.scroll_follow.on_stream_append();
@@ -642,7 +748,19 @@ impl ChatStageView {
                     .update(cx, |s, cx| s.reset(next_len, cx));
             }
         } else if !remeasure_indices.is_empty() {
-            let should_follow = self.scroll_follow.on_stream_append();
+            let should_follow = if self.scroll_follow.is_following_tail() {
+                true
+            } else {
+                // Only bump unread counter when a new step/prose block appears (or for the first
+                // unread update), preventing 60Hz token ticks from inflating the badge count.
+                if current_live_blocks > self.last_live_block_count
+                    || self.scroll_follow.unread_updates() == 0
+                {
+                    let _ = self.scroll_follow.on_stream_append();
+                }
+                false
+            };
+            self.last_live_block_count = current_live_blocks;
             self.scroller_state.update(cx, |s, cx| {
                 for ix in remeasure_indices {
                     if ix < next_len {
@@ -653,6 +771,8 @@ impl ChatStageView {
                     s.scroll_to_end(cx);
                 }
             });
+        } else {
+            self.last_live_block_count = current_live_blocks;
         }
     }
 
@@ -689,8 +809,10 @@ impl ChatStageView {
         if let Some(header) = &mut self.header_model {
             header.begin_edit_title();
             let draft = header.title_draft.clone();
-            self.title_input
-                .update(cx, |s, cx| s.set_value(draft, window, cx));
+            self.title_input.update(cx, |s, cx| {
+                s.set_value(draft, window, cx);
+                s.focus(window, cx);
+            });
             cx.notify();
         }
     }
@@ -993,6 +1115,7 @@ impl ChatStageView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = tokens.palette;
+        let r = tokens.radius;
         let header_h = tokens.layout.quiet_header_height;
         let accent = p.accent.to_hsla();
         let text_primary = p.text_primary.to_hsla();
@@ -1010,7 +1133,7 @@ impl ChatStageView {
             return h_flex()
                 .h(px(header_h))
                 .w_full()
-                .px_5()
+                .px_4()
                 .items_center()
                 .justify_between()
                 .bg(p.surface_paper.to_hsla())
@@ -1022,6 +1145,12 @@ impl ChatStageView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(text_secondary)
                         .child(empty_msg),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
                 )
                 .into_any_element();
         };
@@ -1070,19 +1199,19 @@ impl ChatStageView {
             .id("mgs-chat-task-header")
             .h(px(header_h))
             .w_full()
-            .px_5()
+            .px_4()
             .gap_3()
             .items_center()
             .justify_between()
             .bg(p.surface_paper.to_hsla())
             .border_b_1()
             .border_color(p.border.to_hsla())
-            .window_control_area(WindowControlArea::Drag)
-            // Left: Project breadcrumb (hidden when right inspector narrows stage) + spacious Title + compact Branch pill
+            // Left: Project breadcrumb + spacious Title + compact Branch pill + isolated drag spacer
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
+                    .h_full()
                     .items_center()
                     .gap_2()
                     .when(!header.is_general && !right_open, |row| {
@@ -1100,9 +1229,30 @@ impl ChatStageView {
                         })
                     })
                     .child(if header.editing_title {
-                        div()
-                            .w(px(260.0))
-                            .child(Input::new(&self.title_input))
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().w(px(240.0)).child(Input::new(&self.title_input)))
+                            .child(
+                                Button::new("chat-header-title-save")
+                                    .small()
+                                    .primary()
+                                    .label("保存")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let val = this.title_input.read(cx).value().to_string();
+                                        this.commit_inline_title(&val, cx);
+                                    })),
+                            )
+                            .child(
+                                native_icon_button("chat-header-title-cancel", 26.0, false, tokens)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(h) = &mut this.header_model {
+                                            h.cancel_edit_title();
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(icon(LucideIcon::X, IconSize::Xs, text_tertiary)),
+                            )
                             .into_any_element()
                     } else {
                         div()
@@ -1111,7 +1261,7 @@ impl ChatStageView {
                             .truncate()
                             .px_1p5()
                             .py_0p5()
-                            .rounded(px(6.0))
+                            .rounded(px(r.sm))
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(text_primary)
@@ -1131,7 +1281,7 @@ impl ChatStageView {
                                 .gap_1()
                                 .items_center()
                                 .flex_shrink_0()
-                                .rounded(px(6.0))
+                                .rounded(px(r.sm))
                                 .bg(p.surface_sunken.to_hsla())
                                 .border_1()
                                 .border_color(p.border.to_hsla())
@@ -1156,7 +1306,15 @@ impl ChatStageView {
                     })
                     .when_some(status_zh, |row, label| {
                         row.child(status_pill(label, pill_bg, pill_fg, Some(status_dot_color)))
-                    }),
+                    })
+                    // Isolated window drag region: never wraps interactive inputs or buttons
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .min_w(px(12.0))
+                            .window_control_area(WindowControlArea::Drag),
+                    ),
             )
             // Right: Unified Recessed Signals Capsule + Pin + Overflow Menu + Inspector Toggle
             .child(
@@ -1172,7 +1330,7 @@ impl ChatStageView {
                                 .p_0p5()
                                 .gap_0p5()
                                 .items_center()
-                                .rounded_lg()
+                                .rounded(px(r.control))
                                 .bg(p.surface_sunken.to_hsla())
                                 .border_1()
                                 .border_color(p.border.to_hsla())
@@ -1184,7 +1342,7 @@ impl ChatStageView {
                                             .px_2()
                                             .gap_1()
                                             .items_center()
-                                            .rounded_md()
+                                            .rounded(px(r.sm))
                                             .hover(move |s| s.bg(paper))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.controller.set_right_panel_open(true);
@@ -1245,7 +1403,7 @@ impl ChatStageView {
                                             .px_2()
                                             .gap_1()
                                             .items_center()
-                                            .rounded_md()
+                                            .rounded(px(r.sm))
                                             .hover(move |s| s.bg(paper))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.controller.set_right_panel_open(true);
@@ -1280,7 +1438,7 @@ impl ChatStageView {
                                             .px_2()
                                             .gap_1()
                                             .items_center()
-                                            .rounded_md()
+                                            .rounded(px(r.sm))
                                             .bg(if highlight {
                                                 p.brand_soft.to_hsla()
                                             } else {
@@ -1324,7 +1482,7 @@ impl ChatStageView {
                                 .id(("chat-promoted-link", ix))
                                 .h(px(26.0))
                                 .px_2()
-                                .rounded_md()
+                                .rounded(px(r.sm))
                                 .bg(p.brand_soft.to_hsla())
                                 .items_center()
                                 .text_xs()
@@ -1343,19 +1501,25 @@ impl ChatStageView {
                                 .child(label)
                         }))
                     })
-                    .when(header.is_pinned, |row| {
-                        row.child(
-                            native_icon_button("chat-action-pin", 28.0, true, tokens)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_pin_task(cx);
-                                }))
-                                .child(icon(
-                                    LucideIcon::PinOff,
-                                    IconSize::Sm,
-                                    p.brand_text.to_hsla(),
-                                )),
-                        )
-                    })
+                    .child(
+                        native_icon_button("chat-action-pin", 28.0, header.is_pinned, tokens)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_pin_task(cx);
+                            }))
+                            .child(icon(
+                                if header.is_pinned {
+                                    LucideIcon::PinOff
+                                } else {
+                                    LucideIcon::Pin
+                                },
+                                IconSize::Sm,
+                                if header.is_pinned {
+                                    p.brand_text.to_hsla()
+                                } else {
+                                    text_secondary
+                                },
+                            )),
+                    )
                     .child(
                         native_icon_button(
                             "chat-header-overflow-btn",
@@ -1414,6 +1578,7 @@ impl ChatStageView {
         let header = self.header_model.as_ref()?;
         let has_wt = header.worktree_path.is_some() && !header.is_general;
         let is_closed = header.is_closed;
+        let is_pinned = header.is_pinned;
 
         let mut menu = floating_popover_shell("chat-header-overflow-menu", 208.0, tokens)
             .absolute()
@@ -1464,7 +1629,7 @@ impl ChatStageView {
                     action_menu_item(
                         "menu-open-folder",
                         LucideIcon::Folder,
-                        "在访达中显示",
+                        reveal_in_folder_label_zh(),
                         None,
                         false,
                         tokens,
@@ -1476,6 +1641,29 @@ impl ChatStageView {
                 )
                 .child(div().my_1().child(hairline_divider(0.0, tokens)));
         }
+
+        menu = menu.child(
+            action_menu_item(
+                "menu-toggle-pin",
+                if is_pinned {
+                    LucideIcon::PinOff
+                } else {
+                    LucideIcon::Pin
+                },
+                if is_pinned {
+                    "取消置顶任务"
+                } else {
+                    "置顶任务"
+                },
+                None,
+                false,
+                tokens,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.header_menu_open = false;
+                this.toggle_pin_task(cx);
+            })),
+        );
 
         if !is_closed {
             menu = menu
@@ -1510,6 +1698,8 @@ impl ChatStageView {
                     })),
                 )
                 .child(div().my_1().child(hairline_divider(0.0, tokens)));
+        } else {
+            menu = menu.child(div().my_1().child(hairline_divider(0.0, tokens)));
         }
 
         menu = menu.child(
@@ -1630,6 +1820,7 @@ impl ChatStageView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = tokens.palette;
+        let r = tokens.radius;
         let row_h = tokens.density.tool_summary_row_height;
         match node {
             ProcessTimelineNode::Tool { step, children, .. } => {
@@ -1675,7 +1866,7 @@ impl ChatStageView {
                 .gap_2()
                 .items_center()
                 .justify_between()
-                .rounded(px(7.0))
+                .rounded(px(r.sm))
                 .bg(p.surface_sunken.to_hsla())
                 .child(
                     div()
@@ -1712,7 +1903,7 @@ impl ChatStageView {
                 .px_2p5()
                 .gap_2()
                 .items_center()
-                .rounded(px(7.0))
+                .rounded(px(r.sm))
                 .bg(p.surface_sunken.to_hsla())
                 .child(
                     div()
@@ -1740,7 +1931,7 @@ impl ChatStageView {
                     .w_full()
                     .px_2()
                     .items_center()
-                    .rounded_md()
+                    .rounded(px(r.sm))
                     .bg(p.surface_sunken.to_hsla())
                     .child(div().text_xs().text_color(color).child(label.clone()))
                     .into_any_element()
@@ -1755,118 +1946,182 @@ impl ChatStageView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = tokens.palette;
-        v_flex()
+        let r = tokens.radius;
+        let mono_font = cx.theme().mono_font_family.clone();
+        let mono_size = tokens.typography.mono_size;
+        let feedback_key = format!("step:{}", detail.step_id);
+        let is_copied = self.copied_feedback_key.as_deref() == Some(feedback_key.as_str());
+        let mut copy_parts = Vec::new();
+        if let Some(inp) = &detail.input_text {
+            copy_parts.push(format!("=== 输入 ===\n{inp}"));
+        }
+        if let Some(out) = &detail.output_text {
+            copy_parts.push(format!("=== 输出 ===\n{out}"));
+        }
+        if copy_parts.is_empty() {
+            copy_parts.push(detail.title.clone());
+        }
+        let copy_payload = copy_parts.join("\n\n");
+
+        div()
             .w_full()
-            .max_w(px(tokens.density.max_reading_width))
-            .mx_auto()
-            .p_3()
-            .gap_2()
-            .rounded_lg()
-            .bg(p.surface_raised.to_hsla())
-            .border_1()
-            .border_color(p.border_strong.to_hsla())
+            .px_6()
+            .pb_2()
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
+                v_flex()
+                    .w_full()
+                    .max_w(px(tokens.density.reading_column_width))
+                    .mx_auto()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(r.panel))
+                    .bg(p.surface_raised.to_hsla())
+                    .border_1()
+                    .border_color(p.border_strong.to_hsla())
                     .child(
                         h_flex()
+                            .justify_between()
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.brand_text.to_hsla())
-                                    .child(detail.category_label),
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.brand_text.to_hsla())
+                                            .child(detail.category_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary.to_hsla())
+                                            .child(detail.title.clone()),
+                                    )
+                                    .when_some(detail.exit_code, |row, code| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(if code == 0 {
+                                                    p.success.text.to_hsla()
+                                                } else {
+                                                    p.danger.text.to_hsla()
+                                                })
+                                                .child(format!("exit {code}")),
+                                        )
+                                    }),
                             )
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_primary.to_hsla())
-                                    .child(detail.title.clone()),
-                            )
-                            .when_some(detail.exit_code, |r, code| {
-                                r.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(if code == 0 {
-                                            p.success.text.to_hsla()
-                                        } else {
-                                            p.danger.text.to_hsla()
-                                        })
-                                        .child(format!("exit {code}")),
-                                )
-                            }),
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("copy-step-detail")
+                                            .small()
+                                            .ghost()
+                                            .label(if is_copied { "已复制" } else { "复制" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_with_feedback(
+                                                    feedback_key.clone(),
+                                                    copy_payload.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("close-step-detail")
+                                            .small()
+                                            .ghost()
+                                            .label("关闭")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.selected_step_detail = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
                     )
                     .child(
-                        Button::new("close-step-detail")
-                            .small()
-                            .ghost()
-                            .label("关闭")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.selected_step_detail = None;
-                                cx.notify();
-                            })),
+                        v_flex()
+                            .id("step-detail-body-scroll")
+                            .w_full()
+                            .max_h(px(280.0))
+                            .overflow_y_scroll()
+                            .gap_2()
+                            .when_some(detail.input_text.clone(), |col, input| {
+                                let mf = mono_font.clone();
+                                col.child(
+                                    v_flex()
+                                        .p_2p5()
+                                        .rounded(px(r.control))
+                                        .bg(p.surface_sunken.to_hsla())
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_tertiary.to_hsla())
+                                                .child("输入"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mf)
+                                                .text_size(px(mono_size))
+                                                .text_color(p.text_primary.to_hsla())
+                                                .child(input),
+                                        ),
+                                )
+                            })
+                            .when_some(detail.output_text.clone(), |col, output| {
+                                let mf = mono_font.clone();
+                                col.child(
+                                    v_flex()
+                                        .p_2p5()
+                                        .rounded(px(r.control))
+                                        .bg(p.surface_sunken.to_hsla())
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_tertiary.to_hsla())
+                                                .child(if detail.output_truncated {
+                                                    "输出（已截断）"
+                                                } else {
+                                                    "输出"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mf)
+                                                .text_size(px(mono_size))
+                                                .text_color(p.text_primary.to_hsla())
+                                                .child(output),
+                                        ),
+                                )
+                            })
+                            .when(!detail.files_touched.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary.to_hsla())
+                                        .child(format!(
+                                            "涉及文件：{}",
+                                            detail.files_touched.join(", ")
+                                        )),
+                                )
+                            }),
                     ),
             )
-            .when_some(detail.input_text.clone(), |col, input| {
-                col.child(
-                    v_flex()
-                        .p_2p5()
-                        .rounded(px(8.0))
-                        .bg(p.surface_sunken.to_hsla())
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_tertiary.to_hsla())
-                                .child("输入"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_primary.to_hsla())
-                                .child(input),
-                        ),
-                )
-            })
-            .when_some(detail.output_text.clone(), |col, output| {
-                col.child(
-                    v_flex()
-                        .p_2p5()
-                        .rounded(px(8.0))
-                        .bg(p.surface_sunken.to_hsla())
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_tertiary.to_hsla())
-                                .child(if detail.output_truncated {
-                                    "输出（已截断）"
-                                } else {
-                                    "输出"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_primary.to_hsla())
-                                .child(output),
-                        ),
-                )
-            })
-            .when(!detail.files_touched.is_empty(), |col| {
-                col.child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_secondary.to_hsla())
-                        .child(format!("涉及文件：{}", detail.files_touched.join(", "))),
-                )
-            })
             .into_any_element()
     }
 
@@ -1877,15 +2132,18 @@ impl ChatStageView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = tokens.palette;
+        let r = tokens.radius;
         let card_for_open = card.clone();
-        let code_for_copy = card.code.clone();
+        let code_for_copy = card.copyable_source().to_string();
         let id = card.id.clone();
+        let feedback_key = format!("artifact:{id}");
+        let is_copied = self.copied_feedback_key.as_deref() == Some(feedback_key.as_str());
 
         h_flex()
             .w_full()
             .px_3p5()
             .py_2p5()
-            .rounded_xl()
+            .rounded(px(r.panel))
             .bg(p.surface_raised.to_hsla())
             .border_1()
             .border_color(p.border.to_hsla())
@@ -1904,7 +2162,7 @@ impl ChatStageView {
                             .items_center()
                             .justify_center()
                             .size(px(30.0))
-                            .rounded_lg()
+                            .rounded(px(r.control))
                             .bg(p.brand_soft.to_hsla())
                             .flex_shrink_0()
                             .child(icon(LucideIcon::Code, IconSize::Sm, p.brand_text.to_hsla())),
@@ -1950,11 +2208,17 @@ impl ChatStageView {
                         Button::new(SharedString::from(format!("artifact-copy-{id}")))
                             .small()
                             .ghost()
-                            .label("复制源码")
-                            .on_click(cx.listener(move |_this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
+                            .label(if is_copied {
+                                "已复制"
+                            } else {
+                                "复制源码"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_with_feedback(
+                                    feedback_key.clone(),
                                     code_for_copy.clone(),
-                                ));
+                                    cx,
+                                );
                             })),
                     )
                     .child(
@@ -1993,7 +2257,6 @@ impl Render for ChatStageView {
         let tokens = self.theme_tokens(cx);
         let p = tokens.palette;
         let is_dark = tokens.mode.is_dark();
-        let max_reading_w = tokens.density.max_reading_width;
         let reading_col_w = tokens.density.reading_column_width;
 
         let header_el = self.render_task_header(&tokens, cx);
@@ -2003,7 +2266,7 @@ impl Render for ChatStageView {
             .as_ref()
             .map(|d| self.render_step_detail_panel(d, &tokens, cx));
 
-        let jump_pill_label = self.scroll_follow.jump_pill_label();
+        let jump_pill_label = self.scroll_follow.jump_pill_label_zh();
         let view_handle = cx.entity().clone();
         let row_count = self.feed_rows.len();
 
@@ -2012,10 +2275,20 @@ impl Render for ChatStageView {
             .size_full()
             .bg(p.surface_paper.to_hsla())
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.header_menu_open {
-                    this.header_menu_open = false;
-                    cx.stop_propagation();
-                    cx.notify();
+                if ev.keystroke.key == "escape" {
+                    if this.header_model.as_ref().is_some_and(|h| h.editing_title) {
+                        if let Some(h) = &mut this.header_model {
+                            h.cancel_edit_title();
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if this.header_menu_open {
+                        this.header_menu_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }
             }))
             .child(
@@ -2071,9 +2344,11 @@ impl Render for ChatStageView {
                                                 }
                                             });
                                         let p = tokens.palette;
+                                        let r = tokens.radius;
                                         let accent = p.accent.to_hsla();
                                         let (
                                             row_key,
+                                            row_run_id,
                                             role,
                                             model_label,
                                             streaming,
@@ -2084,13 +2359,22 @@ impl Render for ChatStageView {
                                             attachments,
                                             mentions,
                                             expanded_set,
+                                            is_loading_trace,
+                                            copied_key,
                                         ) = {
                                             let view = view_handle.read(cx);
                                             let Some(row) = view.feed_rows.get(ix) else {
                                                 return div().into_any_element();
                                             };
+                                            let loading_trace = row
+                                                .run_id
+                                                .as_deref()
+                                                .is_some_and(|rid| {
+                                                    view.loading_trace_runs.contains(rid)
+                                                });
                                             (
                                                 row.key.clone(),
+                                                row.run_id.clone(),
                                                 row.role,
                                                 row.model_label.clone(),
                                                 row.streaming,
@@ -2101,6 +2385,8 @@ impl Render for ChatStageView {
                                                 row.attachments.clone(),
                                                 row.mentions.clone(),
                                                 view.expanded_worklog_blocks.clone(),
+                                                loading_trace,
+                                                view.copied_feedback_key.clone(),
                                             )
                                         };
 
@@ -2111,20 +2397,26 @@ impl Render for ChatStageView {
                                             TaskMessageRole::Reviewer => "代码审查",
                                             TaskMessageRole::System => "系统",
                                         };
+                                        let msg_copy_key = format!("msg:{row_key}");
+                                        let msg_is_copied =
+                                            copied_key.as_deref() == Some(msg_copy_key.as_str());
                                         let vh_quote = view_handle.clone();
                                         let quote_text = raw_md.clone();
 
                                         let mut col = v_flex()
                                             .w_full()
-                                            .max_w(px(max_reading_w))
+                                            .max_w(px(reading_col_w))
                                             .mx_auto()
-                                            .px_8()
+                                            .px_6()
                                             .py_5()
                                             .gap_3();
 
                                         // Quiet editorial header only for Assistant/Reviewer/System turns
                                         if !is_user {
                                             let is_dark_row = tokens.mode.is_dark();
+                                            let copy_key_click = msg_copy_key.clone();
+                                            let vh_copy = view_handle.clone();
+                                            let copy_text = raw_md.clone();
                                             col = col.child(
                                                 h_flex()
                                                     .justify_between()
@@ -2135,8 +2427,8 @@ impl Render for ChatStageView {
                                                             .gap_2()
                                                             .when(
                                                                 role == TaskMessageRole::Assistant,
-                                                                |r| {
-                                                                    r.child(brand_mark_themed(
+                                                                |row| {
+                                                                    row.child(brand_mark_themed(
                                                                         16.0, &tokens,
                                                                     ))
                                                                 },
@@ -2152,17 +2444,17 @@ impl Render for ChatStageView {
                                                                     )
                                                                     .child(role_label),
                                                             )
-                                                            .when_some(model_label, |r, ml| {
+                                                            .when_some(model_label, |row, ml| {
                                                                 let vendor = resolve_model_vendor(
                                                                     None, &ml, None,
                                                                 );
-                                                                r.child(
+                                                                row.child(
                                                                     h_flex()
                                                                         .px_1p5()
                                                                         .py_0p5()
                                                                         .gap_1()
                                                                         .items_center()
-                                                                        .rounded_md()
+                                                                        .rounded(px(r.sm))
                                                                         .bg(p.surface_sunken
                                                                             .to_hsla())
                                                                         .child(model_vendor_icon(
@@ -2183,8 +2475,8 @@ impl Render for ChatStageView {
                                                                         ),
                                                                 )
                                                             })
-                                                            .when(streaming, |r| {
-                                                                r.child(status_pill(
+                                                            .when(streaming, |row| {
+                                                                row.child(status_pill(
                                                                     "生成中",
                                                                     p.info.soft.to_hsla(),
                                                                     p.info.text.to_hsla(),
@@ -2192,54 +2484,132 @@ impl Render for ChatStageView {
                                                                 ))
                                                             }),
                                                     )
-                                                    .when(!raw_md.trim().is_empty(), |r| {
-                                                        r.child(
+                                                    .when(!raw_md.trim().is_empty(), |row| {
+                                                        row.child(
                                                             h_flex()
-                                                                .id(SharedString::from(format!(
-                                                                    "quote-msg-{row_key}"
-                                                                )))
-                                                                .h(px(22.0))
-                                                                .px_1p5()
-                                                                .gap_1()
-                                                                .rounded_md()
                                                                 .items_center()
-                                                                .hover(move |s| s.bg(accent))
-                                                                .on_click(move |_, _, cx| {
-                                                                    let snippet =
-                                                                        super::timeline::collapse_one_line(
-                                                                            &quote_text,
-                                                                            240,
-                                                                        );
-                                                                    vh_quote.update(cx, |this, cx| {
-                                                                        let id = this
-                                                                            .selection_island
-                                                                            .identity
-                                                                            .clone();
-                                                                        this.selection_island
-                                                                            .capture(id, &snippet);
-                                                                        cx.notify();
-                                                                    });
-                                                                })
-                                                                .child(icon(
-                                                                    LucideIcon::Quote,
-                                                                    IconSize::Xs,
-                                                                    p.text_tertiary.to_hsla(),
-                                                                ))
+                                                                .gap_1()
                                                                 .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(
+                                                                    h_flex()
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "copy-msg-{row_key}"
+                                                                            ),
+                                                                        ))
+                                                                        .h(px(22.0))
+                                                                        .px_1p5()
+                                                                        .gap_1()
+                                                                        .rounded(px(r.sm))
+                                                                        .items_center()
+                                                                        .hover(move |s| s.bg(accent))
+                                                                        .on_click(move |_, _, cx| {
+                                                                            vh_copy.update(
+                                                                                cx,
+                                                                                |this, cx| {
+                                                                                    this.copy_with_feedback(
+                                                                                        copy_key_click.clone(),
+                                                                                        copy_text.clone(),
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        })
+                                                                        .child(icon(
+                                                                            if msg_is_copied {
+                                                                                LucideIcon::Check
+                                                                            } else {
+                                                                                LucideIcon::Copy
+                                                                            },
+                                                                            IconSize::Xs,
+                                                                            if msg_is_copied {
+                                                                                p.success
+                                                                                    .text
+                                                                                    .to_hsla()
+                                                                            } else {
+                                                                                p.text_tertiary
+                                                                                    .to_hsla()
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    if msg_is_copied {
+                                                                                        p.success
+                                                                                            .text
+                                                                                            .to_hsla()
+                                                                                    } else {
+                                                                                        p.text_tertiary
+                                                                                            .to_hsla()
+                                                                                    },
+                                                                                )
+                                                                                .child(
+                                                                                    if msg_is_copied
+                                                                                    {
+                                                                                        "已复制"
+                                                                                    } else {
+                                                                                        "复制"
+                                                                                    },
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    h_flex()
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "quote-msg-{row_key}"
+                                                                            ),
+                                                                        ))
+                                                                        .h(px(22.0))
+                                                                        .px_1p5()
+                                                                        .gap_1()
+                                                                        .rounded(px(r.sm))
+                                                                        .items_center()
+                                                                        .hover(move |s| s.bg(accent))
+                                                                        .on_click(move |_, _, cx| {
+                                                                            let snippet =
+                                                                                super::timeline::collapse_one_line(
+                                                                                    &quote_text,
+                                                                                    240,
+                                                                                );
+                                                                            vh_quote.update(
+                                                                                cx,
+                                                                                |this, cx| {
+                                                                                    let id = this
+                                                                                        .selection_island
+                                                                                        .identity
+                                                                                        .clone();
+                                                                                    this.selection_island
+                                                                                        .capture(
+                                                                                            id,
+                                                                                            &snippet,
+                                                                                        );
+                                                                                    cx.notify();
+                                                                                },
+                                                                            );
+                                                                        })
+                                                                        .child(icon(
+                                                                            LucideIcon::Quote,
+                                                                            IconSize::Xs,
                                                                             p.text_tertiary
                                                                                 .to_hsla(),
-                                                                        )
-                                                                        .child("引用"),
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    p.text_tertiary
+                                                                                        .to_hsla(),
+                                                                                )
+                                                                                .child("引用"),
+                                                                        ),
                                                                 ),
                                                         )
                                                     }),
                                             );
                                         }
 
-                                        // Quiet 28px WorkLog disclosure rows (unobtrusive, zero visual noise)
+                                        // Quiet 28px WorkLog disclosure rows (using shared ui_kit::worklog_summary_row)
                                         for blk in &blocks {
                                             if let WorklogTimelineBlock::Steps {
                                                 id,
@@ -2247,103 +2617,114 @@ impl Render for ChatStageView {
                                                 nodes,
                                                 running,
                                                 error_count,
+                                                duration_ms,
                                                 ..
                                             } = blk
                                             {
                                                 let expanded = expanded_set.contains(id);
                                                 let blk_id = id.clone();
                                                 let vh_toggle = view_handle.clone();
-                                                let dot_color = if *error_count > 0 {
-                                                    p.danger.raw.to_hsla()
-                                                } else if *running {
-                                                    p.info.raw.to_hsla()
+                                                let nodes_empty = nodes.is_empty();
+                                                let rid_for_fetch = row_run_id.clone();
+                                                let meta_right = if *error_count > 0 {
+                                                    Some(SharedString::from(format!(
+                                                        "{error_count} 失败"
+                                                    )))
                                                 } else {
-                                                    p.success.raw.to_hsla()
+                                                    format_duration_ms(*duration_ms)
+                                                        .map(SharedString::from)
                                                 };
                                                 let mut worklog_col = v_flex().w_full().gap_1().child(
-                                                    h_flex()
-                                                        .id(SharedString::from(format!(
+                                                    worklog_summary_row(
+                                                        SharedString::from(format!(
                                                             "toggle-worklog-{id}"
-                                                        )))
-                                                        .h(px(tokens
-                                                            .density
-                                                            .tool_summary_row_height))
-                                                        .w_full()
-                                                        .px_2p5()
-                                                        .rounded_lg()
-                                                        .bg(p.surface_sunken.to_hsla())
-                                                        .hover(move |s| s.bg(accent))
-                                                        .justify_between()
-                                                        .items_center()
-                                                        .on_click(move |_, _, cx| {
-                                                            vh_toggle.update(cx, |this, cx| {
-                                                                if !this
-                                                                    .expanded_worklog_blocks
-                                                                    .remove(&blk_id)
-                                                                {
-                                                                    this.expanded_worklog_blocks
-                                                                        .insert(blk_id.clone());
-                                                                }
-                                                                cx.notify();
-                                                            });
-                                                        })
-                                                        .child(
-                                                            h_flex()
-                                                                .items_center()
-                                                                .gap_2()
-                                                                .min_w_0()
-                                                                .child(icon(
-                                                                    if expanded {
-                                                                        LucideIcon::ChevronDown
-                                                                    } else {
-                                                                        LucideIcon::ChevronRight
+                                                        )),
+                                                        expanded,
+                                                        *running,
+                                                        summary_line.clone(),
+                                                        meta_right,
+                                                        &tokens,
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        vh_toggle.update(cx, |this, cx| {
+                                                            let now_expanded = if this
+                                                                .expanded_worklog_blocks
+                                                                .remove(&blk_id)
+                                                            {
+                                                                false
+                                                            } else {
+                                                                this.expanded_worklog_blocks
+                                                                    .insert(blk_id.clone());
+                                                                true
+                                                            };
+                                                            if now_expanded
+                                                                && nodes_empty
+                                                                && let Some(rid) =
+                                                                    rid_for_fetch.clone()
+                                                            {
+                                                                this.fetch_historical_run_trace(
+                                                                    rid, ix, cx,
+                                                                );
+                                                            }
+                                                            let len = this.feed_rows.len();
+                                                            if ix < len {
+                                                                this.scroller_state.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.remeasure_items(
+                                                                            ix..ix + 1,
+                                                                            cx,
+                                                                        );
                                                                     },
-                                                                    IconSize::Xs,
-                                                                    p.text_tertiary.to_hsla(),
-                                                                ))
-                                                                .child(
-                                                                    div()
-                                                                        .size(px(6.0))
-                                                                        .rounded_full()
-                                                                        .flex_shrink_0()
-                                                                        .bg(dot_color),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(
-                                                                            p.text_secondary
-                                                                                .to_hsla(),
-                                                                        )
-                                                                        .truncate()
-                                                                        .child(
-                                                                            summary_line.clone(),
-                                                                        ),
-                                                                ),
-                                                        ),
+                                                                );
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    }),
                                                 );
 
-                                                if expanded && !nodes.is_empty() {
-                                                    let rendered_nodes: Vec<AnyElement> =
-                                                        view_handle.update(cx, |this, cx| {
-                                                            nodes
-                                                                .iter()
-                                                                .map(|n| {
-                                                                    this.render_timeline_node(
-                                                                        n, &tokens, cx,
-                                                                    )
-                                                                })
-                                                                .collect()
-                                                        });
-                                                    worklog_col = worklog_col.child(
-                                                        v_flex()
-                                                            .ml_3()
-                                                            .pl_2()
-                                                            .border_l_1()
-                                                            .border_color(p.border.to_hsla())
-                                                            .gap_0p5()
-                                                            .children(rendered_nodes),
-                                                    );
+                                                if expanded {
+                                                    if !nodes.is_empty() {
+                                                        let rendered_nodes: Vec<AnyElement> =
+                                                            view_handle.update(cx, |this, cx| {
+                                                                nodes
+                                                                    .iter()
+                                                                    .map(|n| {
+                                                                        this.render_timeline_node(
+                                                                            n, &tokens, cx,
+                                                                        )
+                                                                    })
+                                                                    .collect()
+                                                            });
+                                                        worklog_col = worklog_col.child(
+                                                            v_flex()
+                                                                .ml_3()
+                                                                .pl_2()
+                                                                .border_l_1()
+                                                                .border_color(p.border.to_hsla())
+                                                                .gap_0p5()
+                                                                .children(rendered_nodes),
+                                                        );
+                                                    } else {
+                                                        let status_text = if is_loading_trace {
+                                                            "正在加载执行步骤…"
+                                                        } else {
+                                                            "暂无详细步骤记录"
+                                                        };
+                                                        worklog_col = worklog_col.child(
+                                                            div()
+                                                                .ml_3()
+                                                                .pl_2()
+                                                                .py_1()
+                                                                .border_l_1()
+                                                                .border_color(p.border.to_hsla())
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    p.text_tertiary.to_hsla(),
+                                                                )
+                                                                .child(status_text),
+                                                        );
+                                                    }
                                                 }
                                                 col = col.child(worklog_col);
                                             } else if let WorklogTimelineBlock::Question {
@@ -2356,7 +2737,7 @@ impl Render for ChatStageView {
                                                     v_flex()
                                                         .px_3p5()
                                                         .py_2p5()
-                                                        .rounded_xl()
+                                                        .rounded(px(r.panel))
                                                         .bg(p.brand_soft.to_hsla())
                                                         .gap_1()
                                                         .child(
@@ -2389,27 +2770,95 @@ impl Render for ChatStageView {
                                         // directly on `--surface-paper` without bubble borders.
                                         if !raw_md.trim().is_empty() {
                                             if is_user {
+                                                let copy_key_user = msg_copy_key.clone();
+                                                let vh_copy = view_handle.clone();
+                                                let copy_text = raw_md.clone();
                                                 col = col.child(
-                                                    h_flex().w_full().justify_end().child(
-                                                        div()
-                                                            .max_w(px(540.0))
-                                                            .px_4()
-                                                            .py_2p5()
-                                                            .rounded(px(16.0))
-                                                            .bg(p.surface_sunken.to_hsla())
-                                                            .border_1()
-                                                            .border_color(p.border.to_hsla())
-                                                            .text_size(px(
-                                                                tokens.typography.reading_font_size,
-                                                            ))
-                                                            .line_height(px(
-                                                                tokens.typography.reading_line_height,
-                                                            ))
-                                                            .child(
-                                                                TextView::new(&md_state)
-                                                                    .selectable(true),
-                                                            ),
-                                                    ),
+                                                    v_flex()
+                                                        .w_full()
+                                                        .items_end()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .max_w(px(540.0))
+                                                                .px_4()
+                                                                .py_2p5()
+                                                                .rounded(px(r.panel))
+                                                                .bg(p.surface_sunken.to_hsla())
+                                                                .border_1()
+                                                                .border_color(p.border.to_hsla())
+                                                                .text_size(px(
+                                                                    tokens
+                                                                        .typography
+                                                                        .reading_font_size,
+                                                                ))
+                                                                .line_height(px(
+                                                                    tokens
+                                                                        .typography
+                                                                        .reading_line_height,
+                                                                ))
+                                                                .child(
+                                                                    TextView::new(&md_state)
+                                                                        .selectable(true),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            h_flex()
+                                                                .id(SharedString::from(format!(
+                                                                    "copy-user-msg-{row_key}"
+                                                                )))
+                                                                .h(px(22.0))
+                                                                .px_1p5()
+                                                                .gap_1()
+                                                                .rounded(px(r.sm))
+                                                                .items_center()
+                                                                .hover(move |s| s.bg(accent))
+                                                                .on_click(move |_, _, cx| {
+                                                                    vh_copy.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.copy_with_feedback(
+                                                                                copy_key_user
+                                                                                    .clone(),
+                                                                                copy_text.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                })
+                                                                .child(icon(
+                                                                    if msg_is_copied {
+                                                                        LucideIcon::Check
+                                                                    } else {
+                                                                        LucideIcon::Copy
+                                                                    },
+                                                                    IconSize::Xs,
+                                                                    if msg_is_copied {
+                                                                        p.success.text.to_hsla()
+                                                                    } else {
+                                                                        p.text_tertiary.to_hsla()
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            if msg_is_copied {
+                                                                                p.success
+                                                                                    .text
+                                                                                    .to_hsla()
+                                                                            } else {
+                                                                                p.text_tertiary
+                                                                                    .to_hsla()
+                                                                            },
+                                                                        )
+                                                                        .child(if msg_is_copied {
+                                                                            "已复制"
+                                                                        } else {
+                                                                            "复制"
+                                                                        }),
+                                                                ),
+                                                        ),
                                                 );
                                             } else {
                                                 col = col.child(
@@ -2457,7 +2906,7 @@ impl Render for ChatStageView {
                                                         .py_1()
                                                         .gap_1p5()
                                                         .items_center()
-                                                        .rounded_lg()
+                                                        .rounded(px(r.control))
                                                         .bg(p.surface_raised.to_hsla())
                                                         .border_1()
                                                         .border_color(p.border.to_hsla())
@@ -2507,7 +2956,7 @@ impl Render for ChatStageView {
                                                         .py_0p5()
                                                         .gap_1()
                                                         .items_center()
-                                                        .rounded_md()
+                                                        .rounded(px(r.sm))
                                                         .bg(p.surface_sunken.to_hsla())
                                                         .border_1()
                                                         .border_color(p.border.to_hsla())
@@ -2551,11 +3000,10 @@ impl Render for ChatStageView {
                                     },
                                 )
                                 .scrollbar(true)
-                                .jump_button(true)
-                                .with_jump_button_label("回到底部")
+                                .jump_button(false)
                                 .into_any_element()
                             })
-                            // Floating Jump-to-Latest pill overlay
+                            // Single unified Chinese Floating Jump-to-Latest pill overlay
                             .when_some(jump_pill_label, |wrapper, label| {
                                 wrapper.child(
                                     h_flex()
@@ -2593,7 +3041,7 @@ impl Render for ChatStageView {
                                 )
                             }),
                     )
-                    // 3. Optional SelectionIsland floating quote/ask bar
+                    // 3. Optional SelectionIsland floating quote/ask bar (aligned to 720px with px_6)
                     .when(self.selection_island.is_visible(), |col| {
                         let snippet = self
                             .selection_island
@@ -2601,96 +3049,97 @@ impl Render for ChatStageView {
                             .unwrap_or_default();
                         let ask_mode = self.selection_island.ask_mode;
                         col.child(
-                            v_flex()
-                                .w_full()
-                                .max_w(px(reading_col_w))
-                                .mx_auto()
-                                .mb_2()
-                                .px_3p5()
-                                .py_2p5()
-                                .gap_2()
-                                .rounded_xl()
-                                .bg(p.surface_floating.to_hsla())
-                                .border_1()
-                                .border_color(p.brand.to_hsla())
-                                .shadow(composer_card_shadows(is_dark))
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            h_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .child(icon(
-                                                    LucideIcon::Quote,
-                                                    IconSize::Xs,
-                                                    p.brand_text.to_hsla(),
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .text_color(p.text_secondary.to_hsla())
-                                                        .child(snippet),
-                                                ),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .gap_1()
-                                                .child(
-                                                    Button::new("selection-island-quote")
-                                                        .small()
-                                                        .primary()
-                                                        .label("引用到输入框")
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.quote_selection_to_composer(
-                                                                    window, cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .when(!ask_mode, |r| {
-                                                    r.child(
-                                                        Button::new("selection-island-ask")
+                            div().w_full().px_6().pb_2().child(
+                                v_flex()
+                                    .w_full()
+                                    .max_w(px(reading_col_w))
+                                    .mx_auto()
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .gap_2()
+                                    .rounded(px(tokens.radius.panel))
+                                    .bg(p.surface_floating.to_hsla())
+                                    .border_1()
+                                    .border_color(p.brand.to_hsla())
+                                    .shadow(composer_card_shadows(is_dark))
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(icon(
+                                                        LucideIcon::Quote,
+                                                        IconSize::Xs,
+                                                        p.brand_text.to_hsla(),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(p.text_secondary.to_hsla())
+                                                            .child(snippet),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("selection-island-quote")
                                                             .small()
-                                                            .outline()
-                                                            .label("追问")
+                                                            .primary()
+                                                            .label("引用到输入框")
                                                             .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.selection_island
-                                                                        .enter_ask_mode();
-                                                                    cx.notify();
+                                                                |this, _, window, cx| {
+                                                                    this.quote_selection_to_composer(
+                                                                        window, cx,
+                                                                    );
                                                                 },
                                                             )),
                                                     )
-                                                })
-                                                .child(
-                                                    native_icon_button(
-                                                        "selection-island-dismiss",
-                                                        24.0,
-                                                        false,
-                                                        &tokens,
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.selection_island.clear();
-                                                        cx.notify();
-                                                    }))
-                                                    .child(icon(
-                                                        LucideIcon::X,
-                                                        IconSize::Xs,
-                                                        p.text_tertiary.to_hsla(),
-                                                    )),
-                                                ),
-                                        ),
-                                )
-                                .when(ask_mode, |c| c.child(Input::new(&self.ask_input))),
+                                                    .when(!ask_mode, |r| {
+                                                        r.child(
+                                                            Button::new("selection-island-ask")
+                                                                .small()
+                                                                .outline()
+                                                                .label("追问")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.selection_island
+                                                                            .enter_ask_mode();
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        native_icon_button(
+                                                            "selection-island-dismiss",
+                                                            24.0,
+                                                            false,
+                                                            &tokens,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.selection_island.clear();
+                                                            cx.notify();
+                                                        }))
+                                                        .child(icon(
+                                                            LucideIcon::X,
+                                                            IconSize::Xs,
+                                                            p.text_tertiary.to_hsla(),
+                                                        )),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(ask_mode, |c| c.child(Input::new(&self.ask_input))),
+                            ),
                         )
                     })
                     // 4. Optional expanded StepDetailPanel (pending Elicitation now morphs in-place inside ComposerDockView)
@@ -2698,7 +3147,7 @@ impl Render for ChatStageView {
             )
             // Floating Header Overflow Menu (deferred overlay; closes on click-outside & Esc)
             .when_some(overflow_menu_el, |root, menu| {
-                root.child(deferred(menu).with_priority(20))
+                root.child(deferred(menu).with_priority(tokens.z_index.popover as usize))
             })
     }
 }

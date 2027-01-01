@@ -318,10 +318,11 @@ pub fn native_icon_button(
 #[must_use]
 pub fn recessed_segment_track(tokens: &MangosteenThemeTokens) -> Div {
     let p = tokens.palette;
+    let r = tokens.radius;
     h_flex()
         .p(px(2.5))
         .gap(px(2.0))
-        .rounded(px(8.5))
+        .rounded(px(r.control))
         .bg(p.accent.to_hsla())
         .items_center()
 }
@@ -335,6 +336,7 @@ pub fn recessed_segment_item(
     tokens: &MangosteenThemeTokens,
 ) -> Stateful<Div> {
     let p = tokens.palette;
+    let r = tokens.radius;
     let is_dark = tokens.mode.is_dark();
     let active_bg = if is_dark {
         p.surface_raised.to_hsla()
@@ -343,6 +345,7 @@ pub fn recessed_segment_item(
     };
     let hover_bg = p.accent.to_hsla();
     let active_tint = p.active_tint(is_dark).to_hsla();
+    let ring = p.ring.to_hsla();
 
     div()
         .id(id)
@@ -351,7 +354,7 @@ pub fn recessed_segment_item(
         .justify_center()
         .h(px(26.0))
         .px_3()
-        .rounded(px(6.0))
+        .rounded(px(r.sm))
         .text_xs()
         .font_weight(if active {
             FontWeight::MEDIUM
@@ -366,13 +369,14 @@ pub fn recessed_segment_item(
         .when(active, |d| {
             d.border_1()
                 .border_color(p.border.to_hsla())
-                .shadow(segment_pill_shadows(is_dark))
+                .shadow(shadow_layers_to_gpui(&tokens.elevation.segment_pill))
         })
         .text_color(if active {
             p.text_primary.to_hsla()
         } else {
             p.text_tertiary.to_hsla()
         })
+        .focus_visible(move |s| s.border_1().border_color(ring))
         .when(!active, move |d| {
             d.hover(move |s| s.bg(hover_bg))
                 .active(move |s| s.bg(active_tint))
@@ -391,16 +395,16 @@ pub fn settings_group(
     rows: Vec<AnyElement>,
 ) -> AnyElement {
     let p = tokens.palette;
-    let is_dark = tokens.mode.is_dark();
+    let r = tokens.radius;
     let border = p.border.to_hsla();
 
     let mut card = v_flex()
         .w_full()
-        .rounded(px(12.0))
+        .rounded(px(r.panel))
         .bg(p.surface_raised.to_hsla())
         .border_1()
         .border_color(border)
-        .shadow(dark_specular_shadows(is_dark))
+        .shadow(shadow_layers_to_gpui(&tokens.elevation.card_subtle))
         .overflow_hidden();
 
     for (idx, row) in rows.into_iter().enumerate() {
@@ -520,18 +524,20 @@ pub fn approval_option_row(
     tokens: &MangosteenThemeTokens,
 ) -> Stateful<Div> {
     let p = tokens.palette;
+    let r = tokens.radius;
     let is_dark = tokens.mode.is_dark();
     let hover_bg = p.accent.to_hsla();
     let active_bg = p.active_tint(is_dark).to_hsla();
     let brand = p.brand.to_hsla();
     let brand_soft = p.brand_soft.to_hsla();
     let brand_text = p.brand_text.to_hsla();
+    let ring = p.ring.to_hsla();
 
     let indicator: AnyElement = if is_multi {
         div()
             .mt(px(2.0))
             .size(px(15.0))
-            .rounded(px(4.5))
+            .rounded(px(r.xs))
             .flex()
             .items_center()
             .justify_center()
@@ -592,7 +598,7 @@ pub fn approval_option_row(
         .px_3()
         .py_2p5()
         .gap_2p5()
-        .rounded(px(10.0))
+        .rounded(px(r.card))
         .items_start()
         .bg(if selected {
             brand_soft
@@ -601,6 +607,7 @@ pub fn approval_option_row(
         })
         .border_1()
         .border_color(if selected { brand } else { p.border.to_hsla() })
+        .focus_visible(move |s| s.border_1().border_color(ring))
         .when(!selected, move |d| {
             d.hover(move |s| s.bg(hover_bg))
                 .active(move |s| s.bg(active_bg))
@@ -1090,6 +1097,22 @@ pub fn modal_dialog_shell(
     footer: Option<AnyElement>,
     tokens: &MangosteenThemeTokens,
 ) -> Stateful<Div> {
+    modal_dialog_shell_with_header_action(id, width_px, title, subtitle, None, body, footer, tokens)
+}
+
+/// Unified floating modal shell with an optional top-right header action (such as an `X` close button).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn modal_dialog_shell_with_header_action(
+    id: impl Into<ElementId>,
+    width_px: f32,
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    header_action: Option<AnyElement>,
+    body: AnyElement,
+    footer: Option<AnyElement>,
+    tokens: &MangosteenThemeTokens,
+) -> Stateful<Div> {
     let p = tokens.palette;
     let r = tokens.radius;
     let border = p.border.to_hsla();
@@ -1105,27 +1128,39 @@ pub fn modal_dialog_shell(
         .shadow(shadow_layers_to_gpui(&tokens.elevation.floating))
         .overflow_hidden()
         .child(
-            v_flex()
+            h_flex()
                 .w_full()
                 .px_4()
                 .py_3p5()
-                .gap_0p5()
+                .gap_3()
                 .border_b_1()
                 .border_color(border)
+                .items_start()
+                .justify_between()
                 .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_primary.to_hsla())
-                        .child(title.into()),
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(px(tokens.typography.lg_size))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary.to_hsla())
+                                .truncate()
+                                .child(title.into()),
+                        )
+                        .when_some(subtitle, |col, sub| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary.to_hsla())
+                                    .child(sub),
+                            )
+                        }),
                 )
-                .when_some(subtitle, |col, sub| {
-                    col.child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_tertiary.to_hsla())
-                            .child(sub),
-                    )
+                .when_some(header_action, |row, act| {
+                    row.child(div().flex_shrink_0().child(act))
                 }),
         )
         .child(div().w_full().flex_1().min_h_0().child(body))
@@ -1143,6 +1178,155 @@ pub fn modal_dialog_shell(
                     .child(foot),
             )
         })
+}
+
+/// Native vector checkbox row replacing raw ASCII `"[✓]"` / `"[ ]"` toggles.
+#[must_use]
+pub fn checkbox_row(
+    id: impl Into<ElementId>,
+    checked: bool,
+    label: impl Into<SharedString>,
+    description: Option<SharedString>,
+    tokens: &MangosteenThemeTokens,
+) -> Stateful<Div> {
+    let p = tokens.palette;
+    let r = tokens.radius;
+    let hover_bg = p.accent.to_hsla();
+    let active_bg = p.active_tint.to_hsla();
+    let brand = p.brand.to_hsla();
+    let ring = p.ring.to_hsla();
+
+    h_flex()
+        .id(id)
+        .w_full()
+        .px_2p5()
+        .py_1p5()
+        .gap_2()
+        .rounded(px(r.sm))
+        .items_start()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
+        .focus_visible(move |s| s.border_1().border_color(ring))
+        .child(
+            div()
+                .mt(px(1.5))
+                .size(px(15.0))
+                .rounded(px(r.xs))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .bg(if checked {
+                    brand
+                } else {
+                    p.surface_paper.to_hsla()
+                })
+                .border_1()
+                .border_color(if checked {
+                    brand
+                } else {
+                    p.border_control.to_hsla()
+                })
+                .when(checked, |d| {
+                    d.child(icon(
+                        LucideIcon::Check,
+                        IconSize::Xs,
+                        p.brand_foreground.to_hsla(),
+                    ))
+                }),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary.to_hsla())
+                        .child(label.into()),
+                )
+                .when_some(description, |col, desc| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary.to_hsla())
+                            .child(desc),
+                    )
+                }),
+        )
+}
+
+/// Semantic inline status/error banner guaranteed to pass WCAG AA contrast in Plum Light & Dark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineBannerTone {
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+#[must_use]
+pub fn inline_banner(
+    tone: InlineBannerTone,
+    message: impl Into<SharedString>,
+    tokens: &MangosteenThemeTokens,
+) -> AnyElement {
+    let p = tokens.palette;
+    let r = tokens.radius;
+    let (bg, fg, border, ic) = match tone {
+        InlineBannerTone::Info => (
+            p.info.soft.to_hsla(),
+            p.info.text.to_hsla(),
+            p.info.raw.mix_srgb(p.surface_paper, 35.0).to_hsla(),
+            LucideIcon::Info,
+        ),
+        InlineBannerTone::Success => (
+            p.success.soft.to_hsla(),
+            p.success.text.to_hsla(),
+            p.success.raw.mix_srgb(p.surface_paper, 35.0).to_hsla(),
+            LucideIcon::CircleCheck,
+        ),
+        InlineBannerTone::Warning => (
+            p.warning.soft.to_hsla(),
+            p.warning.text.to_hsla(),
+            p.warning.raw.mix_srgb(p.surface_paper, 35.0).to_hsla(),
+            LucideIcon::TriangleAlert,
+        ),
+        InlineBannerTone::Danger => (
+            p.danger.soft.to_hsla(),
+            p.danger.text.to_hsla(),
+            p.danger.raw.mix_srgb(p.surface_paper, 35.0).to_hsla(),
+            LucideIcon::CircleAlert,
+        ),
+    };
+    h_flex()
+        .w_full()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .rounded(px(r.card))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .items_start()
+        .child(
+            div()
+                .mt(px(1.0))
+                .flex_shrink_0()
+                .child(icon(ic, IconSize::Sm, fg)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(message.into()),
+        )
+        .into_any_element()
 }
 
 /// Formats a Unix timestamp (ms or s) as a compact Chinese relative timestamp (`刚刚`, `4m`, `2h`, `昨天`, `5d`).

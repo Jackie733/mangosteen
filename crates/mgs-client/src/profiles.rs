@@ -181,6 +181,24 @@ pub struct DesktopConfig {
     /// Preferred profile ID for routing the unified general conversation entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_general_profile_id: Option<String>,
+    /// Persisted desktop theme mode (`"system" | "light" | "dark"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<String>,
+    /// Persisted desktop motion preference (`"full" | "reduced"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_preference: Option<String>,
+    /// Persisted desktop sidebar width in logical pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u32>,
+    /// Persisted desktop right inspector panel width in logical pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_panel_width: Option<u32>,
+    /// Persisted default harness ID selected in Desktop Settings -> Models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_harness: Option<String>,
+    /// Persisted default model ID selected in Desktop Settings -> Models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_id: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -340,6 +358,12 @@ impl Default for DesktopConfig {
             feishu: DesktopFeishuConfig::default(),
             local_oob_dismissed: false,
             default_general_profile_id: None,
+            theme_mode: None,
+            motion_preference: None,
+            sidebar_width: None,
+            right_panel_width: None,
+            default_model_harness: None,
+            default_model_id: None,
         }
     }
 }

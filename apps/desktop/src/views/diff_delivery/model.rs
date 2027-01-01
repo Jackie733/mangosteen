@@ -336,6 +336,15 @@ pub fn format_review_comments_prompt(comments: &[DiffReviewComment]) -> String {
     format_diff_comments_prompt(&entries)
 }
 
+/// Sibling worktree file overlap reported by `/api/worktrees/overlaps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeOverlapItem {
+    pub task_id: String,
+    pub task_title: String,
+    pub files: Vec<String>,
+}
+
 /// Headless viewmodel for `TaskDiffView`.
 #[derive(Debug, Clone, Default)]
 pub struct TaskDiffViewModel {
@@ -346,6 +355,8 @@ pub struct TaskDiffViewModel {
     pub base_head: Option<String>,
     pub branch_mode: Option<String>,
     pub is_worktree: bool,
+    pub behind_commits: u64,
+    pub overlaps: Vec<WorktreeOverlapItem>,
     pub files_scope: Option<DiffFilesScope>,
     pub files: Vec<ChangedFile>,
     pub commits: Vec<CommitInfo>,
@@ -371,7 +382,7 @@ impl TaskDiffViewModel {
     }
 
     /// Hydrates the diff viewmodel from the JSON payload returned by
-    /// `DesktopAppController::get_task_diff(...)`.
+    /// `DesktopAppController::get_task_diff(...)` / `get_task_diff_scoped(...)`.
     pub fn apply_diff_response(&mut self, value: &Value) {
         self.loading = false;
         self.error = None;
@@ -396,6 +407,10 @@ impl TaskDiffViewModel {
             .get("isWorktree")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        self.behind_commits = value
+            .get("behindCommits")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
 
         if let Some(stats_val) = value.get("diffStats")
             && let Ok(parsed) = serde_json::from_value::<TaskDiffStats>(stats_val.clone())
@@ -433,6 +448,128 @@ impl TaskDiffViewModel {
         } else {
             self.selected_file = self.files.first().map(|f| f.path.clone());
         }
+    }
+
+    /// Hydrates sibling worktree file overlaps for Conflict Radar warnings.
+    pub fn apply_overlaps_response(&mut self, value: &Value, current_task_id: Option<&str>) {
+        let parsed: Vec<WorktreeOverlapItem> = value
+            .get("overlaps")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<WorktreeOverlapItem>(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let Some(tid) = current_task_id.filter(|s| !s.trim().is_empty()) else {
+            self.overlaps = parsed;
+            return;
+        };
+
+        let Some(my_files) = parsed
+            .iter()
+            .find(|item| item.task_id == tid)
+            .map(|mine| mine.files.iter().cloned().collect::<HashSet<String>>())
+        else {
+            self.overlaps.clear();
+            return;
+        };
+        self.overlaps = parsed
+            .into_iter()
+            .filter(|item| item.task_id != tid)
+            .filter_map(|mut item| {
+                item.files.retain(|f| my_files.contains(f));
+                (!item.files.is_empty()).then_some(item)
+            })
+            .collect();
+    }
+
+    /// Extracts the source code line matching `(file_path, target_line, is_old_side)` from the
+    /// currently loaded unified diff, returning an empty string if unavailable.
+    #[must_use]
+    pub fn extract_code_snippet(
+        &self,
+        file_path: &str,
+        target_line: u32,
+        is_old_side: bool,
+    ) -> String {
+        if target_line == 0 || self.unified_diff.is_empty() {
+            return String::new();
+        }
+        let target_norm = file_path.trim().trim_start_matches("./");
+        let mut in_target_file = false;
+        let mut old_ln: u32 = 0;
+        let mut new_ln: u32 = 0;
+        let mut in_hunk = false;
+
+        for raw_line in self.unified_diff.lines() {
+            if let Some(rest) = raw_line.strip_prefix("diff --git ") {
+                in_hunk = false;
+                let mut parts = rest.split_whitespace();
+                let a_path = parts
+                    .next()
+                    .unwrap_or_default()
+                    .strip_prefix("a/")
+                    .unwrap_or_default();
+                let b_path = parts
+                    .next()
+                    .unwrap_or_default()
+                    .strip_prefix("b/")
+                    .unwrap_or_default();
+                in_target_file = a_path == target_norm || b_path == target_norm;
+                continue;
+            }
+            if let Some(b_hdr) = raw_line.strip_prefix("+++ ") {
+                let p = b_hdr.trim().strip_prefix("b/").unwrap_or(b_hdr.trim());
+                if p == target_norm {
+                    in_target_file = true;
+                }
+                continue;
+            }
+            if let Some(a_hdr) = raw_line.strip_prefix("--- ") {
+                let p = a_hdr.trim().strip_prefix("a/").unwrap_or(a_hdr.trim());
+                if p == target_norm {
+                    in_target_file = true;
+                }
+                continue;
+            }
+            if !in_target_file {
+                continue;
+            }
+            if raw_line.starts_with("@@ ") {
+                if let Some((o_start, n_start)) = parse_unified_hunk_starts(raw_line) {
+                    old_ln = o_start;
+                    new_ln = n_start;
+                    in_hunk = true;
+                } else {
+                    in_hunk = false;
+                }
+                continue;
+            }
+            if !in_hunk {
+                continue;
+            }
+            if let Some(code) = raw_line.strip_prefix('+') {
+                if !is_old_side && new_ln == target_line {
+                    return code.trim_end().to_string();
+                }
+                new_ln = new_ln.saturating_add(1);
+            } else if let Some(code) = raw_line.strip_prefix('-') {
+                if is_old_side && old_ln == target_line {
+                    return code.trim_end().to_string();
+                }
+                old_ln = old_ln.saturating_add(1);
+            } else if let Some(code) = raw_line.strip_prefix(' ') {
+                if (is_old_side && old_ln == target_line) || (!is_old_side && new_ln == target_line)
+                {
+                    return code.trim_end().to_string();
+                }
+                old_ln = old_ln.saturating_add(1);
+                new_ln = new_ln.saturating_add(1);
+            }
+        }
+        String::new()
     }
 
     /// Returns files matching the current case-insensitive `file_filter`.
@@ -2147,4 +2284,14 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         let head: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{head}…")
     }
+}
+
+fn parse_unified_hunk_starts(header: &str) -> Option<(u32, u32)> {
+    let inner = header.strip_prefix("@@ ")?;
+    let mut parts = inner.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let old_start = old_part.split(',').next()?.parse::<u32>().ok()?;
+    let new_start = new_part.split(',').next()?.parse::<u32>().ok()?;
+    Some((old_start, new_start))
 }

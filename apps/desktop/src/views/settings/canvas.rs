@@ -1,6 +1,7 @@
 //! GPUI `SettingsCanvas` view covering General (language, notifications, webhook test,
-//! Plum Light/Dark/System theme, reduced motion, global shortcut), Connections, Models,
-//! MCP CRUD + live probe, Nodes, native Rust in-process Feishu, Mobile Export, and About.
+//! Plum Light/Dark/System theme, reduced motion, global shortcut, close-to-tray, preferred editor),
+//! Connections, Models, MCP CRUD + live probe, Nodes, native Rust in-process Feishu,
+//! Mobile Export, and About.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -9,16 +10,20 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use mgs_client::app_settings::SanitizedDesktopMcpServer;
+use mgs_client::editors::DetectedEditor;
+use mgs_client::profiles::HubProfileKind;
 use mgs_client::registry::ConnectionStatus;
 use serde_json::json;
 
 use crate::state::{DesktopAppController, SettingsSection};
 use crate::theme::ui_kit::{
-    IconSize, current_tokens, dark_specular_shadows, icon, native_list_row, recessed_segment_item,
-    recessed_segment_track, settings_field_row, settings_group, settings_row, status_pill,
+    IconSize, InlineBannerTone, checkbox_row, current_tokens, dark_specular_shadows, empty_state,
+    icon, inline_banner, native_list_row, recessed_segment_item, recessed_segment_track,
+    settings_field_row, settings_group, settings_row, status_pill,
 };
 use crate::theme::{
     MangosteenThemeMode, MotionPreference, apply_mangosteen_theme, model_vendor_icon,
@@ -29,6 +34,22 @@ use super::viewmodel::{
     FeishuSettingsForm, GeneralSettingsForm, McpProbeOutcome, McpServerFormState, McpTransportKind,
     OUTPUT_LANGUAGE_OPTIONS, SettingsCanvasState, SettingsTab,
 };
+
+fn format_profile_kind(kind: &HubProfileKind, is_local: bool) -> &'static str {
+    match kind {
+        HubProfileKind::LocalMac => {
+            if is_local && cfg!(target_os = "linux") {
+                "本机 Linux"
+            } else {
+                "本机 Mac"
+            }
+        }
+        HubProfileKind::LocalWindows => "本机 Windows",
+        HubProfileKind::LocalWsl => "WSL",
+        HubProfileKind::RemoteSsh => "SSH 远端",
+        HubProfileKind::ManualUrl => "局域网 Hub",
+    }
+}
 
 /// Callback invoked when the user opens a device modal from the Connections/MobileExport tab.
 pub type SettingsActionCallback = Arc<dyn Fn(SettingsShellRequest) + Send + Sync>;
@@ -45,21 +66,27 @@ pub enum SettingsShellRequest {
 
 pub struct SettingsCanvas {
     controller: Arc<DesktopAppController>,
+    focus_handle: FocusHandle,
     state: SettingsCanvasState,
     on_shell_action: Option<SettingsActionCallback>,
+
+    // Cached detected editors for General tab
+    detected_editors: Vec<DetectedEditor>,
 
     // General inputs
     webhook_url_input: Entity<InputState>,
     public_base_url_input: Entity<InputState>,
     shortcut_input: Entity<InputState>,
 
-    // MCP form inputs
+    // MCP form inputs & transient UI state
     mcp_id_input: Entity<InputState>,
     mcp_name_input: Entity<InputState>,
     mcp_command_input: Entity<InputState>,
     mcp_args_input: Entity<InputState>,
     mcp_url_input: Entity<InputState>,
     mcp_kv_input: Entity<TextareaState>,
+    probing_mcp_ids: HashSet<String>,
+    mcp_sync_warning: Option<String>,
 
     // Nodes enrollment input
     node_name_input: Entity<InputState>,
@@ -73,11 +100,24 @@ pub struct SettingsCanvas {
     // Mobile export Bark & invite label inputs
     mobile_bark_input: Entity<InputState>,
     mobile_invite_label_input: Entity<InputState>,
+    last_hydrated_bark_url: String,
+    pending_bark_input_hydration: Option<String>,
 
     // Expanded device operational drawers (by profile_id)
     expanded_devices: HashSet<String>,
 
+    // Inline 2-step delete confirmations
+    confirm_delete_device_id: Option<String>,
+    confirm_delete_mcp_id: Option<String>,
+    confirm_delete_node_id: Option<String>,
+
     busy: bool,
+}
+
+impl Focusable for SettingsCanvas {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl SettingsCanvas {
@@ -87,23 +127,32 @@ impl SettingsCanvas {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
         let snap = controller.ui_snapshot();
         let prefs = controller.get_app_preferences();
         let tray_model = controller.tray_menu_model();
+        let close_to_tray = controller.get_close_to_tray();
+        let editor_info = controller.list_editors();
+        let default_model_target = controller.get_default_model_target();
         let feishu_view = controller.get_feishu_settings();
         let mcp_list = controller.list_mcp_servers();
 
+        let mut general = GeneralSettingsForm::from_preferences(
+            &prefs,
+            snap.theme_mode,
+            snap.motion_preference,
+            tray_model.quick_bar_shortcut,
+        );
+        general.close_to_tray = close_to_tray;
+        general.preferred_editor = editor_info.preferred_editor;
+
         let mut state = SettingsCanvasState {
             active_tab: SettingsTab::from_section(snap.navigation.settings_section),
-            general: GeneralSettingsForm::from_preferences(
-                &prefs,
-                snap.theme_mode,
-                snap.motion_preference,
-                tray_model.quick_bar_shortcut,
-            ),
+            general,
             feishu: FeishuSettingsForm::from_view(&feishu_view),
             ..SettingsCanvasState::default()
         };
+        state.models.default_target = default_model_target;
         state.mcp.managed = mcp_list.managed;
         state.mcp.servers = mcp_list.servers;
 
@@ -175,8 +224,11 @@ impl SettingsCanvas {
             }
             st
         });
-        let feishu_secret_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("留空保持现有密钥不变（绝不回显）"));
+        let feishu_secret_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空保持现有密钥不变（绝不回显）")
+                .masked(true)
+        });
 
         let mobile_bark_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("https://api.day.app/<key> (可选)"));
@@ -185,8 +237,10 @@ impl SettingsCanvas {
 
         let mut this = Self {
             controller,
+            focus_handle,
             state,
             on_shell_action,
+            detected_editors: editor_info.editors,
             webhook_url_input,
             public_base_url_input,
             shortcut_input,
@@ -196,6 +250,8 @@ impl SettingsCanvas {
             mcp_args_input,
             mcp_url_input,
             mcp_kv_input,
+            probing_mcp_ids: HashSet::new(),
+            mcp_sync_warning: None,
             node_name_input,
             feishu_app_id_input,
             feishu_open_id_input,
@@ -203,7 +259,12 @@ impl SettingsCanvas {
             feishu_secret_input,
             mobile_bark_input,
             mobile_invite_label_input,
+            last_hydrated_bark_url: String::new(),
+            pending_bark_input_hydration: None,
             expanded_devices: HashSet::new(),
+            confirm_delete_device_id: None,
+            confirm_delete_mcp_id: None,
+            confirm_delete_node_id: None,
             busy: false,
         };
         this.refresh_async_tabs(cx);
@@ -211,11 +272,29 @@ impl SettingsCanvas {
     }
 
     pub fn sync_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
-        let next = SettingsTab::from_section(section);
-        if self.state.active_tab != next {
+        let snap = self.controller.ui_snapshot();
+        self.state.general.theme_mode = snap.theme_mode;
+        self.state.general.motion_preference = snap.motion_preference;
+        if section != self.state.active_tab.to_section() {
+            let next = SettingsTab::from_section(section);
             self.state.select_tab(next);
+            self.clear_delete_confirmations();
             self.refresh_async_tabs(cx);
             cx.notify();
+        }
+    }
+
+    fn clear_delete_confirmations(&mut self) {
+        self.confirm_delete_device_id = None;
+        self.confirm_delete_mcp_id = None;
+        self.confirm_delete_node_id = None;
+    }
+
+    fn close_settings(&self) {
+        if let Some(cb) = &self.on_shell_action {
+            cb(SettingsShellRequest::CloseSettings);
+        } else {
+            self.controller.return_to_workspace();
         }
     }
 
@@ -230,15 +309,36 @@ impl SettingsCanvas {
         cx.notify();
     }
 
+    fn copy_to_clipboard(&mut self, value: String, label: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        self.set_feedback(format!("已复制{label}"), false, cx);
+    }
+
+    fn schedule_bark_input_hydration(&mut self, cx: &App) {
+        let server_bark = self.state.mobile_export.bark_server_url.clone();
+        let current_input = self.mobile_bark_input.read(cx).value().to_string();
+        if current_input.trim().is_empty() || current_input == self.last_hydrated_bark_url {
+            if current_input != server_bark {
+                self.pending_bark_input_hydration = Some(server_bark.clone());
+            }
+            self.last_hydrated_bark_url = server_bark;
+        }
+    }
+
     fn refresh_async_tabs(&mut self, cx: &mut Context<Self>) {
         let controller = Arc::clone(&self.controller);
         let profile_id = self.state.models.selected_profile_id.clone();
 
-        // Reload synchronous local caches immediately
+        // Reload synchronous local caches immediately without clobbering unsaved Feishu form edits.
         let mcp = controller.list_mcp_servers();
         self.state.mcp.managed = mcp.managed;
         self.state.mcp.servers = mcp.servers;
-        self.state.feishu = FeishuSettingsForm::from_view(&controller.get_feishu_settings());
+        let feishu_view = controller.get_feishu_settings();
+        self.state.feishu.source = feishu_view.source;
+        self.state.feishu.secret_set = feishu_view.secret_set;
+        self.state.feishu.connection_state = feishu_view.state;
+        self.state.feishu.last_error = feishu_view.error;
+        self.state.feishu.focus = feishu_view.focus;
 
         cx.spawn(async move |this, cx| {
             let models_res = controller.list_models(profile_id.as_deref()).await;
@@ -255,16 +355,44 @@ impl SettingsCanvas {
                     Ok(v) => this.state.nodes.hydrate_from_json(&v),
                     Err(err) => this.state.nodes.error = Some(err),
                 }
-                if let Ok(v) = export_res {
-                    this.state.mobile_export.hydrate_export_status(&v);
+                let mut mobile_err: Option<String> = None;
+                match export_res {
+                    Ok(v) => this.state.mobile_export.hydrate_export_status(&v),
+                    Err(err) => mobile_err = Some(err),
                 }
-                if let Ok(v) = mobile_res {
-                    this.state.mobile_export.hydrate_mobile_status(&v);
+                match mobile_res {
+                    Ok(v) => {
+                        this.state.mobile_export.hydrate_mobile_status(&v);
+                        this.schedule_bark_input_hydration(cx);
+                    }
+                    Err(err) => {
+                        if mobile_err.is_none() {
+                            mobile_err = Some(err);
+                        }
+                    }
                 }
+                this.state.mobile_export.error = mobile_err;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn refresh_feishu_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.controller.get_feishu_settings();
+        self.state.feishu = FeishuSettingsForm::from_view(&view);
+        let app_id = self.state.feishu.app_id.clone();
+        let open_id = self.state.feishu.open_id.clone();
+        let proj = self.state.feishu.default_project_id.clone();
+        self.feishu_app_id_input
+            .update(cx, |s, cx| s.set_value(app_id, window, cx));
+        self.feishu_open_id_input
+            .update(cx, |s, cx| s.set_value(open_id, window, cx));
+        self.feishu_project_input
+            .update(cx, |s, cx| s.set_value(proj, window, cx));
+        self.feishu_secret_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.set_feedback("已刷新飞书机器人配置与连接状态", false, cx);
     }
 
     fn save_general_settings(&mut self, cx: &mut Context<Self>) {
@@ -285,10 +413,33 @@ impl SettingsCanvas {
         let motion = self.state.general.motion_preference;
         let shortcut = self.state.general.quick_bar_shortcut.clone();
 
+        let saved_shortcut = match self.controller.set_quick_bar_shortcut(&shortcut) {
+            Ok(s) => s,
+            Err(err) => {
+                self.set_feedback(format!("保存全局快捷键失败：{err}"), true, cx);
+                return;
+            }
+        };
+        if let Err(err) = self
+            .controller
+            .set_close_to_tray(self.state.general.close_to_tray)
+        {
+            self.set_feedback(format!("保存托盘最小化设置失败：{err}"), true, cx);
+            return;
+        }
+        if let Err(err) = self
+            .controller
+            .set_preferred_editor(self.state.general.preferred_editor.clone())
+        {
+            self.set_feedback(format!("保存首选编辑器失败：{err}"), true, cx);
+            return;
+        }
+
+        self.state.general.quick_bar_shortcut = saved_shortcut.clone();
         self.controller.set_theme_mode(mode);
         self.controller.set_motion_preference(motion);
         apply_mangosteen_theme(mode, motion, cx);
-        self.emit_shell(SettingsShellRequest::RebindHotkey(shortcut));
+        self.emit_shell(SettingsShellRequest::RebindHotkey(saved_shortcut));
 
         let controller = Arc::clone(&self.controller);
         self.busy = true;
@@ -355,6 +506,13 @@ impl SettingsCanvas {
     }
 
     fn save_models_visibility(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self
+            .controller
+            .set_default_model_target(self.state.models.default_target.clone())
+        {
+            self.set_feedback(format!("保存默认模型失败：{err}"), true, cx);
+            return;
+        }
         let payload = self.state.models.build_visibility_payload();
         let controller = Arc::clone(&self.controller);
         let profile_id = self.state.models.selected_profile_id.clone();
@@ -369,9 +527,13 @@ impl SettingsCanvas {
                 match res {
                     Ok(_) => {
                         this.state.models.dirty = false;
+                        this.state.models.error = None;
                         this.set_feedback("模型可见性与默认配置已保存", false, cx);
                     }
-                    Err(err) => this.set_feedback(err, true, cx),
+                    Err(err) => {
+                        this.state.models.error = Some(err.clone());
+                        this.set_feedback(err, true, cx);
+                    }
                 }
             });
         })
@@ -384,20 +546,77 @@ impl SettingsCanvas {
         self.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let _ = controller.refresh_harnesses(profile_id.as_deref()).await;
+            let refresh_res = controller.refresh_harnesses(profile_id.as_deref()).await;
             let list_res = controller.list_models(profile_id.as_deref()).await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                match list_res {
-                    Ok(v) => {
-                        this.state.models.hydrate_from_json(&v);
+                if let Ok(v) = &list_res {
+                    this.state.models.hydrate_from_json(v);
+                }
+                match (refresh_res, list_res) {
+                    (Ok(_), Ok(_)) => {
                         this.set_feedback("已刷新本机 Harness 与可用模型列表", false, cx);
                     }
-                    Err(err) => this.set_feedback(err, true, cx),
+                    (Err(refresh_err), _) => {
+                        let msg = format!("重新探测 Harness 失败：{refresh_err}");
+                        this.state.models.error = Some(msg.clone());
+                        this.set_feedback(msg, true, cx);
+                    }
+                    (Ok(_), Err(list_err)) => {
+                        this.state.models.error = Some(list_err.clone());
+                        this.set_feedback(list_err, true, cx);
+                    }
                 }
             });
         })
         .detach();
+    }
+
+    fn reset_mcp_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.mcp.form = McpServerFormState::default();
+        self.mcp_id_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_command_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_args_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_url_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_kv_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    fn load_mcp_into_editor(
+        &mut self,
+        srv: &SanitizedDesktopMcpServer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.mcp.form = McpServerFormState::from_existing(srv);
+        self.state.mcp.form_open = true;
+        self.confirm_delete_mcp_id = None;
+
+        let id = self.state.mcp.form.id.clone();
+        let name = self.state.mcp.form.name.clone();
+        let cmd = self.state.mcp.form.command.clone();
+        let args = self.state.mcp.form.args_line.clone();
+        let url = self.state.mcp.form.url.clone();
+
+        self.mcp_id_input
+            .update(cx, |s, cx| s.set_value(id, window, cx));
+        self.mcp_name_input
+            .update(cx, |s, cx| s.set_value(name, window, cx));
+        self.mcp_command_input
+            .update(cx, |s, cx| s.set_value(cmd, window, cx));
+        self.mcp_args_input
+            .update(cx, |s, cx| s.set_value(args, window, cx));
+        self.mcp_url_input
+            .update(cx, |s, cx| s.set_value(url, window, cx));
+        self.mcp_kv_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
     }
 
     fn save_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -433,21 +652,21 @@ impl SettingsCanvas {
                     Ok(list) => {
                         this.state.mcp.managed = list.managed;
                         this.state.mcp.servers = list.servers;
-                        this.state.mcp.form = McpServerFormState::default();
                         this.state.mcp.form_open = false;
-                        this.mcp_id_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        this.mcp_name_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        this.mcp_command_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        this.mcp_args_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        this.mcp_url_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        this.mcp_kv_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        this.set_feedback("MCP 服务器配置已保存并同步", false, cx);
+                        this.reset_mcp_form(window, cx);
+                        let failed = list
+                            .sync
+                            .as_ref()
+                            .map(|s| s.failed_profiles.as_slice())
+                            .unwrap_or(&[]);
+                        if failed.is_empty() {
+                            this.mcp_sync_warning = None;
+                            this.set_feedback("MCP 服务器配置已保存并同步", false, cx);
+                        } else {
+                            let warn = format!("部分设备同步失败：{}", failed.join("；"));
+                            this.mcp_sync_warning = Some(warn.clone());
+                            this.set_feedback(format!("MCP 服务器已保存（{warn}）"), false, cx);
+                        }
                     }
                     Err(err) => this.set_feedback(err, true, cx),
                 }
@@ -457,10 +676,15 @@ impl SettingsCanvas {
     }
 
     fn probe_mcp_server(&mut self, server_id: String, cx: &mut Context<Self>) {
+        if !self.probing_mcp_ids.insert(server_id.clone()) {
+            return;
+        }
+        cx.notify();
         let controller = Arc::clone(&self.controller);
         cx.spawn(async move |this, cx| {
             let res = controller.test_mcp_server(None, &server_id).await;
             let _ = this.update(cx, |this, cx| {
+                this.probing_mcp_ids.remove(&server_id);
                 let outcome = match res {
                     Ok(v) => McpProbeOutcome {
                         ok: v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true),
@@ -485,13 +709,26 @@ impl SettingsCanvas {
     }
 
     fn delete_mcp_server(&mut self, server_id: String, cx: &mut Context<Self>) {
+        self.confirm_delete_mcp_id = None;
         let controller = Arc::clone(&self.controller);
         cx.spawn(async move |this, cx| {
             let res = controller.delete_mcp_server(&server_id).await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(list) => {
                     this.state.mcp.servers = list.servers;
-                    this.set_feedback("已移除 MCP 服务器", false, cx);
+                    let failed = list
+                        .sync
+                        .as_ref()
+                        .map(|s| s.failed_profiles.as_slice())
+                        .unwrap_or(&[]);
+                    if failed.is_empty() {
+                        this.mcp_sync_warning = None;
+                        this.set_feedback("已移除 MCP 服务器", false, cx);
+                    } else {
+                        let warn = format!("部分设备同步失败：{}", failed.join("；"));
+                        this.mcp_sync_warning = Some(warn.clone());
+                        this.set_feedback(format!("已移除本地 MCP 服务器（{warn}）"), false, cx);
+                    }
                 }
                 Err(err) => this.set_feedback(err, true, cx),
             });
@@ -515,8 +752,9 @@ impl SettingsCanvas {
             let nodes_res = controller.list_nodes(None).await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                if let Ok(v) = nodes_res {
-                    this.state.nodes.hydrate_from_json(&v);
+                match nodes_res {
+                    Ok(v) => this.state.nodes.hydrate_from_json(&v),
+                    Err(err) => this.state.nodes.error = Some(err),
                 }
                 match res {
                     Ok(val) => {
@@ -536,13 +774,15 @@ impl SettingsCanvas {
     }
 
     fn remove_node(&mut self, node_id: String, cx: &mut Context<Self>) {
+        self.confirm_delete_node_id = None;
         let controller = Arc::clone(&self.controller);
         cx.spawn(async move |this, cx| {
             let res = controller.delete_node(None, &node_id).await;
             let nodes_res = controller.list_nodes(None).await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(v) = nodes_res {
-                    this.state.nodes.hydrate_from_json(&v);
+                match nodes_res {
+                    Ok(v) => this.state.nodes.hydrate_from_json(&v),
+                    Err(err) => this.state.nodes.error = Some(err),
                 }
                 match res {
                     Ok(_) => this.set_feedback(format!("已移除节点 {node_id}"), false, cx),
@@ -628,6 +868,7 @@ impl SettingsCanvas {
                 this.busy = false;
                 if let Ok(v) = status_res {
                     this.state.mobile_export.hydrate_mobile_status(&v);
+                    this.schedule_bark_input_hydration(cx);
                 }
                 match res {
                     Ok(v) => {
@@ -671,7 +912,10 @@ impl SettingsCanvas {
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match res {
-                    Ok(_) => this.set_feedback("Bark 推送配置已保存", false, cx),
+                    Ok(_) => {
+                        this.last_hydrated_bark_url = raw;
+                        this.set_feedback("Bark 推送配置已保存", false, cx);
+                    }
                     Err(err) => this.set_feedback(format!("保存 Bark 失败：{err}"), true, cx),
                 }
             });
@@ -804,11 +1048,55 @@ impl SettingsCanvas {
             )
             .into_any_element();
 
+        let editor_controls = h_flex()
+            .gap_1()
+            .flex_wrap()
+            .child(
+                recessed_segment_track(&tokens)
+                    .child(
+                        recessed_segment_item(
+                            "pref-editor-auto",
+                            "自动检测",
+                            self.state.general.preferred_editor.is_none(),
+                            &tokens,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.general.preferred_editor = None;
+                            cx.notify();
+                        })),
+                    )
+                    .children(self.detected_editors.iter().enumerate().map(|(ix, ed)| {
+                        let eid = ed.id.clone();
+                        let selected =
+                            self.state.general.preferred_editor.as_deref() == Some(eid.as_str());
+                        recessed_segment_item(
+                            ("pref-editor-item", ix),
+                            ed.label.clone(),
+                            selected,
+                            &tokens,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.general.preferred_editor = Some(eid.clone());
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .into_any_element();
+
         let notif_switch = Switch::new("toggle-notifications")
             .checked(self.state.general.notifications_enabled)
             .color(brand)
             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                 this.state.general.notifications_enabled = *checked;
+                cx.notify();
+            }))
+            .into_any_element();
+
+        let close_to_tray_switch = Switch::new("toggle-close-to-tray")
+            .checked(self.state.general.close_to_tray)
+            .color(brand)
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                this.state.general.close_to_tray = *checked;
                 cx.notify();
             }))
             .into_any_element();
@@ -843,7 +1131,7 @@ impl SettingsCanvas {
                     ),
                 ],
             ))
-            // Group 2: Language, Notifications & Global Shortcut
+            // Group 2: Language, Notifications, Tray, Editor & Global Shortcut
             .child(settings_group(
                 "桌面交互与偏好",
                 &tokens,
@@ -861,9 +1149,21 @@ impl SettingsCanvas {
                         &tokens,
                     ),
                     settings_row(
+                        "首选外部编辑器",
+                        Some("从任务工作区打开文件或仓库目录时默认使用的 IDE / 编辑器".into()),
+                        editor_controls,
+                        &tokens,
+                    ),
+                    settings_row(
                         "桌面通知",
                         Some("当任务等待审批、检查失败或交付完成时提醒".into()),
                         notif_switch,
+                        &tokens,
+                    ),
+                    settings_row(
+                        "关闭窗口时最小化到托盘",
+                        Some("关闭主窗口后保持本地 Hub 与托盘驻留后台，不中断运行中的任务".into()),
+                        close_to_tray_switch,
                         &tokens,
                     ),
                     settings_row(
@@ -932,12 +1232,13 @@ impl SettingsCanvas {
     fn render_connections_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = current_tokens(cx);
         let p_tok = tokens.palette;
+        let r = tokens.radius;
         let is_dark = tokens.mode.is_dark();
-        let theme = cx.theme();
         let border = p_tok.border.to_hsla();
+        let fg = p_tok.text_primary.to_hsla();
         let muted = p_tok.text_tertiary.to_hsla();
         let card_bg = p_tok.surface_raised.to_hsla();
-        let _spec = dark_specular_shadows(is_dark);
+        let sunken = p_tok.surface_sunken.to_hsla();
         let profiles = self.controller.list_profiles();
 
         v_flex()
@@ -950,6 +1251,7 @@ impl SettingsCanvas {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
                             .child(format!("已配置设备 ({})", profiles.len())),
                     )
                     .child(
@@ -966,6 +1268,7 @@ impl SettingsCanvas {
                 let pid_mobile = p.id.clone();
                 let pid_join = p.id.clone();
                 let pid_del = p.id.clone();
+                let pid_confirm = p.id.clone();
                 let pid_expand = p.id.clone();
                 let pid_restart = p.id.clone();
                 let pid_upgrade = p.id.clone();
@@ -973,12 +1276,14 @@ impl SettingsCanvas {
                 let pid_term_off = p.id.clone();
                 let pid_keepalive = p.id.clone();
                 let is_local = p.is_in_process_local;
-                let is_wsl = matches!(p.kind, mgs_client::profiles::HubProfileKind::LocalWsl)
-                    || p.wsl_distro.is_some();
+                let is_wsl =
+                    matches!(p.kind, HubProfileKind::LocalWsl) || p.wsl_distro.is_some();
+                let kind_label = format_profile_kind(&p.kind, is_local);
                 let keepalive_on = p.wsl_keepalive_enabled;
                 let joined = p.include_in_workspace;
-                let online = p.connection_status == ConnectionStatus::Online;
                 let expanded = self.expanded_devices.contains(&p.id);
+                let confirming_del =
+                    self.confirm_delete_device_id.as_deref() == Some(p.id.as_str());
                 let op_state = self.controller.device_op_state(&p.id);
                 let runtime_short = p
                     .runtime_id
@@ -987,12 +1292,60 @@ impl SettingsCanvas {
                     .map(|rid| rid.chars().take(8).collect::<String>())
                     .unwrap_or_else(|| "未识别".to_string());
 
+                let (status_label, status_bg, status_fg, status_dot) = match p.connection_status {
+                    ConnectionStatus::Online => (
+                        "在线",
+                        p_tok.success.soft.to_hsla(),
+                        p_tok.success.text.to_hsla(),
+                        Some(p_tok.success.raw.to_hsla()),
+                    ),
+                    ConnectionStatus::Connecting => (
+                        "连接中",
+                        p_tok.info.soft.to_hsla(),
+                        p_tok.info.text.to_hsla(),
+                        Some(p_tok.info.raw.to_hsla()),
+                    ),
+                    ConnectionStatus::AuthRequired => (
+                        "需要认证",
+                        p_tok.warning.soft.to_hsla(),
+                        p_tok.warning.text.to_hsla(),
+                        Some(p_tok.warning.raw.to_hsla()),
+                    ),
+                    ConnectionStatus::IdentityMismatch => (
+                        "身份不匹配",
+                        p_tok.danger.soft.to_hsla(),
+                        p_tok.danger.text.to_hsla(),
+                        Some(p_tok.danger.raw.to_hsla()),
+                    ),
+                    ConnectionStatus::UpgradeRequired => (
+                        "需要升级",
+                        p_tok.warning.soft.to_hsla(),
+                        p_tok.warning.text.to_hsla(),
+                        Some(p_tok.warning.raw.to_hsla()),
+                    ),
+                    ConnectionStatus::Offline => (
+                        "离线",
+                        sunken,
+                        muted,
+                        Some(p_tok.danger.raw.to_hsla()),
+                    ),
+                    ConnectionStatus::Idle => ("未连接", sunken, muted, None),
+                };
+
+                let last_error = p
+                    .last_error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+
                 v_flex()
-                    .p_3()
-                    .rounded_lg()
+                    .p_4()
+                    .rounded(px(r.panel))
                     .bg(card_bg)
                     .border_1()
                     .border_color(border)
+                    .shadow(dark_specular_shadows(is_dark))
                     .gap_2()
                     .child(
                         h_flex()
@@ -1001,6 +1354,8 @@ impl SettingsCanvas {
                             .gap_2()
                             .child(
                                 v_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap_0p5()
                                     .child(
                                         h_flex()
@@ -1011,37 +1366,31 @@ impl SettingsCanvas {
                                                 div()
                                                     .text_sm()
                                                     .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(fg)
                                                     .child(p.name.clone()),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(if online {
-                                                        theme.success
-                                                    } else {
-                                                        muted
-                                                    })
-                                                    .child(if online {
-                                                        "在线"
-                                                    } else {
-                                                        "离线"
-                                                    }),
-                                            )
-                                            .when(is_local, |r| {
-                                                r.child(div().text_xs().text_color(muted).child(
+                                            .child(status_pill(
+                                                status_label,
+                                                status_bg,
+                                                status_fg,
+                                                status_dot,
+                                            ))
+                                            .child(status_pill(kind_label, sunken, muted, None))
+                                            .when(is_local, |row| {
+                                                row.child(div().text_xs().text_color(muted).child(
                                                     format!(
                                                         "v{} · 随桌面端同步",
                                                         env!("CARGO_PKG_VERSION")
                                                     ),
                                                 ))
                                             })
-                                            .when(is_wsl && keepalive_on, |r| {
-                                                r.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.success)
-                                                        .child("保活已开"),
-                                                )
+                                            .when(is_wsl && keepalive_on, |row| {
+                                                row.child(status_pill(
+                                                    "保活已开",
+                                                    p_tok.success.soft.to_hsla(),
+                                                    p_tok.success.text.to_hsla(),
+                                                    None,
+                                                ))
                                             }),
                                     )
                                     .child(div().text_xs().text_color(muted).child(p.url.clone())),
@@ -1049,6 +1398,7 @@ impl SettingsCanvas {
                             .child(
                                 h_flex()
                                     .gap_1()
+                                    .items_center()
                                     .child(
                                         Button::new(SharedString::from(format!(
                                             "conn-expand-{}",
@@ -1140,36 +1490,75 @@ impl SettingsCanvas {
                                                 .detach();
                                             })),
                                         )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "conn-del-{}",
-                                                p.id
-                                            )))
-                                            .small()
-                                            .ghost()
-                                            .label("删除")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let ctrl = Arc::clone(&this.controller);
-                                                let pid = pid_del.clone();
-                                                cx.spawn(async move |this, cx| {
-                                                    let res = ctrl.delete_profile(&pid).await;
-                                                    let _ = this.update(cx, |this, cx| match res {
-                                                        Ok(_) => this.set_feedback(
-                                                            "已删除设备配置",
-                                                            false,
-                                                            cx,
-                                                        ),
-                                                        Err(err) => {
-                                                            this.set_feedback(err, true, cx)
-                                                        }
-                                                    });
-                                                })
-                                                .detach();
-                                            })),
-                                        )
+                                        .when(!confirming_del, |r_del| {
+                                            r_del.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "conn-del-{}",
+                                                    p.id
+                                                )))
+                                                .small()
+                                                .ghost()
+                                                .label("删除")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.confirm_delete_device_id =
+                                                        Some(pid_confirm.clone());
+                                                    cx.notify();
+                                                })),
+                                            )
+                                        })
+                                        .when(confirming_del, |r_del| {
+                                            r_del
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "conn-del-ok-{}",
+                                                        p.id
+                                                    )))
+                                                    .small()
+                                                    .danger()
+                                                    .label("确认删除？")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.confirm_delete_device_id = None;
+                                                        let ctrl = Arc::clone(&this.controller);
+                                                        let pid = pid_del.clone();
+                                                        cx.spawn(async move |this, cx| {
+                                                            let res =
+                                                                ctrl.delete_profile(&pid).await;
+                                                            let _ = this.update(
+                                                                cx,
+                                                                |this, cx| match res {
+                                                                    Ok(_) => this.set_feedback(
+                                                                        "已删除设备配置",
+                                                                        false,
+                                                                        cx,
+                                                                    ),
+                                                                    Err(err) => this
+                                                                        .set_feedback(err, true, cx),
+                                                                },
+                                                            );
+                                                        })
+                                                        .detach();
+                                                    })),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "conn-del-cancel-{}",
+                                                        p.id
+                                                    )))
+                                                    .small()
+                                                    .ghost()
+                                                    .label("取消")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.confirm_delete_device_id = None;
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                        })
                                     }),
                             ),
                     )
+                    .when_some(last_error, |card, err| {
+                        card.child(inline_banner(InlineBannerTone::Danger, err, &tokens))
+                    })
                     .when(expanded, |card| {
                         card.child(
                             v_flex()
@@ -1178,8 +1567,7 @@ impl SettingsCanvas {
                                 .border_color(border)
                                 .gap_2()
                                 .child(div().text_xs().text_color(muted).child(format!(
-                                    "Runtime ID: {} · 类型: {:?}",
-                                    runtime_short, p.kind
+                                    "Runtime ID: {runtime_short} · 类型: {kind_label}"
                                 )))
                                 .child(
                                     h_flex()
@@ -1339,10 +1727,15 @@ impl SettingsCanvas {
                                         ),
                                 )
                                 .when_some(op_state.status.clone(), |d, st| {
-                                    d.child(div().text_xs().text_color(theme.success).child(st))
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p_tok.success.text.to_hsla())
+                                            .child(st),
+                                    )
                                 })
                                 .when_some(op_state.error.clone(), |d, err| {
-                                    d.child(div().text_xs().text_color(theme.danger).child(err))
+                                    d.child(inline_banner(InlineBannerTone::Danger, err, &tokens))
                                 })
                                 .when(!op_state.logs.is_empty(), |d| {
                                     let tail = op_state
@@ -1359,8 +1752,8 @@ impl SettingsCanvas {
                                     d.child(
                                         div()
                                             .p_2()
-                                            .rounded_md()
-                                            .bg(theme.background)
+                                            .rounded(px(r.card))
+                                            .bg(sunken)
                                             .border_1()
                                             .border_color(border)
                                             .text_xs()
@@ -1374,10 +1767,15 @@ impl SettingsCanvas {
     }
 
     fn render_models_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let card_bg = theme.secondary;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let r = tokens.radius;
+        let is_dark = tokens.mode.is_dark();
+        let border = p.border.to_hsla();
+        let fg = p.text_primary.to_hsla();
+        let muted = p.text_tertiary.to_hsla();
+        let card_bg = p.surface_raised.to_hsla();
+        let sunken = p.surface_sunken.to_hsla();
 
         v_flex()
             .gap_3()
@@ -1389,6 +1787,7 @@ impl SettingsCanvas {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
                             .child("Harness 发现与模型可见性"),
                     )
                     .child(
@@ -1414,34 +1813,39 @@ impl SettingsCanvas {
                             ),
                     ),
             )
-            .when(self.state.models.harnesses.is_empty(), |col| {
-                col.child(
-                    div()
-                        .p_4()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(border)
-                        .text_xs()
-                        .text_color(muted)
-                        .child("暂未探测到可用 CLI Harness，点击上方「重新探测 Harness」刷新。"),
-                )
+            .when_some(self.state.models.error.clone(), |col, err| {
+                col.child(inline_banner(InlineBannerTone::Danger, err, &tokens))
             })
+            .when(
+                self.state.models.harnesses.is_empty() && self.state.models.error.is_none(),
+                |col| {
+                    col.child(empty_state(
+                        icon(LucideIcon::Cpu, IconSize::Md, muted).into_any_element(),
+                        "暂未探测到可用 CLI Harness，点击上方「重新探测 Harness」刷新。",
+                        None,
+                        &tokens,
+                    ))
+                },
+            )
             .children(self.state.models.harnesses.iter().map(|h| {
                 let h_id = h.harness_id.clone();
                 v_flex()
-                    .p_3()
-                    .rounded_lg()
+                    .p_4()
+                    .rounded(px(r.panel))
                     .bg(card_bg)
                     .border_1()
                     .border_color(border)
+                    .shadow(dark_specular_shadows(is_dark))
                     .gap_2()
                     .child(
                         h_flex()
                             .justify_between()
+                            .items_center()
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
                                     .child(format!(
                                         "{} {}",
                                         h.display_name,
@@ -1451,25 +1855,36 @@ impl SettingsCanvas {
                                             .unwrap_or_default()
                                     )),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if h.available { theme.success } else { muted })
-                                    .child(if h.available { "可用" } else { "未安装" }),
-                            ),
+                            .child(status_pill(
+                                if h.available { "可用" } else { "未安装" },
+                                if h.available {
+                                    p.success.soft.to_hsla()
+                                } else {
+                                    sunken
+                                },
+                                if h.available {
+                                    p.success.text.to_hsla()
+                                } else {
+                                    muted
+                                },
+                                if h.available {
+                                    Some(p.success.raw.to_hsla())
+                                } else {
+                                    None
+                                },
+                            )),
                     )
                     .children(h.models.iter().map(|m| {
                         let hid = h_id.clone();
                         let mid = m.id.clone();
                         let hid_def = h_id.clone();
                         let mid_def = m.id.clone();
-                        let is_default = h.default_model.as_deref() == Some(m.id.as_str());
-                        let is_dark = theme.is_dark();
+                        let is_default = self.state.models.is_default_model(&h_id, &m.id);
                         let vendor = resolve_model_vendor(Some(&h_id), &m.id, None);
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .py_1()
+                            .py_1p5()
                             .border_t_1()
                             .border_color(border)
                             .child(
@@ -1478,7 +1893,10 @@ impl SettingsCanvas {
                                     .items_center()
                                     .child(model_vendor_icon(vendor, 15.0, is_dark, muted))
                                     .child(
-                                        div().text_xs().child(format!("{} ({})", m.label, m.id)),
+                                        div()
+                                            .text_xs()
+                                            .text_color(fg)
+                                            .child(format!("{} ({})", m.label, m.id)),
                                     ),
                             )
                             .child(
@@ -1527,11 +1945,17 @@ impl SettingsCanvas {
     }
 
     fn render_mcp_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let card_bg = theme.secondary;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let r = tokens.radius;
+        let is_dark = tokens.mode.is_dark();
+        let border = p.border.to_hsla();
+        let fg = p.text_primary.to_hsla();
+        let muted = p.text_tertiary.to_hsla();
+        let card_bg = p.surface_raised.to_hsla();
+        let sunken = p.surface_sunken.to_hsla();
         let is_stdio = self.state.mcp.form.transport == McpTransportKind::Stdio;
+        let is_editing = self.state.mcp.form.editing_id.is_some();
 
         v_flex()
             .gap_3()
@@ -1543,6 +1967,7 @@ impl SettingsCanvas {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
                             .child(format!("MCP 服务器 ({})", self.state.mcp.servers.len())),
                     )
                     .child(
@@ -1553,85 +1978,212 @@ impl SettingsCanvas {
                             } else {
                                 "+ 新增 MCP 服务器"
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.mcp.form_open = !this.state.mcp.form_open;
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.state.mcp.form_open {
+                                    this.state.mcp.form_open = false;
+                                    this.reset_mcp_form(window, cx);
+                                } else {
+                                    this.reset_mcp_form(window, cx);
+                                    this.state.mcp.form_open = true;
+                                }
                                 cx.notify();
                             })),
                     ),
             )
+            .when_some(self.mcp_sync_warning.clone(), |col, warn| {
+                col.child(inline_banner(InlineBannerTone::Warning, warn, &tokens))
+            })
             .when(self.state.mcp.form_open, |col| {
+                let transport_segment = recessed_segment_track(&tokens)
+                    .children(
+                        [
+                            (McpTransportKind::Stdio, "stdio"),
+                            (McpTransportKind::Http, "HTTP"),
+                            (McpTransportKind::Sse, "SSE"),
+                        ]
+                        .into_iter()
+                        .map(|(kind, label)| {
+                            recessed_segment_item(
+                                SharedString::from(format!("mcp-t-{label}")),
+                                label,
+                                self.state.mcp.form.transport == kind,
+                                &tokens,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.state.mcp.form.transport = kind;
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    )
+                    .into_any_element();
+
+                let mut form_rows: Vec<AnyElement> = vec![
+                    settings_row(
+                        "传输方式",
+                        Some("本地子进程使用 stdio，远端服务使用 HTTP 或 SSE".into()),
+                        transport_segment,
+                        &tokens,
+                    ),
+                    settings_field_row(
+                        "服务器 ID",
+                        Some(if is_editing {
+                            "编辑已有服务器时 ID 不可修改".into()
+                        } else {
+                            "仅支持字母、数字、-、_、.，例如 github-mcp".into()
+                        }),
+                        Input::new(&self.mcp_id_input)
+                            .disabled(is_editing)
+                            .into_any_element(),
+                        &tokens,
+                    ),
+                    settings_field_row(
+                        "显示名称",
+                        None,
+                        Input::new(&self.mcp_name_input).into_any_element(),
+                        &tokens,
+                    ),
+                ];
+
+                if is_stdio {
+                    form_rows.push(settings_field_row(
+                        "启动命令 (Command)",
+                        Some("可执行程序名或绝对路径，如 npx、uvx、node".into()),
+                        Input::new(&self.mcp_command_input).into_any_element(),
+                        &tokens,
+                    ));
+                    form_rows.push(settings_field_row(
+                        "命令参数 (Args)",
+                        Some("空格分隔的参数列表".into()),
+                        Input::new(&self.mcp_args_input).into_any_element(),
+                        &tokens,
+                    ));
+                    form_rows.push(settings_field_row(
+                        "环境变量 (KEY=VALUE)",
+                        Some(if is_editing {
+                            "每行一组 KEY=VALUE；留空保持已存环境变量不变（不回显敏感值）".into()
+                        } else {
+                            "每行一组 KEY=VALUE（可选）".into()
+                        }),
+                        Textarea::new(&self.mcp_kv_input).into_any_element(),
+                        &tokens,
+                    ));
+                } else {
+                    form_rows.push(settings_field_row(
+                        "服务地址 (URL)",
+                        Some("必须为有效的 http:// 或 https:// 地址".into()),
+                        Input::new(&self.mcp_url_input).into_any_element(),
+                        &tokens,
+                    ));
+                    form_rows.push(settings_field_row(
+                        "请求头 (HTTP Headers)",
+                        Some(if is_editing {
+                            "每行一组 KEY=VALUE；留空保持已存 Header 不变（不回显敏感值）".into()
+                        } else {
+                            "每行一组 KEY=VALUE（可选，例如 Authorization=Bearer ...）".into()
+                        }),
+                        Textarea::new(&self.mcp_kv_input).into_any_element(),
+                        &tokens,
+                    ));
+                }
+
+                let group_title = if is_editing {
+                    "编辑 MCP 服务器"
+                } else {
+                    "新增 MCP 服务器"
+                };
+
                 col.child(
                     v_flex()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(card_bg)
-                        .border_1()
-                        .border_color(border)
-                        .gap_2()
+                        .gap_3()
+                        .child(settings_group(group_title, &tokens, form_rows))
                         .child(
-                            h_flex().gap_2().children(
-                                [
-                                    (McpTransportKind::Stdio, "stdio"),
-                                    (McpTransportKind::Http, "HTTP"),
-                                    (McpTransportKind::Sse, "SSE"),
-                                ]
-                                .into_iter()
-                                .map(|(kind, label)| {
-                                    let active = self.state.mcp.form.transport == kind;
-                                    Button::new(SharedString::from(format!("mcp-t-{label}")))
-                                        .small()
-                                        .when(active, |b| b.primary())
-                                        .when(!active, |b| b.outline())
-                                        .label(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.mcp.form.transport = kind;
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("mcp-cancel-btn")
+                                        .ghost()
+                                        .label("取消")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.state.mcp.form_open = false;
+                                            this.reset_mcp_form(window, cx);
                                             cx.notify();
-                                        }))
-                                }),
-                            ),
-                        )
-                        .child(Input::new(&self.mcp_id_input))
-                        .child(Input::new(&self.mcp_name_input))
-                        .when(is_stdio, |f| {
-                            f.child(Input::new(&self.mcp_command_input))
-                                .child(Input::new(&self.mcp_args_input))
-                        })
-                        .when(!is_stdio, |f| f.child(Input::new(&self.mcp_url_input)))
-                        .child(Textarea::new(&self.mcp_kv_input))
-                        .child(
-                            h_flex().justify_end().gap_2().child(
-                                Button::new("mcp-save-btn")
-                                    .primary()
-                                    .disabled(self.busy)
-                                    .label("保存 MCP 服务器")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_mcp_server(window, cx);
-                                    })),
-                            ),
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mcp-save-btn")
+                                        .primary()
+                                        .disabled(self.busy)
+                                        .label(if is_editing {
+                                            "更新 MCP 服务器"
+                                        } else {
+                                            "保存 MCP 服务器"
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_mcp_server(window, cx);
+                                        })),
+                                ),
                         ),
                 )
             })
+            .when(
+                self.state.mcp.servers.is_empty() && !self.state.mcp.form_open,
+                |col| {
+                    col.child(empty_state(
+                        icon(LucideIcon::Plug, IconSize::Md, muted).into_any_element(),
+                        "暂未配置 MCP 服务器，点击上方「+ 新增 MCP 服务器」添加。",
+                        None,
+                        &tokens,
+                    ))
+                },
+            )
             .children(self.state.mcp.servers.iter().map(|srv| {
+                let srv_edit = srv.clone();
                 let id_probe = srv.id.clone();
                 let id_del = srv.id.clone();
+                let id_confirm = srv.id.clone();
                 let probe = self.state.mcp.probe_results.get(&srv.id);
+                let is_probing = self.probing_mcp_ids.contains(&srv.id);
+                let confirming_del = self.confirm_delete_mcp_id.as_deref() == Some(srv.id.as_str());
 
                 h_flex()
-                    .p_3()
-                    .rounded_lg()
+                    .p_4()
+                    .rounded(px(r.panel))
                     .bg(card_bg)
                     .border_1()
                     .border_color(border)
+                    .shadow(dark_specular_shadows(is_dark))
                     .justify_between()
                     .items_center()
+                    .gap_3()
                     .child(
                         v_flex()
+                            .flex_1()
+                            .min_w_0()
                             .gap_0p5()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(format!("{} ({})", srv.name, srv.transport)),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child(srv.name.clone()),
+                                    )
+                                    .child(status_pill(
+                                        srv.transport.to_ascii_uppercase(),
+                                        sunken,
+                                        muted,
+                                        None,
+                                    ))
+                                    .when(!srv.enabled, |row| {
+                                        row.child(status_pill("已禁用", sunken, muted, None))
+                                    }),
                             )
                             .child(
                                 div().text_xs().text_color(muted).child(
@@ -1646,9 +2198,9 @@ impl SettingsCanvas {
                                     div()
                                         .text_xs()
                                         .text_color(if outcome.ok {
-                                            theme.success
+                                            p.success.text.to_hsla()
                                         } else {
-                                            theme.danger
+                                            p.danger.text.to_hsla()
                                         })
                                         .child(match outcome.tool_count {
                                             Some(n) => {
@@ -1662,119 +2214,274 @@ impl SettingsCanvas {
                     .child(
                         h_flex()
                             .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new(SharedString::from(format!("mcp-edit-{}", srv.id)))
+                                    .small()
+                                    .ghost()
+                                    .label("编辑")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.load_mcp_into_editor(&srv_edit, window, cx);
+                                    })),
+                            )
                             .child(
                                 Button::new(SharedString::from(format!("mcp-probe-{}", srv.id)))
                                     .small()
                                     .outline()
-                                    .label("探测")
+                                    .disabled(is_probing)
+                                    .label(if is_probing { "探测中…" } else { "探测" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.probe_mcp_server(id_probe.clone(), cx);
                                     })),
                             )
-                            .child(
-                                Button::new(SharedString::from(format!("mcp-del-{}", srv.id)))
+                            .when(!confirming_del, |row| {
+                                row.child(
+                                    Button::new(SharedString::from(format!("mcp-del-{}", srv.id)))
+                                        .small()
+                                        .ghost()
+                                        .label("删除")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm_delete_mcp_id = Some(id_confirm.clone());
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(confirming_del, |row| {
+                                row.child(
+                                    Button::new(SharedString::from(format!(
+                                        "mcp-del-ok-{}",
+                                        srv.id
+                                    )))
                                     .small()
-                                    .ghost()
-                                    .label("删除")
+                                    .danger()
+                                    .label("确认删除？")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.delete_mcp_server(id_del.clone(), cx);
                                     })),
-                            ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "mcp-del-cancel-{}",
+                                        srv.id
+                                    )))
+                                    .small()
+                                    .ghost()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_delete_mcp_id = None;
+                                        cx.notify();
+                                    })),
+                                )
+                            }),
                     )
             }))
     }
 
     fn render_nodes_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let card_bg = theme.secondary;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let r = tokens.radius;
+        let is_dark = tokens.mode.is_dark();
+        let border = p.border.to_hsla();
+        let fg = p.text_primary.to_hsla();
+        let muted = p.text_tertiary.to_hsla();
+        let card_bg = p.surface_raised.to_hsla();
+        let sunken = p.surface_sunken.to_hsla();
 
-        v_flex()
-            .gap_3()
-            .child(
-                v_flex()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(card_bg)
+        let mut enroll_rows: Vec<AnyElement> = vec![settings_field_row(
+            "新节点名称",
+            Some("为待接入的远端设备签发一次性注册令牌".into()),
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().child(Input::new(&self.node_name_input)))
+                .child(
+                    Button::new("node-create-token-btn")
+                        .primary()
+                        .disabled(self.busy)
+                        .label("生成接入令牌")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.create_node_token(cx);
+                        })),
+                )
+                .into_any_element(),
+            &tokens,
+        )];
+
+        if let Some(tok) = self.state.nodes.latest_enrollment_token.clone() {
+            let tok_copy = tok.clone();
+            enroll_rows.push(settings_field_row(
+                "最新接入令牌",
+                Some("令牌仅显示一次，请复制并在目标节点执行接入".into()),
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .rounded(px(r.control))
+                    .bg(sunken)
                     .border_1()
                     .border_color(border)
-                    .gap_2()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("签发远端节点接入令牌"),
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(fg)
+                            .truncate()
+                            .child(tok),
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.node_name_input)))
-                            .child(
-                                Button::new("node-create-token-btn")
-                                    .primary()
-                                    .disabled(self.busy)
-                                    .label("生成接入令牌")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.create_node_token(cx);
-                                    })),
-                            ),
+                        Button::new("node-copy-token-btn")
+                            .small()
+                            .outline()
+                            .label("复制")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_to_clipboard(tok_copy.clone(), "远端节点接入令牌", cx);
+                            })),
                     )
-                    .when_some(
-                        self.state.nodes.latest_enrollment_token.clone(),
-                        |col, tok| {
-                            col.child(
-                                div()
-                                    .p_2()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(border)
-                                    .text_xs()
-                                    .child(format!("最新令牌：{tok}")),
-                            )
-                        },
-                    ),
+                    .into_any_element(),
+                &tokens,
+            ));
+        }
+
+        v_flex()
+            .gap_4()
+            .when_some(self.state.nodes.error.clone(), |col, err| {
+                col.child(inline_banner(InlineBannerTone::Danger, err, &tokens))
+            })
+            .child(settings_group("签发远端节点接入令牌", &tokens, enroll_rows))
+            .when(
+                self.state.nodes.nodes.is_empty() && self.state.nodes.error.is_none(),
+                |col| {
+                    col.child(empty_state(
+                        icon(LucideIcon::Network, IconSize::Md, muted).into_any_element(),
+                        "暂无已接入节点",
+                        None,
+                        &tokens,
+                    ))
+                },
             )
             .children(self.state.nodes.nodes.iter().map(|node| {
                 let nid = node.node_id.clone();
+                let nid_confirm = node.node_id.clone();
+                let confirming_del =
+                    self.confirm_delete_node_id.as_deref() == Some(node.node_id.as_str());
+
                 h_flex()
-                    .p_3()
-                    .rounded_lg()
+                    .p_4()
+                    .rounded(px(r.panel))
                     .bg(card_bg)
                     .border_1()
                     .border_color(border)
+                    .shadow(dark_specular_shadows(is_dark))
                     .justify_between()
                     .items_center()
+                    .gap_3()
                     .child(
                         v_flex()
+                            .flex_1()
+                            .min_w_0()
                             .gap_0p5()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(format!(
-                                        "{} {}",
-                                        node.name,
-                                        if node.is_local { "(本机)" } else { "" }
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child(node.name.clone()),
+                                    )
+                                    .when(node.is_local, |row| {
+                                        row.child(status_pill(
+                                            "本机",
+                                            p.brand_soft.to_hsla(),
+                                            p.brand_text.to_hsla(),
+                                            None,
+                                        ))
+                                    })
+                                    .child(status_pill(
+                                        if node.online { "在线" } else { "离线" },
+                                        if node.online {
+                                            p.success.soft.to_hsla()
+                                        } else {
+                                            sunken
+                                        },
+                                        if node.online {
+                                            p.success.text.to_hsla()
+                                        } else {
+                                            muted
+                                        },
+                                        if node.online {
+                                            Some(p.success.raw.to_hsla())
+                                        } else {
+                                            None
+                                        },
                                     )),
                             )
                             .child(div().text_xs().text_color(muted).child(format!(
-                                "ID: {} · {} · {} 个项目",
-                                node.node_id,
-                                if node.online { "在线" } else { "离线" },
-                                node.project_count
+                                "ID: {} · {} 个项目",
+                                node.node_id, node.project_count
                             ))),
                     )
                     .when(!node.is_local, |row| {
-                        row.child(
-                            Button::new(SharedString::from(format!("node-del-{}", node.node_id)))
+                        row.when(!confirming_del, |r_del| {
+                            r_del.child(
+                                Button::new(SharedString::from(format!(
+                                    "node-del-{}",
+                                    node.node_id
+                                )))
                                 .small()
                                 .ghost()
                                 .label("移除")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_node(nid.clone(), cx);
-                                })),
-                        )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.confirm_delete_node_id = Some(nid_confirm.clone());
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
+                        .when(confirming_del, |r_del| {
+                            r_del.child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "node-del-ok-{}",
+                                            node.node_id
+                                        )))
+                                        .small()
+                                        .danger()
+                                        .label("确认删除？")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.remove_node(nid.clone(), cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "node-del-cancel-{}",
+                                            node.node_id
+                                        )))
+                                        .small()
+                                        .ghost()
+                                        .label("取消")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.confirm_delete_node_id = None;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        })
                     })
             }))
     }
@@ -1794,6 +2501,30 @@ impl SettingsCanvas {
             }))
             .into_any_element();
 
+        let secret_field: AnyElement = v_flex()
+            .gap_1p5()
+            .child(
+                Input::new(&self.feishu_secret_input)
+                    .mask_toggle()
+                    .disabled(ro),
+            )
+            .when(self.state.feishu.secret_set && !ro, |col| {
+                col.child(
+                    checkbox_row(
+                        "feishu-clear-secret-cb",
+                        self.state.feishu.clear_secret,
+                        "清除已存密钥",
+                        Some("勾选后点击保存将从系统钥匙串移除当前 App Secret".into()),
+                        &tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.feishu.clear_secret = !this.state.feishu.clear_secret;
+                        cx.notify();
+                    })),
+                )
+            })
+            .into_any_element();
+
         let mut rows = vec![
             settings_row(
                 "启用飞书长连接机器人",
@@ -1807,13 +2538,17 @@ impl SettingsCanvas {
             settings_field_row(
                 "App ID",
                 None,
-                Input::new(&self.feishu_app_id_input).into_any_element(),
+                Input::new(&self.feishu_app_id_input)
+                    .disabled(ro)
+                    .into_any_element(),
                 &tokens,
             ),
             settings_field_row(
                 "用户 Open ID",
                 Some("格式如 ou_xxxxxxxx".into()),
-                Input::new(&self.feishu_open_id_input).into_any_element(),
+                Input::new(&self.feishu_open_id_input)
+                    .disabled(ro)
+                    .into_any_element(),
                 &tokens,
             ),
             settings_field_row(
@@ -1823,13 +2558,15 @@ impl SettingsCanvas {
                 } else {
                     "尚未配置".into()
                 }),
-                Input::new(&self.feishu_secret_input).into_any_element(),
+                secret_field,
                 &tokens,
             ),
             settings_field_row(
                 "默认目标项目 ID",
                 Some("留空默认路由至通用对话".into()),
-                Input::new(&self.feishu_project_input).into_any_element(),
+                Input::new(&self.feishu_project_input)
+                    .disabled(ro)
+                    .into_any_element(),
                 &tokens,
             ),
         ];
@@ -1862,34 +2599,29 @@ impl SettingsCanvas {
         v_flex()
             .gap_4()
             .when(ro, |col| {
-                col.child(
-                    div()
-                        .px_3p5()
-                        .py_2()
-                        .rounded(px(10.0))
-                        .bg(p.warning.soft.to_hsla())
-                        .text_xs()
-                        .text_color(p.warning.text.to_hsla())
-                        .child("当前由环境变量接管飞书机器人配置，界面处于只读模式。"),
-                )
+                col.child(inline_banner(
+                    InlineBannerTone::Warning,
+                    "当前由环境变量接管飞书机器人配置，界面处于只读模式。",
+                    &tokens,
+                ))
             })
             .when_some(self.state.feishu.last_error.clone(), |col, err| {
-                col.child(
-                    div()
-                        .px_3p5()
-                        .py_2()
-                        .rounded(px(10.0))
-                        .bg(p.danger.soft.to_hsla())
-                        .text_xs()
-                        .text_color(p.danger.text.to_hsla())
-                        .child(err),
-                )
+                col.child(inline_banner(InlineBannerTone::Danger, err, &tokens))
             })
             .child(settings_group("飞书接入凭据", &tokens, rows))
             .child(
                 h_flex()
                     .justify_end()
                     .gap_2p5()
+                    .child(
+                        Button::new("feishu-refresh-btn")
+                            .ghost()
+                            .disabled(self.busy)
+                            .label("刷新状态")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.refresh_feishu_settings(window, cx);
+                            })),
+                    )
                     .child(
                         Button::new("feishu-test-btn")
                             .outline()
@@ -1912,111 +2644,169 @@ impl SettingsCanvas {
     }
 
     fn render_mobile_export_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let card_bg = theme.secondary;
+        let tokens = current_tokens(cx);
+        let p = tokens.palette;
+        let r = tokens.radius;
+        let border = p.border.to_hsla();
+        let fg = p.text_primary.to_hsla();
+        let muted = p.text_tertiary.to_hsla();
+        let sunken = p.surface_sunken.to_hsla();
         let me = &self.state.mobile_export;
 
-        v_flex().gap_3().child(
-            v_flex()
-                .p_4()
-                .rounded_lg()
-                .bg(card_bg)
-                .border_1()
-                .border_color(border)
-                .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("iOS 端到端加密配对与 Bark 推送"),
-                )
-                .child(div().text_xs().text_color(muted).child(format!(
-                    "出站共享状态：{} · 已配对 iOS 设备：{} 台",
-                    if me.export_connected {
-                        "已连接"
-                    } else if me.export_enabled {
-                        "已启用"
-                    } else {
-                        "未启用"
-                    },
+        let (export_label, export_bg, export_fg, export_dot) = if me.export_connected {
+            (
+                "已连接",
+                p.success.soft.to_hsla(),
+                p.success.text.to_hsla(),
+                Some(p.success.raw.to_hsla()),
+            )
+        } else if me.export_enabled {
+            (
+                "已启用",
+                p.info.soft.to_hsla(),
+                p.info.text.to_hsla(),
+                Some(p.info.raw.to_hsla()),
+            )
+        } else {
+            ("未启用", sunken, muted, None)
+        };
+
+        let mut pairing_rows: Vec<AnyElement> = vec![
+            settings_row(
+                "出站共享与配对状态",
+                Some(SharedString::from(format!(
+                    "已配对 iOS 设备：{} 台",
                     me.pairing.paired_devices.len()
-                )))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&self.mobile_invite_label_input)),
-                        )
-                        .child(
-                            Button::new("mobile-create-invite-btn")
-                                .primary()
-                                .disabled(self.busy)
-                                .label("生成配对 URI")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.create_mobile_invite(cx);
-                                })),
-                        ),
-                )
-                .when_some(me.pairing.pairing_uri.clone(), |col, uri| {
-                    col.child(
+                ))),
+                status_pill(export_label, export_bg, export_fg, export_dot),
+                &tokens,
+            ),
+            settings_field_row(
+                "生成一次性 iOS 配对链接",
+                Some("填写设备标签后生成端到端加密配对 URI".into()),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
                         div()
-                            .p_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(border)
-                            .text_xs()
-                            .child(format!("配对 URI：{uri}")),
+                            .flex_1()
+                            .child(Input::new(&self.mobile_invite_label_input)),
                     )
-                })
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(div().text_xs().text_color(muted).child("Bark 推送服务地址"))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().flex_1().child(Input::new(&self.mobile_bark_input)))
-                                .child(
-                                    Button::new("mobile-bark-save-btn")
-                                        .primary()
-                                        .disabled(self.busy)
-                                        .label("保存 Bark")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_mobile_bark_url(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("mobile-bark-test-btn")
-                                        .outline()
-                                        .disabled(self.busy)
-                                        .label("测试推送")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.test_mobile_bark(cx);
-                                        })),
-                                ),
-                        ),
-                )
-                .child(
-                    h_flex().gap_2().child(
-                        Button::new("mobile-open-dialog-btn")
-                            .outline()
-                            .label("打开高级共享与 SAS 审批窗口")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                let pid = this.controller.local_profile_id().to_string();
-                                this.emit_shell(SettingsShellRequest::OpenMobileExport(pid));
+                    .child(
+                        Button::new("mobile-create-invite-btn")
+                            .primary()
+                            .disabled(self.busy)
+                            .label("生成配对 URI")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.create_mobile_invite(cx);
                             })),
-                    ),
-                ),
-        )
+                    )
+                    .into_any_element(),
+                &tokens,
+            ),
+        ];
+
+        if let Some(uri) = me.pairing.pairing_uri.clone() {
+            let uri_copy = uri.clone();
+            pairing_rows.push(settings_field_row(
+                "iOS 配对 URI",
+                Some("在 iOS 客户端扫码或粘贴该链接以完成 Noise 加密配对".into()),
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .rounded(px(r.control))
+                    .bg(sunken)
+                    .border_1()
+                    .border_color(border)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(fg)
+                            .truncate()
+                            .child(uri),
+                    )
+                    .child(
+                        Button::new("mobile-copy-uri-btn")
+                            .small()
+                            .outline()
+                            .label("复制")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_to_clipboard(uri_copy.clone(), "iOS 配对 URI", cx);
+                            })),
+                    )
+                    .into_any_element(),
+                &tokens,
+            ));
+        }
+
+        pairing_rows.push(settings_row(
+            "高级共享与 SAS 审批",
+            Some("管理中继出站连接、已配对设备与待确认 SAS 验证码".into()),
+            Button::new("mobile-open-dialog-btn")
+                .outline()
+                .label("打开共享窗口")
+                .on_click(cx.listener(|this, _, _, _| {
+                    let pid = this.controller.local_profile_id().to_string();
+                    this.emit_shell(SettingsShellRequest::OpenMobileExport(pid));
+                }))
+                .into_any_element(),
+            &tokens,
+        ));
+
+        let bark_group = settings_group(
+            "Bark 推送通知",
+            &tokens,
+            vec![settings_field_row(
+                "Bark 推送服务地址",
+                Some("留空保存将关闭 Bark 推送；支持自建 Bark 服务".into()),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().child(Input::new(&self.mobile_bark_input)))
+                    .child(
+                        Button::new("mobile-bark-save-btn")
+                            .primary()
+                            .disabled(self.busy)
+                            .label("保存 Bark")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_mobile_bark_url(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("mobile-bark-test-btn")
+                            .outline()
+                            .disabled(self.busy)
+                            .label("测试推送")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.test_mobile_bark(cx);
+                            })),
+                    )
+                    .into_any_element(),
+                &tokens,
+            )],
+        );
+
+        v_flex()
+            .gap_4()
+            .when_some(me.error.clone(), |col, err| {
+                col.child(inline_banner(InlineBannerTone::Danger, err, &tokens))
+            })
+            .child(settings_group("iOS 端到端加密配对", &tokens, pairing_rows))
+            .child(bark_group)
     }
 
     fn render_about_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = current_tokens(cx);
         let p = tokens.palette;
+        let r = tokens.radius;
+        let runtime_id = self.controller.local_runtime_id().to_string();
+        let runtime_id_copy = runtime_id.clone();
 
         settings_group(
             "关于 Mangosteen",
@@ -2036,25 +2826,44 @@ impl SettingsCanvas {
                 settings_row(
                     "本机 Hub 运行时标识",
                     Some("用于多设备工作区同步与移动端端到端配对".into()),
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(6.0))
-                        .bg(p.surface_sunken.to_hsla())
-                        .text_xs()
-                        .text_color(p.text_secondary.to_hsla())
-                        .child(self.controller.local_runtime_id().to_string())
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(r.sm))
+                                .bg(p.surface_sunken.to_hsla())
+                                .text_xs()
+                                .text_color(p.text_secondary.to_hsla())
+                                .child(runtime_id),
+                        )
+                        .child(
+                            Button::new("about-copy-runtime-id-btn")
+                                .small()
+                                .outline()
+                                .label("复制")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_to_clipboard(
+                                        runtime_id_copy.clone(),
+                                        "本机 Runtime ID",
+                                        cx,
+                                    );
+                                })),
+                        )
                         .into_any_element(),
                     &tokens,
                 ),
                 settings_row(
                     "渲染与架构特性",
                     Some("零网络跳内嵌 Hub · SQLite WAL 缓存 · GPU 终端 · 懒加载沙盒预览".into()),
-                    div()
-                        .text_xs()
-                        .text_color(p.success.text.to_hsla())
-                        .child("原生加速")
-                        .into_any_element(),
+                    status_pill(
+                        "原生加速",
+                        p.success.soft.to_hsla(),
+                        p.success.text.to_hsla(),
+                        None,
+                    ),
                     &tokens,
                 ),
             ],
@@ -2063,9 +2872,28 @@ impl SettingsCanvas {
 }
 
 impl Render for SettingsCanvas {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Hydrate mobile Bark URL into the text input once available without clobbering active edits.
+        if let Some(bark_url) = self.pending_bark_input_hydration.take() {
+            let is_editing_bark = self
+                .mobile_bark_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            if !is_editing_bark {
+                self.mobile_bark_input
+                    .update(cx, |s, cx| s.set_value(bark_url, window, cx));
+            }
+        }
+
+        // Keep theme & motion state aligned with external toggles (e.g. Command Palette / Tray).
+        let snap = self.controller.ui_snapshot();
+        self.state.general.theme_mode = snap.theme_mode;
+        self.state.general.motion_preference = snap.motion_preference;
+
         let tokens = current_tokens(cx);
         let p = tokens.palette;
+        let r = tokens.radius;
         let bg = p.surface_paper.to_hsla();
         let rail_bg = p.surface_sunken.to_hsla();
         let border = p.border.to_hsla();
@@ -2091,14 +2919,22 @@ impl Render for SettingsCanvas {
         h_flex()
             .size_full()
             .bg(bg)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, _cx| {
+                if ev.keystroke.key == "escape" {
+                    this.close_settings();
+                }
+            }))
             // Airy Settings Navigation Rail with Apple-style native list rows & 14px icons
             .child(
                 v_flex()
+                    .id("settings-nav-rail")
                     .w(px(224.0))
                     .h_full()
                     .bg(rail_bg)
                     .border_r_1()
                     .border_color(border)
+                    .overflow_y_scroll()
                     .p_3()
                     .gap_0p5()
                     .child(
@@ -2121,11 +2957,11 @@ impl Render for SettingsCanvas {
                                     .h(px(26.0))
                                     .px_2()
                                     .gap_1()
-                                    .rounded(px(7.0))
+                                    .rounded(px(r.sm))
                                     .items_center()
                                     .hover(move |s| s.bg(accent))
                                     .on_click(cx.listener(|this, _, _, _| {
-                                        this.emit_shell(SettingsShellRequest::CloseSettings);
+                                        this.close_settings();
                                     }))
                                     .child(icon(
                                         LucideIcon::ArrowLeft,
@@ -2147,6 +2983,8 @@ impl Render for SettingsCanvas {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.select_tab(tab);
+                            this.controller.set_settings_section(tab.to_section());
+                            this.clear_delete_confirmations();
                             this.refresh_async_tabs(cx);
                             cx.notify();
                         }))
@@ -2206,25 +3044,15 @@ impl Render for SettingsCanvas {
                                     ),
                             )
                             .when_some(self.state.feedback.clone(), |col, (msg, is_err)| {
-                                col.child(
-                                    div()
-                                        .px_3p5()
-                                        .py_2()
-                                        .rounded_xl()
-                                        .bg(if is_err {
-                                            p.danger.soft.to_hsla()
-                                        } else {
-                                            p.success.soft.to_hsla()
-                                        })
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if is_err {
-                                            p.danger.text.to_hsla()
-                                        } else {
-                                            p.success.text.to_hsla()
-                                        })
-                                        .child(msg),
-                                )
+                                col.child(inline_banner(
+                                    if is_err {
+                                        InlineBannerTone::Danger
+                                    } else {
+                                        InlineBannerTone::Success
+                                    },
+                                    msg,
+                                    &tokens,
+                                ))
                             })
                             .child(match self.state.active_tab {
                                 SettingsTab::General => {
