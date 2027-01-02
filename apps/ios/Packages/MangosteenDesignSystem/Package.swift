@@ -10,7 +10,19 @@ let package = Package(
     products: [
         .library(name: "MangosteenDesignSystem", targets: ["MangosteenDesignSystem"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/apple/swift-markdown.git", from: "0.7.0"),
+    ],
     targets: [
-        .target(name: "MangosteenDesignSystem"),
+        .target(
+            name: "MangosteenDesignSystem",
+            dependencies: [
+                .product(name: "Markdown", package: "swift-markdown"),
+            ]
+        ),
+        .testTarget(
+            name: "MangosteenDesignSystemTests",
+            dependencies: ["MangosteenDesignSystem"]
+        ),
     ]
 )

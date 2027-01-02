@@ -4,39 +4,39 @@ import SwiftUI
 @main
 struct MangosteenApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var appModel = AppModel()
+    @State private var store = WorkspaceStore()
 
     var body: some Scene {
         WindowGroup {
             ZStack {
-                RootTabView(appModel: appModel)
+                HomeView(store: store)
+                    .preferredColorScheme(store.themeMode.colorScheme)
                     .onOpenURL { url in
-                        appModel.handleIncomingURL(url)
+                        store.handleIncomingURL(url)
                     }
                     .task {
-                        if appModel.isLocked {
-                            _ = await appModel.authenticateBiometrics(reason: "解锁 Mangosteen")
+                        if store.isLocked {
+                            _ = await store.unlockIfNeeded()
                         }
-                        appModel.connectAll()
+                        store.sessions.connectAll()
                     }
 
-                if scenePhase != .active || appModel.isLocked {
-                    PrivacyShieldOverlay()
+                if scenePhase != .active || store.isLocked {
+                    PrivacyShieldOverlay(isLocked: store.isLocked)
+                        .preferredColorScheme(store.themeMode.colorScheme)
                         .onTapGesture {
-                            if appModel.isLocked {
-                                Task {
-                                    _ = await appModel.authenticateBiometrics(reason: "解锁 Mangosteen")
-                                }
+                            if store.isLocked {
+                                Task { _ = await store.unlockIfNeeded() }
                             }
                         }
                 }
             }
             .onChange(of: scenePhase) { _, next in
-                if next == .background && appModel.requireFaceIDOnOpen {
-                    appModel.isLocked = true
+                if next == .background && store.requireFaceIDOnOpen {
+                    store.isLocked = true
                 } else if next == .active {
-                    appModel.syncQuickIntentDrafts()
-                    appModel.reconnectOfflineRuntimes()
+                    store.syncQuickIntentDrafts()
+                    store.sessions.reconnectOfflineRuntimes()
                 }
             }
         }

@@ -120,4 +120,94 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(ElicitationHelper.validate(fields: [field], stringValues: ["layout": "rail"], multiValues: [:], boolValues: [:], customValues: [:]))
         XCTAssertNil(ElicitationHelper.validate(fields: [field], stringValues: [:], multiValues: [:], boolValues: [:], customValues: ["layout": "始终隐藏"]))
     }
+
+    func testDecodesRustHubSnapshotWithHarnessIdAndSupportedEfforts() throws {
+        let json = """
+        {
+          "protocolVersion": 1,
+          "runtimeId": "rt-mac-1",
+          "instanceNonce": "nonce-1",
+          "currentSeq": 42,
+          "hostName": "MacBook",
+          "client": {
+            "id": "mob-1",
+            "name": "iPhone",
+            "policy": {
+              "projectScope": "all",
+              "allowedProjectIds": [],
+              "canChat": true,
+              "canElicit": true,
+              "canDeliver": true,
+              "canTerminal": false
+            }
+          },
+          "generalWorkspace": {
+            "id": "__general__",
+            "name": "通用会话",
+            "openCount": 0,
+            "attentionCount": 0,
+            "runningCount": 0,
+            "openTasks": []
+          },
+          "projects": [
+            {
+              "id": "demo-1",
+              "name": "demo-service",
+              "openCount": 1,
+              "attentionCount": 0,
+              "runningCount": 0,
+              "openTasks": [
+                {
+                  "id": "task-abc",
+                  "title": "Demo Task",
+                  "status": "open",
+                  "derivedStatus": "ready_to_deliver",
+                  "isRunning": false,
+                  "waitingElicitationCount": 0,
+                  "branch": "task/abc",
+                  "diffStats": { "additions": 10, "deletions": 2, "filesChanged": 1 },
+                  "updatedAt": 1798896465283
+                }
+              ]
+            }
+          ],
+          "inbox": {
+            "attention": [],
+            "running": [],
+            "attentionCount": 0,
+            "runningCount": 0
+          },
+          "harnesses": [
+            {
+              "id": "codex",
+              "label": "Codex CLI",
+              "installed": true,
+              "models": [
+                {
+                  "id": "gpt-6.3-astra",
+                  "label": "GPT-6.3-Astra",
+                  "supportedEfforts": ["low", "medium", "high"]
+                }
+              ]
+            }
+          ],
+          "activeRuns": [],
+          "pendingElicitations": []
+        }
+        """
+        let snap = try JSONDecoder().decode(MobileSnapshotResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(snap.projects.count, 1)
+        XCTAssertEqual(snap.projects[0].openTasks?.count, 1)
+        XCTAssertEqual(snap.harnesses?.first?.name, "Codex CLI")
+        XCTAssertEqual(snap.harnesses?.first?.available, true)
+        XCTAssertEqual(snap.harnesses?.first?.models?.first?.model, "gpt-6.3-astra")
+        XCTAssertEqual(snap.harnesses?.first?.models?.first?.reasoningEfforts, ["low", "medium", "high"])
+        XCTAssertEqual(ModelVendor.resolve(harnessId: "codex", modelId: "gpt-6.3-astra", provider: "openai-codex"), .openAi)
+        XCTAssertEqual(ModelVendor.resolve(harnessId: "agy", modelId: "claude-sonnet-4-5", provider: "anthropic"), .anthropic)
+        XCTAssertEqual(ModelVendor.resolve(harnessId: "agy", modelId: "gemini-3-pro", provider: nil), .google)
+        XCTAssertEqual(ModelVendor.resolve(harnessId: nil, modelId: "deepseek-r1", provider: nil), .deepSeek)
+        XCTAssertEqual(ReasoningEffortCatalog.labelZh("xhigh"), "极高")
+        XCTAssertTrue(ReasoningEffortCatalog.isHighEffort("high"))
+        XCTAssertFalse(ReasoningEffortCatalog.isHighEffort("low"))
+    }
 }

@@ -8,3 +8,5 @@ dist/
 *.key
 .DS_Store
 Thumbs.db
+apps/ios/Mangosteen.xcodeproj/
+apps/ios/Targets/MangosteenApp/Info.plist

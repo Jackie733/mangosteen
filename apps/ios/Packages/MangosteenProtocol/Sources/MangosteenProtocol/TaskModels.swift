@@ -15,7 +15,276 @@ public struct HarnessModelOption: Codable, Sendable, Equatable, Identifiable {
     public var id: String { model }
     public let model: String
     public let label: String?
+    public let provider: String?
     public let reasoningEfforts: [String]?
+    public let defaultEffort: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case model
+        case label
+        case provider
+        case reasoningEfforts
+        case supportedEfforts
+        case defaultEffort
+    }
+
+    public init(
+        model: String,
+        label: String? = nil,
+        provider: String? = nil,
+        reasoningEfforts: [String]? = nil,
+        defaultEffort: String? = nil
+    ) {
+        self.model = model
+        self.label = label
+        self.provider = provider
+        self.reasoningEfforts = reasoningEfforts
+        self.defaultEffort = defaultEffort
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let m = try container.decodeIfPresent(String.self, forKey: .model), !m.isEmpty {
+            self.model = m
+        } else {
+            self.model = try container.decode(String.self, forKey: .id)
+        }
+        self.label = try container.decodeIfPresent(String.self, forKey: .label)
+        self.provider = try container.decodeIfPresent(String.self, forKey: .provider)
+        if let efforts = try container.decodeIfPresent([String].self, forKey: .reasoningEfforts), !efforts.isEmpty {
+            self.reasoningEfforts = efforts
+        } else {
+            self.reasoningEfforts = try container.decodeIfPresent([String].self, forKey: .supportedEfforts)
+        }
+        self.defaultEffort = try container.decodeIfPresent(String.self, forKey: .defaultEffort)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(model, forKey: .model)
+        try container.encodeIfPresent(label, forKey: .label)
+        try container.encodeIfPresent(provider, forKey: .provider)
+        try container.encodeIfPresent(reasoningEfforts, forKey: .reasoningEfforts)
+        try container.encodeIfPresent(defaultEffort, forKey: .defaultEffort)
+    }
+
+    /// Supported reasoning effort tiers, falling back to canonical model defaults when omitted.
+    public var effectiveEfforts: [String] {
+        if let efforts = reasoningEfforts, !efforts.isEmpty { return efforts }
+        return ReasoningEffortCatalog.defaultEfforts(for: model)
+    }
+
+    /// Recommended default reasoning effort for this model.
+    public var resolvedDefaultEffort: String? {
+        if let def = defaultEffort, !def.isEmpty { return def }
+        let efforts = effectiveEfforts
+        if efforts.contains("medium") { return "medium" }
+        return efforts.first
+    }
+}
+
+/// Canonical model vendor identifier matching `apps/desktop/src/theme/vendor_icons.rs`.
+public enum ModelVendor: String, Sendable, Equatable, Hashable, CaseIterable {
+    case openAi = "openai"
+    case anthropic
+    case google
+    case qwen
+    case deepSeek = "deepseek"
+    case zhipu
+    case moonshot
+    case miniMax = "minimax"
+    case stepFun = "stepfun"
+    case xiaomi
+    case nvidia
+    case meituan
+    case tencent
+    case meta
+    case xai
+    case mistral
+    case cohere
+    case antigravity
+    case openRouter = "openrouter"
+    case generic
+
+    /// Asset catalog image name (`Assets.xcassets/VendorIcons/vendor_<id>`), or `nil` for generic fallback.
+    public var assetName: String? {
+        guard self != .generic else { return nil }
+        return "vendor_\(rawValue)"
+    }
+
+    public var displayName: String {
+        switch self {
+        case .openAi: return "OpenAI"
+        case .anthropic: return "Anthropic"
+        case .google: return "Google"
+        case .qwen: return "Qwen"
+        case .deepSeek: return "DeepSeek"
+        case .zhipu: return "Z.ai / 智谱"
+        case .moonshot: return "Moonshot / Kimi"
+        case .miniMax: return "MiniMax"
+        case .stepFun: return "StepFun"
+        case .xiaomi: return "Xiaomi MiMo"
+        case .nvidia: return "NVIDIA"
+        case .meituan: return "Meituan LongCat"
+        case .tencent: return "Tencent Hunyuan"
+        case .meta: return "Meta"
+        case .xai: return "xAI"
+        case .mistral: return "Mistral"
+        case .cohere: return "Cohere"
+        case .antigravity: return "Antigravity"
+        case .openRouter: return "OpenRouter"
+        case .generic: return "模型"
+        }
+    }
+
+    public static func resolve(harnessId: String?, modelId: String, provider: String?) -> ModelVendor {
+        let normalized = modelId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tail = normalized.split(separator: "/").last.map(String.init) ?? normalized
+        if !tail.isEmpty {
+            let parts = tail.split(separator: ".").map(String.init)
+            for idx in parts.indices {
+                let candidate = parts[idx...].joined(separator: ".")
+                if let matched = matchBareName(candidate) {
+                    return matched
+                }
+            }
+        }
+        if let provider, let matched = resolveProvider(provider) {
+            return matched
+        }
+        if let slash = normalized.firstIndex(of: "/"), slash > normalized.startIndex {
+            let prefix = String(normalized[..<slash])
+            if let matched = resolveProvider(prefix) {
+                return matched
+            }
+        }
+        if let hid = harnessId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            switch hid {
+            case "codex": return .openAi
+            case "agy": return .google
+            case "claude", "claude-code": return .anthropic
+            default: break
+            }
+        }
+        return .generic
+    }
+
+    private static func hasPrefixBoundary(_ candidate: String, prefixes: [String], allowDigit: Bool) -> Bool {
+        for prefix in prefixes where candidate.hasPrefix(prefix) {
+            let rest = candidate.dropFirst(prefix.count)
+            guard let first = rest.first else { return true }
+            if first == "-" || first == "_" || first == "." { return true }
+            if allowDigit && first.isNumber { return true }
+        }
+        return false
+    }
+
+    private static func matchBareName(_ candidate: String) -> ModelVendor? {
+        if hasPrefixBoundary(candidate, prefixes: ["gpt", "chatgpt", "codex", "o1", "o3", "o4"], allowDigit: false) { return .openAi }
+        if hasPrefixBoundary(candidate, prefixes: ["claude"], allowDigit: false) { return .anthropic }
+        if hasPrefixBoundary(candidate, prefixes: ["gemini", "gemma"], allowDigit: true) { return .google }
+        if candidate.hasPrefix("qwen") { return .qwen }
+        if hasPrefixBoundary(candidate, prefixes: ["deepseek"], allowDigit: false) { return .deepSeek }
+        if hasPrefixBoundary(candidate, prefixes: ["glm", "chatglm", "zai-glm", "zhipu-glm"], allowDigit: false) { return .zhipu }
+        if hasPrefixBoundary(candidate, prefixes: ["kimi", "moonshot"], allowDigit: false) { return .moonshot }
+        if hasPrefixBoundary(candidate, prefixes: ["minimax"], allowDigit: false) { return .miniMax }
+        if hasPrefixBoundary(candidate, prefixes: ["step"], allowDigit: false) { return .stepFun }
+        if hasPrefixBoundary(candidate, prefixes: ["mimo"], allowDigit: false) { return .xiaomi }
+        if hasPrefixBoundary(candidate, prefixes: ["nemotron"], allowDigit: false) { return .nvidia }
+        if hasPrefixBoundary(candidate, prefixes: ["longcat"], allowDigit: false) { return .meituan }
+        if hasPrefixBoundary(candidate, prefixes: ["hunyuan"], allowDigit: false) { return .tencent }
+        if hasPrefixBoundary(candidate, prefixes: ["llama", "codellama"], allowDigit: true) { return .meta }
+        if hasPrefixBoundary(candidate, prefixes: ["grok"], allowDigit: false) { return .xai }
+        if hasPrefixBoundary(candidate, prefixes: ["mistral", "codestral", "devstral", "magistral", "ministral", "leanstral"], allowDigit: false) { return .mistral }
+        if hasPrefixBoundary(candidate, prefixes: ["command"], allowDigit: false) { return .cohere }
+        return nil
+    }
+
+    private static func resolveProvider(_ provider: String) -> ModelVendor? {
+        let base = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().split(separator: ":").first.map(String.init) ?? ""
+        switch base {
+        case "openai", "openai-codex": return .openAi
+        case "anthropic", "claude": return .anthropic
+        case "google", "google-vertex", "google-ai", "google-cloud", "vertex", "vertex-ai": return .google
+        case "qwen", "alibaba", "alibaba-coding-plan", "dashscope", "aliyun": return .qwen
+        case "deepseek": return .deepSeek
+        case "zai", "zhipu", "z-ai", "bigmodel", "glm": return .zhipu
+        case "moonshot", "moonshot-ai", "kimi": return .moonshot
+        case "minimax", "minimax-cn": return .miniMax
+        case "stepfun", "step": return .stepFun
+        case "xiaomi", "xiaomi-mimo", "mimo": return .xiaomi
+        case "nvidia", "nvidia-nim": return .nvidia
+        case "meituan", "longcat": return .meituan
+        case "tencent", "hunyuan": return .tencent
+        case "meta", "llama": return .meta
+        case "xai", "x-ai", "grok": return .xai
+        case "mistral", "mistral-ai": return .mistral
+        case "cohere": return .cohere
+        case "antigravity", "google-antigravity": return .antigravity
+        case "openrouter": return .openRouter
+        default: break
+        }
+        let prefixes: [(String, ModelVendor)] = [
+            ("minimax", .miniMax), ("xiaomi", .xiaomi), ("moonshot", .moonshot),
+            ("deepseek", .deepSeek), ("mistral", .mistral), ("meta-llama", .meta),
+            ("zai-org", .zhipu), ("zhipu", .zhipu), ("openrouter", .openRouter),
+            ("anthropic", .anthropic), ("cohere", .cohere), ("nvidia", .nvidia),
+            ("stepfun", .stepFun), ("meituan", .meituan), ("tencent", .tencent),
+            ("google-", .google), ("alibaba", .qwen), ("qwen", .qwen),
+        ]
+        for (prefix, vendor) in prefixes where base.hasPrefix(prefix) {
+            return vendor
+        }
+        return nil
+    }
+}
+
+/// Canonical Chinese reasoning effort metadata matching `apps/desktop/src/views/composer/model_picker.rs`.
+public enum ReasoningEffortCatalog {
+    public static func labelZh(_ effort: String) -> String {
+        switch effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "minimal": return "极简"
+        case "low": return "低"
+        case "medium": return "中"
+        case "high": return "高"
+        case "xhigh": return "极高"
+        case "max": return "最大"
+        case "ultra": return "超深度"
+        case "auto": return "自动"
+        default: return effort
+        }
+    }
+
+    public static func descriptionZh(_ effort: String) -> String {
+        switch effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "minimal": return "极速响应，极简思考"
+        case "low": return "最快响应，轻量思考"
+        case "medium": return "均衡适合大多数任务"
+        case "high": return "面对复杂问题思考更久"
+        case "xhigh": return "面对高难度问题更深入思考"
+        case "max": return "极限深度推理分析"
+        case "ultra": return "超长思考与全面推演"
+        case "auto": return "由模型自动决定思考深度"
+        default: return "跟随模型默认"
+        }
+    }
+
+    public static func isHighEffort(_ effort: String) -> Bool {
+        let lower = effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "high" || lower == "xhigh" || lower == "max" || lower == "ultra"
+    }
+
+    public static func defaultEfforts(for modelId: String) -> [String] {
+        let lower = modelId.lowercased()
+        if lower.contains("gpt-6") || lower.contains("gpt-5") || lower.contains("codex") || lower.contains("o3") || lower.contains("o4") {
+            return ["low", "medium", "high", "xhigh"]
+        }
+        if lower.contains("claude") || lower.contains("gemini") {
+            return ["low", "medium", "high"]
+        }
+        return []
+    }
 }
 
 public struct HarnessInfo: Codable, Sendable, Equatable, Identifiable {
@@ -24,6 +293,46 @@ public struct HarnessInfo: Codable, Sendable, Equatable, Identifiable {
     public let available: Bool?
     public let installed: Bool?
     public let models: [HarnessModelOption]?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case label
+        case available
+        case installed
+        case models
+    }
+
+    public init(id: String, name: String? = nil, available: Bool? = nil, installed: Bool? = nil, models: [HarnessModelOption]? = nil) {
+        self.id = id
+        self.name = name
+        self.available = available
+        self.installed = installed
+        self.models = models
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        if let n = try container.decodeIfPresent(String.self, forKey: .name), !n.isEmpty {
+            self.name = n
+        } else {
+            self.name = try container.decodeIfPresent(String.self, forKey: .label)
+        }
+        let installedVal = try container.decodeIfPresent(Bool.self, forKey: .installed)
+        self.installed = installedVal
+        self.available = try container.decodeIfPresent(Bool.self, forKey: .available) ?? installedVal
+        self.models = try container.decodeIfPresent([HarnessModelOption].self, forKey: .models)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encodeIfPresent(name, forKey: .name)
+        try container.encodeIfPresent(available, forKey: .available)
+        try container.encodeIfPresent(installed, forKey: .installed)
+        try container.encodeIfPresent(models, forKey: .models)
+    }
 }
 
 public struct ModelTarget: Codable, Sendable, Equatable {
