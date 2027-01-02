@@ -161,6 +161,21 @@ fn button(label: &str, value: Map<String, Value>, opts: ButtonOpts<'_>) -> Value
     Value::Object(obj)
 }
 
+fn btn_default(label: &str, value: Map<String, Value>) -> Value {
+    button(label, value, ButtonOpts::default())
+}
+
+fn btn_typed(label: &str, value: Map<String, Value>, btn_type: &str) -> Value {
+    button(
+        label,
+        value,
+        ButtonOpts {
+            btn_type: Some(btn_type),
+            ..Default::default()
+        },
+    )
+}
+
 fn link_button(label: &str, url: &str, btn_type: Option<&str>) -> Value {
     json!({
         "tag": "button",
@@ -312,7 +327,7 @@ fn build_tasks_card(card: &TasksCardPayload) -> FeishuCardJson {
                     },
                 ));
             } else {
-                actions.push(button(
+                actions.push(btn_typed(
                     "切换",
                     callback_value(&[
                         ("action", "use_task"),
@@ -320,14 +335,11 @@ fn build_tasks_card(card: &TasksCardPayload) -> FeishuCardJson {
                         ("projectId", &item.project_id),
                         ("origin", "tasks"),
                     ]),
-                    ButtonOpts {
-                        btn_type: Some("primary"),
-                        ..Default::default()
-                    },
+                    "primary",
                 ));
             }
             if item.is_running {
-                actions.push(button(
+                actions.push(btn_typed(
                     "停止",
                     callback_value(&[
                         ("action", "stop_task"),
@@ -335,10 +347,7 @@ fn build_tasks_card(card: &TasksCardPayload) -> FeishuCardJson {
                         ("projectId", &item.project_id),
                         ("origin", "tasks"),
                     ]),
-                    ButtonOpts {
-                        btn_type: Some("danger"),
-                        ..Default::default()
-                    },
+                    "danger",
                 ));
             }
             elements.push(split_row(left, actions));
@@ -346,21 +355,15 @@ fn build_tasks_card(card: &TasksCardPayload) -> FeishuCardJson {
     }
     elements.push(hr());
     elements.push(button_row(vec![
-        button(
+        btn_typed(
             "新会话",
             callback_value(&[("action", "new_chat")]),
-            ButtonOpts {
-                btn_type: Some("default"),
-                ..Default::default()
-            },
+            "default",
         ),
-        button(
+        btn_typed(
             "刷新",
             callback_value(&[("action", "refresh_tasks")]),
-            ButtonOpts {
-                btn_type: Some("default"),
-                ..Default::default()
-            },
+            "default",
         ),
     ]));
     card_frame(
@@ -423,16 +426,7 @@ fn build_projects_card(card: &ProjectsCardPayload) -> FeishuCardJson {
 }
 
 fn effort_str(effort: mgs_protocol::ReasoningEffort) -> &'static str {
-    match effort {
-        mgs_protocol::ReasoningEffort::Minimal => "minimal",
-        mgs_protocol::ReasoningEffort::Low => "low",
-        mgs_protocol::ReasoningEffort::Medium => "medium",
-        mgs_protocol::ReasoningEffort::High => "high",
-        mgs_protocol::ReasoningEffort::Xhigh => "xhigh",
-        mgs_protocol::ReasoningEffort::Max => "max",
-        mgs_protocol::ReasoningEffort::Ultra => "ultra",
-        mgs_protocol::ReasoningEffort::Auto => "auto",
-    }
+    effort.as_str()
 }
 
 fn build_models_card(card: &ModelsCardPayload) -> FeishuCardJson {
@@ -668,7 +662,7 @@ fn build_status_card(card: &StatusCardPayload) -> FeishuCardJson {
     let mut elements = vec![markdown(lines.join("\n"))];
     let mut actions = Vec::new();
     if card.is_running {
-        actions.push(button(
+        actions.push(btn_typed(
             "停止运行",
             callback_value(&[
                 ("action", "stop_task"),
@@ -676,69 +670,59 @@ fn build_status_card(card: &StatusCardPayload) -> FeishuCardJson {
                 ("projectId", &card.project_id),
                 ("origin", "status"),
             ]),
-            ButtonOpts {
-                btn_type: Some("danger"),
-                ..Default::default()
-            },
+            "danger",
         ));
     }
     if card.has_plan == Some(true) {
-        actions.push(button(
+        actions.push(btn_default(
             "查看方案",
             callback_value(&[
                 ("action", "open_plan"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
     }
     let is_general = card.is_general == Some(true);
     if !is_general && card.status != TaskDerivedStatus::Closed {
-        actions.push(button(
+        actions.push(btn_default(
             "查看 Diff",
             callback_value(&[
                 ("action", "open_diff"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "去交付",
             callback_value(&[
                 ("action", "open_deliver"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
     } else if is_general {
-        actions.push(button(
+        actions.push(btn_typed(
             "转入项目",
             callback_value(&[
                 ("action", "open_promote"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts {
-                btn_type: Some(if card.status != TaskDerivedStatus::Closed {
-                    "primary"
-                } else {
-                    "default"
-                }),
-                ..Default::default()
+            if card.status != TaskDerivedStatus::Closed {
+                "primary"
+            } else {
+                "default"
             },
         ));
     }
     if card.is_focus {
-        actions.push(button(
+        actions.push(btn_default(
             "解除当前任务",
             callback_value(&[("action", "end_focus"), ("taskId", &card.task_id)]),
-            ButtonOpts::default(),
         ));
     } else if card.status != TaskDerivedStatus::Closed {
-        actions.push(button(
+        actions.push(btn_typed(
             "设为当前任务",
             callback_value(&[
                 ("action", "use_task"),
@@ -746,13 +730,10 @@ fn build_status_card(card: &StatusCardPayload) -> FeishuCardJson {
                 ("projectId", &card.project_id),
                 ("origin", "status"),
             ]),
-            ButtonOpts {
-                btn_type: Some("primary"),
-                ..Default::default()
-            },
+            "primary",
         ));
     }
-    actions.push(button(
+    actions.push(btn_default(
         "切换模型",
         callback_value(&[
             ("action", "open_models"),
@@ -760,9 +741,8 @@ fn build_status_card(card: &StatusCardPayload) -> FeishuCardJson {
             ("projectId", &card.project_id),
             ("spawn", "1"),
         ]),
-        ButtonOpts::default(),
     ));
-    actions.push(button(
+    actions.push(btn_default(
         "刷新",
         callback_value(&[
             ("action", "refresh_status"),
@@ -770,7 +750,6 @@ fn build_status_card(card: &StatusCardPayload) -> FeishuCardJson {
             ("projectId", &card.project_id),
             ("origin", "status"),
         ]),
-        ButtonOpts::default(),
     ));
     if let Some(url) = card.open_url.as_deref() {
         actions.push(link_button("在 MGS 打开", url, None));
@@ -961,13 +940,7 @@ fn build_elicitation_form_elements(card: &ElicitationCardPayload) -> Vec<Value> 
 
     form_elements.push(button(
         "提交回答",
-        callback_value(&[
-            ("action", "submit_elicitation_form"),
-            ("projectId", &card.project_id),
-            ("taskId", &card.task_id),
-            ("runId", &item.run_id),
-            ("elicitationId", &item.elicitation_id),
-        ]),
+        elicitation_callback("submit_elicitation_form", card, item),
         ButtonOpts {
             name: Some("submit_elicitation_btn"),
             btn_type: Some("primary"),
@@ -982,6 +955,20 @@ fn build_elicitation_form_elements(card: &ElicitationCardPayload) -> Vec<Value> 
         "name": "elicitation_form",
         "elements": form_elements,
     })]
+}
+
+fn elicitation_callback(
+    action: &str,
+    card: &ElicitationCardPayload,
+    item: &mgs_protocol::PendingElicitationItem,
+) -> Map<String, Value> {
+    callback_value(&[
+        ("action", action),
+        ("projectId", &card.project_id),
+        ("taskId", &card.task_id),
+        ("runId", &item.run_id),
+        ("elicitationId", &item.elicitation_id),
+    ])
 }
 
 fn build_elicitation_card(card: &ElicitationCardPayload) -> FeishuCardJson {
@@ -1022,30 +1009,14 @@ fn build_elicitation_card(card: &ElicitationCardPayload) -> FeishuCardJson {
         if let Some(url) = safe_url {
             btns.push(link_button("打开授权页面", &url, None));
         }
-        btns.push(button(
+        btns.push(btn_typed(
             "已完成授权并继续",
-            callback_value(&[
-                ("action", "accept_url_elicitation"),
-                ("projectId", &card.project_id),
-                ("taskId", &card.task_id),
-                ("runId", &item.run_id),
-                ("elicitationId", &item.elicitation_id),
-            ]),
-            ButtonOpts {
-                btn_type: Some("primary"),
-                ..Default::default()
-            },
+            elicitation_callback("accept_url_elicitation", card, item),
+            "primary",
         ));
-        btns.push(button(
+        btns.push(btn_default(
             "放弃回答",
-            callback_value(&[
-                ("action", "cancel_elicitation"),
-                ("projectId", &card.project_id),
-                ("taskId", &card.task_id),
-                ("runId", &item.run_id),
-                ("elicitationId", &item.elicitation_id),
-            ]),
-            ButtonOpts::default(),
+            elicitation_callback("cancel_elicitation", card, item),
         ));
         if let Some(url) = card.open_url.as_deref() {
             btns.push(link_button("在 MGS 打开", url, None));
@@ -1067,41 +1038,18 @@ fn build_elicitation_card(card: &ElicitationCardPayload) -> FeishuCardJson {
         }
         elements.push(hr());
         let mut btns = vec![
-            button(
+            btn_typed(
                 "确认并继续",
-                callback_value(&[
-                    ("action", "accept_empty_elicitation"),
-                    ("projectId", &card.project_id),
-                    ("taskId", &card.task_id),
-                    ("runId", &item.run_id),
-                    ("elicitationId", &item.elicitation_id),
-                ]),
-                ButtonOpts {
-                    btn_type: Some("primary"),
-                    ..Default::default()
-                },
+                elicitation_callback("accept_empty_elicitation", card, item),
+                "primary",
             ),
-            button(
+            btn_default(
                 "拒绝",
-                callback_value(&[
-                    ("action", "decline_elicitation"),
-                    ("projectId", &card.project_id),
-                    ("taskId", &card.task_id),
-                    ("runId", &item.run_id),
-                    ("elicitationId", &item.elicitation_id),
-                ]),
-                ButtonOpts::default(),
+                elicitation_callback("decline_elicitation", card, item),
             ),
-            button(
+            btn_default(
                 "放弃回答",
-                callback_value(&[
-                    ("action", "cancel_elicitation"),
-                    ("projectId", &card.project_id),
-                    ("taskId", &card.task_id),
-                    ("runId", &item.run_id),
-                    ("elicitationId", &item.elicitation_id),
-                ]),
-                ButtonOpts::default(),
+                elicitation_callback("cancel_elicitation", card, item),
             ),
         ];
         if let Some(url) = card.open_url.as_deref() {
@@ -1134,7 +1082,7 @@ fn build_elicitation_card(card: &ElicitationCardPayload) -> FeishuCardJson {
         elements.push(hr());
         if button_field.kind == ElicitationFieldKind::Boolean {
             let mut btns = vec![
-                button(
+                btn_typed(
                     "是",
                     callback_value(&[
                         ("action", "answer_elicitation"),
@@ -1147,12 +1095,9 @@ fn build_elicitation_card(card: &ElicitationCardPayload) -> FeishuCardJson {
                         ("value", "true"),
                         ("label", "是"),
                     ]),
-                    ButtonOpts {
-                        btn_type: Some("primary"),
-                        ..Default::default()
-                    },
+                    "primary",
                 ),
-                button(
+                btn_default(
                     "否",
                     callback_value(&[
                         ("action", "answer_elicitation"),
@@ -1165,18 +1110,10 @@ fn build_elicitation_card(card: &ElicitationCardPayload) -> FeishuCardJson {
                         ("value", "false"),
                         ("label", "否"),
                     ]),
-                    ButtonOpts::default(),
                 ),
-                button(
+                btn_default(
                     "放弃回答",
-                    callback_value(&[
-                        ("action", "cancel_elicitation"),
-                        ("projectId", &card.project_id),
-                        ("taskId", &card.task_id),
-                        ("runId", &item.run_id),
-                        ("elicitationId", &item.elicitation_id),
-                    ]),
-                    ButtonOpts::default(),
+                    elicitation_callback("cancel_elicitation", card, item),
                 ),
             ];
             if let Some(url) = card.open_url.as_deref() {
@@ -1223,16 +1160,9 @@ fn build_elicitation_card(card: &ElicitationCardPayload) -> FeishuCardJson {
                     },
                 ));
             }
-            let mut footer = vec![button(
+            let mut footer = vec![btn_default(
                 "放弃回答",
-                callback_value(&[
-                    ("action", "cancel_elicitation"),
-                    ("projectId", &card.project_id),
-                    ("taskId", &card.task_id),
-                    ("runId", &item.run_id),
-                    ("elicitationId", &item.elicitation_id),
-                ]),
-                ButtonOpts::default(),
+                elicitation_callback("cancel_elicitation", card, item),
             )];
             if let Some(url) = card.open_url.as_deref() {
                 footer.push(link_button("在 MGS 打开", url, None));
@@ -1247,16 +1177,9 @@ fn build_elicitation_card(card: &ElicitationCardPayload) -> FeishuCardJson {
     } else if can_render_form_elicitation(&item.fields) {
         elements.push(hr());
         elements.extend(build_elicitation_form_elements(card));
-        let mut footer = vec![button(
+        let mut footer = vec![btn_default(
             "放弃回答",
-            callback_value(&[
-                ("action", "cancel_elicitation"),
-                ("projectId", &card.project_id),
-                ("taskId", &card.task_id),
-                ("runId", &item.run_id),
-                ("elicitationId", &item.elicitation_id),
-            ]),
-            ButtonOpts::default(),
+            elicitation_callback("cancel_elicitation", card, item),
         )];
         if let Some(url) = card.open_url.as_deref() {
             footer.push(link_button("在 MGS 打开", url, None));
@@ -1300,16 +1223,9 @@ fn build_elicitation_card(card: &ElicitationCardPayload) -> FeishuCardJson {
         });
         elements.push(markdown(lines.join("\n").trim()));
         elements.push(hr());
-        let mut footer = vec![button(
+        let mut footer = vec![btn_default(
             "放弃回答",
-            callback_value(&[
-                ("action", "cancel_elicitation"),
-                ("projectId", &card.project_id),
-                ("taskId", &card.task_id),
-                ("runId", &item.run_id),
-                ("elicitationId", &item.elicitation_id),
-            ]),
-            ButtonOpts::default(),
+            elicitation_callback("cancel_elicitation", card, item),
         )];
         if let Some(url) = card.open_url.as_deref() {
             footer.push(link_button("在 MGS 打开", url, None));
@@ -1333,38 +1249,33 @@ fn build_attention_card(card: &AttentionCardPayload) -> FeishuCardJson {
     elements.push(hr());
     let mut actions = Vec::new();
     if card.kind == "ready_to_deliver" && card.is_general != Some(true) {
-        actions.push(button(
+        actions.push(btn_typed(
             "去交付",
             callback_value(&[
                 ("action", "open_deliver"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts {
-                btn_type: Some("primary"),
-                ..Default::default()
-            },
+            "primary",
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "查看 Diff",
             callback_value(&[
                 ("action", "open_diff"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "发起审查",
             callback_value(&[
                 ("action", "trigger_review"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
         if !card.is_focus {
-            actions.push(button(
+            actions.push(btn_default(
                 "切换到此任务",
                 callback_value(&[
                     ("action", "use_task"),
@@ -1372,7 +1283,6 @@ fn build_attention_card(card: &AttentionCardPayload) -> FeishuCardJson {
                     ("projectId", &card.project_id),
                     ("origin", "attention"),
                 ]),
-                ButtonOpts::default(),
             ));
         }
     } else {
@@ -1386,7 +1296,7 @@ fn build_attention_card(card: &AttentionCardPayload) -> FeishuCardJson {
                 },
             ));
         } else {
-            actions.push(button(
+            actions.push(btn_typed(
                 "切换到此任务",
                 callback_value(&[
                     ("action", "use_task"),
@@ -1394,20 +1304,16 @@ fn build_attention_card(card: &AttentionCardPayload) -> FeishuCardJson {
                     ("projectId", &card.project_id),
                     ("origin", "attention"),
                 ]),
-                ButtonOpts {
-                    btn_type: Some("primary"),
-                    ..Default::default()
-                },
+                "primary",
             ));
         }
-        actions.push(button(
+        actions.push(btn_default(
             "查看状态",
             callback_value(&[
                 ("action", "open_status"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
     }
     if let Some(url) = card.open_url.as_deref() {
@@ -1508,37 +1414,32 @@ fn build_result_card(card: &ResultCardPayload) -> FeishuCardJson {
             card.review_verdict,
             Some(ReviewVerdict::Concern | ReviewVerdict::Block)
         ) {
-            actions.push(button(
+            actions.push(btn_typed(
                 "让主程修复",
                 callback_value(&[
                     ("action", "fix_review"),
                     ("taskId", &card.task_id),
                     ("projectId", &card.project_id),
                 ]),
-                ButtonOpts {
-                    btn_type: Some("primary"),
-                    ..Default::default()
-                },
+                "primary",
             ));
-            actions.push(button(
+            actions.push(btn_default(
                 "去交付",
                 callback_value(&[
                     ("action", "open_deliver"),
                     ("taskId", &card.task_id),
                     ("projectId", &card.project_id),
                 ]),
-                ButtonOpts::default(),
             ));
-            actions.push(button(
+            actions.push(btn_default(
                 "再次审查",
                 callback_value(&[
                     ("action", "trigger_review"),
                     ("taskId", &card.task_id),
                     ("projectId", &card.project_id),
                 ]),
-                ButtonOpts::default(),
             ));
-            actions.push(button(
+            actions.push(btn_default(
                 "切换审查模型",
                 callback_value(&[
                     ("action", "open_models"),
@@ -1547,65 +1448,55 @@ fn build_result_card(card: &ResultCardPayload) -> FeishuCardJson {
                     ("projectId", &card.project_id),
                     ("spawn", "1"),
                 ]),
-                ButtonOpts::default(),
             ));
         } else {
-            actions.push(button(
+            actions.push(btn_typed(
                 "去交付",
                 callback_value(&[
                     ("action", "open_deliver"),
                     ("taskId", &card.task_id),
                     ("projectId", &card.project_id),
                 ]),
-                ButtonOpts {
-                    btn_type: Some("primary"),
-                    ..Default::default()
-                },
+                "primary",
             ));
-            actions.push(button(
+            actions.push(btn_default(
                 "查看 Diff",
                 callback_value(&[
                     ("action", "open_diff"),
                     ("taskId", &card.task_id),
                     ("projectId", &card.project_id),
                 ]),
-                ButtonOpts::default(),
             ));
-            actions.push(button(
+            actions.push(btn_default(
                 "查看状态",
                 callback_value(&[
                     ("action", "open_status"),
                     ("taskId", &card.task_id),
                     ("projectId", &card.project_id),
                 ]),
-                ButtonOpts::default(),
             ));
         }
     } else if is_plan && card.status == ResultCardStatus::Succeeded {
         if is_general {
-            actions.push(button(
+            actions.push(btn_typed(
                 "转入项目",
                 callback_value(&[
                     ("action", "open_promote"),
                     ("taskId", &card.task_id),
                     ("projectId", &card.project_id),
                 ]),
-                ButtonOpts {
-                    btn_type: Some("primary"),
-                    ..Default::default()
-                },
+                "primary",
             ));
         }
-        actions.push(button(
+        actions.push(btn_default(
             "退出 Plan",
             callback_value(&[
                 ("action", "exit_plan_mode"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "切换模型",
             callback_value(&[
                 ("action", "open_models"),
@@ -1614,52 +1505,45 @@ fn build_result_card(card: &ResultCardPayload) -> FeishuCardJson {
                 ("projectId", &card.project_id),
                 ("spawn", "1"),
             ]),
-            ButtonOpts::default(),
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "查看状态",
             callback_value(&[
                 ("action", "open_status"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
     } else if card.status == ResultCardStatus::Succeeded
         && !is_general
         && card.has_changes == Some(true)
     {
-        actions.push(button(
+        actions.push(btn_typed(
             "去交付",
             callback_value(&[
                 ("action", "open_deliver"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts {
-                btn_type: Some("primary"),
-                ..Default::default()
-            },
+            "primary",
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "发起审查",
             callback_value(&[
                 ("action", "trigger_review"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "查看 Diff",
             callback_value(&[
                 ("action", "open_diff"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "切换模型",
             callback_value(&[
                 ("action", "open_models"),
@@ -1668,31 +1552,26 @@ fn build_result_card(card: &ResultCardPayload) -> FeishuCardJson {
                 ("projectId", &card.project_id),
                 ("spawn", "1"),
             ]),
-            ButtonOpts::default(),
         ));
     } else if card.status == ResultCardStatus::Succeeded && is_general {
-        actions.push(button(
+        actions.push(btn_typed(
             "转入项目",
             callback_value(&[
                 ("action", "open_promote"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts {
-                btn_type: Some("primary"),
-                ..Default::default()
-            },
+            "primary",
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "查看状态",
             callback_value(&[
                 ("action", "open_status"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "切换模型",
             callback_value(&[
                 ("action", "open_models"),
@@ -1701,24 +1580,21 @@ fn build_result_card(card: &ResultCardPayload) -> FeishuCardJson {
                 ("projectId", &card.project_id),
                 ("spawn", "1"),
             ]),
-            ButtonOpts::default(),
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "新会话",
             callback_value(&[("action", "new_chat")]),
-            ButtonOpts::default(),
         ));
     } else {
-        actions.push(button(
+        actions.push(btn_default(
             "查看状态",
             callback_value(&[
                 ("action", "open_status"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "切换模型",
             callback_value(&[
                 ("action", "open_models"),
@@ -1727,12 +1603,10 @@ fn build_result_card(card: &ResultCardPayload) -> FeishuCardJson {
                 ("projectId", &card.project_id),
                 ("spawn", "1"),
             ]),
-            ButtonOpts::default(),
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "新会话",
             callback_value(&[("action", "new_chat")]),
-            ButtonOpts::default(),
         ));
     }
 
@@ -1789,45 +1663,38 @@ fn build_plan_card(card: &PlanCardPayload) -> FeishuCardJson {
 
     let mut actions = Vec::new();
     if card.is_general != Some(true) && card.has_plan {
-        actions.push(button(
+        actions.push(btn_typed(
             "批准并开始实施",
             callback_value(&[
                 ("action", "approve_plan"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts {
-                btn_type: Some("primary"),
-                ..Default::default()
-            },
+            "primary",
         ));
     } else if card.is_general == Some(true) {
-        actions.push(button(
+        actions.push(btn_typed(
             "转入项目",
             callback_value(&[
                 ("action", "open_promote"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts {
-                btn_type: Some("primary"),
-                ..Default::default()
-            },
+            "primary",
         ));
     }
     if card.truncated == Some(true) {
-        actions.push(button(
+        actions.push(btn_default(
             "分段查看全文",
             callback_value(&[
                 ("action", "read_full_plan"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
     }
     if is_plan_mode {
-        actions.push(button(
+        actions.push(btn_default(
             "退出 Plan",
             callback_value(&[
                 ("action", "exit_plan_mode"),
@@ -1835,10 +1702,9 @@ fn build_plan_card(card: &PlanCardPayload) -> FeishuCardJson {
                 ("projectId", &card.project_id),
                 ("origin", "plan"),
             ]),
-            ButtonOpts::default(),
         ));
     } else {
-        actions.push(button(
+        actions.push(btn_default(
             "进入 Plan",
             callback_value(&[
                 ("action", "enter_plan_mode"),
@@ -1846,10 +1712,9 @@ fn build_plan_card(card: &PlanCardPayload) -> FeishuCardJson {
                 ("projectId", &card.project_id),
                 ("origin", "plan"),
             ]),
-            ButtonOpts::default(),
         ));
     }
-    actions.push(button(
+    actions.push(btn_default(
         "切换模型",
         callback_value(&[
             ("action", "open_models"),
@@ -1858,7 +1723,6 @@ fn build_plan_card(card: &PlanCardPayload) -> FeishuCardJson {
             ("projectId", &card.project_id),
             ("spawn", "1"),
         ]),
-        ButtonOpts::default(),
     ));
     if let Some(url) = card.open_url.as_deref() {
         actions.push(link_button("在 MGS 打开", url, None));
@@ -2186,7 +2050,7 @@ fn build_deliver_card(card: &DeliverCardPayload) -> FeishuCardJson {
             "elements": form_els,
         }));
 
-        let mut aux_buttons = vec![button(
+        let mut aux_buttons = vec![btn_default(
             if card.suggested_by_ai == Some(true) {
                 "重新生成提交信息"
             } else {
@@ -2198,10 +2062,9 @@ fn build_deliver_card(card: &DeliverCardPayload) -> FeishuCardJson {
                 ("projectId", &card.project_id),
                 ("mode", card.mode.as_str()),
             ]),
-            ButtonOpts::default(),
         )];
         if card.behind_commits.unwrap_or(0) > 0 {
-            aux_buttons.push(button(
+            aux_buttons.push(btn_default(
                 "先同步主干",
                 callback_value(&[
                     ("action", "deliver_sync_main"),
@@ -2209,18 +2072,16 @@ fn build_deliver_card(card: &DeliverCardPayload) -> FeishuCardJson {
                     ("projectId", &card.project_id),
                     ("mode", card.mode.as_str()),
                 ]),
-                ButtonOpts::default(),
             ));
         }
         if let Some(existing_pr) = card.existing_pr.as_ref() {
-            aux_buttons.push(button(
+            aux_buttons.push(btn_default(
                 "同步 PR 状态",
                 callback_value(&[
                     ("action", "deliver_sync_pr"),
                     ("taskId", &card.task_id),
                     ("projectId", &card.project_id),
                 ]),
-                ButtonOpts::default(),
             ));
             aux_buttons.push(link_button(
                 &format!("查看 PR #{}", existing_pr.number),
@@ -2229,7 +2090,7 @@ fn build_deliver_card(card: &DeliverCardPayload) -> FeishuCardJson {
             ));
         }
         if let Some(token) = card.escape_token.as_deref() {
-            aux_buttons.push(button(
+            aux_buttons.push(btn_default(
                 "仍作为对话发给 AI",
                 callback_value(&[
                     ("action", "deliver_escape_chat"),
@@ -2237,17 +2098,15 @@ fn build_deliver_card(card: &DeliverCardPayload) -> FeishuCardJson {
                     ("projectId", &card.project_id),
                     ("token", token),
                 ]),
-                ButtonOpts::default(),
             ));
         }
-        aux_buttons.push(button(
+        aux_buttons.push(btn_default(
             "取消",
             callback_value(&[
                 ("action", "deliver_cancel"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
         if let Some(url) = card.open_url.as_deref() {
             aux_buttons.push(link_button("在 MGS 打开", url, None));
@@ -2287,39 +2146,24 @@ fn build_deliver_card(card: &DeliverCardPayload) -> FeishuCardJson {
     match card.phase {
         DeliverCardPhase::Succeeded => {
             if card.can_push_after_merge == Some(true) {
-                post_actions.push(button(
-                    "推送到 origin",
-                    retry_push_value,
-                    ButtonOpts {
-                        btn_type: Some("primary"),
-                        ..Default::default()
-                    },
-                ));
+                post_actions.push(btn_typed("推送到 origin", retry_push_value, "primary"));
             }
             if let Some(pr_url) = card.pr_url.as_deref() {
                 post_actions.push(link_button("查看 PR", pr_url, Some("primary")));
                 if card.can_sync_pr != Some(false) {
-                    post_actions.push(button(
+                    post_actions.push(btn_default(
                         "同步 PR 状态",
                         callback_value(&[
                             ("action", "deliver_sync_pr"),
                             ("taskId", &card.task_id),
                             ("projectId", &card.project_id),
                         ]),
-                        ButtonOpts::default(),
                     ));
                 }
             }
         }
         DeliverCardPhase::PartialPushFailed => {
-            post_actions.push(button(
-                "重试推送 origin",
-                retry_push_value,
-                ButtonOpts {
-                    btn_type: Some("primary"),
-                    ..Default::default()
-                },
-            ));
+            post_actions.push(btn_typed("重试推送 origin", retry_push_value, "primary"));
         }
         DeliverCardPhase::Failed => {
             if card.main_dirty_detected == Some(true) && can_guide_pr {
@@ -2327,7 +2171,7 @@ fn build_deliver_card(card: &DeliverCardPayload) -> FeishuCardJson {
                     Some(pr) if pr.state == "open" => format!("改为更新 PR #{}", pr.number),
                     _ => "改为推送并创建 PR".to_string(),
                 };
-                post_actions.push(button(
+                post_actions.push(btn_typed(
                     &switch_label,
                     callback_value(&[
                         ("action", "open_deliver"),
@@ -2336,14 +2180,11 @@ fn build_deliver_card(card: &DeliverCardPayload) -> FeishuCardJson {
                         ("mode", "pr"),
                         ("preserveCommit", "true"),
                     ]),
-                    ButtonOpts {
-                        btn_type: Some("primary"),
-                        ..Default::default()
-                    },
+                    "primary",
                 ));
             }
             if card.conflict_detected == Some(true) {
-                post_actions.push(button(
+                post_actions.push(btn_typed(
                     "先同步主干",
                     callback_value(&[
                         ("action", "deliver_sync_main"),
@@ -2351,29 +2192,24 @@ fn build_deliver_card(card: &DeliverCardPayload) -> FeishuCardJson {
                         ("projectId", &card.project_id),
                         ("mode", card.mode.as_str()),
                     ]),
-                    ButtonOpts {
-                        btn_type: Some("primary"),
-                        ..Default::default()
-                    },
+                    "primary",
                 ));
-                post_actions.push(button(
+                post_actions.push(btn_default(
                     "让 AI 解决冲突",
                     callback_value(&[
                         ("action", "deliver_resolve_conflict"),
                         ("taskId", &card.task_id),
                         ("projectId", &card.project_id),
                     ]),
-                    ButtonOpts::default(),
                 ));
             }
-            post_actions.push(button(
+            post_actions.push(btn_default(
                 "重新打开交付卡",
                 callback_value(&[
                     ("action", "open_deliver"),
                     ("taskId", &card.task_id),
                     ("projectId", &card.project_id),
                 ]),
-                ButtonOpts::default(),
             ));
         }
         DeliverCardPhase::Confirm | DeliverCardPhase::Submitting | DeliverCardPhase::Cancelled => {}
@@ -2484,7 +2320,7 @@ fn build_progress_card(card: &ProgressCardPayload) -> FeishuCardJson {
     let mut elements = vec![markdown(lines.join("\n"))];
     let mut actions = Vec::new();
     if is_running {
-        actions.push(button(
+        actions.push(btn_typed(
             "停止运行",
             callback_value(&[
                 ("action", "stop_task"),
@@ -2492,10 +2328,7 @@ fn build_progress_card(card: &ProgressCardPayload) -> FeishuCardJson {
                 ("projectId", &card.project_id),
                 ("origin", "status"),
             ]),
-            ButtonOpts {
-                btn_type: Some("danger"),
-                ..Default::default()
-            },
+            "danger",
         ));
     }
     if let Some(url) = card.open_url.as_deref() {
@@ -2561,45 +2394,39 @@ fn build_diff_card(card: &DiffCardPayload) -> FeishuCardJson {
 
     let mut actions = Vec::new();
     if card.files_changed > 0 {
-        actions.push(button(
+        actions.push(btn_typed(
             "去交付",
             callback_value(&[
                 ("action", "open_deliver"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts {
-                btn_type: Some("primary"),
-                ..Default::default()
-            },
+            "primary",
         ));
-        actions.push(button(
+        actions.push(btn_default(
             "发起审查",
             callback_value(&[
                 ("action", "trigger_review"),
                 ("taskId", &card.task_id),
                 ("projectId", &card.project_id),
             ]),
-            ButtonOpts::default(),
         ));
     }
-    actions.push(button(
+    actions.push(btn_default(
         "刷新 Diff",
         callback_value(&[
             ("action", "refresh_diff"),
             ("taskId", &card.task_id),
             ("projectId", &card.project_id),
         ]),
-        ButtonOpts::default(),
     ));
-    actions.push(button(
+    actions.push(btn_default(
         "查看状态",
         callback_value(&[
             ("action", "open_status"),
             ("taskId", &card.task_id),
             ("projectId", &card.project_id),
         ]),
-        ButtonOpts::default(),
     ));
     if let Some(url) = card.open_url.as_deref() {
         actions.push(link_button("在 MGS 打开", url, None));
@@ -2626,7 +2453,7 @@ fn build_close_confirm_card(card: &CloseConfirmCardPayload) -> FeishuCardJson {
         elements.push(markdown(resolved));
     } else {
         let mut actions = vec![
-            button(
+            btn_typed(
                 "保留 Worktree 并关闭",
                 callback_value(&[
                     ("action", "close_task"),
@@ -2634,12 +2461,9 @@ fn build_close_confirm_card(card: &CloseConfirmCardPayload) -> FeishuCardJson {
                     ("projectId", &card.project_id),
                     ("discardWorktree", "false"),
                 ]),
-                ButtonOpts {
-                    btn_type: Some("primary"),
-                    ..Default::default()
-                },
+                "primary",
             ),
-            button(
+            btn_typed(
                 "丢弃改动并关闭",
                 callback_value(&[
                     ("action", "close_task"),
@@ -2647,19 +2471,15 @@ fn build_close_confirm_card(card: &CloseConfirmCardPayload) -> FeishuCardJson {
                     ("projectId", &card.project_id),
                     ("discardWorktree", "true"),
                 ]),
-                ButtonOpts {
-                    btn_type: Some("danger"),
-                    ..Default::default()
-                },
+                "danger",
             ),
-            button(
+            btn_default(
                 "取消",
                 callback_value(&[
                     ("action", "cancel_close"),
                     ("taskId", &card.task_id),
                     ("projectId", &card.project_id),
                 ]),
-                ButtonOpts::default(),
             ),
         ];
         if let Some(url) = card.open_url.as_deref() {
@@ -2828,7 +2648,7 @@ fn build_promote_card(card: &PromoteCardPayload) -> FeishuCardJson {
 
             let mut footer_actions = Vec::new();
             if card.source_close_note.is_none() && !card.projects.is_empty() {
-                footer_actions.push(button(
+                footer_actions.push(btn_default(
                     if card.close_source {
                         "原会话：转入后归档"
                     } else {
@@ -2843,17 +2663,15 @@ fn build_promote_card(card: &PromoteCardPayload) -> FeishuCardJson {
                             if card.close_source { "false" } else { "true" },
                         ),
                     ]),
-                    ButtonOpts::default(),
                 ));
             }
-            footer_actions.push(button(
+            footer_actions.push(btn_default(
                 "取消",
                 callback_value(&[
                     ("action", "promote_cancel"),
                     ("taskId", &card.source_task_id),
                     ("projectId", &card.source_project_id),
                 ]),
-                ButtonOpts::default(),
             ));
             if let Some(url) = card.open_url.as_deref() {
                 footer_actions.push(link_button("在 MGS 打开", url, None));
@@ -2887,36 +2705,31 @@ fn build_promote_card(card: &PromoteCardPayload) -> FeishuCardJson {
                 card.target_task_id.as_deref(),
             ) {
                 if card.target_has_plan == Some(true) {
-                    actions.push(button(
+                    actions.push(btn_typed(
                         "批准并开始实施",
                         callback_value(&[
                             ("action", "approve_plan"),
                             ("taskId", tid),
                             ("projectId", pid),
                         ]),
-                        ButtonOpts {
-                            btn_type: Some("primary"),
-                            ..Default::default()
-                        },
+                        "primary",
                     ));
-                    actions.push(button(
+                    actions.push(btn_default(
                         "查看方案",
                         callback_value(&[
                             ("action", "open_plan"),
                             ("taskId", tid),
                             ("projectId", pid),
                         ]),
-                        ButtonOpts::default(),
                     ));
                 }
-                actions.push(button(
+                actions.push(btn_default(
                     "查看状态",
                     callback_value(&[
                         ("action", "open_status"),
                         ("taskId", tid),
                         ("projectId", pid),
                     ]),
-                    ButtonOpts::default(),
                 ));
             }
             if let Some(url) = card.open_url.as_deref() {
@@ -2941,7 +2754,7 @@ fn build_promote_card(card: &PromoteCardPayload) -> FeishuCardJson {
                     .as_deref()
                     .unwrap_or("❌ 转入项目失败，请稍后重试。"),
             ));
-            let mut actions = vec![button(
+            let mut actions = vec![btn_typed(
                 "重新选择项目",
                 callback_value(&[
                     ("action", "open_promote"),
@@ -2949,10 +2762,7 @@ fn build_promote_card(card: &PromoteCardPayload) -> FeishuCardJson {
                     ("projectId", &card.source_project_id),
                     ("inplace", "1"),
                 ]),
-                ButtonOpts {
-                    btn_type: Some("primary"),
-                    ..Default::default()
-                },
+                "primary",
             )];
             if let Some(url) = card.open_url.as_deref() {
                 actions.push(link_button("在 MGS 打开", url, None));

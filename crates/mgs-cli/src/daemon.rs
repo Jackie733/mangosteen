@@ -16,7 +16,7 @@ use mgs_hub::registry::{
     hub_log_path_in_hub, read_daemon_info_in_hub, read_hub_config_in_hub, remove_daemon_info_in_hub,
 };
 use mgs_hub::types::DaemonInfo;
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -77,6 +77,17 @@ pub struct StopDaemonResult {
     pub pid: Option<u32>,
 }
 
+pub fn resolve_daemon_host(info: &DaemonInfo) -> String {
+    if !info.hostname.trim().is_empty() {
+        info.hostname.clone()
+    } else {
+        Url::parse(&info.url)
+            .ok()
+            .and_then(|u| u.host_str().map(ToString::to_string))
+            .unwrap_or_else(|| DEFAULT_HUB_HOST.to_string())
+    }
+}
+
 pub async fn probe_daemon_health(info: &DaemonInfo, hub_dir: &Path) -> DaemonHealthProbe {
     if !is_process_alive(info.pid) {
         return DaemonHealthProbe {
@@ -86,14 +97,7 @@ pub async fn probe_daemon_health(info: &DaemonInfo, hub_dir: &Path) -> DaemonHea
             instance_nonce: None,
         };
     }
-    let host = if !info.hostname.trim().is_empty() {
-        info.hostname.clone()
-    } else {
-        Url::parse(&info.url)
-            .ok()
-            .and_then(|u| u.host_str().map(ToString::to_string))
-            .unwrap_or_else(|| DEFAULT_HUB_HOST.to_string())
-    };
+    let host = resolve_daemon_host(info);
     let Ok(body) = get_local_hub_json(
         &host,
         info.port,
@@ -198,10 +202,7 @@ pub async fn start_daemon(options: StartDaemonOptions) -> MangosteenResult<Start
     }
 
     create_dir_all_with_mode(hub_dir, 0o700).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建 Hub 目录失败 {}: {err}", hub_dir.display()),
-        )
+        MangosteenError::execution_failed(format!("创建 Hub 目录失败 {}: {err}", hub_dir.display()))
     })?;
     let log_file = hub_log_path_in_hub(hub_dir);
     if let Ok(meta) = fs::metadata(&log_file)
@@ -211,25 +212,16 @@ pub async fn start_daemon(options: StartDaemonOptions) -> MangosteenResult<Start
     }
 
     let out_file = open_append_private(&log_file).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("打开日志文件失败 {}: {err}", log_file.display()),
-        )
+        MangosteenError::execution_failed(format!("打开日志文件失败 {}: {err}", log_file.display()))
     })?;
-    let err_file = out_file.try_clone().map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("复制日志句柄失败: {err}"),
-        )
-    })?;
+    let err_file = out_file
+        .try_clone()
+        .map_err(|err| MangosteenError::execution_failed(format!("复制日志句柄失败: {err}")))?;
 
     let exe = match options.exe_path {
         Some(p) => p,
         None => std::env::current_exe().map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("无法确定当前可执行文件路径: {err}"),
-            )
+            MangosteenError::execution_failed(format!("无法确定当前可执行文件路径: {err}"))
         })?,
     };
     let port = options.port.unwrap_or_else(|| default_hub_port(None));
@@ -270,10 +262,7 @@ pub async fn start_daemon(options: StartDaemonOptions) -> MangosteenResult<Start
     configure_detached(&mut cmd);
 
     let _child = cmd.spawn().map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("启动 Mangosteen Hub 后台进程失败: {err}"),
-        )
+        MangosteenError::execution_failed(format!("启动 Mangosteen Hub 后台进程失败: {err}"))
     })?;
 
     let deadline = Instant::now() + Duration::from_secs(6);
@@ -289,13 +278,10 @@ pub async fn start_daemon(options: StartDaemonOptions) -> MangosteenResult<Start
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
-    Err(MangosteenError::new(
-        MangosteenErrorCode::ExecutionFailed,
-        format!(
-            "启动 Mangosteen Hub 后台守护进程超时，请检查日志: {}",
-            log_file.display()
-        ),
-    ))
+    Err(MangosteenError::execution_failed(format!(
+        "启动 Mangosteen Hub 后台守护进程超时，请检查日志: {}",
+        log_file.display()
+    )))
 }
 
 fn open_append_private(path: &Path) -> std::io::Result<fs::File> {

@@ -75,17 +75,7 @@ fn effort_index(e: ReasoningEffort) -> usize {
 }
 
 fn parse_effort_lower(s: &str) -> Option<ReasoningEffort> {
-    match s.to_ascii_lowercase().as_str() {
-        "minimal" => Some(ReasoningEffort::Minimal),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::Xhigh),
-        "max" => Some(ReasoningEffort::Max),
-        "ultra" => Some(ReasoningEffort::Ultra),
-        "auto" => Some(ReasoningEffort::Auto),
-        _ => None,
-    }
+    ReasoningEffort::parse_ascii_ci(s)
 }
 
 fn supported_efforts_for(model: &DiscoveredModel) -> Option<Vec<ReasoningEffort>> {

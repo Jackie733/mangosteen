@@ -9,10 +9,10 @@ pub mod mobile_channel;
 pub mod mobile_relay_client;
 pub mod mobile_router;
 
+use mgs_protocol::MutexExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
@@ -28,14 +28,14 @@ use mgs_crypto::mobile_auth::{
 };
 use mgs_hub::executor::HubExecutor;
 use mgs_hub::registry::read_hub_config_in_hub;
-use mgs_protocol::{GENERAL_WORKSPACE_ID, MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{GENERAL_WORKSPACE_ID, MangosteenError, MangosteenResult};
 use regex::Regex;
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::event_bus::RuntimeEventBus;
 use crate::hub_api::HubApiHandler;
-use crate::project_api::shared::{BroadcastUiFn, json_response, parse_json_body};
+use crate::project_api::shared::{BroadcastUiFn, json_response, ok_json, parse_json_body};
 
 pub use mobile_bark::{
     BarkFetchFn, BarkHttpResponse, MobileBarkDispatcher, MobileBarkNotifyResult,
@@ -85,29 +85,9 @@ pub struct MobileAttentionEvent {
     pub elicitation_id: Option<String>,
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
-fn system_hostname() -> String {
-    #[cfg(unix)]
-    {
-        if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Mangosteen".to_string())
-}
+use crate::runtime_stack::system_hostname;
 
 #[derive(Clone)]
 pub struct MobileSubsystem {
@@ -221,25 +201,13 @@ impl MobileSubsystem {
     }
 
     fn stop_relay(&self) {
-        if let Some(client) = self
-            .inner
-            .relay_client
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(client) = self.inner.relay_client.lock_or_recover().take() {
             client.stop();
         }
     }
 
     fn stop_bonjour(&self) {
-        if let Some(mut handle) = self
-            .inner
-            .bonjour_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(mut handle) = self.inner.bonjour_handle.lock_or_recover().take() {
             handle.stop();
         }
     }
@@ -255,11 +223,7 @@ impl MobileSubsystem {
         }
         let cfg = read_mobile_config(&self.inner.hub_dir).unwrap_or_default();
         let handle = start_mobile_bonjour_publisher(&self.inner.runtime_id, port, cfg.lan_enabled);
-        *self
-            .inner
-            .bonjour_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        *self.inner.bonjour_handle.lock_or_recover() = Some(handle);
     }
 
     pub fn reload_relay(&self) {
@@ -291,11 +255,7 @@ impl MobileSubsystem {
             })),
         });
         client.start();
-        *self
-            .inner
-            .relay_client
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(client);
+        *self.inner.relay_client.lock_or_recover() = Some(client);
     }
 
     pub fn get_status(&self) -> Value {
@@ -306,8 +266,7 @@ impl MobileSubsystem {
         let relay_snap = self
             .inner
             .relay_client
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .as_ref()
             .map(|c| c.get_status());
         let (relay_status, relay_err) = match relay_snap {
@@ -378,8 +337,7 @@ impl MobileSubsystem {
             return Ok(None);
         }
         if !is_local {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Forbidden,
+            return Err(MangosteenError::forbidden(
                 "仅允许在本机管理移动设备配对与授权",
             ));
         }
@@ -387,7 +345,7 @@ impl MobileSubsystem {
         if *method == Method::GET
             && (pathname == "/api/hub/mobile" || pathname == "/api/hub/mobile/status")
         {
-            return Ok(Some(json_response(self.get_status(), StatusCode::OK)));
+            return Ok(Some(ok_json(self.get_status())));
         }
 
         if *method == Method::PUT && pathname == "/api/hub/mobile/config" {
@@ -400,8 +358,7 @@ impl MobileSubsystem {
                     } else if let Some(s) = v.as_str() {
                         PatchField::Set(s.to_string())
                     } else {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
+                        return Err(MangosteenError::invalid_input(
                             "relayUrl 必须为字符串或 null",
                         ));
                     };
@@ -412,8 +369,7 @@ impl MobileSubsystem {
                     } else if let Some(s) = v.as_str() {
                         PatchField::Set(s.to_string())
                     } else {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
+                        return Err(MangosteenError::invalid_input(
                             "relayToken 必须为字符串或 null",
                         ));
                     };
@@ -452,10 +408,7 @@ impl MobileSubsystem {
                             categories,
                         })
                     } else {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
-                            "bark 必须为对象或 null",
-                        ));
+                        return Err(MangosteenError::invalid_input("bark 必须为对象或 null"));
                     };
                 }
             }
@@ -470,7 +423,7 @@ impl MobileSubsystem {
                 "reason": "mobile.config_updated",
                 "at": now_ms(),
             }));
-            return Ok(Some(json_response(self.get_status(), StatusCode::OK)));
+            return Ok(Some(ok_json(self.get_status())));
         }
 
         if *method == Method::POST && pathname == "/api/hub/mobile/bark/test" {
@@ -546,15 +499,9 @@ impl MobileSubsystem {
                     .invite_store
                     .get_invite(invite_id)
                     .ok_or_else(|| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::NotFound,
-                            format!("未找到配对邀请: {invite_id}"),
-                        )
+                        MangosteenError::not_found(format!("未找到配对邀请: {invite_id}"))
                     })?;
-                return Ok(Some(json_response(
-                    json!({ "invite": invite }),
-                    StatusCode::OK,
-                )));
+                return Ok(Some(ok_json(json!({ "invite": invite }))));
             }
             if *method == Method::POST && action == Some("approve") {
                 let body = parse_json_body(raw_body)?;
@@ -581,10 +528,7 @@ impl MobileSubsystem {
                     "at": now_ms(),
                 }));
                 let invite = self.inner.invite_store.get_invite(invite_id);
-                return Ok(Some(json_response(
-                    json!({ "client": client, "invite": invite }),
-                    StatusCode::OK,
-                )));
+                return Ok(Some(ok_json(json!({ "client": client, "invite": invite }))));
             }
             if *method == Method::POST && action == Some("reject") {
                 let body = parse_json_body(raw_body)?;
@@ -596,9 +540,8 @@ impl MobileSubsystem {
                     "at": now_ms(),
                 }));
                 let invite = self.inner.invite_store.get_invite(invite_id);
-                return Ok(Some(json_response(
+                return Ok(Some(ok_json(
                     json!({ "rejected": rejected, "invite": invite }),
-                    StatusCode::OK,
                 )));
             }
         }
@@ -620,10 +563,7 @@ impl MobileSubsystem {
                     v
                 })
                 .collect();
-            return Ok(Some(json_response(
-                json!({ "clients": views }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "clients": views }))));
         }
 
         if let Some(caps) = CLIENT_ROUTE_RE.captures(pathname) {
@@ -649,10 +589,7 @@ impl MobileSubsystem {
                     "clientId": client_id,
                     "at": now_ms(),
                 }));
-                return Ok(Some(json_response(
-                    json!({ "client": client }),
-                    StatusCode::OK,
-                )));
+                return Ok(Some(ok_json(json!({ "client": client }))));
             }
             if *method == Method::DELETE {
                 let result = revoke_paired_mobile_client(client_id, &self.inner.hub_dir)
@@ -663,11 +600,7 @@ impl MobileSubsystem {
                     .revoke_active_client(client_id, "revoked_by_host")
                     .await;
                 {
-                    let mut store = self
-                        .inner
-                        .idempotency_store
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut store = self.inner.idempotency_store.lock_or_recover();
                     store.clear_client(client_id);
                 }
                 (self.inner.broadcast_ui)(json!({
@@ -676,21 +609,19 @@ impl MobileSubsystem {
                     "clientId": client_id,
                     "at": now_ms(),
                 }));
-                return Ok(Some(json_response(
-                    json!({
-                        "revoked": result.revoked,
-                        "client": result.client,
-                        "disconnectedSessions": disconnected_sessions,
-                    }),
-                    StatusCode::OK,
-                )));
+                return Ok(Some(ok_json(json!({
+                    "revoked": result.revoked,
+                    "client": result.client,
+                    "disconnectedSessions": disconnected_sessions,
+                }))));
             }
         }
 
-        Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未知移动端管理接口: {} {}", method.as_str(), pathname),
-        ))
+        Err(MangosteenError::not_found(format!(
+            "未知移动端管理接口: {} {}",
+            method.as_str(),
+            pathname
+        )))
     }
 
     pub fn notify_attention(&self, event: MobileAttentionEvent) {

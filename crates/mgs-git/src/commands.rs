@@ -61,6 +61,16 @@ impl ExecResult {
     pub fn stderr_lossy(&self) -> String {
         String::from_utf8_lossy(&self.stderr).into_owned()
     }
+
+    pub fn trimmed_error_output(&self) -> String {
+        let stderr = self.stderr_lossy();
+        let trimmed = stderr.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            self.stdout_lossy().trim().to_string()
+        }
+    }
 }
 
 /// Error returned when spawning, running, or timing out a `git` subprocess fails.

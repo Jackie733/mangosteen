@@ -60,30 +60,11 @@ fn agy_effort_suffix_re() -> &'static Regex {
 }
 
 fn parse_reasoning_effort(raw: &str) -> Option<ReasoningEffort> {
-    match raw.to_ascii_lowercase().as_str() {
-        "minimal" => Some(ReasoningEffort::Minimal),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::Xhigh),
-        "max" => Some(ReasoningEffort::Max),
-        "ultra" => Some(ReasoningEffort::Ultra),
-        "auto" => Some(ReasoningEffort::Auto),
-        _ => None,
-    }
+    ReasoningEffort::parse_ascii_ci(raw)
 }
 
 pub fn reasoning_effort_as_str(effort: ReasoningEffort) -> &'static str {
-    match effort {
-        ReasoningEffort::Minimal => "minimal",
-        ReasoningEffort::Low => "low",
-        ReasoningEffort::Medium => "medium",
-        ReasoningEffort::High => "high",
-        ReasoningEffort::Xhigh => "xhigh",
-        ReasoningEffort::Max => "max",
-        ReasoningEffort::Ultra => "ultra",
-        ReasoningEffort::Auto => "auto",
-    }
+    effort.as_str()
 }
 
 /// Returns true when the harness is protocol-only (no headless CLI fallback path).

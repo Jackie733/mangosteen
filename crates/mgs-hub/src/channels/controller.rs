@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use mgs_core::attachments::{StageUploadInput, detect_raster_image_format};
 use mgs_core::engine::{
@@ -78,12 +78,7 @@ const PLAN_PREVIEW_LIMIT: usize = 4_200;
 pub const DEFAULT_PROGRESS_THROTTLE_MS: u64 = 2_500;
 const MAX_ESCAPE_CACHE: usize = 40;
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -189,8 +184,7 @@ pub trait ChannelTransport: Send + Sync {
         _resource: &'a InboundResource,
     ) -> BoxFuture<'a, MangosteenResult<Vec<u8>>> {
         Box::pin(async {
-            Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
+            Err(MangosteenError::capability_unsupported(
                 "当前渠道未启用附件下载",
             ))
         })
@@ -395,16 +389,7 @@ fn ci_status_str(status: mgs_protocol::CiStatus) -> &'static str {
 }
 
 fn reasoning_effort_str(effort: ReasoningEffort) -> &'static str {
-    match effort {
-        ReasoningEffort::Minimal => "minimal",
-        ReasoningEffort::Low => "low",
-        ReasoningEffort::Medium => "medium",
-        ReasoningEffort::High => "high",
-        ReasoningEffort::Xhigh => "xhigh",
-        ReasoningEffort::Max => "max",
-        ReasoningEffort::Ultra => "ultra",
-        ReasoningEffort::Auto => "auto",
-    }
+    effort.as_str()
 }
 
 fn tool_category_str(cat: mgs_protocol::RunToolCategory) -> &'static str {
@@ -797,10 +782,7 @@ impl ChannelController {
             return Ok(None);
         };
         if ws.online == Some(false) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NodeOffline,
-                Self::offline_message(&ws),
-            ));
+            return Err(MangosteenError::node_offline(Self::offline_message(&ws)));
         }
         let state = self.inner.backend.read_task(&ws, &ref_item.task_id).await?;
         if let Some(st) = state.as_ref() {
@@ -1640,12 +1622,9 @@ impl ChannelController {
     ) -> MangosteenResult<ChannelOutboundMessage> {
         let ws = self
             .workspace_of_ref(ref_item)
-            .ok_or_else(|| MangosteenError::new(MangosteenErrorCode::NotFound, "找不到目标项目"))?;
+            .ok_or_else(|| MangosteenError::not_found("找不到目标项目"))?;
         if ws.online == Some(false) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NodeOffline,
-                Self::offline_message(&ws),
-            ));
+            return Err(MangosteenError::node_offline(Self::offline_message(&ws)));
         }
         let state = self.read_task(ref_item).await;
         let diff = self
@@ -1888,6 +1867,163 @@ impl ChannelController {
         (checks_summary, review_summary)
     }
 
+    async fn resolve_card_task(
+        &self,
+        task_id: &str,
+        project_id: Option<&str>,
+        require_online: bool,
+        require_open: bool,
+    ) -> Result<(TaskRef, ChannelWorkspace, TaskState), Box<ChannelCardActionResult>> {
+        let ref_item = self.resolve_task(task_id, project_id).await;
+        let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
+        let state = match ref_item.as_ref() {
+            Some(r) => self.read_task(r).await,
+            None => None,
+        };
+        let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
+            return Err(Box::new(ChannelCardActionResult::error("找不到该任务")));
+        };
+        if require_online && ws.online == Some(false) {
+            return Err(Box::new(ChannelCardActionResult::warning(
+                Self::offline_message(&ws),
+            )));
+        }
+        if require_open && state.status == TaskStatus::Closed {
+            return Err(Box::new(ChannelCardActionResult::warning("该任务已关闭")));
+        }
+        Ok((ref_item, ws, state))
+    }
+
+    async fn is_task_running_now(&self, ws: &ChannelWorkspace, ref_item: &TaskRef) -> bool {
+        (normalize_task_ref_node_id(ws.node_id.as_deref()) == "local"
+            && self
+                .inner
+                .backend
+                .is_task_busy(&ref_item.root, &ref_item.task_id))
+            || self
+                .summary_of(ref_item)
+                .await
+                .is_some_and(|s| s.is_running)
+    }
+
+    async fn resolve_command_task(
+        &self,
+        id: &str,
+        target: Option<&str>,
+        has_unresolved_quote: bool,
+        unresolved_quote_msg: &str,
+        quoted_ref: Option<TaskRef>,
+        current: Option<TaskRef>,
+    ) -> MangosteenResult<Option<(TaskRef, ChannelWorkspace, TaskState)>> {
+        if target.is_none() && has_unresolved_quote {
+            self.reply_text(id, unresolved_quote_msg, None).await?;
+            return Ok(None);
+        }
+        let ref_item = match target {
+            Some(t) => self.resolve_task(t, None).await,
+            None => quoted_ref.or(current),
+        };
+        let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
+        if let Some(w) = ws.as_ref()
+            && w.online == Some(false)
+        {
+            self.reply_text(id, Self::offline_message(w), ref_item.as_ref())
+                .await?;
+            return Ok(None);
+        }
+        let state = match ref_item.as_ref() {
+            Some(r) => self.read_task(r).await,
+            None => None,
+        };
+        let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
+            self.reply_text(
+                id,
+                if target.is_some() {
+                    "找不到该任务。发送 /tasks 查看编号。"
+                } else {
+                    "当前没有任务。"
+                },
+                None,
+            )
+            .await?;
+            return Ok(None);
+        };
+        Ok(Some((ref_item, ws, state)))
+    }
+
+    fn notify_local_task_updated(
+        &self,
+        ws: &ChannelWorkspace,
+        ref_item: &TaskRef,
+        project_updated: bool,
+    ) {
+        if normalize_task_ref_node_id(ws.node_id.as_deref()) == "local" {
+            (self.inner.on_task_updated)(ChannelTaskUpdatedEvent {
+                root: ref_item.root.clone(),
+                id: ref_item.task_id.clone(),
+                project_updated,
+            });
+        }
+    }
+
+    fn deliver_card_base(
+        &self,
+        ws: &ChannelWorkspace,
+        ref_item: &TaskRef,
+        state: &TaskState,
+        phase: DeliverCardPhase,
+        mode: DeliverCardMode,
+    ) -> DeliverCardPayload {
+        DeliverCardPayload {
+            project_id: ws.id.clone(),
+            workspace_name: Self::workspace_label(ws),
+            task_id: ref_item.task_id.clone(),
+            title: state.title.clone(),
+            index: self.task_index_of(ref_item),
+            phase,
+            mode,
+            ..Default::default()
+        }
+    }
+
+    async fn resolve_existing_card_task(
+        &self,
+        task_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<TaskRef, Box<ChannelCardActionResult>> {
+        let Some(ref_item) = self.resolve_task(task_id, project_id).await else {
+            return Err(Box::new(ChannelCardActionResult::error("找不到该任务")));
+        };
+        if self.read_task(&ref_item).await.is_none() {
+            return Err(Box::new(ChannelCardActionResult::error("找不到该任务")));
+        }
+        Ok(ref_item)
+    }
+
+    async fn patch_or_send_deliver_card(
+        &self,
+        card_msg_id: Option<&str>,
+        ref_item: &TaskRef,
+        state: &TaskState,
+        status_line: &str,
+        card: DeliverCardPayload,
+        key_prefix: &str,
+    ) {
+        let key = format!("{key_prefix}:{}:{}", ref_item.task_id, now_millis());
+        let _ = self
+            .patch_or_send(
+                card_msg_id,
+                ChannelOutboundMessage::with_card(
+                    format!("{}\n{status_line}", self.header(ref_item, Some(state))),
+                    ChannelCardPayload::Deliver(card),
+                ),
+                &key,
+                ref_item,
+                OutboundKind::Info,
+            )
+            .await;
+    }
+
     async fn build_deliver_view(
         &self,
         ref_item: &TaskRef,
@@ -1899,23 +2035,19 @@ impl ChannelController {
     ) -> MangosteenResult<ChannelOutboundMessage> {
         let ws = self
             .workspace_of_ref(ref_item)
-            .ok_or_else(|| MangosteenError::new(MangosteenErrorCode::NotFound, "找不到目标项目"))?;
+            .ok_or_else(|| MangosteenError::not_found("找不到目标项目"))?;
         if ws.online == Some(false) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NodeOffline,
-                Self::offline_message(&ws),
-            ));
+            return Err(MangosteenError::node_offline(Self::offline_message(&ws)));
         }
         if self.is_general_workspace(Some(&ws)) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "通用会话未绑定代码仓库，不支持交付操作",
             ));
         }
         let state = self
             .read_task(ref_item)
             .await
-            .ok_or_else(|| MangosteenError::new(MangosteenErrorCode::NotFound, "找不到该任务"))?;
+            .ok_or_else(|| MangosteenError::not_found("找不到该任务"))?;
         let open_url = self.task_open_url(Some(&ws), &ref_item.task_id);
 
         let is_open_staged_branch_commit = state
@@ -2013,37 +2145,17 @@ impl ChannelController {
                             .clone()
                             .or_else(|| state.worktree.base_branch.clone()),
                         target_branch: Some(target_branch),
-                        target_branch_checked_out_in: None,
                         files_changed: d.files_count.unwrap_or(0),
                         additions,
                         deletions,
-                        behind_commits: None,
-                        main_dirty: None,
-                        main_dirty_files_count: None,
-                        target_worktree_dirty: None,
-                        target_worktree_dirty_files_count: None,
-                        has_origin_remote: None,
-                        remote_provider: None,
-                        remote_repo: None,
-                        checks_summary: None,
-                        review_summary: None,
                         commit_message: d
                             .commit_message
                             .clone()
                             .unwrap_or_else(|| state.title.clone()),
                         commit_hash: d.commit_hash.clone(),
-                        suggested_by_ai: None,
-                        existing_pr: None,
-                        natural_intent_hint: None,
-                        escape_token: None,
-                        submitting_title: None,
                         status_message: Some(msg),
-                        can_push_after_merge: None,
-                        can_sync_pr: None,
-                        conflict_detected: None,
-                        main_dirty_detected: None,
-                        pr_url: None,
                         open_url,
+                        ..Default::default()
                     }),
                 ));
             }
@@ -2076,37 +2188,18 @@ impl ChannelController {
                             .clone()
                             .or_else(|| state.worktree.base_branch.clone()),
                         target_branch: Some(target_branch),
-                        target_branch_checked_out_in: None,
                         files_changed: d.files_count.unwrap_or(0),
                         additions,
                         deletions,
-                        behind_commits: None,
-                        main_dirty: None,
-                        main_dirty_files_count: None,
-                        target_worktree_dirty: None,
-                        target_worktree_dirty_files_count: None,
                         has_origin_remote: Some(true),
-                        remote_provider: None,
-                        remote_repo: None,
-                        checks_summary: None,
-                        review_summary: None,
                         commit_message: d
                             .commit_message
                             .clone()
                             .unwrap_or_else(|| state.title.clone()),
                         commit_hash: d.commit_hash.clone(),
-                        suggested_by_ai: None,
-                        existing_pr: None,
-                        natural_intent_hint: None,
-                        escape_token: None,
-                        submitting_title: None,
                         status_message: Some(msg),
-                        can_push_after_merge: None,
-                        can_sync_pr: None,
-                        conflict_detected: None,
-                        main_dirty_detected: None,
-                        pr_url: None,
                         open_url,
+                        ..Default::default()
                     }),
                 ));
             }
@@ -2139,37 +2232,19 @@ impl ChannelController {
                         .clone()
                         .or_else(|| state.worktree.base_branch.clone()),
                     target_branch: Some(target_branch),
-                    target_branch_checked_out_in: None,
                     files_changed: d.files_count.unwrap_or(0),
                     additions,
                     deletions,
-                    behind_commits: None,
-                    main_dirty: None,
-                    main_dirty_files_count: None,
-                    target_worktree_dirty: None,
-                    target_worktree_dirty_files_count: None,
                     has_origin_remote: Some(has_origin),
-                    remote_provider: None,
-                    remote_repo: None,
-                    checks_summary: None,
-                    review_summary: None,
                     commit_message: d
                         .commit_message
                         .clone()
                         .unwrap_or_else(|| state.title.clone()),
                     commit_hash: d.commit_hash.clone(),
-                    suggested_by_ai: None,
-                    existing_pr: None,
-                    natural_intent_hint: None,
-                    escape_token: None,
-                    submitting_title: None,
                     status_message: Some(msg),
                     can_push_after_merge: Some(has_origin),
-                    can_sync_pr: None,
-                    conflict_detected: None,
-                    main_dirty_detected: None,
-                    pr_url: None,
                     open_url,
+                    ..Default::default()
                 }),
             ));
         }
@@ -2194,11 +2269,8 @@ impl ChannelController {
                     index: self.task_index_of(ref_item),
                     phase: DeliverCardPhase::Succeeded,
                     mode: DeliverCardMode::Pr,
-                    branch_mode: None,
                     branch: Some(pr.head_branch.clone()),
                     base_branch: Some(pr.base_branch.clone()),
-                    target_branch: None,
-                    target_branch_checked_out_in: None,
                     files_changed: state
                         .delivery
                         .as_ref()
@@ -2207,34 +2279,18 @@ impl ChannelController {
                         .unwrap_or(0),
                     additions: diff.as_ref().map_or(0, |df| df.diff_stats.additions),
                     deletions: diff.as_ref().map_or(0, |df| df.diff_stats.deletions),
-                    behind_commits: None,
-                    main_dirty: None,
-                    main_dirty_files_count: None,
-                    target_worktree_dirty: None,
-                    target_worktree_dirty_files_count: None,
-                    has_origin_remote: None,
                     remote_provider: Some(pr.provider),
                     remote_repo: Some(pr.repo.clone()),
-                    checks_summary: None,
-                    review_summary: None,
                     commit_message: state
                         .delivery
                         .as_ref()
                         .and_then(|d| d.commit_message.clone())
                         .unwrap_or_else(|| pr.title.clone()),
-                    commit_hash: None,
-                    suggested_by_ai: None,
-                    existing_pr: None,
-                    natural_intent_hint: None,
-                    escape_token: None,
-                    submitting_title: None,
                     status_message: Some(msg),
-                    can_push_after_merge: None,
                     can_sync_pr: Some(false),
-                    conflict_detected: None,
-                    main_dirty_detected: None,
                     pr_url: Some(pr.url.clone()),
                     open_url,
+                    ..Default::default()
                 }),
             ));
         }
@@ -2287,7 +2343,6 @@ impl ChannelController {
                         index: self.task_index_of(ref_item),
                         phase: DeliverCardPhase::Succeeded,
                         mode: DeliverCardMode::Pr,
-                        branch_mode: None,
                         branch: state
                             .delivery
                             .as_ref()
@@ -2298,8 +2353,6 @@ impl ChannelController {
                             .as_ref()
                             .and_then(|d| d.pr.as_ref().map(|p| p.base_branch.clone()))
                             .or_else(|| state.worktree.base_branch.clone()),
-                        target_branch: None,
-                        target_branch_checked_out_in: None,
                         files_changed: state
                             .delivery
                             .as_ref()
@@ -2307,12 +2360,6 @@ impl ChannelController {
                             .unwrap_or(diff.diff_stats.files_changed),
                         additions: diff.diff_stats.additions,
                         deletions: diff.diff_stats.deletions,
-                        behind_commits: None,
-                        main_dirty: None,
-                        main_dirty_files_count: None,
-                        target_worktree_dirty: None,
-                        target_worktree_dirty_files_count: None,
-                        has_origin_remote: None,
                         remote_provider: state
                             .delivery
                             .as_ref()
@@ -2323,37 +2370,25 @@ impl ChannelController {
                             .as_ref()
                             .and_then(|d| d.pr.as_ref().map(|p| p.repo.clone()))
                             .or(diff.remote_repo),
-                        checks_summary: None,
-                        review_summary: None,
                         commit_message: state
                             .delivery
                             .as_ref()
                             .and_then(|d| d.commit_message.clone())
                             .unwrap_or_else(|| pr_title.to_string()),
-                        commit_hash: None,
-                        suggested_by_ai: None,
-                        existing_pr: None,
-                        natural_intent_hint: None,
-                        escape_token: None,
-                        submitting_title: None,
                         status_message: Some(msg),
-                        can_push_after_merge: None,
                         can_sync_pr: Some(ex.state == "open"),
-                        conflict_detected: None,
-                        main_dirty_detected: None,
                         pr_url: Some(ex.url),
                         open_url,
+                        ..Default::default()
                     }),
                 ));
             }
             if state.status == TaskStatus::Closed {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidTransition,
+                return Err(MangosteenError::invalid_transition(
                     "该任务已关闭，无法执行交付操作",
                 ));
             }
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "当前任务没有活跃的 Worktree 沙箱可交付",
             ));
         }
@@ -2368,15 +2403,13 @@ impl ChannelController {
                 .await
                 .is_some_and(|s| s.is_running);
         if running_now {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Conflict,
+            return Err(MangosteenError::conflict(
                 "任务正在运行中，请等待当前轮完成后再交付",
             ));
         }
 
         if !has_changes && existing_pr.is_none() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "当前沙箱相对主干暂无代码改动可交付",
             ));
         }
@@ -2540,19 +2573,12 @@ impl ChannelController {
                 checks_summary,
                 review_summary,
                 commit_message,
-                commit_hash: None,
                 suggested_by_ai: suggested_by_ai.then_some(true),
                 existing_pr,
                 natural_intent_hint: natural_intent_hint.map(ToString::to_string),
                 escape_token: escape_token.map(ToString::to_string),
-                submitting_title: None,
-                status_message: None,
-                can_push_after_merge: None,
-                can_sync_pr: None,
-                conflict_detected: None,
-                main_dirty_detected: None,
-                pr_url: None,
                 open_url,
+                ..Default::default()
             }),
         ))
     }
@@ -2562,21 +2588,16 @@ impl ChannelController {
         ref_item: &TaskRef,
         close_source_opt: Option<bool>,
     ) -> MangosteenResult<ChannelOutboundMessage> {
-        let ws = self.workspace_of_ref(ref_item).ok_or_else(|| {
-            MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "仅支持将通用会话转入项目",
-            )
-        })?;
+        let ws = self
+            .workspace_of_ref(ref_item)
+            .ok_or_else(|| MangosteenError::invalid_input("仅支持将通用会话转入项目"))?;
         if !self.is_general_workspace(Some(&ws)) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "仅支持将通用会话转入项目",
-            ));
+            return Err(MangosteenError::invalid_input("仅支持将通用会话转入项目"));
         }
-        let state = self.read_task_strict(ref_item).await?.ok_or_else(|| {
-            MangosteenError::new(MangosteenErrorCode::NotFound, "找不到该通用会话")
-        })?;
+        let state = self
+            .read_task_strict(ref_item)
+            .await?
+            .ok_or_else(|| MangosteenError::not_found("找不到该通用会话"))?;
         let plan_md = self
             .inner
             .backend
@@ -3398,8 +3419,7 @@ impl ChannelController {
             return Ok(Vec::new());
         }
         if !self.inner.transport.supports_download_resource() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
+            return Err(MangosteenError::capability_unsupported(
                 "当前渠道未启用附件下载",
             ));
         }
@@ -3418,10 +3438,7 @@ impl ChannelController {
                 .to_string();
             if resource.resource_type == InboundResourceType::Image {
                 let detected = detect_raster_image_format(&bytes).ok_or_else(|| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        "无法识别图片格式，仅支持 PNG/JPEG/GIF/WebP",
-                    )
+                    MangosteenError::invalid_input("无法识别图片格式，仅支持 PNG/JPEG/GIF/WebP")
                 })?;
                 let base = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&name);
                 let base = if base.is_empty() {
@@ -4010,13 +4027,7 @@ impl ChannelController {
             .backend
             .set_task_mode(ws, &ref_item.task_id, mode)
             .await?;
-        if normalize_task_ref_node_id(ws.node_id.as_deref()) == "local" {
-            (self.inner.on_task_updated)(ChannelTaskUpdatedEvent {
-                root: ref_item.root.clone(),
-                id: ref_item.task_id.clone(),
-                project_updated: false,
-            });
-        }
+        self.notify_local_task_updated(ws, ref_item, false);
         Ok(())
     }
 
@@ -4757,92 +4768,36 @@ impl ChannelController {
                 Ok(())
             }
             ChannelIntent::Diff { target } => {
-                if target.is_none() && has_unresolved_quote {
-                    return self.reply_text(&id, unresolved_quote_msg, None).await;
-                }
-                let ref_item = match target.as_deref() {
-                    Some(t) => self.resolve_task(t, None).await,
-                    None => quoted_ref.or(current),
+                let Some((ref_item, _ws, _state)) = self
+                    .resolve_command_task(
+                        &id,
+                        target.as_deref(),
+                        has_unresolved_quote,
+                        unresolved_quote_msg,
+                        quoted_ref,
+                        current,
+                    )
+                    .await?
+                else {
+                    return Ok(());
                 };
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                if let Some(w) = ws.as_ref()
-                    && w.online == Some(false)
-                {
-                    return self
-                        .reply_text(&id, Self::offline_message(w), ref_item.as_ref())
-                        .await;
-                }
-                let Some(ref_item) = ref_item else {
-                    return self
-                        .reply_text(
-                            &id,
-                            if target.is_some() {
-                                "找不到该任务。发送 /tasks 查看编号。"
-                            } else {
-                                "当前没有任务。"
-                            },
-                            None,
-                        )
-                        .await;
-                };
-                if ws.is_none() || self.read_task(&ref_item).await.is_none() {
-                    return self
-                        .reply_text(
-                            &id,
-                            if target.is_some() {
-                                "找不到该任务。发送 /tasks 查看编号。"
-                            } else {
-                                "当前没有任务。"
-                            },
-                            None,
-                        )
-                        .await;
-                }
                 let view = self.build_diff_view(&ref_item).await?;
                 self.reply_msg(&id, view, Some(&ref_item)).await
             }
             ChannelIntent::Deliver { target, mode } => {
-                if target.is_none() && has_unresolved_quote {
-                    return self.reply_text(&id, unresolved_quote_msg, None).await;
-                }
-                let ref_item = match target.as_deref() {
-                    Some(t) => self.resolve_task(t, None).await,
-                    None => quoted_ref.or(current),
+                let Some((ref_item, _ws, _state)) = self
+                    .resolve_command_task(
+                        &id,
+                        target.as_deref(),
+                        has_unresolved_quote,
+                        unresolved_quote_msg,
+                        quoted_ref,
+                        current,
+                    )
+                    .await?
+                else {
+                    return Ok(());
                 };
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                if let Some(w) = ws.as_ref()
-                    && w.online == Some(false)
-                {
-                    return self
-                        .reply_text(&id, Self::offline_message(w), ref_item.as_ref())
-                        .await;
-                }
-                let Some(ref_item) = ref_item else {
-                    return self
-                        .reply_text(
-                            &id,
-                            if target.is_some() {
-                                "找不到该任务。发送 /tasks 查看编号。"
-                            } else {
-                                "当前没有任务。"
-                            },
-                            None,
-                        )
-                        .await;
-                };
-                if ws.is_none() || self.read_task(&ref_item).await.is_none() {
-                    return self
-                        .reply_text(
-                            &id,
-                            if target.is_some() {
-                                "找不到该任务。发送 /tasks 查看编号。"
-                            } else {
-                                "当前没有任务。"
-                            },
-                            None,
-                        )
-                        .await;
-                }
                 let card_mode = match mode {
                     DeliverIntentMode::Pr => DeliverCardMode::Pr,
                     DeliverIntentMode::Merge => DeliverCardMode::Merge,
@@ -4853,37 +4808,18 @@ impl ChannelController {
                 self.reply_msg(&id, view, Some(&ref_item)).await
             }
             ChannelIntent::Sync { target } => {
-                if target.is_none() && has_unresolved_quote {
-                    return self.reply_text(&id, unresolved_quote_msg, None).await;
-                }
-                let ref_item = match target.as_deref() {
-                    Some(t) => self.resolve_task(t, None).await,
-                    None => quoted_ref.or(current),
-                };
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                if let Some(w) = ws.as_ref()
-                    && w.online == Some(false)
-                {
-                    return self
-                        .reply_text(&id, Self::offline_message(w), ref_item.as_ref())
-                        .await;
-                }
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
-                };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return self
-                        .reply_text(
-                            &id,
-                            if target.is_some() {
-                                "找不到该任务。发送 /tasks 查看编号。"
-                            } else {
-                                "当前没有任务。"
-                            },
-                            None,
-                        )
-                        .await;
+                let Some((ref_item, ws, state)) = self
+                    .resolve_command_task(
+                        &id,
+                        target.as_deref(),
+                        has_unresolved_quote,
+                        unresolved_quote_msg,
+                        quoted_ref,
+                        current,
+                    )
+                    .await?
+                else {
+                    return Ok(());
                 };
                 if state.status == TaskStatus::Closed {
                     return self
@@ -4897,15 +4833,7 @@ impl ChannelController {
                         )
                         .await;
                 }
-                let running_sync = (normalize_task_ref_node_id(ws.node_id.as_deref()) == "local"
-                    && self
-                        .inner
-                        .backend
-                        .is_task_busy(&ref_item.root, &ref_item.task_id))
-                    || self
-                        .summary_of(&ref_item)
-                        .await
-                        .is_some_and(|s| s.is_running);
+                let running_sync = self.is_task_running_now(&ws, &ref_item).await;
                 if running_sync {
                     return self
                         .reply_text(
@@ -4923,13 +4851,7 @@ impl ChannelController {
                     .backend
                     .sync_worktree_with_main(&ws, &ref_item.task_id)
                     .await?;
-                if normalize_task_ref_node_id(ws.node_id.as_deref()) == "local" {
-                    (self.inner.on_task_updated)(ChannelTaskUpdatedEvent {
-                        root: ref_item.root.clone(),
-                        id: ref_item.task_id.clone(),
-                        project_updated: false,
-                    });
-                }
+                self.notify_local_task_updated(&ws, &ref_item, false);
                 self.reply_text(
                     &id,
                     format!(
@@ -4943,37 +4865,18 @@ impl ChannelController {
                 .await
             }
             ChannelIntent::Push { target } => {
-                if target.is_none() && has_unresolved_quote {
-                    return self.reply_text(&id, unresolved_quote_msg, None).await;
-                }
-                let ref_item = match target.as_deref() {
-                    Some(t) => self.resolve_task(t, None).await,
-                    None => quoted_ref.or(current),
-                };
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                if let Some(w) = ws.as_ref()
-                    && w.online == Some(false)
-                {
-                    return self
-                        .reply_text(&id, Self::offline_message(w), ref_item.as_ref())
-                        .await;
-                }
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
-                };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return self
-                        .reply_text(
-                            &id,
-                            if target.is_some() {
-                                "找不到该任务。发送 /tasks 查看编号。"
-                            } else {
-                                "当前没有任务。"
-                            },
-                            None,
-                        )
-                        .await;
+                let Some((ref_item, ws, state)) = self
+                    .resolve_command_task(
+                        &id,
+                        target.as_deref(),
+                        has_unresolved_quote,
+                        unresolved_quote_msg,
+                        quoted_ref,
+                        current,
+                    )
+                    .await?
+                else {
+                    return Ok(());
                 };
                 let res = self
                     .inner
@@ -4984,13 +4887,7 @@ impl ChannelController {
                         PushDeliveryBackendOptions::default(),
                     )
                     .await?;
-                if normalize_task_ref_node_id(ws.node_id.as_deref()) == "local" {
-                    (self.inner.on_task_updated)(ChannelTaskUpdatedEvent {
-                        root: ref_item.root.clone(),
-                        id: ref_item.task_id.clone(),
-                        project_updated: true,
-                    });
-                }
+                self.notify_local_task_updated(&ws, &ref_item, true);
                 self.reply_text(
                     &id,
                     format!(
@@ -5004,37 +4901,18 @@ impl ChannelController {
                 .await
             }
             ChannelIntent::Close { target, force } => {
-                if target.is_none() && has_unresolved_quote {
-                    return self.reply_text(&id, unresolved_quote_msg, None).await;
-                }
-                let ref_item = match target.as_deref() {
-                    Some(t) => self.resolve_task(t, None).await,
-                    None => quoted_ref.or(current),
-                };
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                if let Some(w) = ws.as_ref()
-                    && w.online == Some(false)
-                {
-                    return self
-                        .reply_text(&id, Self::offline_message(w), ref_item.as_ref())
-                        .await;
-                }
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
-                };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return self
-                        .reply_text(
-                            &id,
-                            if target.is_some() {
-                                "找不到该任务。发送 /tasks 查看编号。"
-                            } else {
-                                "当前没有任务。"
-                            },
-                            None,
-                        )
-                        .await;
+                let Some((ref_item, ws, state)) = self
+                    .resolve_command_task(
+                        &id,
+                        target.as_deref(),
+                        has_unresolved_quote,
+                        unresolved_quote_msg,
+                        quoted_ref,
+                        current,
+                    )
+                    .await?
+                else {
+                    return Ok(());
                 };
                 if state.status == TaskStatus::Closed {
                     return self
@@ -5088,13 +4966,7 @@ impl ChannelController {
                 ) {
                     self.focus(None, None);
                 }
-                if normalize_task_ref_node_id(ws.node_id.as_deref()) == "local" {
-                    (self.inner.on_task_updated)(ChannelTaskUpdatedEvent {
-                        root: ref_item.root.clone(),
-                        id: ref_item.task_id.clone(),
-                        project_updated: false,
-                    });
-                }
+                self.notify_local_task_updated(&ws, &ref_item, false);
                 let clean_note = if close_res.worktree_cleaned == Some(true) {
                     "（已清理 Worktree）"
                 } else {
@@ -6127,7 +5999,7 @@ impl ChannelController {
         ctx: ChannelCardActionContext,
     ) -> ChannelCardActionResult {
         if self.inner.stopped.load(Ordering::Acquire) {
-            return ChannelCardActionResult::toast(CardToastType::Warning, "机器人已停止");
+            return ChannelCardActionResult::warning("机器人已停止");
         }
         let action = value.get("action").and_then(Value::as_str).unwrap_or("");
         let str_val = |key: &str| -> String {
@@ -6172,21 +6044,21 @@ impl ChannelController {
         };
 
         match action {
-            "noop" => ChannelCardActionResult::toast(CardToastType::Info, "已是当前任务"),
+            "noop" => ChannelCardActionResult::info("已是当前任务"),
             "new_chat" => {
                 self.focus(None, None);
                 let def = self.resolve_default_workspace();
-                ChannelCardActionResult::toast(
-                    CardToastType::Success,
-                    format!("已解除当前任务，下一条消息将在「{}」开新对话", def.name),
-                )
+                ChannelCardActionResult::success(format!(
+                    "已解除当前任务，下一条消息将在「{}」开新对话",
+                    def.name
+                ))
             }
             "refresh_tasks" => {
                 let view = self.build_tasks_view().await;
                 if let Some(card) = view.card {
                     ChannelCardActionResult::with_card(CardToastType::Info, "任务列表已刷新", card)
                 } else {
-                    ChannelCardActionResult::toast(CardToastType::Info, "任务列表已刷新")
+                    ChannelCardActionResult::info("任务列表已刷新")
                 }
             }
             "open_models" => {
@@ -6206,10 +6078,7 @@ impl ChannelController {
                             .send_message(view, &key, None, OutboundKind::Info, None, None)
                             .await;
                     });
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Info,
-                        "已发送模型切换卡片",
-                    );
+                    return ChannelCardActionResult::info("已发送模型切换卡片");
                 }
                 let view = self.build_models_view(Some(&target_node), scope);
                 if let Some(card) = view.card {
@@ -6219,7 +6088,7 @@ impl ChannelController {
                         card,
                     )
                 } else {
-                    ChannelCardActionResult::toast(CardToastType::Info, "请选择要使用的模型")
+                    ChannelCardActionResult::info("请选择要使用的模型")
                 }
             }
             "switch_model_scope" => {
@@ -6234,7 +6103,7 @@ impl ChannelController {
                 if let Some(card) = view.card {
                     ChannelCardActionResult::with_card(CardToastType::Info, msg, card)
                 } else {
-                    ChannelCardActionResult::toast(CardToastType::Info, msg)
+                    ChannelCardActionResult::info(msg)
                 }
             }
             "reset_model" => {
@@ -6250,7 +6119,7 @@ impl ChannelController {
                 if let Some(card) = view.card {
                     ChannelCardActionResult::with_card(CardToastType::Success, msg, card)
                 } else {
-                    ChannelCardActionResult::toast(CardToastType::Success, msg)
+                    ChannelCardActionResult::success(msg)
                 }
             }
             "select_model" => {
@@ -6277,10 +6146,7 @@ impl ChannelController {
                             "该模型当前不可用，请刷新列表",
                             card,
                         ),
-                        None => ChannelCardActionResult::toast(
-                            CardToastType::Error,
-                            "该模型当前不可用，请刷新列表",
-                        ),
+                        None => ChannelCardActionResult::error("该模型当前不可用，请刷新列表"),
                     };
                 };
                 let next_target = ModelTarget {
@@ -6304,7 +6170,7 @@ impl ChannelController {
                     Some(card) => {
                         ChannelCardActionResult::with_card(CardToastType::Success, msg, card)
                     }
-                    None => ChannelCardActionResult::toast(CardToastType::Success, msg),
+                    None => ChannelCardActionResult::success(msg),
                 }
             }
             "select_effort" => {
@@ -6322,10 +6188,7 @@ impl ChannelController {
                             "请先选择一个模型",
                             card,
                         ),
-                        None => ChannelCardActionResult::toast(
-                            CardToastType::Warning,
-                            "请先选择一个模型",
-                        ),
+                        None => ChannelCardActionResult::warning("请先选择一个模型"),
                     };
                 };
                 let matched = self
@@ -6348,10 +6211,7 @@ impl ChannelController {
                             "当前模型不支持该思考深度",
                             card,
                         ),
-                        None => ChannelCardActionResult::toast(
-                            CardToastType::Warning,
-                            "当前模型不支持该思考深度",
-                        ),
+                        None => ChannelCardActionResult::warning("当前模型不支持该思考深度"),
                     };
                 }
                 let updated = ModelTarget {
@@ -6366,7 +6226,7 @@ impl ChannelController {
                     Some(card) => {
                         ChannelCardActionResult::with_card(CardToastType::Success, msg, card)
                     }
-                    None => ChannelCardActionResult::toast(CardToastType::Success, msg),
+                    None => ChannelCardActionResult::success(msg),
                 }
             }
             "pick_project" => {
@@ -6379,10 +6239,7 @@ impl ChannelController {
                             "项目不存在或已移除",
                             card,
                         ),
-                        None => ChannelCardActionResult::toast(
-                            CardToastType::Error,
-                            "项目不存在或已移除",
-                        ),
+                        None => ChannelCardActionResult::error("项目不存在或已移除"),
                     };
                 };
                 if ws.online == Some(false) {
@@ -6392,7 +6249,7 @@ impl ChannelController {
                         Some(card) => {
                             ChannelCardActionResult::with_card(CardToastType::Warning, msg, card)
                         }
-                        None => ChannelCardActionResult::toast(CardToastType::Warning, msg),
+                        None => ChannelCardActionResult::warning(msg),
                     };
                 }
                 self.pick_pending_project(Some(&ws.id));
@@ -6405,7 +6262,7 @@ impl ChannelController {
                     Some(card) => {
                         ChannelCardActionResult::with_card(CardToastType::Success, msg, card)
                     }
-                    None => ChannelCardActionResult::toast(CardToastType::Success, msg),
+                    None => ChannelCardActionResult::success(msg),
                 }
             }
             "use_task" => {
@@ -6417,13 +6274,10 @@ impl ChannelController {
                     None => None,
                 };
                 let (Some(ref_item), Some(state)) = (ref_item, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                    return ChannelCardActionResult::error("找不到该任务");
                 };
                 if state.status == TaskStatus::Closed {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        "该任务已关闭，无法继续",
-                    );
+                    return ChannelCardActionResult::warning("该任务已关闭，无法继续");
                 }
                 self.focus(Some(&ref_item), Some(Some(&state.title)));
                 let origin = str_val("origin");
@@ -6446,10 +6300,7 @@ impl ChannelController {
                             )
                             .await;
                     });
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Success,
-                        format!("已切换到：{}", state.title),
-                    );
+                    return ChannelCardActionResult::success(format!("已切换到：{}", state.title));
                 }
                 let card = if origin == "tasks" {
                     self.build_tasks_view().await.card
@@ -6461,7 +6312,7 @@ impl ChannelController {
                 let msg = format!("已切换到：{}", state.title);
                 match card {
                     Some(c) => ChannelCardActionResult::with_card(CardToastType::Success, msg, c),
-                    None => ChannelCardActionResult::toast(CardToastType::Success, msg),
+                    None => ChannelCardActionResult::success(msg),
                 }
             }
             "end_focus" => {
@@ -6489,10 +6340,7 @@ impl ChannelController {
                             "当前任务已切换，无需解除",
                             c,
                         ),
-                        None => ChannelCardActionResult::toast(
-                            CardToastType::Info,
-                            "当前任务已切换，无需解除",
-                        ),
+                        None => ChannelCardActionResult::info("当前任务已切换，无需解除"),
                     };
                 }
                 self.focus(None, None);
@@ -6508,18 +6356,20 @@ impl ChannelController {
                     Some(c) => {
                         ChannelCardActionResult::with_card(CardToastType::Info, "已解除当前任务", c)
                     }
-                    None => ChannelCardActionResult::toast(CardToastType::Info, "已解除当前任务"),
+                    None => ChannelCardActionResult::info("已解除当前任务"),
                 }
             }
             "open_status" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let Some(ref_item) = self.resolve_task(&task_id, pid.as_deref()).await else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                let ref_item = match self
+                    .resolve_existing_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                if self.read_task(&ref_item).await.is_none() {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                }
                 let ctrl = self.clone();
                 tokio::spawn(async move {
                     let view = ctrl.build_status_view(&ref_item, None, false).await;
@@ -6528,34 +6378,38 @@ impl ChannelController {
                         .send_message(view, &key, Some(&ref_item), OutboundKind::Info, None, None)
                         .await;
                 });
-                ChannelCardActionResult::toast(CardToastType::Info, "已发送任务状态卡片")
+                ChannelCardActionResult::info("已发送任务状态卡片")
             }
             "refresh_status" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let Some(ref_item) = self.resolve_task(&task_id, pid.as_deref()).await else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                let ref_item = match self
+                    .resolve_existing_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                if self.read_task(&ref_item).await.is_none() {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                }
                 let view = self.build_status_view(&ref_item, None, false).await;
                 match view.card {
                     Some(c) => {
                         ChannelCardActionResult::with_card(CardToastType::Info, "状态已刷新", c)
                     }
-                    None => ChannelCardActionResult::toast(CardToastType::Info, "状态已刷新"),
+                    None => ChannelCardActionResult::info("状态已刷新"),
                 }
             }
             "open_diff" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let Some(ref_item) = self.resolve_task(&task_id, pid.as_deref()).await else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                let ref_item = match self
+                    .resolve_existing_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                if self.read_task(&ref_item).await.is_none() {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                }
                 let ctrl = self.clone();
                 tokio::spawn(async move {
                     match ctrl.build_diff_view(&ref_item).await {
@@ -6588,17 +6442,19 @@ impl ChannelController {
                         }
                     }
                 });
-                ChannelCardActionResult::toast(CardToastType::Info, "已发送代码变更摘要")
+                ChannelCardActionResult::info("已发送代码变更摘要")
             }
             "refresh_diff" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let Some(ref_item) = self.resolve_task(&task_id, pid.as_deref()).await else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                let ref_item = match self
+                    .resolve_existing_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                if self.read_task(&ref_item).await.is_none() {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                }
                 match self.build_diff_view(&ref_item).await {
                     Ok(view) => match view.card {
                         Some(c) => ChannelCardActionResult::with_card(
@@ -6606,20 +6462,22 @@ impl ChannelController {
                             "Diff 已刷新",
                             c,
                         ),
-                        None => ChannelCardActionResult::toast(CardToastType::Info, "Diff 已刷新"),
+                        None => ChannelCardActionResult::info("Diff 已刷新"),
                     },
-                    Err(err) => ChannelCardActionResult::toast(CardToastType::Error, err.message),
+                    Err(err) => ChannelCardActionResult::error(err.message),
                 }
             }
             "open_plan" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let Some(ref_item) = self.resolve_task(&task_id, pid.as_deref()).await else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                let ref_item = match self
+                    .resolve_existing_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                if self.read_task(&ref_item).await.is_none() {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                }
                 let ctrl = self.clone();
                 tokio::spawn(async move {
                     let view = ctrl
@@ -6630,26 +6488,21 @@ impl ChannelController {
                         .send_message(view, &key, Some(&ref_item), OutboundKind::Info, None, None)
                         .await;
                 });
-                ChannelCardActionResult::toast(CardToastType::Info, "已发送技术方案卡片")
+                ChannelCardActionResult::info("已发送技术方案卡片")
             }
             "read_full_plan" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
                 let ctrl = self.clone();
                 tokio::spawn(async move {
                     let raw_plan = ctrl
@@ -6705,36 +6558,28 @@ impl ChannelController {
                             .await;
                     }
                 });
-                ChannelCardActionResult::toast(CardToastType::Info, "正在分段发送完整方案…")
+                ChannelCardActionResult::info("正在分段发送完整方案…")
             }
             "enter_plan_mode" | "exit_plan_mode" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, _state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
-                if state.status == TaskStatus::Closed {
-                    return ChannelCardActionResult::toast(CardToastType::Warning, "该任务已关闭");
-                }
                 let next_mode = if action == "enter_plan_mode" {
                     TaskInteractionMode::Plan
                 } else {
                     TaskInteractionMode::Auto
                 };
                 if let Err(err) = self.set_mode_on_task(&ws, &ref_item, next_mode).await {
-                    return ChannelCardActionResult::toast(CardToastType::Error, err.message);
+                    return ChannelCardActionResult::error(err.message);
                 }
                 let card = if str_val("origin") == "plan" {
                     self.build_plan_view(&ref_item, None, None, None, None)
@@ -6750,45 +6595,34 @@ impl ChannelController {
                 };
                 match card {
                     Some(c) => ChannelCardActionResult::with_card(CardToastType::Success, msg, c),
-                    None => ChannelCardActionResult::toast(CardToastType::Success, msg),
+                    None => ChannelCardActionResult::success(msg),
                 }
             }
             "approve_plan" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, _state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
-                if state.status == TaskStatus::Closed {
-                    return ChannelCardActionResult::toast(CardToastType::Warning, "该任务已关闭");
-                }
                 if self
                     .summary_of(&ref_item)
                     .await
                     .is_some_and(|s| s.is_running)
                 {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        "任务正在运行中，请等待当前轮结束",
-                    );
+                    return ChannelCardActionResult::warning("任务正在运行中，请等待当前轮结束");
                 }
                 if let Err(err) = self
                     .set_mode_on_task(&ws, &ref_item, TaskInteractionMode::Auto)
                     .await
                 {
-                    return ChannelCardActionResult::toast(CardToastType::Error, err.message);
+                    return ChannelCardActionResult::error(err.message);
                 }
                 let ctrl = self.clone();
                 let source_id = format!("approve-plan:{}:{}", ref_item.task_id, now_millis());
@@ -6808,29 +6642,21 @@ impl ChannelController {
                     )
                     .await;
                 });
-                ChannelCardActionResult::toast(CardToastType::Success, "已批准方案，开始实施")
+                ChannelCardActionResult::success("已批准方案，开始实施")
             }
             "trigger_review" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, _ws, _state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
-                if state.status == TaskStatus::Closed {
-                    return ChannelCardActionResult::toast(CardToastType::Warning, "该任务已关闭");
-                }
                 let ctrl = self.clone();
                 let source_id = format!("review:{}:{}", ref_item.task_id, now_millis());
                 tokio::spawn(async move {
@@ -6849,29 +6675,21 @@ impl ChannelController {
                     )
                     .await;
                 });
-                ChannelCardActionResult::toast(CardToastType::Info, "已发起代码审查")
+                ChannelCardActionResult::info("已发起代码审查")
             }
             "fix_review" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
-                if state.status == TaskStatus::Closed {
-                    return ChannelCardActionResult::toast(CardToastType::Warning, "该任务已关闭");
-                }
                 let all_findings = state
                     .latest_review
                     .as_ref()
@@ -6883,10 +6701,7 @@ impl ChannelController {
                     .cloned()
                     .collect();
                 if !all_findings.is_empty() && findings.is_empty() {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Info,
-                        "当前审查问题均已忽略，无需修复",
-                    );
+                    return ChannelCardActionResult::info("当前审查问题均已忽略，无需修复");
                 }
                 if state.mode != TaskInteractionMode::Auto {
                     let _ = self
@@ -6917,17 +6732,19 @@ impl ChannelController {
                     )
                     .await;
                 });
-                ChannelCardActionResult::toast(CardToastType::Info, "已交由主程模型修复审查问题")
+                ChannelCardActionResult::info("已交由主程模型修复审查问题")
             }
             "open_deliver" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let Some(ref_item) = self.resolve_task(&task_id, pid.as_deref()).await else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                let ref_item = match self
+                    .resolve_existing_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                if self.read_task(&ref_item).await.is_none() {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                }
                 let mode = match str_val("mode").as_str() {
                     "pr" => Some(DeliverCardMode::Pr),
                     "commit" => Some(DeliverCardMode::Commit),
@@ -6981,39 +6798,24 @@ impl ChannelController {
                         }
                     }
                 });
-                ChannelCardActionResult::toast(CardToastType::Info, "正在打开交付确认卡片…")
+                ChannelCardActionResult::info("正在打开交付确认卡片…")
             }
             "deliver_suggest" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
-                let running_suggest = (normalize_task_ref_node_id(ws.node_id.as_deref())
-                    == "local"
-                    && self
-                        .inner
-                        .backend
-                        .is_task_busy(&ref_item.root, &ref_item.task_id))
-                    || self
-                        .summary_of(&ref_item)
-                        .await
-                        .is_some_and(|s| s.is_running);
+                let running_suggest = self.is_task_running_now(&ws, &ref_item).await;
                 if running_suggest {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
+                    return ChannelCardActionResult::warning(
                         "任务正在运行中，请等待当前轮结束后再操作",
                     );
                 }
@@ -7031,41 +6833,16 @@ impl ChannelController {
                     index: self.task_index_of(&ref_item),
                     phase: DeliverCardPhase::Submitting,
                     mode,
-                    branch_mode: None,
                     branch: state.worktree.branch.clone(),
                     base_branch: state.worktree.base_branch.clone(),
-                    target_branch: None,
-                    target_branch_checked_out_in: None,
-                    files_changed: 0,
-                    additions: 0,
-                    deletions: 0,
-                    behind_commits: None,
-                    main_dirty: None,
-                    main_dirty_files_count: None,
-                    target_worktree_dirty: None,
-                    target_worktree_dirty_files_count: None,
-                    has_origin_remote: None,
-                    remote_provider: None,
-                    remote_repo: None,
-                    checks_summary: None,
-                    review_summary: None,
                     commit_message: state.title.clone(),
-                    commit_hash: None,
-                    suggested_by_ai: None,
-                    existing_pr: None,
-                    natural_intent_hint: None,
-                    escape_token: None,
                     submitting_title: Some("正在生成提交信息…".to_string()),
                     status_message: Some(
                         "⏳ 正在分析当前改动并让 AI 生成提交信息，完成后将自动更新此卡片…"
                             .to_string(),
                     ),
-                    can_push_after_merge: None,
-                    can_sync_pr: None,
-                    conflict_detected: None,
-                    main_dirty_detected: None,
-                    pr_url: None,
                     open_url,
+                    ..Default::default()
                 };
                 let ctrl = self.clone();
                 let card_msg_id = ctx.message_id.clone();
@@ -7128,27 +6905,15 @@ impl ChannelController {
                                         status_message: Some(format!("❌ {}", err.message)),
                                         ..loading_for_bg
                                     };
-                                    let key = format!(
-                                        "deliver-suggest-err:{}:{}",
-                                        ref_item.task_id,
-                                        now_millis()
-                                    );
-                                    let _ = ctrl
-                                        .patch_or_send(
-                                            card_msg_id.as_deref(),
-                                            ChannelOutboundMessage::with_card(
-                                                format!(
-                                                    "{}\n❌ {}",
-                                                    ctrl.header(&ref_item, Some(&state)),
-                                                    err.message
-                                                ),
-                                                ChannelCardPayload::Deliver(fail_card),
-                                            ),
-                                            &key,
-                                            &ref_item,
-                                            OutboundKind::Info,
-                                        )
-                                        .await;
+                                    ctrl.patch_or_send_deliver_card(
+                                        card_msg_id.as_deref(),
+                                        &ref_item,
+                                        &state,
+                                        &format!("❌ {}", err.message),
+                                        fail_card,
+                                        "deliver-suggest-err",
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -7220,39 +6985,21 @@ impl ChannelController {
                 )
             }
             "deliver_sync_main" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
-                if state.status == TaskStatus::Closed {
-                    return ChannelCardActionResult::toast(CardToastType::Warning, "该任务已关闭");
-                }
-                let running_sync_main = (normalize_task_ref_node_id(ws.node_id.as_deref())
-                    == "local"
-                    && self
-                        .inner
-                        .backend
-                        .is_task_busy(&ref_item.root, &ref_item.task_id))
-                    || self
-                        .summary_of(&ref_item)
-                        .await
-                        .is_some_and(|s| s.is_running);
+                let running_sync_main = self.is_task_running_now(&ws, &ref_item).await;
                 if running_sync_main {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
+                    return ChannelCardActionResult::warning(
                         "任务正在运行中，请等待当前轮结束后再操作",
                     );
                 }
@@ -7270,40 +7017,15 @@ impl ChannelController {
                     index: self.task_index_of(&ref_item),
                     phase: DeliverCardPhase::Submitting,
                     mode,
-                    branch_mode: None,
                     branch: state.worktree.branch.clone(),
                     base_branch: state.worktree.base_branch.clone(),
-                    target_branch: None,
-                    target_branch_checked_out_in: None,
-                    files_changed: 0,
-                    additions: 0,
-                    deletions: 0,
-                    behind_commits: None,
-                    main_dirty: None,
-                    main_dirty_files_count: None,
-                    target_worktree_dirty: None,
-                    target_worktree_dirty_files_count: None,
-                    has_origin_remote: None,
-                    remote_provider: None,
-                    remote_repo: None,
-                    checks_summary: None,
-                    review_summary: None,
                     commit_message: state.title.clone(),
-                    commit_hash: None,
-                    suggested_by_ai: None,
-                    existing_pr: None,
-                    natural_intent_hint: None,
-                    escape_token: None,
                     submitting_title: Some("正在同步最新主干…".to_string()),
                     status_message: Some(
                         "⏳ 正在将最新主干变更合入当前沙箱，完成后将自动刷新此卡片…".to_string(),
                     ),
-                    can_push_after_merge: None,
-                    can_sync_pr: None,
-                    conflict_detected: None,
-                    main_dirty_detected: None,
-                    pr_url: None,
                     open_url,
+                    ..Default::default()
                 };
                 let ctrl = self.clone();
                 let card_msg_id = ctx.message_id.clone();
@@ -7316,13 +7038,7 @@ impl ChannelController {
                         .await
                     {
                         Ok(res) => {
-                            if normalize_task_ref_node_id(ws.node_id.as_deref()) == "local" {
-                                (ctrl.inner.on_task_updated)(ChannelTaskUpdatedEvent {
-                                    root: ref_item.root.clone(),
-                                    id: ref_item.task_id.clone(),
-                                    project_updated: false,
-                                });
-                            }
+                            ctrl.notify_local_task_updated(&ws, &ref_item, false);
                             if res.conflict {
                                 let fail_card = DeliverCardPayload {
                                     phase: DeliverCardPhase::Failed,
@@ -7330,27 +7046,15 @@ impl ChannelController {
                                     conflict_detected: Some(true),
                                     ..syncing_for_bg
                                 };
-                                let key = format!(
-                                    "deliver-sync-conflict:{}:{}",
-                                    ref_item.task_id,
-                                    now_millis()
-                                );
-                                let _ = ctrl
-                                    .patch_or_send(
-                                        card_msg_id.as_deref(),
-                                        ChannelOutboundMessage::with_card(
-                                            format!(
-                                                "{}\n⚠️ {}",
-                                                ctrl.header(&ref_item, Some(&state)),
-                                                res.message
-                                            ),
-                                            ChannelCardPayload::Deliver(fail_card),
-                                        ),
-                                        &key,
-                                        &ref_item,
-                                        OutboundKind::Info,
-                                    )
-                                    .await;
+                                ctrl.patch_or_send_deliver_card(
+                                    card_msg_id.as_deref(),
+                                    &ref_item,
+                                    &state,
+                                    &format!("⚠️ {}", res.message),
+                                    fail_card,
+                                    "deliver-sync-conflict",
+                                )
+                                .await;
                                 return;
                             }
                             match ctrl
@@ -7379,27 +7083,15 @@ impl ChannelController {
                                         status_message: Some(format!("❌ {}", err.message)),
                                         ..syncing_for_bg
                                     };
-                                    let key = format!(
-                                        "deliver-sync-err:{}:{}",
-                                        ref_item.task_id,
-                                        now_millis()
-                                    );
-                                    let _ = ctrl
-                                        .patch_or_send(
-                                            card_msg_id.as_deref(),
-                                            ChannelOutboundMessage::with_card(
-                                                format!(
-                                                    "{}\n❌ {}",
-                                                    ctrl.header(&ref_item, Some(&state)),
-                                                    err.message
-                                                ),
-                                                ChannelCardPayload::Deliver(fail_card),
-                                            ),
-                                            &key,
-                                            &ref_item,
-                                            OutboundKind::Info,
-                                        )
-                                        .await;
+                                    ctrl.patch_or_send_deliver_card(
+                                        card_msg_id.as_deref(),
+                                        &ref_item,
+                                        &state,
+                                        &format!("❌ {}", err.message),
+                                        fail_card,
+                                        "deliver-sync-err",
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -7415,23 +7107,15 @@ impl ChannelController {
                                 status_message: Some(format!("❌ {msg}")),
                                 ..syncing_for_bg
                             };
-                            let key =
-                                format!("deliver-sync-err:{}:{}", ref_item.task_id, now_millis());
-                            let _ = ctrl
-                                .patch_or_send(
-                                    card_msg_id.as_deref(),
-                                    ChannelOutboundMessage::with_card(
-                                        format!(
-                                            "{}\n❌ {msg}",
-                                            ctrl.header(&ref_item, Some(&state))
-                                        ),
-                                        ChannelCardPayload::Deliver(fail_card),
-                                    ),
-                                    &key,
-                                    &ref_item,
-                                    OutboundKind::Info,
-                                )
-                                .await;
+                            ctrl.patch_or_send_deliver_card(
+                                card_msg_id.as_deref(),
+                                &ref_item,
+                                &state,
+                                &format!("❌ {msg}"),
+                                fail_card,
+                                "deliver-sync-err",
+                            )
+                            .await;
                         }
                     }
                 });
@@ -7442,26 +7126,18 @@ impl ChannelController {
                 )
             }
             "deliver_merge" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
-                if state.status == TaskStatus::Closed {
-                    return ChannelCardActionResult::toast(CardToastType::Warning, "该任务已关闭");
-                }
                 if !state.worktree.enabled
                     || (state
                         .delivery
@@ -7470,23 +7146,13 @@ impl ChannelController {
                         .is_some()
                         && state.worktree.path.is_none())
                 {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
+                    return ChannelCardActionResult::warning(
                         "当前任务本地 Worktree 已释放，无法合入主干",
                     );
                 }
-                let running_merge = (normalize_task_ref_node_id(ws.node_id.as_deref()) == "local"
-                    && self
-                        .inner
-                        .backend
-                        .is_task_busy(&ref_item.root, &ref_item.task_id))
-                    || self
-                        .summary_of(&ref_item)
-                        .await
-                        .is_some_and(|s| s.is_running);
+                let running_merge = self.is_task_running_now(&ws, &ref_item).await;
                 if running_merge {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
+                    return ChannelCardActionResult::warning(
                         "任务正在运行中，请等待当前轮结束后再合入",
                     );
                 }
@@ -7501,49 +7167,22 @@ impl ChannelController {
                 };
                 let open_url = self.task_open_url(Some(&ws), &ref_item.task_id);
                 let submitting_card = DeliverCardPayload {
-                    project_id: ws.id.clone(),
-                    workspace_name: Self::workspace_label(&ws),
-                    task_id: ref_item.task_id.clone(),
-                    title: state.title.clone(),
-                    index: self.task_index_of(&ref_item),
-                    phase: DeliverCardPhase::Submitting,
-                    mode: DeliverCardMode::Merge,
-                    branch_mode: None,
                     branch: state.worktree.branch.clone(),
                     base_branch: state.worktree.base_branch.clone(),
-                    target_branch: None,
-                    target_branch_checked_out_in: None,
-                    files_changed: 0,
-                    additions: 0,
-                    deletions: 0,
-                    behind_commits: None,
-                    main_dirty: None,
-                    main_dirty_files_count: None,
-                    target_worktree_dirty: None,
-                    target_worktree_dirty_files_count: None,
-                    has_origin_remote: None,
-                    remote_provider: None,
-                    remote_repo: None,
-                    checks_summary: None,
-                    review_summary: None,
                     commit_message: commit_message.clone(),
-                    commit_hash: None,
-                    suggested_by_ai: None,
-                    existing_pr: None,
-                    natural_intent_hint: None,
-                    escape_token: None,
-                    submitting_title: None,
                     status_message: Some(if push {
                         "⏳ 正在 Squash 合入主干并推送至 origin…".to_string()
                     } else {
                         "⏳ 正在 Squash 合入本地主干…".to_string()
                     }),
-                    can_push_after_merge: None,
-                    can_sync_pr: None,
-                    conflict_detected: None,
-                    main_dirty_detected: None,
-                    pr_url: None,
                     open_url,
+                    ..self.deliver_card_base(
+                        &ws,
+                        &ref_item,
+                        &state,
+                        DeliverCardPhase::Submitting,
+                        DeliverCardMode::Merge,
+                    )
                 };
                 let ctrl = self.clone();
                 let card_msg_id = ctx.message_id.clone();
@@ -7634,26 +7273,15 @@ impl ChannelController {
                                     status_message: Some(status_msg.clone()),
                                     ..submitting_for_bg
                                 };
-                                let key = format!(
-                                    "deliver-merge-partial:{}:{}",
-                                    ref_item.task_id,
-                                    now_millis()
-                                );
-                                let _ = ctrl
-                                    .patch_or_send(
-                                        card_msg_id.as_deref(),
-                                        ChannelOutboundMessage::with_card(
-                                            format!(
-                                                "{}\n{status_msg}",
-                                                ctrl.header(&ref_item, Some(&state))
-                                            ),
-                                            ChannelCardPayload::Deliver(partial_card),
-                                        ),
-                                        &key,
-                                        &ref_item,
-                                        OutboundKind::Info,
-                                    )
-                                    .await;
+                                ctrl.patch_or_send_deliver_card(
+                                    card_msg_id.as_deref(),
+                                    &ref_item,
+                                    &state,
+                                    &status_msg,
+                                    partial_card,
+                                    "deliver-merge-partial",
+                                )
+                                .await;
                                 return;
                             }
                             let status_msg = if push && d.pushed_to_remote == Some(true) {
@@ -7685,23 +7313,15 @@ impl ChannelController {
                                 status_message: Some(status_msg.clone()),
                                 ..submitting_for_bg
                             };
-                            let key =
-                                format!("deliver-merge-ok:{}:{}", ref_item.task_id, now_millis());
-                            let _ = ctrl
-                                .patch_or_send(
-                                    card_msg_id.as_deref(),
-                                    ChannelOutboundMessage::with_card(
-                                        format!(
-                                            "{}\n{status_msg}",
-                                            ctrl.header(&ref_item, Some(&state))
-                                        ),
-                                        ChannelCardPayload::Deliver(done_card),
-                                    ),
-                                    &key,
-                                    &ref_item,
-                                    OutboundKind::Info,
-                                )
-                                .await;
+                            ctrl.patch_or_send_deliver_card(
+                                card_msg_id.as_deref(),
+                                &ref_item,
+                                &state,
+                                &status_msg,
+                                done_card,
+                                "deliver-merge-ok",
+                            )
+                            .await;
                         }
                         Err(err) => {
                             let reason = err.message;
@@ -7772,23 +7392,15 @@ impl ChannelController {
                                 existing_pr,
                                 ..submitting_for_bg
                             };
-                            let key =
-                                format!("deliver-merge-fail:{}:{}", ref_item.task_id, now_millis());
-                            let _ = ctrl
-                                .patch_or_send(
-                                    card_msg_id.as_deref(),
-                                    ChannelOutboundMessage::with_card(
-                                        format!(
-                                            "{}\n{fail_status_message}",
-                                            ctrl.header(&ref_item, Some(&state))
-                                        ),
-                                        ChannelCardPayload::Deliver(fail_card),
-                                    ),
-                                    &key,
-                                    &ref_item,
-                                    OutboundKind::Info,
-                                )
-                                .await;
+                            ctrl.patch_or_send_deliver_card(
+                                card_msg_id.as_deref(),
+                                &ref_item,
+                                &state,
+                                &fail_status_message,
+                                fail_card,
+                                "deliver-merge-fail",
+                            )
+                            .await;
                         }
                     }
                 });
@@ -7803,44 +7415,26 @@ impl ChannelController {
                 )
             }
             "deliver_commit" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
-                if state.status == TaskStatus::Closed {
-                    return ChannelCardActionResult::toast(CardToastType::Warning, "该任务已关闭");
-                }
                 if !state.worktree.enabled || state.worktree.path.is_none() {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
+                    return ChannelCardActionResult::warning(
                         "当前任务本地 Worktree 已释放，无法提交到分支",
                     );
                 }
-                let running_commit = (normalize_task_ref_node_id(ws.node_id.as_deref()) == "local"
-                    && self
-                        .inner
-                        .backend
-                        .is_task_busy(&ref_item.root, &ref_item.task_id))
-                    || self
-                        .summary_of(&ref_item)
-                        .await
-                        .is_some_and(|s| s.is_running);
+                let running_commit = self.is_task_running_now(&ws, &ref_item).await;
                 if running_commit {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
+                    return ChannelCardActionResult::warning(
                         "任务正在运行中，请等待当前轮结束后再提交",
                     );
                 }
@@ -7862,49 +7456,24 @@ impl ChannelController {
                     .or_else(|| state.worktree.base_branch.clone())
                     .unwrap_or_else(|| "branch".to_string());
                 let submitting_card = DeliverCardPayload {
-                    project_id: ws.id.clone(),
-                    workspace_name: Self::workspace_label(&ws),
-                    task_id: ref_item.task_id.clone(),
-                    title: state.title.clone(),
-                    index: self.task_index_of(&ref_item),
-                    phase: DeliverCardPhase::Submitting,
-                    mode: DeliverCardMode::Commit,
                     branch_mode: Some(TaskBranchMode::Attach),
                     branch: state.worktree.branch.clone(),
                     base_branch: state.worktree.base_branch.clone(),
                     target_branch: Some(branch_name.clone()),
-                    target_branch_checked_out_in: None,
-                    files_changed: 0,
-                    additions: 0,
-                    deletions: 0,
-                    behind_commits: None,
-                    main_dirty: None,
-                    main_dirty_files_count: None,
-                    target_worktree_dirty: None,
-                    target_worktree_dirty_files_count: None,
-                    has_origin_remote: None,
-                    remote_provider: None,
-                    remote_repo: None,
-                    checks_summary: None,
-                    review_summary: None,
                     commit_message: commit_message.clone(),
-                    commit_hash: None,
-                    suggested_by_ai: None,
-                    existing_pr: None,
-                    natural_intent_hint: None,
-                    escape_token: None,
-                    submitting_title: None,
                     status_message: Some(if push {
                         format!("⏳ 正在提交到分支 `{branch_name}` 并推送至 origin…")
                     } else {
                         format!("⏳ 正在提交到本地分支 `{branch_name}`…")
                     }),
-                    can_push_after_merge: None,
-                    can_sync_pr: None,
-                    conflict_detected: None,
-                    main_dirty_detected: None,
-                    pr_url: None,
                     open_url,
+                    ..self.deliver_card_base(
+                        &ws,
+                        &ref_item,
+                        &state,
+                        DeliverCardPhase::Submitting,
+                        DeliverCardMode::Commit,
+                    )
                 };
                 let ctrl = self.clone();
                 let card_msg_id = ctx.message_id.clone();
@@ -7936,13 +7505,7 @@ impl ChannelController {
                             {
                                 ctrl.focus(None, None);
                             }
-                            if normalize_task_ref_node_id(ws.node_id.as_deref()) == "local" {
-                                (ctrl.inner.on_task_updated)(ChannelTaskUpdatedEvent {
-                                    root: ref_item.root.clone(),
-                                    id: ref_item.task_id.clone(),
-                                    project_updated: true,
-                                });
-                            }
+                            ctrl.notify_local_task_updated(&ws, &ref_item, true);
                             let d = res.delivery;
                             let branch = d
                                 .target_branch
@@ -7968,34 +7531,23 @@ impl ChannelController {
                                 let status_msg = format!(
                                     "⚠️ 已提交到本地分支 `{branch}`（`{hash}`），但推送至 `{remote_name}` 失败：{push_err}"
                                 );
-                                let key = format!(
-                                    "deliver-commit-partial:{}:{}",
-                                    ref_item.task_id,
-                                    now_millis()
-                                );
-                                let _ = ctrl
-                                    .patch_or_send(
-                                        card_msg_id.as_deref(),
-                                        ChannelOutboundMessage::with_card(
-                                            format!(
-                                                "{}\n{status_msg}",
-                                                ctrl.header(&ref_item, Some(&state))
-                                            ),
-                                            ChannelCardPayload::Deliver(DeliverCardPayload {
-                                                phase: DeliverCardPhase::PartialPushFailed,
-                                                target_branch: Some(branch),
-                                                files_changed: d.files_count.unwrap_or(0),
-                                                has_origin_remote: Some(true),
-                                                commit_hash: d.commit_hash,
-                                                status_message: Some(status_msg),
-                                                ..submitting_for_bg
-                                            }),
-                                        ),
-                                        &key,
-                                        &ref_item,
-                                        OutboundKind::Info,
-                                    )
-                                    .await;
+                                ctrl.patch_or_send_deliver_card(
+                                    card_msg_id.as_deref(),
+                                    &ref_item,
+                                    &state,
+                                    &status_msg,
+                                    DeliverCardPayload {
+                                        phase: DeliverCardPhase::PartialPushFailed,
+                                        target_branch: Some(branch),
+                                        files_changed: d.files_count.unwrap_or(0),
+                                        has_origin_remote: Some(true),
+                                        commit_hash: d.commit_hash,
+                                        status_message: Some(status_msg.clone()),
+                                        ..submitting_for_bg
+                                    },
+                                    "deliver-commit-partial",
+                                )
+                                .await;
                                 return;
                             }
                             let release_suffix = if release_local_worktree {
@@ -8023,58 +7575,39 @@ impl ChannelController {
                             };
                             let can_push_after_merge =
                                 !push && resolve_has_origin_remote(diff_after.as_ref());
-                            let key =
-                                format!("deliver-commit-ok:{}:{}", ref_item.task_id, now_millis());
-                            let _ = ctrl
-                                .patch_or_send(
-                                    card_msg_id.as_deref(),
-                                    ChannelOutboundMessage::with_card(
-                                        format!(
-                                            "{}\n{status_msg}",
-                                            ctrl.header(&ref_item, Some(&state))
-                                        ),
-                                        ChannelCardPayload::Deliver(DeliverCardPayload {
-                                            phase: DeliverCardPhase::Succeeded,
-                                            target_branch: Some(branch),
-                                            files_changed: d.files_count.unwrap_or(0),
-                                            can_push_after_merge: Some(can_push_after_merge),
-                                            commit_hash: d.commit_hash,
-                                            status_message: Some(status_msg),
-                                            ..submitting_for_bg
-                                        }),
-                                    ),
-                                    &key,
-                                    &ref_item,
-                                    OutboundKind::Info,
-                                )
-                                .await;
+                            ctrl.patch_or_send_deliver_card(
+                                card_msg_id.as_deref(),
+                                &ref_item,
+                                &state,
+                                &status_msg,
+                                DeliverCardPayload {
+                                    phase: DeliverCardPhase::Succeeded,
+                                    target_branch: Some(branch),
+                                    files_changed: d.files_count.unwrap_or(0),
+                                    can_push_after_merge: Some(can_push_after_merge),
+                                    commit_hash: d.commit_hash,
+                                    status_message: Some(status_msg.clone()),
+                                    ..submitting_for_bg
+                                },
+                                "deliver-commit-ok",
+                            )
+                            .await;
                         }
                         Err(err) => {
                             let reason = err.message;
-                            let key = format!(
-                                "deliver-commit-fail:{}:{}",
-                                ref_item.task_id,
-                                now_millis()
-                            );
-                            let _ = ctrl
-                                .patch_or_send(
-                                    card_msg_id.as_deref(),
-                                    ChannelOutboundMessage::with_card(
-                                        format!(
-                                            "{}\n❌ {reason}",
-                                            ctrl.header(&ref_item, Some(&state))
-                                        ),
-                                        ChannelCardPayload::Deliver(DeliverCardPayload {
-                                            phase: DeliverCardPhase::Failed,
-                                            status_message: Some(format!("❌ {reason}")),
-                                            ..submitting_for_bg
-                                        }),
-                                    ),
-                                    &key,
-                                    &ref_item,
-                                    OutboundKind::Info,
-                                )
-                                .await;
+                            ctrl.patch_or_send_deliver_card(
+                                card_msg_id.as_deref(),
+                                &ref_item,
+                                &state,
+                                &format!("❌ {reason}"),
+                                DeliverCardPayload {
+                                    phase: DeliverCardPhase::Failed,
+                                    status_message: Some(format!("❌ {reason}")),
+                                    ..submitting_for_bg
+                                },
+                                "deliver-commit-fail",
+                            )
+                            .await;
                         }
                     }
                 });
@@ -8089,23 +7622,18 @@ impl ChannelController {
                 )
             }
             "deliver_push_retry" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
                 let card_commit_hash = str_val("commitHash");
                 let state_commit_hash = state.delivery.as_ref().and_then(|d| d.commit_hash.clone());
                 if !card_commit_hash.is_empty()
@@ -8113,8 +7641,7 @@ impl ChannelController {
                         .as_deref()
                         .is_some_and(|h| h != card_commit_hash)
                 {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
+                    return ChannelCardActionResult::warning(
                         "该卡片对应的交付提交已过期，请重新发送 /deliver 查看最新状态",
                     );
                 }
@@ -8140,53 +7667,30 @@ impl ChannelController {
                     DeliverCardMode::Merge
                 };
                 let submitting_card = DeliverCardPayload {
-                    project_id: ws.id.clone(),
-                    workspace_name: Self::workspace_label(&ws),
-                    task_id: ref_item.task_id.clone(),
-                    title: state.title.clone(),
-                    index: self.task_index_of(&ref_item),
-                    phase: DeliverCardPhase::Submitting,
-                    mode: card_mode,
                     branch_mode: state.worktree.branch_mode,
                     branch: state.worktree.branch.clone(),
                     base_branch: Some(branch.clone()),
                     target_branch: Some(branch.clone()),
-                    target_branch_checked_out_in: None,
                     files_changed: state
                         .delivery
                         .as_ref()
                         .and_then(|d| d.files_count)
                         .unwrap_or(0),
-                    additions: 0,
-                    deletions: 0,
-                    behind_commits: None,
-                    main_dirty: None,
-                    main_dirty_files_count: None,
-                    target_worktree_dirty: None,
-                    target_worktree_dirty_files_count: None,
-                    has_origin_remote: None,
-                    remote_provider: None,
-                    remote_repo: None,
-                    checks_summary: None,
-                    review_summary: None,
                     commit_message: state
                         .delivery
                         .as_ref()
                         .and_then(|d| d.commit_message.clone())
                         .unwrap_or_else(|| state.title.clone()),
                     commit_hash: expected_commit_hash.clone(),
-                    suggested_by_ai: None,
-                    existing_pr: None,
-                    natural_intent_hint: None,
-                    escape_token: None,
-                    submitting_title: None,
                     status_message: Some(format!("⏳ 正在推送 `{branch}` 到 origin…")),
-                    can_push_after_merge: None,
-                    can_sync_pr: None,
-                    conflict_detected: None,
-                    main_dirty_detected: None,
-                    pr_url: None,
                     open_url,
+                    ..self.deliver_card_base(
+                        &ws,
+                        &ref_item,
+                        &state,
+                        DeliverCardPhase::Submitting,
+                        card_mode,
+                    )
                 };
                 let ctrl = self.clone();
                 let card_msg_id = ctx.message_id.clone();
@@ -8206,13 +7710,7 @@ impl ChannelController {
                         .await
                     {
                         Ok(res) => {
-                            if normalize_task_ref_node_id(ws.node_id.as_deref()) == "local" {
-                                (ctrl.inner.on_task_updated)(ChannelTaskUpdatedEvent {
-                                    root: ref_item.root.clone(),
-                                    id: ref_item.task_id.clone(),
-                                    project_updated: true,
-                                });
-                            }
+                            ctrl.notify_local_task_updated(&ws, &ref_item, true);
                             let d = res.delivery;
                             let pushed_branch = d.target_branch.as_deref().unwrap_or(&branch);
                             let short_hash = d.short_hash.as_deref().unwrap_or("");
@@ -8220,30 +7718,20 @@ impl ChannelController {
                             let status_msg = format!(
                                 "✅ 已推送 `{pushed_branch}`（`{short_hash}`）至 `{remote_name}`。"
                             );
-                            let key =
-                                format!("deliver-push-ok:{}:{}", ref_item.task_id, now_millis());
-                            let _ = ctrl
-                                .patch_or_send(
-                                    card_msg_id.as_deref(),
-                                    ChannelOutboundMessage::with_card(
-                                        format!(
-                                            "{}\n{status_msg}",
-                                            ctrl.header(&ref_item, Some(&state))
-                                        ),
-                                        ChannelCardPayload::Deliver(DeliverCardPayload {
-                                            phase: DeliverCardPhase::Succeeded,
-                                            commit_hash: d
-                                                .commit_hash
-                                                .or(submitting_for_bg.commit_hash),
-                                            status_message: Some(status_msg),
-                                            ..submitting_for_bg
-                                        }),
-                                    ),
-                                    &key,
-                                    &ref_item,
-                                    OutboundKind::Info,
-                                )
-                                .await;
+                            ctrl.patch_or_send_deliver_card(
+                                card_msg_id.as_deref(),
+                                &ref_item,
+                                &state,
+                                &status_msg,
+                                DeliverCardPayload {
+                                    phase: DeliverCardPhase::Succeeded,
+                                    commit_hash: d.commit_hash.or(submitting_for_bg.commit_hash),
+                                    status_message: Some(status_msg.clone()),
+                                    ..submitting_for_bg
+                                },
+                                "deliver-push-ok",
+                            )
+                            .await;
                         }
                         Err(err) => {
                             let is_stale = err.code == MangosteenErrorCode::RevisionConflict;
@@ -8253,32 +7741,24 @@ impl ChannelController {
                             } else {
                                 format!("⚠️ 推送 `{branch}` 失败：{reason}")
                             };
-                            let key =
-                                format!("deliver-push-fail:{}:{}", ref_item.task_id, now_millis());
-                            let _ = ctrl
-                                .patch_or_send(
-                                    card_msg_id.as_deref(),
-                                    ChannelOutboundMessage::with_card(
-                                        format!(
-                                            "{}\n{status_msg}",
-                                            ctrl.header(&ref_item, Some(&state))
-                                        ),
-                                        ChannelCardPayload::Deliver(DeliverCardPayload {
-                                            phase: if is_stale {
-                                                DeliverCardPhase::Failed
-                                            } else {
-                                                DeliverCardPhase::PartialPushFailed
-                                            },
-                                            has_origin_remote: Some(!is_stale),
-                                            status_message: Some(status_msg),
-                                            ..submitting_for_bg
-                                        }),
-                                    ),
-                                    &key,
-                                    &ref_item,
-                                    OutboundKind::Info,
-                                )
-                                .await;
+                            ctrl.patch_or_send_deliver_card(
+                                card_msg_id.as_deref(),
+                                &ref_item,
+                                &state,
+                                &status_msg,
+                                DeliverCardPayload {
+                                    phase: if is_stale {
+                                        DeliverCardPhase::Failed
+                                    } else {
+                                        DeliverCardPhase::PartialPushFailed
+                                    },
+                                    has_origin_remote: Some(!is_stale),
+                                    status_message: Some(status_msg.clone()),
+                                    ..submitting_for_bg
+                                },
+                                "deliver-push-fail",
+                            )
+                            .await;
                         }
                     }
                 });
@@ -8289,26 +7769,18 @@ impl ChannelController {
                 )
             }
             "deliver_pr" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
-                if state.status == TaskStatus::Closed {
-                    return ChannelCardActionResult::toast(CardToastType::Warning, "该任务已关闭");
-                }
                 if !state.worktree.enabled
                     || (state
                         .delivery
@@ -8317,23 +7789,13 @@ impl ChannelController {
                         .is_some()
                         && state.worktree.path.is_none())
                 {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
+                    return ChannelCardActionResult::warning(
                         "当前任务本地 Worktree 已释放，无法推送或更新 PR",
                     );
                 }
-                let running_pr = (normalize_task_ref_node_id(ws.node_id.as_deref()) == "local"
-                    && self
-                        .inner
-                        .backend
-                        .is_task_busy(&ref_item.root, &ref_item.task_id))
-                    || self
-                        .summary_of(&ref_item)
-                        .await
-                        .is_some_and(|s| s.is_running);
+                let running_pr = self.is_task_running_now(&ws, &ref_item).await;
                 if running_pr {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
+                    return ChannelCardActionResult::warning(
                         "任务正在运行中，请等待当前轮结束后再操作",
                     );
                 }
@@ -8347,45 +7809,18 @@ impl ChannelController {
                 };
                 let open_url = self.task_open_url(Some(&ws), &ref_item.task_id);
                 let submitting_card = DeliverCardPayload {
-                    project_id: ws.id.clone(),
-                    workspace_name: Self::workspace_label(&ws),
-                    task_id: ref_item.task_id.clone(),
-                    title: state.title.clone(),
-                    index: self.task_index_of(&ref_item),
-                    phase: DeliverCardPhase::Submitting,
-                    mode: DeliverCardMode::Pr,
-                    branch_mode: None,
                     branch: state.worktree.branch.clone(),
                     base_branch: state.worktree.base_branch.clone(),
-                    target_branch: None,
-                    target_branch_checked_out_in: None,
-                    files_changed: 0,
-                    additions: 0,
-                    deletions: 0,
-                    behind_commits: None,
-                    main_dirty: None,
-                    main_dirty_files_count: None,
-                    target_worktree_dirty: None,
-                    target_worktree_dirty_files_count: None,
-                    has_origin_remote: None,
-                    remote_provider: None,
-                    remote_repo: None,
-                    checks_summary: None,
-                    review_summary: None,
                     commit_message: commit_message.clone(),
-                    commit_hash: None,
-                    suggested_by_ai: None,
-                    existing_pr: None,
-                    natural_intent_hint: None,
-                    escape_token: None,
-                    submitting_title: None,
                     status_message: Some("⏳ 正在推送分支并创建 / 更新 PR…".to_string()),
-                    can_push_after_merge: None,
-                    can_sync_pr: None,
-                    conflict_detected: None,
-                    main_dirty_detected: None,
-                    pr_url: None,
                     open_url,
+                    ..self.deliver_card_base(
+                        &ws,
+                        &ref_item,
+                        &state,
+                        DeliverCardPhase::Submitting,
+                        DeliverCardMode::Pr,
+                    )
                 };
                 let ctrl = self.clone();
                 let card_msg_id = ctx.message_id.clone();
@@ -8505,64 +7940,42 @@ impl ChannelController {
                     {
                         Ok(res) => {
                             ctrl.delete_failed_deliver_commit(&task_key(&ref_item));
-                            if normalize_task_ref_node_id(ws.node_id.as_deref()) == "local" {
-                                (ctrl.inner.on_task_updated)(ChannelTaskUpdatedEvent {
-                                    root: ref_item.root.clone(),
-                                    id: ref_item.task_id.clone(),
-                                    project_updated: false,
-                                });
-                            }
+                            ctrl.notify_local_task_updated(&ws, &ref_item, false);
                             let status_msg = format!(
                                 "✅ PR #{} 已就绪：{}\n{}",
                                 res.pr.number, res.pr.title, res.pr.url
                             );
-                            let key =
-                                format!("deliver-pr-ok:{}:{}", ref_item.task_id, now_millis());
-                            let _ = ctrl
-                                .patch_or_send(
-                                    card_msg_id.as_deref(),
-                                    ChannelOutboundMessage::with_card(
-                                        format!(
-                                            "{}\n{status_msg}",
-                                            ctrl.header(&ref_item, Some(&state))
-                                        ),
-                                        ChannelCardPayload::Deliver(DeliverCardPayload {
-                                            phase: DeliverCardPhase::Succeeded,
-                                            files_changed: res.delivery.files_count.unwrap_or(0),
-                                            pr_url: Some(res.pr.url),
-                                            status_message: Some(status_msg),
-                                            ..submitting_for_bg
-                                        }),
-                                    ),
-                                    &key,
-                                    &ref_item,
-                                    OutboundKind::Info,
-                                )
-                                .await;
+                            ctrl.patch_or_send_deliver_card(
+                                card_msg_id.as_deref(),
+                                &ref_item,
+                                &state,
+                                &status_msg,
+                                DeliverCardPayload {
+                                    phase: DeliverCardPhase::Succeeded,
+                                    files_changed: res.delivery.files_count.unwrap_or(0),
+                                    pr_url: Some(res.pr.url),
+                                    status_message: Some(status_msg.clone()),
+                                    ..submitting_for_bg
+                                },
+                                "deliver-pr-ok",
+                            )
+                            .await;
                         }
                         Err(err) => {
                             let reason = err.message;
-                            let key =
-                                format!("deliver-pr-fail:{}:{}", ref_item.task_id, now_millis());
-                            let _ = ctrl
-                                .patch_or_send(
-                                    card_msg_id.as_deref(),
-                                    ChannelOutboundMessage::with_card(
-                                        format!(
-                                            "{}\n❌ {reason}",
-                                            ctrl.header(&ref_item, Some(&state))
-                                        ),
-                                        ChannelCardPayload::Deliver(DeliverCardPayload {
-                                            phase: DeliverCardPhase::Failed,
-                                            status_message: Some(format!("❌ {reason}")),
-                                            ..submitting_for_bg
-                                        }),
-                                    ),
-                                    &key,
-                                    &ref_item,
-                                    OutboundKind::Info,
-                                )
-                                .await;
+                            ctrl.patch_or_send_deliver_card(
+                                card_msg_id.as_deref(),
+                                &ref_item,
+                                &state,
+                                &format!("❌ {reason}"),
+                                DeliverCardPayload {
+                                    phase: DeliverCardPhase::Failed,
+                                    status_message: Some(format!("❌ {reason}")),
+                                    ..submitting_for_bg
+                                },
+                                "deliver-pr-fail",
+                            )
+                            .await;
                         }
                     }
                 });
@@ -8573,23 +7986,18 @@ impl ChannelController {
                 )
             }
             "deliver_sync_pr" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
                 let ctrl = self.clone();
                 tokio::spawn(async move {
                     match ctrl
@@ -8607,13 +8015,7 @@ impl ChannelController {
                             {
                                 ctrl.focus(None, None);
                             }
-                            if normalize_task_ref_node_id(ws.node_id.as_deref()) == "local" {
-                                (ctrl.inner.on_task_updated)(ChannelTaskUpdatedEvent {
-                                    root: ref_item.root.clone(),
-                                    id: ref_item.task_id.clone(),
-                                    project_updated: false,
-                                });
-                            }
+                            ctrl.notify_local_task_updated(&ws, &ref_item, false);
                             let summary = if res.merged {
                                 if res.cleaned_worktree {
                                     format!(
@@ -8674,26 +8076,21 @@ impl ChannelController {
                         }
                     }
                 });
-                ChannelCardActionResult::toast(CardToastType::Info, "正在同步 PR 状态…")
+                ChannelCardActionResult::info("正在同步 PR 状态…")
             }
             "deliver_resolve_conflict" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
                 if state.mode != TaskInteractionMode::Auto {
                     let _ = self
                         .set_mode_on_task(&ws, &ref_item, TaskInteractionMode::Auto)
@@ -8717,7 +8114,7 @@ impl ChannelController {
                     )
                     .await;
                 });
-                ChannelCardActionResult::toast(CardToastType::Info, "已交由主程解决冲突")
+                ChannelCardActionResult::info("已交由主程解决冲突")
             }
             "deliver_escape_chat" => {
                 let token = str_val("token");
@@ -8740,10 +8137,7 @@ impl ChannelController {
                 let (Some(ref_item), Some(ws), Some(state), Some(entry)) =
                     (ref_item, ws, state, entry)
                 else {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Info,
-                        "该逃生请求已过期，请重新发送消息",
-                    );
+                    return ChannelCardActionResult::info("该逃生请求已过期，请重新发送消息");
                 };
                 let ctrl = self.clone();
                 let ref_bg = ref_item.clone();
@@ -8768,45 +8162,15 @@ impl ChannelController {
                     CardToastType::Info,
                     "已作为普通对话发送给 AI",
                     ChannelCardPayload::Deliver(DeliverCardPayload {
-                        project_id: ws.id.clone(),
-                        workspace_name: Self::workspace_label(&ws),
-                        task_id: ref_item.task_id.clone(),
-                        title: state.title.clone(),
-                        index: self.task_index_of(&ref_item),
-                        phase: DeliverCardPhase::Cancelled,
-                        mode: DeliverCardMode::Merge,
-                        branch_mode: None,
-                        branch: None,
-                        base_branch: None,
-                        target_branch: None,
-                        target_branch_checked_out_in: None,
-                        files_changed: 0,
-                        additions: 0,
-                        deletions: 0,
-                        behind_commits: None,
-                        main_dirty: None,
-                        main_dirty_files_count: None,
-                        target_worktree_dirty: None,
-                        target_worktree_dirty_files_count: None,
-                        has_origin_remote: None,
-                        remote_provider: None,
-                        remote_repo: None,
-                        checks_summary: None,
-                        review_summary: None,
-                        commit_message: state.title,
-                        commit_hash: None,
-                        suggested_by_ai: None,
-                        existing_pr: None,
-                        natural_intent_hint: None,
-                        escape_token: None,
-                        submitting_title: None,
+                        commit_message: state.title.clone(),
                         status_message: Some("已转作普通对话发送给 AI。".to_string()),
-                        can_push_after_merge: None,
-                        can_sync_pr: None,
-                        conflict_detected: None,
-                        main_dirty_detected: None,
-                        pr_url: None,
-                        open_url: None,
+                        ..self.deliver_card_base(
+                            &ws,
+                            &ref_item,
+                            &state,
+                            DeliverCardPhase::Cancelled,
+                            DeliverCardMode::Merge,
+                        )
                     }),
                 )
             }
@@ -8820,54 +8184,24 @@ impl ChannelController {
                     None => None,
                 };
                 let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Info, "已取消交付");
+                    return ChannelCardActionResult::info("已取消交付");
                 };
                 self.delete_failed_deliver_commit(&task_key(&ref_item));
                 ChannelCardActionResult::with_card(
                     CardToastType::Info,
                     "已取消交付",
                     ChannelCardPayload::Deliver(DeliverCardPayload {
-                        project_id: ws.id.clone(),
-                        workspace_name: Self::workspace_label(&ws),
-                        task_id: ref_item.task_id.clone(),
-                        title: state.title.clone(),
-                        index: self.task_index_of(&ref_item),
-                        phase: DeliverCardPhase::Cancelled,
-                        mode: DeliverCardMode::Merge,
-                        branch_mode: None,
-                        branch: None,
-                        base_branch: None,
-                        target_branch: None,
-                        target_branch_checked_out_in: None,
-                        files_changed: 0,
-                        additions: 0,
-                        deletions: 0,
-                        behind_commits: None,
-                        main_dirty: None,
-                        main_dirty_files_count: None,
-                        target_worktree_dirty: None,
-                        target_worktree_dirty_files_count: None,
-                        has_origin_remote: None,
-                        remote_provider: None,
-                        remote_repo: None,
-                        checks_summary: None,
-                        review_summary: None,
-                        commit_message: state.title,
-                        commit_hash: None,
-                        suggested_by_ai: None,
-                        existing_pr: None,
-                        natural_intent_hint: None,
-                        escape_token: None,
-                        submitting_title: None,
+                        commit_message: state.title.clone(),
                         status_message: Some(
                             "⏹ 已取消交付，任务与 Worktree 保持原状。".to_string(),
                         ),
-                        can_push_after_merge: None,
-                        can_sync_pr: None,
-                        conflict_detected: None,
-                        main_dirty_detected: None,
-                        pr_url: None,
-                        open_url: None,
+                        ..self.deliver_card_base(
+                            &ws,
+                            &ref_item,
+                            &state,
+                            DeliverCardPhase::Cancelled,
+                            DeliverCardMode::Merge,
+                        )
                     }),
                 )
             }
@@ -8877,16 +8211,13 @@ impl ChannelController {
                 let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
                 let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
                 let (Some(ref_item), Some(ws)) = (ref_item, ws) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                    return ChannelCardActionResult::error("找不到该任务");
                 };
                 if self.read_task(&ref_item).await.is_none() {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                    return ChannelCardActionResult::error("找不到该任务");
                 }
                 if !self.is_general_workspace(Some(&ws)) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        "仅支持将通用会话转入项目",
-                    );
+                    return ChannelCardActionResult::warning("仅支持将通用会话转入项目");
                 }
                 if str_val("inplace") == "1" {
                     return match self.build_promote_view(&ref_item, None).await {
@@ -8896,14 +8227,9 @@ impl ChannelController {
                                 "请选择目标项目",
                                 c,
                             ),
-                            None => ChannelCardActionResult::toast(
-                                CardToastType::Info,
-                                "请选择目标项目",
-                            ),
+                            None => ChannelCardActionResult::info("请选择目标项目"),
                         },
-                        Err(err) => {
-                            ChannelCardActionResult::toast(CardToastType::Error, err.message)
-                        }
+                        Err(err) => ChannelCardActionResult::error(err.message),
                     };
                 }
                 let ctrl = self.clone();
@@ -8938,7 +8264,7 @@ impl ChannelController {
                         }
                     }
                 });
-                ChannelCardActionResult::toast(CardToastType::Info, "正在打开转入项目卡片…")
+                ChannelCardActionResult::info("正在打开转入项目卡片…")
             }
             "toggle_promote_close" => {
                 let task_id = str_val("taskId");
@@ -8946,16 +8272,13 @@ impl ChannelController {
                 let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
                 let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
                 let (Some(ref_item), Some(ws)) = (ref_item, ws) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                    return ChannelCardActionResult::error("找不到该任务");
                 };
                 if self.read_task(&ref_item).await.is_none() {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                    return ChannelCardActionResult::error("找不到该任务");
                 }
                 if !self.is_general_workspace(Some(&ws)) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        "仅支持将通用会话转入项目",
-                    );
+                    return ChannelCardActionResult::warning("仅支持将通用会话转入项目");
                 }
                 let close_source = str_val("closeSource") == "true";
                 match self.build_promote_view(&ref_item, Some(close_source)).await {
@@ -8973,10 +8296,10 @@ impl ChannelController {
                             Some(c) => {
                                 ChannelCardActionResult::with_card(CardToastType::Info, msg, c)
                             }
-                            None => ChannelCardActionResult::toast(CardToastType::Info, msg),
+                            None => ChannelCardActionResult::info(msg),
                         }
                     }
-                    Err(err) => ChannelCardActionResult::toast(CardToastType::Error, err.message),
+                    Err(err) => ChannelCardActionResult::error(err.message),
                 }
             }
             "promote_to_project" | "promote_to_project_form" => {
@@ -8991,16 +8314,10 @@ impl ChannelController {
                 let (Some(ref_item), Some(source_ws), Some(source_state)) =
                     (ref_item, source_ws, source_state)
                 else {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Error,
-                        "找不到该通用会话",
-                    );
+                    return ChannelCardActionResult::error("找不到该通用会话");
                 };
                 if !self.is_general_workspace(Some(&source_ws)) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        "仅支持将通用会话转入项目",
-                    );
+                    return ChannelCardActionResult::warning("仅支持将通用会话转入项目");
                 }
                 let target_project_id = if action == "promote_to_project_form" {
                     form_str("targetProjectId")
@@ -9008,10 +8325,7 @@ impl ChannelController {
                     str_val("targetProjectId")
                 };
                 if target_project_id.is_empty() {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        "请先选择要转入的目标项目",
-                    );
+                    return ChannelCardActionResult::warning("请先选择要转入的目标项目");
                 }
                 let close_source = str_val("closeSource") != "false";
                 let target_ws = self.workspace_by_id(&target_project_id);
@@ -9028,10 +8342,7 @@ impl ChannelController {
                             "目标项目不存在或已移除",
                             c,
                         ),
-                        None => ChannelCardActionResult::toast(
-                            CardToastType::Error,
-                            "目标项目不存在或已移除",
-                        ),
+                        None => ChannelCardActionResult::error("目标项目不存在或已移除"),
                     };
                 };
                 if target_ws.online == Some(false) {
@@ -9045,7 +8356,7 @@ impl ChannelController {
                         Some(c) => {
                             ChannelCardActionResult::with_card(CardToastType::Warning, msg, c)
                         }
-                        None => ChannelCardActionResult::toast(CardToastType::Warning, msg),
+                        None => ChannelCardActionResult::warning(msg),
                     };
                 }
                 {
@@ -9055,10 +8366,7 @@ impl ChannelController {
                         .lock()
                         .expect("controller state mutex poisoned");
                     if !st.in_flight_promotes.insert(ref_item.task_id.clone()) {
-                        return ChannelCardActionResult::toast(
-                            CardToastType::Info,
-                            "正在转入项目中，请稍候…",
-                        );
+                        return ChannelCardActionResult::info("正在转入项目中，请稍候…");
                     }
                 }
                 let target_label = Self::workspace_label(&target_ws);
@@ -9196,7 +8504,7 @@ impl ChannelController {
                     None => None,
                 };
                 let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Info, "已取消转入");
+                    return ChannelCardActionResult::info("已取消转入");
                 };
                 ChannelCardActionResult::with_card(
                     CardToastType::Info,
@@ -9224,23 +8532,18 @@ impl ChannelController {
                 )
             }
             "close_task" => {
-                let task_id = str_val("taskId");
-                let pid = optional_project_id();
-                let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
-                let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
-                let state = match ref_item.as_ref() {
-                    Some(r) => self.read_task(r).await,
-                    None => None,
+                let (ref_item, ws, state) = match self
+                    .resolve_card_task(
+                        &str_val("taskId"),
+                        optional_project_id().as_deref(),
+                        true,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(res) => return *res,
                 };
-                let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
-                };
-                if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
-                }
                 let discard_worktree = str_val("discardWorktree") == "true";
                 let res = match self
                     .inner
@@ -9256,7 +8559,7 @@ impl ChannelController {
                 {
                     Ok(res) => res,
                     Err(err) => {
-                        return ChannelCardActionResult::toast(CardToastType::Error, err.message);
+                        return ChannelCardActionResult::error(err.message);
                     }
                 };
                 if same_task_ref(
@@ -9265,13 +8568,7 @@ impl ChannelController {
                 ) {
                     self.focus(None, None);
                 }
-                if normalize_task_ref_node_id(ws.node_id.as_deref()) == "local" {
-                    (self.inner.on_task_updated)(ChannelTaskUpdatedEvent {
-                        root: ref_item.root.clone(),
-                        id: ref_item.task_id.clone(),
-                        project_updated: false,
-                    });
-                }
+                self.notify_local_task_updated(&ws, &ref_item, false);
                 let summary = if res.worktree_cleaned == Some(true) {
                     "✅ 任务已关闭，并已清理 Worktree。"
                 } else {
@@ -9303,7 +8600,7 @@ impl ChannelController {
                     None => None,
                 };
                 let (Some(ref_item), Some(ws), Some(state)) = (ref_item, ws, state) else {
-                    return ChannelCardActionResult::toast(CardToastType::Info, "已取消关闭");
+                    return ChannelCardActionResult::info("已取消关闭");
                 };
                 let open_url = self.task_open_url(Some(&ws), &ref_item.task_id);
                 ChannelCardActionResult::with_card(
@@ -9327,10 +8624,10 @@ impl ChannelController {
                 let ref_item = self.resolve_task(&task_id, pid.as_deref()).await;
                 let ws = ref_item.as_ref().and_then(|r| self.workspace_of_ref(r));
                 let (Some(ref_item), Some(ws)) = (ref_item, ws) else {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                    return ChannelCardActionResult::error("找不到该任务");
                 };
                 if self.read_task(&ref_item).await.is_none() {
-                    return ChannelCardActionResult::toast(CardToastType::Error, "找不到该任务");
+                    return ChannelCardActionResult::error("找不到该任务");
                 }
                 let cancelled = self
                     .inner
@@ -9389,10 +8686,7 @@ impl ChannelController {
                     })
                     .unwrap_or_else(|| self.inner.general.clone());
                 if ws.online == Some(false) {
-                    return ChannelCardActionResult::toast(
-                        CardToastType::Warning,
-                        Self::offline_message(&ws),
-                    );
+                    return ChannelCardActionResult::warning(Self::offline_message(&ws));
                 }
                 let state = match ref_item.as_ref() {
                     Some(r) => self.read_task(r).await,
@@ -9492,10 +8786,7 @@ impl ChannelController {
                                 (resp, sum.to_string(), ElicitationResolvedStatus::Accepted)
                             }
                             Err(err_msg) => {
-                                return ChannelCardActionResult::toast(
-                                    CardToastType::Warning,
-                                    err_msg,
-                                );
+                                return ChannelCardActionResult::warning(err_msg);
                             }
                         }
                     }
@@ -9508,10 +8799,7 @@ impl ChannelController {
                             if !l.is_empty() { l } else { raw_value.clone() }
                         };
                         if field_key.is_empty() {
-                            return ChannelCardActionResult::toast(
-                                CardToastType::Error,
-                                "缺少字段标识",
-                            );
+                            return ChannelCardActionResult::error("缺少字段标识");
                         }
                         let target_field = item.fields.iter().find(|f| f.key == field_key);
                         let typed_value = if value_type == "boolean" {
@@ -9543,7 +8831,7 @@ impl ChannelController {
                     .resolve_elicitation(&ws, &item.run_id, &item.elicitation_id, response)
                     .await
                 {
-                    return ChannelCardActionResult::toast(CardToastType::Error, err.message);
+                    return ChannelCardActionResult::error(err.message);
                 }
 
                 let task_ref = Self::make_ref(&ws, &item.task_id);
@@ -9575,7 +8863,7 @@ impl ChannelController {
                     }),
                 )
             }
-            _ => ChannelCardActionResult::toast(CardToastType::Warning, "不支持的卡片操作"),
+            _ => ChannelCardActionResult::warning("不支持的卡片操作"),
         }
     }
 }

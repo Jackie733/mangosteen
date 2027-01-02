@@ -124,5 +124,5 @@ pub async fn run_cli_with_context<S: AsRef<str>>(
 
 /// Convenience helper for turning arbitrary errors into [`MangosteenError`].
 pub fn execution_error(message: impl Into<String>) -> MangosteenError {
-    MangosteenError::new(MangosteenErrorCode::ExecutionFailed, message)
+    MangosteenError::execution_failed(message)
 }

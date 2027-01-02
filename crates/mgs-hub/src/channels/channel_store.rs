@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_core::fs::{AtomicWriteOptions, atomic_write_json, create_dir_all_with_mode};
 use mgs_protocol::{HARNESS_IDS, HarnessId, ModelTarget, ReasoningEffort};
@@ -22,12 +21,7 @@ const MAX_SEEN: usize = 5_000;
 const MAX_TRACKED: usize = 500;
 pub const SEEN_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

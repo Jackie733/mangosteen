@@ -9,7 +9,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_protocol::{
     AgentAction, CompactionMode, MAX_RUN_TRACE_BYTES, RunBillingMode, RunCostSource,
@@ -28,12 +27,7 @@ const MAX_TRACKED_TOUCHED_FILES: usize = 120;
 const MAX_RECENT_COMMANDS: usize = 8;
 const PERSIST_FLUSH_THRESHOLD_BYTES: usize = 16 * 1024;
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 /// Pricing metadata source mirroring `ResolvedModelPriceSpec["source"]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

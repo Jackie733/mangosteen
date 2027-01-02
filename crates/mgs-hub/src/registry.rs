@@ -3,11 +3,12 @@
 //!
 //! Mirrors `src/hub/registry.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use mgs_core::fs::{
     AtomicWriteOptions, atomic_write_json, canonical_root, create_dir_all_with_mode,
@@ -17,8 +18,7 @@ use mgs_core::general_workspace::{is_general_workspace_path_in_hub, resolve_hub_
 use mgs_core::validate::is_safe_text_str;
 use mgs_protocol::{
     DEFAULT_OUTPUT_LANGUAGE, GENERAL_WORKSPACE_ID, MANGOSTEEN_DIR, MangosteenError,
-    MangosteenErrorCode, MangosteenResult, OutputLanguage, RunBillingMode,
-    normalize_output_language,
+    MangosteenResult, OutputLanguage, RunBillingMode, normalize_output_language,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -113,19 +113,11 @@ pub fn hub_log_path_in_hub(hub_dir: &Path) -> PathBuf {
 
 fn ensure_hub_dir_in(hub_dir: &Path) -> MangosteenResult<()> {
     create_dir_all_with_mode(hub_dir, 0o700).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建 Hub 目录失败 {}: {err}", hub_dir.display()),
-        )
+        MangosteenError::execution_failed(format!("创建 Hub 目录失败 {}: {err}", hub_dir.display()))
     })
 }
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 fn project_id_for_root(canonical: &str) -> String {
     static NON_SLUG_RE: LazyLock<Regex> =
@@ -424,13 +416,13 @@ fn normalize_observability_config_value(raw: Option<&Value>) -> Option<HubObserv
 fn read_hub_config_entry_in(hub_dir: &Path) -> HubConfigCacheEntry {
     let file_path = hub_config_path_in_hub(hub_dir);
     let Ok(st) = fs::symlink_metadata(&file_path) else {
-        let mut guard = HUB_CONFIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = HUB_CONFIG_CACHE.lock_or_recover();
         *guard = None;
         return build_cache_entry(file_path, String::new(), default_hub_config());
     };
     let sig = file_stat_sig(&st);
     {
-        let guard = HUB_CONFIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = HUB_CONFIG_CACHE.lock_or_recover();
         if let Some(entry) = guard.as_ref()
             && entry.file_path == file_path
             && entry.sig == sig
@@ -440,13 +432,13 @@ fn read_hub_config_entry_in(hub_dir: &Path) -> HubConfigCacheEntry {
     }
 
     let Ok(raw) = read_json_strict::<Value>(&file_path, 256 * 1024) else {
-        let mut guard = HUB_CONFIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = HUB_CONFIG_CACHE.lock_or_recover();
         *guard = None;
         return build_cache_entry(file_path, String::new(), default_hub_config());
     };
 
     let Some(raw_obj) = raw.as_object() else {
-        let mut guard = HUB_CONFIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = HUB_CONFIG_CACHE.lock_or_recover();
         *guard = None;
         return build_cache_entry(file_path, String::new(), default_hub_config());
     };
@@ -550,7 +542,7 @@ fn read_hub_config_entry_in(hub_dir: &Path) -> HubConfigCacheEntry {
     };
 
     let entry = build_cache_entry(file_path, sig, config);
-    let mut guard = HUB_CONFIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = HUB_CONFIG_CACHE.lock_or_recover();
     *guard = Some(entry.clone());
     entry
 }
@@ -602,7 +594,7 @@ pub fn write_hub_config_in_hub(hub_dir: &Path, config: &HubConfig) -> Mangosteen
     ensure_hub_dir_in(hub_dir)?;
     let file_path = hub_config_path_in_hub(hub_dir);
     atomic_write_json(&file_path, config, AtomicWriteOptions::default())?;
-    let mut guard = HUB_CONFIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = HUB_CONFIG_CACHE.lock_or_recover();
     if let Ok(st) = fs::symlink_metadata(&file_path) {
         let sig = file_stat_sig(&st);
         *guard = Some(build_cache_entry(file_path, sig, config.clone()));
@@ -638,8 +630,7 @@ pub fn register_hub_project_in_hub(
 ) -> MangosteenResult<RegisterHubProjectResult> {
     let base_path = canonical_root(root)?;
     if is_general_workspace_path_in_hub(hub_dir, &base_path) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "不能将内置通用会话目录注册为普通项目",
         ));
     }
@@ -725,10 +716,9 @@ pub fn set_active_hub_project_in_hub(
 ) -> MangosteenResult<RegisterHubProjectResult> {
     let mut config = read_hub_config_in_hub(hub_dir);
     let Some(found) = config.projects.iter_mut().find(|p| p.id == project_id) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未在 Hub 中注册该项目: {project_id}"),
-        ));
+        return Err(MangosteenError::not_found(format!(
+            "未在 Hub 中注册该项目: {project_id}"
+        )));
     };
     found.last_opened_at = now_millis();
     let project = found.clone();
@@ -756,10 +746,9 @@ pub fn set_active_remote_project_in_hub(
     scoped_project_id: &str,
 ) -> MangosteenResult<HubConfig> {
     if !parse_scoped_project_id(scoped_project_id).is_remote {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效的远端项目 ID: {scoped_project_id}"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "无效的远端项目 ID: {scoped_project_id}"
+        )));
     }
     let mut config = read_hub_config_in_hub(hub_dir);
     config.active_project_id = Some(scoped_project_id.to_string());
@@ -818,21 +807,17 @@ pub fn update_hub_project_in_hub(
 ) -> MangosteenResult<UpdateHubProjectResult> {
     let mut config = read_hub_config_in_hub(hub_dir);
     let Some(idx) = config.projects.iter().position(|p| p.id == project_id) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未找到已注册的项目: {project_id}"),
-        ));
+        return Err(MangosteenError::not_found(format!(
+            "未找到已注册的项目: {project_id}"
+        )));
     };
     let previous_root = config.projects[idx].root.clone();
 
     if let Some(name) = patch.name {
         let clean = name.trim();
         if !is_safe_text_str(clean, 200, false) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "项目名称无效或过长",
-            )
-            .with_detail("messageKey", json!("projectManage.errInvalidName")));
+            return Err(MangosteenError::invalid_input("项目名称无效或过长")
+                .with_detail("messageKey", json!("projectManage.errInvalidName")));
         }
         config.projects[idx].name = clean.to_string();
     }
@@ -840,8 +825,7 @@ pub fn update_hub_project_in_hub(
     if let Some(raw_root) = patch.root {
         let next_root_path = canonical_root(Path::new(raw_root.trim()))?;
         if is_general_workspace_path_in_hub(hub_dir, &next_root_path) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "不能将项目目录修改为内置通用会话目录",
             ));
         }
@@ -851,10 +835,9 @@ pub fn update_hub_project_in_hub(
             .iter()
             .any(|p| p.id != project_id && p.root == next_root)
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("该项目目录已在 Hub 中注册: {next_root}"),
-            )
+            return Err(MangosteenError::invalid_input(format!(
+                "该项目目录已在 Hub 中注册: {next_root}"
+            ))
             .with_detail("messageKey", json!("projectManage.errDuplicatePath"))
             .with_detail("messageParams", json!({ "path": next_root })));
         }
@@ -947,16 +930,14 @@ pub fn update_hub_feishu_config_in_hub(
     if let Some(app_id) = next.app_id.as_deref()
         && !is_valid_feishu_app_id(app_id)
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "App ID 格式不正确，应以 cli_ 开头",
         ));
     }
     if let Some(open_id) = next.open_id.as_deref()
         && !is_valid_feishu_open_id(open_id)
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "open_id 格式不正确，应以 ou_ 开头",
         ));
     }
@@ -1092,10 +1073,7 @@ pub fn browse_directory(target_path: Option<&str>) -> MangosteenResult<BrowseDir
     let is_mgs = |dir: &Path| dir.join(MANGOSTEEN_DIR).join("project.json").exists();
 
     let dirents = fs::read_dir(&current).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            format!("无法读取目录 {}: {err}", current.display()),
-        )
+        MangosteenError::invalid_path(format!("无法读取目录 {}: {err}", current.display()))
     })?;
 
     let mut entries = Vec::new();

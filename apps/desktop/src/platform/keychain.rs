@@ -3,6 +3,7 @@
 //!
 //! Full port of `apps/desktop/src-tauri/src/keychain.rs`.
 
+use mgs_protocol::RwLockExt;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,19 +29,12 @@ fn cache_key(config_dir: &Path, profile_id: &str) -> PasswordCacheKey {
 
 fn cache_get(config_dir: &Path, profile_id: &str) -> Option<Option<String>> {
     let key = cache_key(config_dir, profile_id);
-    password_cache()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
+    password_cache().read_or_recover().get(&key).cloned()
 }
 
 fn cache_set(config_dir: &Path, profile_id: &str, value: Option<String>) {
     let key = cache_key(config_dir, profile_id);
-    password_cache()
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, value);
+    password_cache().write_or_recover().insert(key, value);
 }
 
 fn safe_secret_filename(profile_id: &str) -> Result<String, String> {
@@ -168,7 +162,7 @@ where
     }
     let loaded = load_hub_password_with_reader(config_dir, profile_id, read_keychain);
     let key = cache_key(config_dir, profile_id);
-    let mut cache = password_cache().write().unwrap_or_else(|e| e.into_inner());
+    let mut cache = password_cache().write_or_recover();
     cache.entry(key).or_insert(loaded).clone()
 }
 
@@ -285,7 +279,7 @@ impl MemorySecretStore {
     /// Number of non-empty secrets currently held in memory.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.entries.read_or_recover().len()
     }
 
     #[must_use]
@@ -304,7 +298,7 @@ impl SecretStore for MemorySecretStore {
         let _ = safe_secret_filename(profile_id)?;
         let trimmed = password.trim();
         let key = (config_dir.to_path_buf(), profile_id.to_string());
-        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.entries.write_or_recover();
         if trimmed.is_empty() {
             guard.remove(&key);
         } else {
@@ -316,20 +310,13 @@ impl SecretStore for MemorySecretStore {
     fn load_hub_password(&self, config_dir: &Path, profile_id: &str) -> Option<String> {
         let _ = safe_secret_filename(profile_id).ok()?;
         let key = (config_dir.to_path_buf(), profile_id.to_string());
-        self.entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
+        self.entries.read_or_recover().get(&key).cloned()
     }
 
     fn delete_hub_password(&self, config_dir: &Path, profile_id: &str) -> Result<(), String> {
         let _ = safe_secret_filename(profile_id)?;
         let key = (config_dir.to_path_buf(), profile_id.to_string());
-        self.entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+        self.entries.write_or_recover().remove(&key);
         Ok(())
     }
 }

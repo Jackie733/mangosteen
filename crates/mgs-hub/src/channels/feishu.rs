@@ -8,11 +8,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use mgs_core::fs::{AtomicWriteOptions, atomic_write_file, create_dir_all_with_mode};
-use mgs_protocol::{MAX_ATTACHMENT_BYTES, MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MAX_ATTACHMENT_BYTES, MangosteenError, MangosteenResult};
 use rand::Rng;
 use regex::Regex;
 use reqwest::multipart::{Form, Part};
@@ -50,12 +50,7 @@ const FEISHU_TOKEN_INVALID_CODES: &[i64] = &[99_991_661, 99_991_663, 99_991_668]
 static MENU_COMMAND_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/[A-Za-z0-9_-]{1,32}$").expect("valid menu command regex"));
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 fn sanitize_feishu_msg(raw: &str) -> String {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -210,10 +205,7 @@ pub fn write_feishu_secret_in_hub(hub_dir: &Path, secret: &str) -> MangosteenRes
     let file_path = feishu_secret_path_in_hub(hub_dir);
     if let Some(parent) = file_path.parent() {
         create_dir_all_with_mode(parent, 0o700).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建飞书密钥目录失败：{err}"),
-            )
+            MangosteenError::execution_failed(format!("创建飞书密钥目录失败：{err}"))
         })?;
     }
     atomic_write_file(
@@ -652,10 +644,7 @@ impl FeishuOpenApiClient {
             .timeout(options.http_timeout)
             .build()
             .map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("初始化飞书 HTTP 客户端失败：{err}"),
-                )
+                MangosteenError::execution_failed(format!("初始化飞书 HTTP 客户端失败：{err}"))
             })?;
         Ok(Self {
             config,
@@ -839,6 +828,35 @@ impl FeishuOpenApiClient {
             .is_some_and(|c| FEISHU_TOKEN_INVALID_CODES.contains(&c))
     }
 
+    async fn send_authed_json<T: serde::de::DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        body: &Value,
+    ) -> Result<Option<T>, FeishuSendError> {
+        for attempt in 0..2 {
+            let token = self.get_tenant_access_token().await?;
+            let resp = self
+                .http
+                .request(method.clone(), url)
+                .bearer_auth(&token)
+                .json(body)
+                .send()
+                .await
+                .map_err(|err| {
+                    FeishuSendError::with_status(None, None, Some(format!("network error: {err}")))
+                })?;
+            match Self::parse_api_response::<T>(resp).await {
+                Ok(data) => return Ok(data),
+                Err(err) if attempt == 0 && Self::is_invalid_token_error(&err) => {
+                    self.invalidate_tenant_token().await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("loop returns on second attempt")
+    }
+
     /// `POST /open-apis/im/v1/messages?receive_id_type={receive_id_type}`
     pub async fn create_message(
         &self,
@@ -862,27 +880,10 @@ impl FeishuOpenApiClient {
             "{}/open-apis/im/v1/messages?receive_id_type={receive_id_type}",
             self.base_url
         );
-        for attempt in 0..2 {
-            let token = self.get_tenant_access_token().await?;
-            let resp = self
-                .http
-                .post(&url)
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|err| {
-                    FeishuSendError::with_status(None, None, Some(format!("network error: {err}")))
-                })?;
-            match Self::parse_api_response::<MessageIdData>(resp).await {
-                Ok(data) => return Ok(data.and_then(|d| d.message_id)),
-                Err(err) if attempt == 0 && Self::is_invalid_token_error(&err) => {
-                    self.invalidate_tenant_token().await;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        unreachable!("loop returns on second attempt")
+        Ok(self
+            .send_authed_json::<MessageIdData>(reqwest::Method::POST, &url, &body)
+            .await?
+            .and_then(|d| d.message_id))
     }
 
     /// `POST /open-apis/im/v1/messages/{message_id}/reply`
@@ -906,27 +907,10 @@ impl FeishuOpenApiClient {
             "{}/open-apis/im/v1/messages/{message_id}/reply",
             self.base_url
         );
-        for attempt in 0..2 {
-            let token = self.get_tenant_access_token().await?;
-            let resp = self
-                .http
-                .post(&url)
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|err| {
-                    FeishuSendError::with_status(None, None, Some(format!("network error: {err}")))
-                })?;
-            match Self::parse_api_response::<MessageIdData>(resp).await {
-                Ok(data) => return Ok(data.and_then(|d| d.message_id)),
-                Err(err) if attempt == 0 && Self::is_invalid_token_error(&err) => {
-                    self.invalidate_tenant_token().await;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        unreachable!("loop returns on second attempt")
+        Ok(self
+            .send_authed_json::<MessageIdData>(reqwest::Method::POST, &url, &body)
+            .await?
+            .and_then(|d| d.message_id))
     }
 
     /// `PATCH /open-apis/im/v1/messages/{message_id}`
@@ -937,27 +921,9 @@ impl FeishuOpenApiClient {
     ) -> Result<(), FeishuSendError> {
         let body = json!({ "content": content });
         let url = format!("{}/open-apis/im/v1/messages/{message_id}", self.base_url);
-        for attempt in 0..2 {
-            let token = self.get_tenant_access_token().await?;
-            let resp = self
-                .http
-                .patch(&url)
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|err| {
-                    FeishuSendError::with_status(None, None, Some(format!("network error: {err}")))
-                })?;
-            match Self::parse_api_response::<Value>(resp).await {
-                Ok(_) => return Ok(()),
-                Err(err) if attempt == 0 && Self::is_invalid_token_error(&err) => {
-                    self.invalidate_tenant_token().await;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        unreachable!("loop returns on second attempt")
+        self.send_authed_json::<Value>(reqwest::Method::PATCH, &url, &body)
+            .await?;
+        Ok(())
     }
 
     /// `POST /open-apis/im/v1/messages/{message_id}/reactions`
@@ -973,27 +939,10 @@ impl FeishuOpenApiClient {
             "{}/open-apis/im/v1/messages/{message_id}/reactions",
             self.base_url
         );
-        for attempt in 0..2 {
-            let token = self.get_tenant_access_token().await?;
-            let resp = self
-                .http
-                .post(&url)
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|err| {
-                    FeishuSendError::with_status(None, None, Some(format!("network error: {err}")))
-                })?;
-            match Self::parse_api_response::<ReactionIdData>(resp).await {
-                Ok(data) => return Ok(data.and_then(|d| d.reaction_id)),
-                Err(err) if attempt == 0 && Self::is_invalid_token_error(&err) => {
-                    self.invalidate_tenant_token().await;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        unreachable!("loop returns on second attempt")
+        Ok(self
+            .send_authed_json::<ReactionIdData>(reqwest::Method::POST, &url, &body)
+            .await?
+            .and_then(|d| d.reaction_id))
     }
 
     /// `GET /open-apis/im/v1/messages/{message_id}/resources/{file_key}?type={resource_type}`
@@ -1013,9 +962,7 @@ impl FeishuOpenApiClient {
         for attempt in 0..2 {
             let token = self.get_tenant_access_token().await.map_err(|err| {
                 let detail = format_feishu_api_error(&err);
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!(
+                MangosteenError::execution_failed(format!(
                         "飞书附件下载失败{}，请确认应用已开通 im:message:readonly（或 im:message）权限并发布版本",
                         if detail.is_empty() {
                             String::new()
@@ -1032,9 +979,7 @@ impl FeishuOpenApiClient {
                 .send()
                 .await
                 .map_err(|_| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        "飞书附件下载失败，请确认应用已开通 im:message:readonly（或 im:message）权限并发布版本",
+                    MangosteenError::execution_failed("飞书附件下载失败，请确认应用已开通 im:message:readonly（或 im:message）权限并发布版本",
                     )
                 })?;
             let status = resp.status();
@@ -1053,29 +998,22 @@ impl FeishuOpenApiClient {
                 }
                 let detail = detail_parts.join(" / ");
                 tracing::warn!("飞书附件下载失败（{detail}）");
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!(
-                        "飞书附件下载失败（{detail}），请确认应用已开通 im:message:readonly（或 im:message）权限并发布版本"
-                    ),
-                ));
+                return Err(MangosteenError::execution_failed(format!(
+                    "飞书附件下载失败（{detail}），请确认应用已开通 im:message:readonly（或 im:message）权限并发布版本"
+                )));
             }
 
             let mut out = Vec::new();
             let mut stream = resp.bytes_stream();
             while let Some(chunk_res) = stream.next().await {
                 let chunk = chunk_res.map_err(|_| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        "飞书附件下载中断，请稍后重试",
-                    )
+                    MangosteenError::execution_failed("飞书附件下载中断，请稍后重试")
                 })?;
                 if out.len().saturating_add(chunk.len()) > max_bytes {
                     let mb = (max_bytes as f64 / (1024.0 * 1024.0)).round() as usize;
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::PayloadTooLarge,
-                        format!("附件超过单文件 {mb}MB 上限"),
-                    ));
+                    return Err(MangosteenError::payload_too_large(format!(
+                        "附件超过单文件 {mb}MB 上限"
+                    )));
                 }
                 out.extend_from_slice(&chunk);
             }
@@ -1685,10 +1623,7 @@ impl ChannelTransport for FeishuTransport {
                             .send_raw("text", &text_content, fallback_uuid.as_deref())
                             .await
                             .map_err(|e| {
-                                MangosteenError::new(
-                                    MangosteenErrorCode::ExecutionFailed,
-                                    format_feishu_api_error(&e),
-                                )
+                                MangosteenError::execution_failed(format_feishu_api_error(&e))
                             });
                     }
                 }
@@ -1697,12 +1632,7 @@ impl ChannelTransport for FeishuTransport {
                 serde_json::to_string(&json!({ "text": message.text })).unwrap_or_default();
             self.send_raw("text", &text_content, uuid_opt)
                 .await
-                .map_err(|e| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        format_feishu_api_error(&e),
-                    )
-                })
+                .map_err(|e| MangosteenError::execution_failed(format_feishu_api_error(&e)))
         })
     }
 

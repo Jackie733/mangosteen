@@ -10,7 +10,6 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_core::attachments::{discard_staged_attachments_in_hub, stage_upload_in_hub};
 use mgs_core::engine::{
@@ -68,12 +67,7 @@ use crate::event_bus::{RuntimeEventBus, RuntimeEventFilter, RuntimeEventSource};
 use crate::hub_api::FeishuChannelService;
 use crate::project_api::shared::{BroadcastUiFn, EnsureWatcherFn};
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 fn is_remote_ws(ws: &ChannelWorkspace) -> bool {
     ws.node_id
@@ -209,22 +203,16 @@ impl HubChannelWorkspaceBackend {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| LOCAL_NODE_ID.to_string());
         let Some(tunnel) = self.node_tunnel.as_ref() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NodeOffline,
-                format!(
-                    "设备「{}」当前离线，开机重连后可继续操作",
-                    ws.node_name.as_deref().unwrap_or(&node_id)
-                ),
-            ));
+            return Err(MangosteenError::node_offline(format!(
+                "设备「{}」当前离线，开机重连后可继续操作",
+                ws.node_name.as_deref().unwrap_or(&node_id)
+            )));
         };
         if !tunnel.is_node_online(&node_id) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NodeOffline,
-                format!(
-                    "设备「{}」当前离线，开机重连后可继续操作",
-                    ws.node_name.as_deref().unwrap_or(&node_id)
-                ),
-            ));
+            return Err(MangosteenError::node_offline(format!(
+                "设备「{}」当前离线，开机重连后可继续操作",
+                ws.node_name.as_deref().unwrap_or(&node_id)
+            )));
         }
         Ok((Arc::clone(tunnel), node_id))
     }
@@ -453,9 +441,9 @@ impl ChannelWorkspaceBackend for HubChannelWorkspaceBackend {
             let res: DetailResponse = tunnel
                 .request_json(&node_id, "POST", &path, Some(&body), None)
                 .await?;
-            res.detail.map(|d| d.state.id).ok_or_else(|| {
-                MangosteenError::new(MangosteenErrorCode::ExecutionFailed, "远端未返回任务详情")
-            })
+            res.detail
+                .map(|d| d.state.id)
+                .ok_or_else(|| MangosteenError::execution_failed("远端未返回任务详情"))
         })
     }
 
@@ -549,10 +537,7 @@ impl ChannelWorkspaceBackend for HubChannelWorkspaceBackend {
                         .and_then(|v| v.pointer("/error/message"))
                         .and_then(Value::as_str)
                         .unwrap_or("远端附件上传失败");
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        msg,
-                    ));
+                    return Err(MangosteenError::execution_failed(msg));
                 }
                 staged_attachment_ids = atts
                     .expect("checked")
@@ -1709,17 +1694,11 @@ impl FeishuChannelService for FeishuManagerServiceAdapter {
     ) -> Pin<Box<dyn Future<Output = MangosteenResult<Value>> + Send + 'a>> {
         Box::pin(async move {
             let input: FeishuSettingsUpdate = serde_json::from_value(patch).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("飞书配置参数格式无效: {err}"),
-                )
+                MangosteenError::invalid_input(format!("飞书配置参数格式无效: {err}"))
             })?;
             let view = self.manager.update(input).await?;
             serde_json::to_value(view).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("序列化飞书配置失败: {err}"),
-                )
+                MangosteenError::execution_failed(format!("序列化飞书配置失败: {err}"))
             })
         })
     }

@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use mgs_protocol::{
-    GENERAL_WORKSPACE_NAME, MangosteenError, MangosteenErrorCode, MangosteenResult, PrivacyMode,
-    ProjectChecksConfig, ProjectMetadata, ProjectWorktreeConfig, SCHEMA_VERSION, WorkspaceKind,
+    GENERAL_WORKSPACE_NAME, MangosteenError, MangosteenResult, PrivacyMode, ProjectChecksConfig,
+    ProjectMetadata, ProjectWorktreeConfig, SCHEMA_VERSION, WorkspaceKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -114,19 +114,12 @@ pub fn ensure_general_task_scratch_dir_in_hub(
     assert_task_id(task_id)?;
     let scratch_root = general_scratch_root_in_hub(hub_dir);
     create_dir_all_with_mode(&scratch_root, 0o700).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建临时沙箱根目录失败: {err}"),
-        )
+        MangosteenError::execution_failed(format!("创建临时沙箱根目录失败: {err}"))
     })?;
     let canon_root = canonical_root(&scratch_root)?;
     let dir = resolve_safe_path(&canon_root, &[task_id])?;
-    create_dir_all_with_mode(&dir, 0o700).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建任务临时目录失败: {err}"),
-        )
-    })?;
+    create_dir_all_with_mode(&dir, 0o700)
+        .map_err(|err| MangosteenError::execution_failed(format!("创建任务临时目录失败: {err}")))?;
     canonical_root(&dir)
 }
 
@@ -227,12 +220,7 @@ pub struct InitializedGeneralWorkspace {
     pub project: ProjectMetadata,
 }
 
-fn now_millis_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis_i64;
 
 /// Lazily and idempotently initializes `<hubDir>/general/.mangosteen/project.json`
 /// for the built-in non-project general conversation workspace.
@@ -245,12 +233,8 @@ pub fn ensure_general_workspace_initialized_sync_in_hub(
     hub_dir: &Path,
 ) -> MangosteenResult<InitializedGeneralWorkspace> {
     let dir = general_workspace_root_in_hub(hub_dir);
-    create_dir_all_with_mode(&dir, 0o700).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建通用会话目录失败: {err}"),
-        )
-    })?;
+    create_dir_all_with_mode(&dir, 0o700)
+        .map_err(|err| MangosteenError::execution_failed(format!("创建通用会话目录失败: {err}")))?;
     let base = canonical_root(&dir)?;
     let meta_path = project_meta_path(&base)?;
     let meta_exists = meta_path.exists();
@@ -265,24 +249,18 @@ pub fn ensure_general_workspace_initialized_sync_in_hub(
                 project: proj,
             });
         }
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::Conflict,
-            format!(
-                "目录 {} 已包含普通 Mangosteen 项目「{}」({})，拒绝覆写为内置通用会话空间",
-                base.display(),
-                proj.name,
-                proj.project_id
-            ),
-        ));
+        return Err(MangosteenError::conflict(format!(
+            "目录 {} 已包含普通 Mangosteen 项目「{}」({})，拒绝覆写为内置通用会话空间",
+            base.display(),
+            proj.name,
+            proj.project_id
+        )));
     }
     if meta_exists {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::Conflict,
-            format!(
-                "目录 {} 已存在非通用会话的 .mangosteen/project.json，拒绝覆写为内置通用会话空间",
-                base.display()
-            ),
-        ));
+        return Err(MangosteenError::conflict(format!(
+            "目录 {} 已存在非通用会话的 .mangosteen/project.json，拒绝覆写为内置通用会话空间",
+            base.display()
+        )));
     }
     let now = now_millis_i64();
     let project = write_project_meta(
@@ -353,33 +331,23 @@ pub fn resolve_validated_task_scratch_dir_in_hub(
         Ok(st) => st,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("无法读取临时目录元数据: {err}"),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "无法读取临时目录元数据: {err}"
+            )));
         }
     };
     if st.file_type().is_symlink() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::SymlinkNotAllowed,
+        return Err(MangosteenError::symlink_not_allowed(
             "禁止读取符号链接临时目录",
         ));
     }
     if !st.is_dir() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            "临时文件目录路径不是目录",
-        ));
+        return Err(MangosteenError::invalid_path("临时文件目录路径不是目录"));
     }
-    let real_task_dir = canonicalize_clean(&safe_task_dir).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            format!("无法解析临时目录路径: {err}"),
-        )
-    })?;
+    let real_task_dir = canonicalize_clean(&safe_task_dir)
+        .map_err(|err| MangosteenError::invalid_path(format!("无法解析临时目录路径: {err}")))?;
     if real_task_dir != safe_task_dir || !real_task_dir.starts_with(&canonical_scratch_base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::SymlinkNotAllowed,
+        return Err(MangosteenError::symlink_not_allowed(
             "临时文件目录越出受控沙箱根目录",
         ));
     }
@@ -559,58 +527,33 @@ pub fn read_general_task_scratch_file_in_hub(
     assert_task_id(task_id)?;
     let clean_rel = rel_path.trim().trim_start_matches('/');
     if clean_rel.is_empty() || clean_rel.contains('\0') {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "无效的文件路径",
-        ));
+        return Err(MangosteenError::invalid_input("无效的文件路径"));
     }
     let Some(root) = resolve_validated_task_scratch_dir_in_hub(hub_dir, task_id)? else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前会话暂无临时文件",
-        ));
+        return Err(MangosteenError::not_found("当前会话暂无临时文件"));
     };
     let segments: Vec<&str> = clean_rel.split('/').filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "无效的文件路径",
-        ));
+        return Err(MangosteenError::invalid_input("无效的文件路径"));
     }
     let abs_file = resolve_safe_path(&root, &segments)?;
-    let st = fs::symlink_metadata(&abs_file).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未找到文件: {clean_rel}"),
-        )
-    })?;
+    let st = fs::symlink_metadata(&abs_file)
+        .map_err(|_| MangosteenError::not_found(format!("未找到文件: {clean_rel}")))?;
     if st.file_type().is_symlink() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::SymlinkNotAllowed,
-            "禁止读取符号链接文件",
-        ));
+        return Err(MangosteenError::symlink_not_allowed("禁止读取符号链接文件"));
     }
     if !st.is_file() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "目标路径不是普通文件",
-        ));
+        return Err(MangosteenError::invalid_input("目标路径不是普通文件"));
     }
-    let real_file = canonicalize_clean(&abs_file).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未找到文件: {clean_rel}"),
-        )
-    })?;
+    let real_file = canonicalize_clean(&abs_file)
+        .map_err(|_| MangosteenError::not_found(format!("未找到文件: {clean_rel}")))?;
     if !real_file.starts_with(&root) || real_file == root {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::SymlinkNotAllowed,
+        return Err(MangosteenError::symlink_not_allowed(
             "目标文件越出受控沙箱目录",
         ));
     }
     if st.len() > MAX_SCRATCH_DOWNLOAD_BYTES {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::PayloadTooLarge,
+        return Err(MangosteenError::payload_too_large(
             "文件超过 20 MB 读取上限",
         ));
     }
@@ -633,29 +576,18 @@ pub fn read_general_task_scratch_file_in_hub(
     let wants_raw = opts.download || opts.raw;
     let mut truncated = false;
     let bytes = if !wants_raw && is_text && st.len() > MAX_SCRATCH_TEXT_PREVIEW_BYTES as u64 {
-        let mut f = File::open(&abs_file).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("读取临时文件失败: {err}"),
-            )
-        })?;
+        let mut f = File::open(&abs_file)
+            .map_err(|err| MangosteenError::execution_failed(format!("读取临时文件失败: {err}")))?;
         let mut buf = vec![0u8; MAX_SCRATCH_TEXT_PREVIEW_BYTES];
-        let n = f.read(&mut buf).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("读取临时文件失败: {err}"),
-            )
-        })?;
+        let n = f
+            .read(&mut buf)
+            .map_err(|err| MangosteenError::execution_failed(format!("读取临时文件失败: {err}")))?;
         buf.truncate(n);
         truncated = true;
         buf
     } else {
-        fs::read(&abs_file).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("读取临时文件失败: {err}"),
-            )
-        })?
+        fs::read(&abs_file)
+            .map_err(|err| MangosteenError::execution_failed(format!("读取临时文件失败: {err}")))?
     };
 
     let safe_ascii_raw: String = name

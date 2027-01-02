@@ -8,6 +8,7 @@ pub mod feishu_channel;
 pub mod hub_api;
 pub mod mobile;
 pub mod project_api;
+pub mod runtime_stack;
 pub mod server;
 pub mod web_assets;
 
@@ -48,6 +49,7 @@ pub use project_api::{
     build_local_project_snapshot, error_response, handle_project_api, http_status_for_error,
     json_response, parse_json_body, read_string_array,
 };
+pub use runtime_stack::{CoreHubComponents, CoreHubComponentsOptions, enrich_elicitation_root};
 pub use server::{
     BuiltHubServer, HubServerConfig, HubServerDeps, HubServerHandle, HubServerState,
     create_hub_server, resolve_terminal_target_node, start_hub_server,

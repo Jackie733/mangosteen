@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -201,12 +200,7 @@ pub struct DesktopConfig {
     pub default_model_id: Option<String>,
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms_u64 as now_ms;
 
 /// Computes a stable, process-independent 12-hex-char hash (FNV-1a 64-bit) of `profile_id`
 /// for deterministic `*.localhost` subdomain assignment across desktop restarts.

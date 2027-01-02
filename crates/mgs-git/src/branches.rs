@@ -2,6 +2,7 @@
 //!
 //! Mirrors `src/core/git/branches.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -181,10 +182,9 @@ pub async fn push_branch_to_remote(
     let safe_branch = validate_git_branch_name(branch_name)?;
     let remote_url = get_git_remote_url(&base, &safe_remote).await?;
     if remote_url.is_none() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("未配置远程仓库 {safe_remote}，无法执行推送"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "未配置远程仓库 {safe_remote}，无法执行推送"
+        )));
     }
 
     let pinned_commit = options
@@ -195,10 +195,9 @@ pub async fn push_branch_to_remote(
     if let Some(commit) = pinned_commit
         && !is_valid_oid(commit)
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效的提交哈希: {commit}"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "无效的提交哈希: {commit}"
+        )));
     }
 
     let refspec = match pinned_commit {
@@ -323,10 +322,9 @@ pub async fn list_git_worktrees(
         Ok(r) => r,
         Err(err) => {
             if strict {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("无法读取 Git Worktree 拓扑状态：{err}"),
-                ));
+                return Err(MangosteenError::execution_failed(format!(
+                    "无法读取 Git Worktree 拓扑状态：{err}"
+                )));
             }
             return Ok(Vec::new());
         }
@@ -342,17 +340,14 @@ pub async fn list_git_worktrees(
                 stdout.trim()
             };
             let (detail, _) = sanitize_output(raw, 400);
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!(
-                    "无法读取 Git Worktree 拓扑状态{}",
-                    if detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!("：{detail}")
-                    }
-                ),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "无法读取 Git Worktree 拓扑状态{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!("：{detail}")
+                }
+            )));
         }
         return Ok(Vec::new());
     }
@@ -837,8 +832,7 @@ pub async fn fetch_project_branches(
 ) -> MangosteenResult<ProjectBranchesResponse> {
     let base = canonical_root(project_root)?;
     if is_general_workspace(&base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码仓库，不支持刷新远端分支",
         ));
     }
@@ -851,9 +845,7 @@ pub async fn fetch_project_branches(
     let key = format!("{}\0{safe_remote}", base.display());
 
     let (tx_opt, mut rx) = {
-        let mut guard = in_flight_fetches()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = in_flight_fetches().lock_or_recover();
         if let Some(existing) = guard.get(&key) {
             (None, existing.clone())
         } else {
@@ -867,10 +859,9 @@ pub async fn fetch_project_branches(
         let result = async {
             let remote_url = get_git_remote_url(&base, &safe_remote).await?;
             if remote_url.is_none() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("未配置远程仓库 {safe_remote}，无法刷新远端分支"),
-                ));
+                return Err(MangosteenError::invalid_input(format!(
+                    "未配置远程仓库 {safe_remote}，无法刷新远端分支"
+                )));
             }
             let res = exec_git(
                 &base,
@@ -880,31 +871,12 @@ pub async fn fetch_project_branches(
                 None,
             )
             .await
-            .map_err(|e| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("刷新远端分支失败: {e}"),
-                )
-            })?;
+            .map_err(|e| MangosteenError::execution_failed(format!("刷新远端分支失败: {e}")))?;
             if res.code != 0 {
-                let stderr = res.stderr_lossy();
-                let stdout = res.stdout_lossy();
-                let raw = if !stderr.trim().is_empty() {
-                    stderr.trim()
-                } else {
-                    stdout.trim()
-                };
-                let (msg, _) = sanitize_output(raw, 500);
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!(
-                        "刷新远端分支失败: {}",
-                        if msg.is_empty() {
-                            "git fetch 返回非零"
-                        } else {
-                            &msg
-                        }
-                    ),
+                return Err(git_cmd_error(
+                    &res,
+                    "刷新远端分支失败",
+                    "git fetch 返回非零",
                 ));
             }
             list_project_branches(
@@ -920,10 +892,7 @@ pub async fn fetch_project_branches(
 
         let shared = Arc::new(result.clone());
         let _ = tx.send(Some(shared));
-        in_flight_fetches()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+        in_flight_fetches().lock_or_recover().remove(&key);
         return result;
     }
 
@@ -965,15 +934,13 @@ pub async fn create_local_branch_from_ref(
 ) -> MangosteenResult<CreateLocalBranchResult> {
     let base = canonical_root(project_root)?;
     if is_general_workspace(&base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码仓库，无法新建分支",
         ));
     }
     let safe_new_branch = validate_git_branch_name(&input.new_branch)?;
     if safe_new_branch.starts_with("task/") {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "分支名不能以保留前缀 task/ 开头",
         ));
     }
@@ -998,10 +965,9 @@ pub async fn create_local_branch_from_ref(
                 exec_git_default(&base, &["rev-parse", "--verify", &new_ref]).await
                 && exists_res.code == 0
             {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::RevisionConflict,
-                    format!("本地分支 {safe_new_branch} 已存在"),
-                ));
+                return Err(MangosteenError::revision_conflict(format!(
+                    "本地分支 {safe_new_branch} 已存在"
+                )));
             }
 
             let start_ref = match source {
@@ -1009,10 +975,9 @@ pub async fn create_local_branch_from_ref(
                 BranchRefSource::Local => format!("refs/heads/{safe_from_branch}"),
             };
             let Some(start_oid) = rev_parse_commit(&base, &start_ref).await else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NotFound,
-                    format!("未找到起点分支引用 {start_ref}"),
-                ));
+                return Err(MangosteenError::not_found(format!(
+                    "未找到起点分支引用 {start_ref}"
+                )));
             };
 
             let env = resolve_git_commit_env(&base);
@@ -1025,30 +990,13 @@ pub async fn create_local_branch_from_ref(
             )
             .await
             .map_err(|e| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("新建分支 {safe_new_branch} 失败: {e}"),
-                )
+                MangosteenError::execution_failed(format!("新建分支 {safe_new_branch} 失败: {e}"))
             })?;
             if res.code != 0 {
-                let stderr = res.stderr_lossy();
-                let stdout = res.stdout_lossy();
-                let raw = if !stderr.trim().is_empty() {
-                    stderr.trim()
-                } else {
-                    stdout.trim()
-                };
-                let (msg, _) = sanitize_output(raw, 500);
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!(
-                        "新建分支 {safe_new_branch} 失败: {}",
-                        if msg.is_empty() {
-                            "git branch 返回非零"
-                        } else {
-                            &msg
-                        }
-                    ),
+                return Err(git_cmd_error(
+                    &res,
+                    &format!("新建分支 {safe_new_branch} 失败"),
+                    "git branch 返回非零",
                 ));
             }
             Ok(())
@@ -1070,10 +1018,9 @@ pub async fn create_local_branch_from_ref(
         .find(|b| b.name == safe_new_branch)
         .cloned()
     else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("分支 {safe_new_branch} 已创建但未能读取分支信息"),
-        ));
+        return Err(MangosteenError::execution_failed(format!(
+            "分支 {safe_new_branch} 已创建但未能读取分支信息"
+        )));
     };
     Ok(CreateLocalBranchResult {
         branch: created,
@@ -1106,8 +1053,7 @@ pub async fn checkout_main_workspace_branch(
 ) -> MangosteenResult<CheckoutMainBranchResult> {
     let base = canonical_root(project_root)?;
     if is_general_workspace(&base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码仓库，不支持切换分支",
         ));
     }
@@ -1128,9 +1074,7 @@ pub async fn checkout_main_workspace_branch(
         None,
         |_| async {
             if input.has_active_main_dir_task {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
-                    "主目录当前有任务正在运行，无法切换分支；请等待完成或改用独立 Worktree 模式",
+                return Err(MangosteenError::conflict("主目录当前有任务正在运行，无法切换分支；请等待完成或改用独立 Worktree 模式",
                 ));
             }
             let (current_branch, dirty_status, worktrees) = tokio::join!(
@@ -1150,9 +1094,7 @@ pub async fn checkout_main_workspace_branch(
             }
 
             if dirty_status.map(|d| d.dirty).unwrap_or(false) {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
-                    "主仓库存在未提交改动，无法直接切换分支；请先提交/暂存，或改用独立 Worktree 模式",
+                return Err(MangosteenError::conflict("主仓库存在未提交改动，无法直接切换分支；请先提交/暂存，或改用独立 Worktree 模式",
                 ));
             }
 
@@ -1161,9 +1103,7 @@ pub async fn checkout_main_workspace_branch(
                     && !(wt.prunable && wt.missing)
                     && wt.branch.as_deref() == Some(safe_branch.as_str())
             }) {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
-                    format!(
+                return Err(MangosteenError::conflict(format!(
                         "分支 {safe_branch} 已被独立 Worktree（{}）检出，无法在主目录同时检出",
                         existing_wt.path
                     ),
@@ -1175,18 +1115,14 @@ pub async fn checkout_main_workspace_branch(
                 BranchRefSource::Remote => {
                     let local_ref = format!("refs/heads/{safe_branch}");
                     if rev_parse_commit(&base, &local_ref).await.is_some() {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::RevisionConflict,
-                            format!(
+                        return Err(MangosteenError::revision_conflict(format!(
                                 "本地已存在同名分支 {safe_branch}，请直接选择本地分支，或使用「新建 Worktree」基于 {safe_remote}/{safe_branch} 派生"
                             ),
                         ));
                     }
                     let remote_ref = format!("refs/remotes/{safe_remote}/{safe_branch}");
                     if rev_parse_commit(&base, &remote_ref).await.is_none() {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::NotFound,
-                            format!("未找到远端分支 {safe_remote}/{safe_branch}"),
+                        return Err(MangosteenError::not_found(format!("未找到远端分支 {safe_remote}/{safe_branch}"),
                         ));
                     }
                     let res = exec_git(
@@ -1198,9 +1134,7 @@ pub async fn checkout_main_workspace_branch(
                     )
                     .await
                     .map_err(|e| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            format!("切换至远端分支 {safe_branch} 失败: {e}"),
+                        MangosteenError::execution_failed(format!("切换至远端分支 {safe_branch} 失败: {e}"),
                         )
                     })?;
                     if res.code != 0 {
@@ -1212,9 +1146,7 @@ pub async fn checkout_main_workspace_branch(
                             stdout.trim()
                         };
                         let (msg, _) = sanitize_output(raw, 500);
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            format!(
+                        return Err(MangosteenError::execution_failed(format!(
                                 "切换至远端分支 {safe_branch} 失败: {}",
                                 if msg.is_empty() {
                                     "git checkout 失败"
@@ -1228,17 +1160,13 @@ pub async fn checkout_main_workspace_branch(
                 BranchRefSource::Local => {
                     let local_ref = format!("refs/heads/{safe_branch}");
                     if rev_parse_commit(&base, &local_ref).await.is_none() {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::NotFound,
-                            format!("本地分支 {safe_branch} 不存在"),
+                        return Err(MangosteenError::not_found(format!("本地分支 {safe_branch} 不存在"),
                         ));
                     }
                     let res = exec_git(&base, &["checkout", &safe_branch], 20_000, None, Some(&env))
                         .await
                         .map_err(|e| {
-                            MangosteenError::new(
-                                MangosteenErrorCode::ExecutionFailed,
-                                format!("切换至分支 {safe_branch} 失败: {e}"),
+                            MangosteenError::execution_failed(format!("切换至分支 {safe_branch} 失败: {e}"),
                             )
                         })?;
                     if res.code != 0 {
@@ -1250,9 +1178,7 @@ pub async fn checkout_main_workspace_branch(
                             stdout.trim()
                         };
                         let (msg, _) = sanitize_output(raw, 500);
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            format!(
+                        return Err(MangosteenError::execution_failed(format!(
                                 "切换至分支 {safe_branch} 失败: {}",
                                 if msg.is_empty() {
                                     "git checkout 失败"
@@ -1286,4 +1212,16 @@ pub async fn checkout_main_workspace_branch(
         switched,
         branches,
     })
+}
+fn git_cmd_error(
+    res: &crate::commands::ExecResult,
+    prefix: &str,
+    fallback: &str,
+) -> MangosteenError {
+    let raw = res.trimmed_error_output();
+    let (msg, _) = sanitize_output(&raw, 500);
+    MangosteenError::execution_failed(format!(
+        "{prefix}: {}",
+        if msg.is_empty() { fallback } else { &msg }
+    ))
 }

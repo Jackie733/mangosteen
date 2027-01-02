@@ -3,6 +3,7 @@
 //!
 //! Mirrors `src/hub/nodes/node_runtime.ts` with 100% security and behavioral parity.
 
+use mgs_protocol::MutexExt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -18,7 +19,7 @@ use mgs_core::node_export::{
 use mgs_core::runtime_lease::{
     RUNTIME_PROTOCOL_VERSION, RuntimeCapabilitiesOptions, build_runtime_capabilities,
 };
-use mgs_protocol::{GENERAL_WORKSPACE_ID, MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{GENERAL_WORKSPACE_ID, MangosteenError, MangosteenResult};
 use regex::Regex;
 use reqwest::redirect::Policy as RedirectPolicy;
 use serde_json::{Value, json};
@@ -304,31 +305,23 @@ pub struct LoopbackHttpDispatcher {
 impl LoopbackHttpDispatcher {
     pub fn new(loopback_base_url: impl Into<String>) -> MangosteenResult<Arc<Self>> {
         let raw = loopback_base_url.into();
-        let parsed = Url::parse(raw.trim()).map_err(|_| {
-            MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("无效的本地回环地址: {raw}"),
-            )
-        })?;
+        let parsed = Url::parse(raw.trim())
+            .map_err(|_| MangosteenError::invalid_input(format!("无效的本地回环地址: {raw}")))?;
         let host = parsed.host_str().unwrap_or("");
         let is_loopback = matches!(
             host.trim_start_matches('[').trim_end_matches(']'),
             "127.0.0.1" | "localhost" | "::1"
         ) || host.starts_with("127.");
         if !is_loopback || (parsed.scheme() != "http" && parsed.scheme() != "https") {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Forbidden,
-                format!("拒绝非回环本地分发目标: {raw}"),
-            ));
+            return Err(MangosteenError::forbidden(format!(
+                "拒绝非回环本地分发目标: {raw}"
+            )));
         }
         let client = reqwest::Client::builder()
             .redirect(RedirectPolicy::none())
             .build()
             .map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("初始化本地 HTTP 客户端失败: {err}"),
-                )
+                MangosteenError::execution_failed(format!("初始化本地 HTTP 客户端失败: {err}"))
             })?;
         Ok(Arc::new(Self {
             base_url: parsed.origin().ascii_serialization(),
@@ -353,10 +346,7 @@ impl NodeLocalHttpDispatcher for LoopbackHttpDispatcher {
             };
             let url = format!("{base_url}{path}");
             let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("无效 HTTP 方法 {}: {err}", req.method),
-                )
+                MangosteenError::invalid_input(format!("无效 HTTP 方法 {}: {err}", req.method))
             })?;
 
             let mut builder = client.request(method.clone(), &url);
@@ -381,10 +371,7 @@ impl NodeLocalHttpDispatcher for LoopbackHttpDispatcher {
             }
 
             let upstream = builder.send().await.map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("本地回环请求失败: {err}"),
-                )
+                MangosteenError::execution_failed(format!("本地回环请求失败: {err}"))
             })?;
             let status = upstream.status().as_u16();
             let headers: Vec<(String, String)> = upstream
@@ -409,10 +396,7 @@ impl NodeLocalHttpDispatcher for LoopbackHttpDispatcher {
                         }
                         Err(err) => {
                             let _ = tx
-                                .send(Err(MangosteenError::new(
-                                    MangosteenErrorCode::ExecutionFailed,
-                                    err.to_string(),
-                                )))
+                                .send(Err(MangosteenError::execution_failed(err.to_string())))
                                 .await;
                             break;
                         }
@@ -498,12 +482,7 @@ impl AttachedNodeTransportHandle {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Some(unsub) = self
-            .unsub_events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(unsub) = self.unsub_events.lock_or_recover().take() {
             unsub();
         }
         self.client.stop();
@@ -704,8 +683,7 @@ pub fn attach_node_transport(options: AttachNodeTransportOptions) -> AttachedNod
                                     }
                                     Err(err) => {
                                         let _ = tx
-                                            .send(Err(MangosteenError::new(
-                                                MangosteenErrorCode::NodeUnreachable,
+                                            .send(Err(MangosteenError::node_unreachable(
                                                 err.to_string(),
                                             )))
                                             .await;
@@ -928,9 +906,7 @@ pub fn attach_node_transport(options: AttachNodeTransportOptions) -> AttachedNod
                         .and_then(|t| t.allow_remote)
                         == Some(true);
                     if !allow {
-                        if let Some(sub) =
-                            sub_write.lock().unwrap_or_else(|e| e.into_inner()).take()
-                        {
+                        if let Some(sub) = sub_write.lock_or_recover().take() {
                             sub.unsubscribe();
                         }
                         on_close_write(Some(4003), Some("remote terminal disabled".to_string()));
@@ -968,7 +944,7 @@ pub fn attach_node_transport(options: AttachNodeTransportOptions) -> AttachedNod
                 write_binary: None,
                 close: Arc::new(move || {
                     // Detach ONLY the remote listener; never kill the underlying local PTY session.
-                    if let Some(sub) = sub_close.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    if let Some(sub) = sub_close.lock_or_recover().take() {
                         sub.unsubscribe();
                     }
                 }),
@@ -989,12 +965,9 @@ pub fn attach_node_transport(options: AttachNodeTransportOptions) -> AttachedNod
                 if !stopped_hook.load(Ordering::SeqCst)
                     && let Some(sub_fn) = &subscribe_events
                 {
-                    let mut guard = unsub_hook.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = unsub_hook.lock_or_recover();
                     if guard.is_none()
-                        && let Some(weak_client) = client_slot_hook
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone()
+                        && let Some(weak_client) = client_slot_hook.lock_or_recover().clone()
                     {
                         let unsub = sub_fn(Arc::new(move |ev: Value| {
                             if let Some(client) = weak_client.upgrade() {
@@ -1008,8 +981,7 @@ pub fn attach_node_transport(options: AttachNodeTransportOptions) -> AttachedNod
                         *guard = Some(unsub);
                     }
                 }
-            } else if let Some(unsub) = unsub_hook.lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
+            } else if let Some(unsub) = unsub_hook.lock_or_recover().take() {
                 unsub();
             }
 
@@ -1037,7 +1009,7 @@ pub fn attach_node_transport(options: AttachNodeTransportOptions) -> AttachedNod
         on_status_change: Some(on_status_change),
     });
 
-    *client_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&client));
+    *client_slot.lock_or_recover() = Some(Arc::downgrade(&client));
     client.start();
 
     AttachedNodeTransportHandle {
@@ -1105,7 +1077,7 @@ impl NodeExportController {
                 let user_cb = options.on_status_change;
                 let wrapped_cb: NodeStatusChangeCallback = Arc::new(move |status, detail| {
                     {
-                        let mut guard = err_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = err_slot.lock_or_recover();
                         match status {
                             NodeClientStatus::Connected => *guard = None,
                             NodeClientStatus::AuthFailed | NodeClientStatus::Reconnecting => {
@@ -1167,10 +1139,7 @@ impl NodeExportController {
         let error = if connected {
             None
         } else {
-            self.last_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
+            self.last_error.lock_or_recover().clone()
         };
         NodeExportStatus {
             enabled: true,
@@ -1183,8 +1152,7 @@ impl NodeExportController {
 
     pub async fn wait_until_connected(&self, timeout: Duration) -> MangosteenResult<()> {
         let Some(handle) = &self.handle else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NodeOffline,
+            return Err(MangosteenError::node_offline(
                 self.initial_status
                     .error
                     .clone()

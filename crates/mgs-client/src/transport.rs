@@ -5,11 +5,13 @@
 //!   over direct LAN `/ws/mobile` or `mgs-relay` (`0x10`/`0x11`/`0x20`/`0x7F` wire framing,
 //!   chunked RPC, heartbeat, `stream_resume`, and reconnect) for `apps/ios` via `mgs-ffi`.
 
+#[cfg(feature = "local-hub")]
+use mgs_protocol::MutexExt;
 use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 #[cfg(feature = "local-hub")]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 #[cfg(feature = "local-hub")]
 use std::sync::Mutex;
@@ -17,7 +19,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -25,9 +27,7 @@ use futures_util::{SinkExt, StreamExt};
 #[cfg(feature = "local-hub")]
 use mgs_core::fs::canonical_root;
 #[cfg(feature = "local-hub")]
-use mgs_core::general_workspace::{
-    ensure_general_workspace_initialized_sync_in_hub, is_general_workspace_path_in_hub,
-};
+use mgs_core::general_workspace::ensure_general_workspace_initialized_sync_in_hub;
 #[cfg(feature = "local-hub")]
 use mgs_core::runtime_lease::{
     RuntimeCapabilitiesOptions, build_runtime_capabilities, ensure_runtime_id,
@@ -41,17 +41,14 @@ use mgs_crypto::noise::{
     NoiseRole, NoiseTransport, X25519KeyPair, from_base64_url,
 };
 #[cfg(feature = "local-hub")]
-use mgs_hub::executor::types::HubPreferences;
+use mgs_hub::executor::HubExecutor;
 #[cfg(feature = "local-hub")]
-use mgs_hub::executor::{HubExecutor, HubExecutorOptions};
+use mgs_hub::preview::PreviewManager;
 #[cfg(feature = "local-hub")]
-use mgs_hub::preview::{PreviewManager, PreviewManagerOptions};
-#[cfg(feature = "local-hub")]
-use mgs_hub::project_watchers::{ProjectWatchersController, create_project_watchers};
+use mgs_hub::project_watchers::ProjectWatchersController;
 #[cfg(feature = "local-hub")]
 use mgs_hub::registry::{
-    RegisterHubProjectOptions, find_hub_project_id_by_root_in_hub,
-    is_auto_registrable_project_root, read_hub_config_in_hub, register_hub_project_in_hub,
+    RegisterHubProjectOptions, is_auto_registrable_project_root, register_hub_project_in_hub,
     resolve_hub_dir,
 };
 #[cfg(feature = "local-hub")]
@@ -62,13 +59,14 @@ use mgs_protocol::mobile::{
 };
 #[cfg(feature = "local-hub")]
 use mgs_server::event_bus::{
-    RuntimeEventBus, RuntimeEventBusOptions, RuntimeEventScope, RuntimeEventSource,
-    create_ui_scope_filter,
+    RuntimeEventBus, RuntimeEventScope, RuntimeEventSource, create_ui_scope_filter,
 };
 #[cfg(feature = "local-hub")]
 use mgs_server::hub_api::{HubApiDeps, HubApiHandler, RuntimeRole};
 #[cfg(feature = "local-hub")]
-use mgs_server::project_api::{ProjectApiContext, ProjectApiDeps, ProjectApiRequestContext};
+use mgs_server::project_api::ProjectApiRequestContext;
+#[cfg(feature = "local-hub")]
+use mgs_server::runtime_stack::{CoreHubComponents, CoreHubComponentsOptions};
 #[cfg(feature = "local-hub")]
 use reqwest::header::HeaderMap;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, ORIGIN};
@@ -316,12 +314,7 @@ pub trait HubTransport: Send + Sync {
     fn subscribe_events(&self) -> TransportFuture<'_, TransportResult<TransportSubscription>>;
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 fn encode_query_component(raw: &str) -> String {
     url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
@@ -455,12 +448,7 @@ mod local_in_process {
             if self.stopped.swap(true, Ordering::SeqCst) {
                 return;
             }
-            if let Some(unsub) = self
-                .unsub_executor
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
+            if let Some(unsub) = self.unsub_executor.lock_or_recover().take() {
                 unsub();
             }
             if let Some(m) = &self.mobile {
@@ -512,21 +500,6 @@ mod local_in_process {
                 automations: false,
             }));
 
-            let hub_dir_prefs = hub_dir.clone();
-            let executor = config.executor.unwrap_or_else(|| {
-                HubExecutor::new(HubExecutorOptions {
-                    get_hub_preferences: Some(Arc::new(move || {
-                        let cfg = read_hub_config_in_hub(&hub_dir_prefs);
-                        HubPreferences {
-                            output_language: cfg.output_language,
-                            model_visibility: cfg.model_visibility,
-                            observability: cfg.observability,
-                        }
-                    })),
-                    ..Default::default()
-                })
-            });
-
             if hub_mode && is_auto_registrable_project_root(&default_root).unwrap_or(false) {
                 let _ = register_hub_project_in_hub(
                     &hub_dir,
@@ -541,77 +514,28 @@ mod local_in_process {
                 let _ = ensure_general_workspace_initialized_sync_in_hub(&hub_dir);
             }
 
-            let hub_dir_bus_pid = hub_dir.clone();
-            let hub_dir_bus_gen = hub_dir.clone();
-            let event_bus = RuntimeEventBus::new(RuntimeEventBusOptions {
-                resolve_project_id_by_root: Some(Arc::new(move |root| {
-                    if hub_mode {
-                        find_hub_project_id_by_root_in_hub(&hub_dir_bus_pid, root)
-                    } else {
-                        None
-                    }
-                })),
-                is_general_workspace_root: Some(Arc::new(move |root| {
-                    hub_mode && is_general_workspace_path_in_hub(&hub_dir_bus_gen, Path::new(root))
-                })),
-                ..Default::default()
-            });
-
-            let bus_for_broadcast = event_bus.clone();
-            let broadcast_ui: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |ev| {
-                bus_for_broadcast.publish(ev, RuntimeEventSource::Local);
-            });
-
-            let bus_for_watchers = event_bus.clone();
-            let watchers = Arc::new(create_project_watchers(
-                Arc::new(move |ev| {
-                    if let Ok(val) = serde_json::to_value(&ev) {
-                        bus_for_watchers.publish(val, RuntimeEventSource::Local);
-                    }
-                }),
-                None,
-            ));
-            let watchers_ensure = Arc::clone(&watchers);
-            let ensure_watcher_for: Arc<dyn Fn(&Path) + Send + Sync> = Arc::new(move |root| {
-                watchers_ensure.ensure_watcher_for(&root.to_string_lossy());
-            });
-            let watchers_close = Arc::clone(&watchers);
-            let close_watcher_for: Arc<dyn Fn(&Path) + Send + Sync> = Arc::new(move |root| {
-                watchers_close.close_watcher_for(&root.to_string_lossy());
-            });
-
-            let bus_for_preview = event_bus.clone();
-            let preview_manager = Arc::new(PreviewManager::new(PreviewManagerOptions {
-                on_change: Some(Arc::new(move |info| {
-                    bus_for_preview.publish(
-                        json!({
-                            "type": "task.updated",
-                            "reason": "preview.updated",
-                            "root": info.project_root,
-                            "taskId": info.task_id,
-                            "previewState": info.state,
-                            "previewPort": info.port,
-                            "at": now_ms(),
-                        }),
-                        RuntimeEventSource::Local,
-                    );
-                })),
-                ..Default::default()
-            }));
-            let terminal_manager = Arc::new(TerminalManager::new());
-
-            let project_api_ctx = ProjectApiContext::new(ProjectApiDeps {
+            let core = CoreHubComponents::build(CoreHubComponentsOptions {
                 hub_dir: hub_dir.clone(),
-                executor: executor.clone(),
-                preview_manager: Arc::clone(&preview_manager),
-                terminal_manager: Some(Arc::clone(&terminal_manager)),
-                broadcast_ui: Arc::clone(&broadcast_ui),
-                ensure_watcher_for: Some(Arc::clone(&ensure_watcher_for)),
+                hub_mode,
+                executor: config.executor,
+                wire_hub_preferences: true,
+                preview_excluded_ports: None,
                 github_deps: None,
             });
+            let unsub_executor = core.subscribe_executor_to_bus();
+            let CoreHubComponents {
+                executor,
+                event_bus,
+                broadcast_ui,
+                watchers,
+                ensure_watcher_for,
+                close_watcher_for,
+                preview_manager,
+                terminal_manager,
+                stop_project_previews,
+                project_api_ctx,
+            } = core;
 
-            let pm_stop = Arc::clone(&preview_manager);
-            let tm_stop = Arc::clone(&terminal_manager);
             let hub_api = HubApiHandler::new(HubApiDeps {
                 default_root: default_root.clone(),
                 hub_dir: hub_dir.clone(),
@@ -631,33 +555,13 @@ mod local_in_process {
                 shutdown_self: None,
                 executor: executor.clone(),
                 project_api_ctx,
-                broadcast_ui,
+                broadcast_ui: Arc::clone(&broadcast_ui),
                 ensure_watcher_for,
                 close_watcher_for: Some(close_watcher_for),
-                stop_project_previews: Some(Arc::new(move |root| {
-                    pm_stop.stop_project_previews(root);
-                    let _ = tm_stop.close_by_project(root);
-                })),
+                stop_project_previews: Some(stop_project_previews),
                 on_disable_remote_terminal: None,
             })
             .map_err(|e| TransportError::Internal(format!("初始化本地 HubApiHandler 失败: {e}")))?;
-
-            let bus_exec = event_bus.clone();
-            let unsub_executor = executor.subscribe(Arc::new(move |ev| {
-                let mut enriched = ev;
-                if enriched.get("type").and_then(Value::as_str) == Some("elicitation.pending")
-                    && enriched.get("root").is_none()
-                    && let Some(root_val) = enriched
-                        .get("item")
-                        .and_then(Value::as_object)
-                        .and_then(|o| o.get("root"))
-                        .cloned()
-                    && let Some(obj) = enriched.as_object_mut()
-                {
-                    obj.insert("root".into(), root_val);
-                }
-                bus_exec.publish(enriched, RuntimeEventSource::Local);
-            }));
 
             let mobile = MobileSubsystem::new(MobileSubsystemDeps {
                 runtime_id: hub_api.runtime_id().to_string(),

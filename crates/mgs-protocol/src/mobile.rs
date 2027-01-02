@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::{Url, form_urlencoded};
 
-use crate::errors::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use crate::errors::{MangosteenError, MangosteenResult};
 use crate::git::TaskDiffStats;
 use crate::runs::{DriverCapabilities, ElicitationMode, PendingElicitationItem};
 use crate::shared::{AttachmentMeta, default_schema_v1};
@@ -772,20 +772,16 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
 /// Parses and validates a `mangosteen://pair#...` pairing URI, matching `parsePairingUri`
 /// in `src/core/mobile_auth.ts` and `ParsedPairingURI.parse` in Swift.
 pub fn parse_pairing_uri(raw: &str) -> MangosteenResult<ParsedPairingUri> {
-    let url = Url::parse(raw.trim())
-        .map_err(|_| MangosteenError::new(MangosteenErrorCode::InvalidInput, "配对链接格式无效"))?;
+    let url =
+        Url::parse(raw.trim()).map_err(|_| MangosteenError::invalid_input("配对链接格式无效"))?;
     if url.scheme() != "mangosteen" || url.host_str() != Some("pair") {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "不是有效的 Mangosteen 配对链接（需以 mangosteen://pair# 开头）",
         ));
     }
     let fragment = url.fragment().unwrap_or("");
     if fragment.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "配对链接缺少参数片段",
-        ));
+        return Err(MangosteenError::invalid_input("配对链接缺少参数片段"));
     }
 
     let mut params = BTreeMap::<String, String>::new();
@@ -795,10 +791,9 @@ pub fn parse_pairing_uri(raw: &str) -> MangosteenResult<ParsedPairingUri> {
 
     if params.get("v").map(String::as_str) != Some("1") {
         let found = params.get("v").map(String::as_str).unwrap_or("missing");
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ProtocolMismatch,
-            format!("不支持的配对协议版本: {found}"),
-        ));
+        return Err(MangosteenError::protocol_mismatch(format!(
+            "不支持的配对协议版本: {found}"
+        )));
     }
 
     let runtime_id = params
@@ -814,24 +809,16 @@ pub fn parse_pairing_uri(raw: &str) -> MangosteenResult<ParsedPairingUri> {
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
     if runtime_id.is_empty() || rpk.is_empty() || invite_id.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "配对链接缺少必要字段（rid / rpk / inv）",
         ));
     }
 
-    let decoded = decode_base64url(&rpk).ok_or_else(|| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "配对链接中的设备公钥编码无效",
-        )
-    })?;
-    let runtime_public_key: [u8; 32] = decoded.try_into().map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "配对链接中的设备公钥长度无效",
-        )
-    })?;
+    let decoded = decode_base64url(&rpk)
+        .ok_or_else(|| MangosteenError::invalid_input("配对链接中的设备公钥编码无效"))?;
+    let runtime_public_key: [u8; 32] = decoded
+        .try_into()
+        .map_err(|_| MangosteenError::invalid_input("配对链接中的设备公钥长度无效"))?;
 
     let relay_url = params
         .get("relay")

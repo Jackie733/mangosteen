@@ -14,7 +14,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use mgs_core::fs::{canonical_root, is_process_alive};
 use mgs_core::process_tree::configure_tokio_process_group;
@@ -23,7 +23,7 @@ use mgs_core::process_tree::is_process_group_alive;
 use mgs_core::shell::{ShellResolveDeps, resolve_execution_shell};
 use mgs_core::task_engine::{EnvSanitizePurpose, SanitizeEnvOptions, build_sanitized_child_env};
 use mgs_core::validate::sanitize_output;
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -52,12 +52,7 @@ static PORT_CONFLICT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -596,20 +591,11 @@ pub fn allocate_free_port(host: &str) -> MangosteenResult<u16> {
     let ip: IpAddr = host
         .parse()
         .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-    let listener = TcpListener::bind(SocketAddr::new(ip, 0)).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("无法分配空闲预览端口: {err}"),
-        )
-    })?;
+    let listener = TcpListener::bind(SocketAddr::new(ip, 0))
+        .map_err(|err| MangosteenError::execution_failed(format!("无法分配空闲预览端口: {err}")))?;
     let port = listener
         .local_addr()
-        .map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("无法分配空闲预览端口: {err}"),
-            )
-        })?
+        .map_err(|err| MangosteenError::execution_failed(format!("无法分配空闲预览端口: {err}")))?
         .port();
     drop(listener);
     Ok(port)
@@ -1106,9 +1092,7 @@ impl PreviewManager {
             }
         };
         if clean_command.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "项目尚未配置沙箱预览命令（worktree.previewCommand），且未检测到 package.json dev 脚本",
+            return Err(MangosteenError::invalid_input("项目尚未配置沙箱预览命令（worktree.previewCommand），且未检测到 package.json dev 脚本",
             )
             .with_detail("messageKey", json!("preview.errCommandNotConfigured")));
         }
@@ -1154,10 +1138,7 @@ impl PreviewManager {
                         return res;
                     }
                     if rx.changed().await.is_err() {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::InvalidTransition,
-                            "预览启动已被取消",
-                        ));
+                        return Err(MangosteenError::invalid_transition("预览启动已被取消"));
                     }
                 },
                 Ok(None) => {
@@ -1282,10 +1263,7 @@ impl PreviewManager {
         };
 
         if is_cancelled() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidTransition,
-                "预览启动已被取消",
-            ));
+            return Err(MangosteenError::invalid_transition("预览启动已被取消"));
         }
 
         let mut overrides = BTreeMap::new();
@@ -1343,8 +1321,7 @@ impl PreviewManager {
                 };
                 self.inner.emit_change(snap.clone());
                 return Err(
-                    MangosteenError::new(MangosteenErrorCode::ExecutionFailed, fail_msg)
-                        .with_detail("preview", json!(snap)),
+                    MangosteenError::execution_failed(fail_msg).with_detail("preview", json!(snap))
                 );
             }
         };
@@ -1359,10 +1336,7 @@ impl PreviewManager {
         if is_cancelled() {
             reap_process_group(child_pid, false);
             let _ = child.start_kill();
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidTransition,
-                "预览启动已被停止",
-            ));
+            return Err(MangosteenError::invalid_transition("预览启动已被停止"));
         }
 
         // Spawn stdout/stderr log tailers & port sniffers.
@@ -1551,10 +1525,7 @@ impl PreviewManager {
 
             if is_cancelled() {
                 reap_process_group(child_pid, false);
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidTransition,
-                    "预览启动已被停止",
-                ));
+                return Err(MangosteenError::invalid_transition("预览启动已被停止"));
             }
 
             if let Some(rp) = ready_port {
@@ -1583,10 +1554,7 @@ impl PreviewManager {
 
         if is_cancelled() {
             reap_process_group(child_pid, false);
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidTransition,
-                "预览启动已被停止",
-            ));
+            return Err(MangosteenError::invalid_transition("预览启动已被停止"));
         }
 
         let (fail_msg, child_exited, snap) = {
@@ -1615,10 +1583,7 @@ impl PreviewManager {
 
         reap_process_group(child_pid, child_exited);
         self.inner.emit_change(snap.clone());
-        Err(
-            MangosteenError::new(MangosteenErrorCode::ExecutionFailed, fail_msg)
-                .with_detail("preview", json!(snap)),
-        )
+        Err(MangosteenError::execution_failed(fail_msg).with_detail("preview", json!(snap)))
     }
 
     pub fn stop_preview(

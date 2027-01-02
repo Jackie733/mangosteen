@@ -5,6 +5,7 @@
 //! 100% functional port of `apps/desktop/src-tauri/src/provisioner.rs` decoupled from Tauri
 //! via [`crate::events::ClientEventSink`].
 
+use mgs_protocol::MutexExt;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1134,6 +1135,42 @@ pub fn cross_check_runtime_identity(
     }
 }
 
+fn ssh_batch_command(clean_target: &str, remote_cmd: &str) -> Command {
+    let mut cmd = Command::new("ssh");
+    configure_hidden(&mut cmd);
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "--",
+        clean_target,
+        remote_cmd,
+    ]);
+    cmd
+}
+
+fn extract_last_abs_path(stdout: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with('/'))
+        .map(ToString::to_string)
+}
+
+fn parse_probe_status_output(
+    out: &std::process::Output,
+    target_label: &str,
+) -> Result<CliStatusProbe, String> {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_cli_status_json(&stdout).map_err(|e| {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let detail = if stderr.is_empty() { e } else { stderr };
+        format!("{target_label}状态探测失败: {detail}")
+    })
+}
+
 /// Offline check for an installed `mgs` binary inside a WSL distro (never touches the internet).
 pub fn probe_wsl_mgs_binary(distro: &str) -> Result<Option<String>, String> {
     let clean_distro = validate_wsl_distro_name(distro)?;
@@ -1155,13 +1192,7 @@ pub fn probe_wsl_mgs_binary(distro: &str) -> Result<Option<String>, String> {
     if !out.status.success() {
         return Ok(None);
     }
-    let path = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| l.starts_with('/'))
-        .map(ToString::to_string);
-    match path {
+    match extract_last_abs_path(&out.stdout) {
         Some(p) => Ok(Some(validate_wsl_abs_binary_path(&p)?)),
         None => Ok(None),
     }
@@ -1170,18 +1201,11 @@ pub fn probe_wsl_mgs_binary(distro: &str) -> Result<Option<String>, String> {
 /// Offline check for an installed `mgs` binary on an SSH host (never touches GitHub).
 pub fn probe_ssh_mgs_binary(ssh_target: &str) -> Result<Option<String>, String> {
     let clean_target = validate_ssh_target(ssh_target)?;
-    let mut cmd = Command::new("ssh");
-    configure_hidden(&mut cmd);
-    cmd.args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=8",
-        "--",
+    let mut cmd = ssh_batch_command(
         &clean_target,
         r#"sh -lc 'export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; command -v mgs 2>/dev/null || { [ -x "$HOME/.local/bin/mgs" ] && echo "$HOME/.local/bin/mgs"; }'"#,
-    ])
-    .stdin(Stdio::null());
+    );
+    cmd.stdin(Stdio::null());
 
     let out = cmd
         .output()
@@ -1189,13 +1213,7 @@ pub fn probe_ssh_mgs_binary(ssh_target: &str) -> Result<Option<String>, String> 
     if !out.status.success() {
         return Ok(None);
     }
-    let path = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| l.starts_with('/'))
-        .map(ToString::to_string);
-    Ok(path)
+    Ok(extract_last_abs_path(&out.stdout))
 }
 
 /// Executes `wsl.exe -d <distro> --exec mgs status --json` (waking the WSL distro on demand
@@ -1230,15 +1248,7 @@ pub fn probe_wsl_cli_status(distro: &str) -> Result<CliStatusProbe, String> {
     let out = exec_abs
         .output()
         .map_err(|e| format!("在 WSL「{clean_distro}」中执行 mgs status 失败: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut parsed = parse_cli_status_json(&stdout).map_err(|e| {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if stderr.is_empty() {
-            format!("WSL「{clean_distro}」状态探测失败: {e}")
-        } else {
-            format!("WSL「{clean_distro}」状态探测失败: {stderr}")
-        }
-    })?;
+    let mut parsed = parse_probe_status_output(&out, &format!("WSL「{clean_distro}」"))?;
     parsed.mgs_path = Some(abs_path);
     Ok(parsed)
 }
@@ -1246,31 +1256,16 @@ pub fn probe_wsl_cli_status(distro: &str) -> Result<CliStatusProbe, String> {
 /// Runs `mgs status --json` on an authenticated SSH target for identity cross-checking.
 pub fn probe_ssh_cli_status(ssh_target: &str) -> Result<CliStatusProbe, String> {
     let clean_target = validate_ssh_target(ssh_target)?;
-    let mut cmd = Command::new("ssh");
-    configure_hidden(&mut cmd);
-    cmd.args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=8",
-        "--",
+    let mut cmd = ssh_batch_command(
         &clean_target,
         r#"sh -lc 'export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; mgs status --json'"#,
-    ])
-    .stdin(Stdio::null());
+    );
+    cmd.stdin(Stdio::null());
 
     let out = cmd
         .output()
         .map_err(|e| format!("无法通过 SSH 执行 mgs status: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_cli_status_json(&stdout).map_err(|e| {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if stderr.is_empty() {
-            format!("SSH 主机 {clean_target} 状态探测失败: {e}")
-        } else {
-            format!("SSH 主机 {clean_target} 状态探测失败: {stderr}")
-        }
-    })
+    parse_probe_status_output(&out, &format!("SSH 主机 {clean_target} "))
 }
 
 pub fn probe_local_cli_status() -> Result<CliStatusProbe, String> {
@@ -2024,24 +2019,23 @@ fi
 echo "MGS_STATE=outdated"
 "##;
 
-/// Offline probe for `mgs` installation / capability / source-repo state in WSL (zero network calls).
-pub fn probe_wsl_mgs_state(distro: &str) -> Result<TargetMgsState, String> {
-    let clean_distro = validate_wsl_distro_name(distro)?;
-    let mut cmd = Command::new("wsl.exe");
-    configure_hidden(&mut cmd);
-    cmd.args(["-d", &clean_distro, "--exec", "sh", "-s"])
-        .stdin(Stdio::piped())
+fn run_piped_mgs_state_probe(
+    mut cmd: Command,
+    spawn_err_prefix: &str,
+    wait_err_prefix: &str,
+) -> Result<TargetMgsState, String> {
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("无法调用 wsl.exe 检测发行版「{clean_distro}」: {e}"))?;
+        .map_err(|e| format!("{spawn_err_prefix}: {e}"))?;
     if let Some(mut stdin_pipe) = child.stdin.take() {
         let _ = stdin_pipe.write_all(POSIX_TARGET_MGS_STATE_PROBE.as_bytes());
     }
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("检测 WSL「{clean_distro}」mgs 状态失败: {e}"))?;
+        .map_err(|e| format!("{wait_err_prefix}: {e}"))?;
     if !out.status.success() {
         return Ok(TargetMgsState::Missing);
     }
@@ -2050,38 +2044,28 @@ pub fn probe_wsl_mgs_state(distro: &str) -> Result<TargetMgsState, String> {
     )))
 }
 
+/// Offline probe for `mgs` installation / capability / source-repo state in WSL (zero network calls).
+pub fn probe_wsl_mgs_state(distro: &str) -> Result<TargetMgsState, String> {
+    let clean_distro = validate_wsl_distro_name(distro)?;
+    let mut cmd = Command::new("wsl.exe");
+    configure_hidden(&mut cmd);
+    cmd.args(["-d", &clean_distro, "--exec", "sh", "-s"]);
+    run_piped_mgs_state_probe(
+        cmd,
+        &format!("无法调用 wsl.exe 检测发行版「{clean_distro}」"),
+        &format!("检测 WSL「{clean_distro}」mgs 状态失败"),
+    )
+}
+
 /// Offline probe for `mgs` installation / capability / source-repo state on an SSH host (zero GitHub calls).
 pub fn probe_ssh_mgs_state(ssh_target: &str) -> Result<TargetMgsState, String> {
     let clean_target = validate_ssh_target(ssh_target)?;
-    let mut cmd = Command::new("ssh");
-    configure_hidden(&mut cmd);
-    cmd.args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=8",
-        "--",
-        &clean_target,
-        "sh -s",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法通过 SSH 检测远端 mgs 状态: {e}"))?;
-    if let Some(mut stdin_pipe) = child.stdin.take() {
-        let _ = stdin_pipe.write_all(POSIX_TARGET_MGS_STATE_PROBE.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("等待 SSH 检测 mgs 状态失败: {e}"))?;
-    if !out.status.success() {
-        return Ok(TargetMgsState::Missing);
-    }
-    Ok(parse_target_mgs_state(&String::from_utf8_lossy(
-        &out.stdout,
-    )))
+    let cmd = ssh_batch_command(&clean_target, "sh -s");
+    run_piped_mgs_state_probe(
+        cmd,
+        "无法通过 SSH 检测远端 mgs 状态",
+        "等待 SSH 检测 mgs 状态失败",
+    )
 }
 
 /// Offline probe for local `mgs` state on macOS/Linux.
@@ -2091,22 +2075,8 @@ pub fn probe_local_mgs_state() -> TargetMgsState {
     }
     let mut cmd = Command::new("sh");
     configure_hidden(&mut cmd);
-    cmd.arg("-s")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let Ok(mut child) = cmd.spawn() else {
-        return TargetMgsState::Missing;
-    };
-    if let Some(mut stdin_pipe) = child.stdin.take() {
-        let _ = stdin_pipe.write_all(POSIX_TARGET_MGS_STATE_PROBE.as_bytes());
-    }
-    match child.wait_with_output() {
-        Ok(out) if out.status.success() => {
-            parse_target_mgs_state(&String::from_utf8_lossy(&out.stdout))
-        }
-        _ => TargetMgsState::Missing,
-    }
+    cmd.arg("-s");
+    run_piped_mgs_state_probe(cmd, "local", "local").unwrap_or(TargetMgsState::Missing)
 }
 
 fn format_ssh_forward_remote_host(remote_host: &str) -> String {
@@ -3089,7 +3059,7 @@ fn run_command_streaming_with_redaction_for(
     let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let (stdin_opt, stdout, stderr) = {
-        let mut guard = child_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = child_arc.lock_or_recover();
         (guard.stdin.take(), guard.stdout.take(), guard.stderr.take())
     };
 
@@ -3194,8 +3164,7 @@ fn run_command_streaming_with_redaction_for(
     }
     let stderr_lines = stderr_handle.join().unwrap_or_default();
     let status = child_arc
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_or_recover()
         .wait()
         .map_err(|e| format!("等待部署命令结束失败: {e}"))?;
     done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4430,7 +4399,7 @@ impl SshTunnelManager {
     }
 
     fn slot_for(&self, profile_id: &str) -> Arc<Mutex<Option<ActiveTunnel>>> {
-        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.slots.lock_or_recover();
         map.entry(profile_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone()
@@ -4440,11 +4409,11 @@ impl SshTunnelManager {
     /// Never affects any other profile's active tunnel.
     pub fn stop_profile(&self, profile_id: &str) {
         let slot = {
-            let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let map = self.slots.lock_or_recover();
             map.get(profile_id).cloned()
         };
         if let Some(slot) = slot {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = slot.lock_or_recover();
             if let Some(mut active) = guard.take() {
                 active.terminate();
             }
@@ -4454,11 +4423,11 @@ impl SshTunnelManager {
     /// Stops all tunnels created by this application (called on app exit).
     pub fn stop_all(&self) {
         let slots: Vec<Arc<Mutex<Option<ActiveTunnel>>>> = {
-            let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.slots.lock_or_recover();
             map.drain().map(|(_, v)| v).collect()
         };
         for slot in slots {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = slot.lock_or_recover();
             if let Some(mut active) = guard.take() {
                 active.terminate();
             }
@@ -4468,10 +4437,10 @@ impl SshTunnelManager {
     /// Returns the currently active tunnel loopback URL for `profile_id` if alive.
     pub fn active_url(&self, profile_id: &str) -> Option<String> {
         let slot = {
-            let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let map = self.slots.lock_or_recover();
             map.get(profile_id).cloned()
         }?;
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = slot.lock_or_recover();
         if let Some(active) = guard.as_mut()
             && matches!(active.child.try_wait(), Ok(None))
         {
@@ -4485,12 +4454,12 @@ impl SshTunnelManager {
 
     pub fn active_profile_ids(&self) -> Vec<String> {
         let entries: Vec<(String, Arc<Mutex<Option<ActiveTunnel>>>)> = {
-            let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let map = self.slots.lock_or_recover();
             map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
         let mut out = Vec::new();
         for (pid, slot) in entries {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = slot.lock_or_recover();
             if let Some(active) = guard.as_mut()
                 && matches!(active.child.try_wait(), Ok(None))
             {
@@ -4511,7 +4480,7 @@ impl SshTunnelManager {
     ) -> Result<String, String> {
         let clean_target = validate_ssh_target(ssh_target)?;
         let slot = self.slot_for(profile_id);
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = slot.lock_or_recover();
 
         if let Some(active) = guard.as_mut()
             && active.ssh_target == clean_target
@@ -4615,7 +4584,7 @@ impl SshTunnelManager {
         child: Child,
     ) {
         let slot = self.slot_for(profile_id);
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = slot.lock_or_recover();
         if let Some(mut prev) = guard.take() {
             prev.terminate();
         }

@@ -3,6 +3,7 @@
 //!
 //! Mirrors `src/hub/executor/check_reuse.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
@@ -1033,7 +1034,7 @@ impl AgentVerifiedCheckTracker {
                 if is_read_only {
                     return;
                 }
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.state.lock_or_recover();
                 if *category == RunToolCategory::Write {
                     st.mutation_epoch += 1;
                     st.verified_by_check_id.clear();
@@ -1098,7 +1099,7 @@ impl AgentVerifiedCheckTracker {
                 ..
             } => {
                 let pending = {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.lock_or_recover();
                     if !call_id.is_empty() {
                         st.active_mutating_calls.remove(call_id);
                     }
@@ -1159,7 +1160,7 @@ impl AgentVerifiedCheckTracker {
                         return;
                     };
                     {
-                        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let st = state.lock_or_recover();
                         if st.mutation_epoch != epoch_at_end || !st.active_mutating_calls.is_empty()
                         {
                             return;
@@ -1172,7 +1173,7 @@ impl AgentVerifiedCheckTracker {
                     if sync_token_after.as_deref() != Some(sync_token_before.as_str()) {
                         return;
                     }
-                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = state.lock_or_recover();
                     if st.mutation_epoch != epoch_at_end || !st.active_mutating_calls.is_empty() {
                         return;
                     }
@@ -1191,7 +1192,7 @@ impl AgentVerifiedCheckTracker {
                     }
                 });
 
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.state.lock_or_recover();
                 st.in_flight_handles.push(handle);
             }
             _ => {}
@@ -1203,7 +1204,7 @@ impl AgentVerifiedCheckTracker {
         final_code_tree_hash: Option<&str>,
     ) -> HashMap<String, ReusableCheckResult> {
         let handles = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             std::mem::take(&mut st.in_flight_handles)
         };
         for handle in handles {
@@ -1213,7 +1214,7 @@ impl AgentVerifiedCheckTracker {
         let Some(final_hash) = final_code_tree_hash.filter(|s| !s.is_empty()) else {
             return out;
         };
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock_or_recover();
         for (check_id, entry) in &st.verified_by_check_id {
             if entry.code_tree_hash == final_hash {
                 out.insert(check_id.clone(), entry.clone());

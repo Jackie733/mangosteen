@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 
 use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use mgs_core::validate::{TASK_ID_RE, as_safe_int};
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use regex::Regex;
 use serde_json::{Map, Value};
 
@@ -29,10 +29,7 @@ static TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[!-~]{1,1024}$").expect("valid regex"));
 
 fn invalid<T>(message: impl Into<String>) -> MangosteenResult<T> {
-    Err(MangosteenError::new(
-        MangosteenErrorCode::InvalidInput,
-        message,
-    ))
+    Err(MangosteenError::invalid_input(message))
 }
 
 fn require_object(value: &Value) -> MangosteenResult<&Map<String, Value>> {
@@ -215,22 +212,23 @@ pub fn next_automation_at(
                 (at_ms + offset_ms).div_euclid(60_000) * 60_000
             };
 
-            let (hour_str, minute_str) = time.split_once(':').ok_or_else(|| {
-                MangosteenError::new(MangosteenErrorCode::InvalidInput, "时间格式应为 HH:mm")
-            })?;
-            let hour: i64 = hour_str.parse().map_err(|_| {
-                MangosteenError::new(MangosteenErrorCode::InvalidInput, "时间格式应为 HH:mm")
-            })?;
-            let minute: i64 = minute_str.parse().map_err(|_| {
-                MangosteenError::new(MangosteenErrorCode::InvalidInput, "时间格式应为 HH:mm")
-            })?;
+            let (hour_str, minute_str) = time
+                .split_once(':')
+                .ok_or_else(|| MangosteenError::invalid_input("时间格式应为 HH:mm"))?;
+            let hour: i64 = hour_str
+                .parse()
+                .map_err(|_| MangosteenError::invalid_input("时间格式应为 HH:mm"))?;
+            let minute: i64 = minute_str
+                .parse()
+                .map_err(|_| MangosteenError::invalid_input("时间格式应为 HH:mm"))?;
 
             let today = local_minute_ms(now).div_euclid(DAY_MS) * DAY_MS;
             for i in 0..8_i64 {
                 let date = today + i * DAY_MS;
-                let dt = Utc.timestamp_millis_opt(date).single().ok_or_else(|| {
-                    MangosteenError::new(MangosteenErrorCode::InvalidInput, "无法计算下次运行时间")
-                })?;
+                let dt = Utc
+                    .timestamp_millis_opt(date)
+                    .single()
+                    .ok_or_else(|| MangosteenError::invalid_input("无法计算下次运行时间"))?;
                 let weekday = dt.weekday().num_days_from_sunday(); // 0 = Sun, 6 = Sat
                 if is_weekdays && (weekday == 0 || weekday == 6) {
                     continue;

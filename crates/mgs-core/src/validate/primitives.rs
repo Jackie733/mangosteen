@@ -120,10 +120,9 @@ pub fn assert_safe_extension_keys(
 
 pub fn assert_task_id(id: &str) -> MangosteenResult<&str> {
     if !TASK_ID_RE.is_match(id) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效的任务编号: {id}"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "无效的任务编号: {id}"
+        )));
     }
     Ok(id)
 }

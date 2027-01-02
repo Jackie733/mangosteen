@@ -5,6 +5,7 @@
 //! interactive elicitation, warm thread reuse, native mid-turn steering, compaction,
 //! multimodal image input/output, and error diagnostics parity.
 
+use mgs_protocol::MutexExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,6 @@ use mgs_core::elicitation::{
     format_elicitation_answer_summary, normalize_persisted_questions, parse_recommended_label,
     parse_safe_http_url,
 };
-use mgs_core::fs::is_process_alive;
-use mgs_core::process_tree::is_process_group_alive;
 #[cfg(not(unix))]
 use mgs_core::process_tree::{KillProcessTreeOptions, kill_tokio_child_process_tree};
 use mgs_core::validate::{sanitize_harness_session_title, sanitize_output};
@@ -34,7 +33,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Child;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::drivers::jsonrpc_process::LineFramer;
+#[cfg(unix)]
+use crate::drivers::jsonrpc_process::signal_child_process_group;
+use crate::drivers::jsonrpc_process::{
+    LineFramer, PendingRpc, RpcError, Utf8StreamDecoder, await_rpc_response, is_process_group_gone,
+    json_rpc_id_to_i64, resolve_pending_rpc,
+};
 use crate::drivers::types::{
     BoxGracefulInterruptFn, BoxSteerFn, CancelElicitationHandler, CapturedGeneratedMedia,
     ContextUsageUpdate, DeltaChannel, DriverApprovalProtocol, DriverApprovalRequest,
@@ -1241,14 +1245,6 @@ fn json_id_key(id: &Value) -> String {
     }
 }
 
-fn json_id_to_i64(id: &Value) -> Option<i64> {
-    match id {
-        Value::Number(n) => n.as_i64(),
-        Value::String(s) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    }
-}
-
 fn extract_parent_call_id(item: &Map<String, Value>) -> Option<String> {
     let meta = item.get("_meta").and_then(Value::as_object);
     let raw = item
@@ -1392,93 +1388,11 @@ fn build_collab_agent_meta(item: &Map<String, Value>, tool_name: &str) -> Collab
 }
 
 // ============================================================================
-// Streaming UTF-8 Helper for Stderr Diagnostics
-// ============================================================================
-
-#[derive(Default)]
-struct Utf8StreamDecoder {
-    pending: Vec<u8>,
-}
-
-impl Utf8StreamDecoder {
-    fn decode(&mut self, bytes: &[u8]) -> String {
-        if bytes.is_empty() {
-            return String::new();
-        }
-        let mut combined;
-        let slice = if self.pending.is_empty() {
-            bytes
-        } else {
-            combined = std::mem::take(&mut self.pending);
-            combined.extend_from_slice(bytes);
-            combined.as_slice()
-        };
-        let mut out = String::new();
-        let mut rest = slice;
-        while !rest.is_empty() {
-            match std::str::from_utf8(rest) {
-                Ok(valid) => {
-                    out.push_str(valid);
-                    break;
-                }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0 {
-                        // SAFETY: `from_utf8` verified `..valid_up_to` is valid UTF-8.
-                        out.push_str(unsafe {
-                            std::str::from_utf8_unchecked(&rest[..valid_up_to])
-                        });
-                    }
-                    match err.error_len() {
-                        Some(invalid_len) => {
-                            out.push('\u{FFFD}');
-                            rest = &rest[valid_up_to + invalid_len..];
-                        }
-                        None => {
-                            self.pending.extend_from_slice(&rest[valid_up_to..]);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-}
-
-// ============================================================================
 // Internal RPC / Connection / Turn State
 // ============================================================================
 
-#[derive(Debug, Clone)]
-struct RpcError {
-    message: String,
-    rpc_code: Option<i64>,
-}
-
-impl RpcError {
-    fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            rpc_code: None,
-        }
-    }
-
-    fn with_code(message: impl Into<String>, rpc_code: Option<i64>) -> Self {
-        Self {
-            message: message.into(),
-            rpc_code,
-        }
-    }
-
-    fn is_granular_approval_rejected(&self) -> bool {
-        self.rpc_code == Some(-32602) || granular_approval_rejected_re().is_match(&self.message)
-    }
-}
-
-struct PendingRpc {
-    method: String,
-    tx: oneshot::Sender<Result<Value, RpcError>>,
+fn is_granular_approval_rejected(err: &RpcError) -> bool {
+    err.rpc_code == Some(-32602) || granular_approval_rejected_re().is_match(&err.message)
 }
 
 #[derive(Debug, Clone)]
@@ -1564,7 +1478,7 @@ impl CodexTurnBinding {
 
     fn resolve_turn_completion(&self, turn_obj: Map<String, Value>) {
         let tx = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             st.turn_completed = true;
             st.turn_active = false;
             st.turn_completion_tx.take()
@@ -1576,7 +1490,7 @@ impl CodexTurnBinding {
 
     fn reject_turn_completion(&self, err: RpcError) {
         let tx = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             st.turn_completion_tx.take()
         };
         if let Some(tx) = tx {
@@ -1621,7 +1535,7 @@ impl ConnectionInner {
             Err(_) => return,
         };
         let tx = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock_or_recover();
             if st.closed {
                 return;
             }
@@ -1633,16 +1547,16 @@ impl ConnectionInner {
     }
 
     fn is_closed(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed
+        self.state.lock_or_recover().closed
     }
 
     fn is_reusable(&self) -> bool {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock_or_recover();
         !st.closed && !st.child_exited && !st.tainted && st.initialized && st.current_turn.is_none()
     }
 
     fn next_request_id(&self) -> i64 {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock_or_recover();
         let id = st.next_id;
         st.next_id += 1;
         id
@@ -1650,7 +1564,7 @@ impl ConnectionInner {
 
     fn reject_all_pending(&self, err: RpcError) {
         let (pending, turn) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             let pending: Vec<PendingRpc> = st.pending.drain().map(|(_, p)| p).collect();
             let turn = st.current_turn.clone();
             (pending, turn)
@@ -1670,7 +1584,7 @@ impl ConnectionInner {
         timeout_ms: Option<u64>,
     ) -> Result<Value, RpcError> {
         let (id, rx, tx_line) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             if st.closed || st.stdin_tx.is_none() {
                 return Err(RpcError::new("codex app-server 传输已关闭"));
             }
@@ -1698,31 +1612,26 @@ impl ConnectionInner {
         );
         if let Some(tx) = tx_line {
             if tx.send(line).is_err() {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.state.lock_or_recover();
                 st.pending.remove(&id);
                 return Err(RpcError::new("codex app-server 传输已关闭"));
             }
         } else {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             st.pending.remove(&id);
             return Err(RpcError::new("codex app-server 传输已关闭"));
         }
 
-        match timeout_ms {
-            Some(ms) => match tokio::time::timeout(Duration::from_millis(ms.max(1)), rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(RpcError::new("codex app-server 传输已关闭")),
-                Err(_) => {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.pending.remove(&id);
-                    Err(RpcError::new(format!("{method} timed out")))
-                }
+        await_rpc_response(
+            rx,
+            timeout_ms.map(|ms| ms.max(1)),
+            "codex app-server 传输已关闭",
+            format!("{method} timed out"),
+            || {
+                self.state.lock_or_recover().pending.remove(&id);
             },
-            None => match rx.await {
-                Ok(res) => res,
-                Err(_) => Err(RpcError::new("codex app-server 传输已关闭")),
-            },
-        }
+        )
+        .await
     }
 
     fn handle_line(self: &Arc<Self>, raw_line: &str) {
@@ -1735,7 +1644,7 @@ impl ConnectionInner {
         };
 
         let current_turn = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock_or_recover();
             st.current_turn.clone()
         };
         if let Some(turn) = &current_turn
@@ -1763,31 +1672,12 @@ impl ConnectionInner {
                 });
             }
             (Some(id), None) => {
-                let Some(id_num) = json_id_to_i64(&id) else {
+                let Some(id_num) = json_rpc_id_to_i64(&id) else {
                     return;
                 };
-                let pending_req = {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.pending.remove(&id_num)
-                };
-                let Some(req) = pending_req else {
-                    return;
-                };
-                if let Some(err_val) = msg.get("error").filter(|v| v.is_object()) {
-                    let err_rec = err_val.as_object().expect("checked is_object");
-                    let err_msg = err_rec
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| err_val.to_string());
-                    let rpc_code = err_rec.get("code").and_then(Value::as_i64);
-                    let _ = req.tx.send(Err(RpcError::with_code(
-                        format!("{}: {err_msg}", req.method),
-                        rpc_code,
-                    )));
-                } else {
-                    let result = msg.get("result").cloned().unwrap_or(Value::Null);
-                    let _ = req.tx.send(Ok(result));
+                let pending_req = self.state.lock_or_recover().pending.remove(&id_num);
+                if let Some(req) = pending_req {
+                    resolve_pending_rpc(req, &msg);
                 }
             }
             (None, Some(method)) => {
@@ -1809,7 +1699,7 @@ impl ConnectionInner {
         params: Map<String, Value>,
     ) {
         let turn = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock_or_recover();
             st.current_turn.clone()
         };
         let Some(turn) = turn else {
@@ -1855,7 +1745,7 @@ impl ConnectionInner {
                 .or_else(|| params.get("callId").and_then(Value::as_str))
                 .unwrap_or("");
             let started_item = if !item_id.is_empty() {
-                let st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = turn.state.lock_or_recover();
                 st.started_items_by_id.get(item_id).cloned()
             } else {
                 None
@@ -1876,11 +1766,7 @@ impl ConnectionInner {
                 }
             };
             let allowed = (options.on_approval_request)(&req);
-            let cancelled = turn
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .cancelled;
+            let cancelled = turn.state.lock_or_recover().cancelled;
             if self.is_closed() || cancelled {
                 return;
             }
@@ -1913,7 +1799,7 @@ impl ConnectionInner {
 
             let started_at = now_ms();
             let (item_id, turn_num) = {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 let item_id = params
                     .get("itemId")
                     .and_then(Value::as_str)
@@ -1968,10 +1854,7 @@ impl ConnectionInner {
                 fields: Some(fields.clone()),
                 requested_schema: None,
                 on_created: Some(Arc::new(move |eid: &str| {
-                    let mut st = turn_for_created
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut st = turn_for_created.state.lock_or_recover();
                     st.active_server_elicitations
                         .insert(req_key_for_created.clone(), eid.to_string());
                 })),
@@ -1979,7 +1862,7 @@ impl ConnectionInner {
             .await;
 
             let cancelled = {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.active_server_elicitations.remove(&req_key);
                 st.cancelled
             };
@@ -2063,10 +1946,7 @@ impl ConnectionInner {
                     fields: None,
                     requested_schema: None,
                     on_created: Some(Arc::new(move |eid: &str| {
-                        let mut st = turn_for_created
-                            .state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut st = turn_for_created.state.lock_or_recover();
                         st.active_server_elicitations
                             .insert(req_key_for_created.clone(), eid.to_string());
                     })),
@@ -2074,7 +1954,7 @@ impl ConnectionInner {
                 .await;
 
                 let cancelled = {
-                    let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = turn.state.lock_or_recover();
                     st.active_server_elicitations.remove(&req_key);
                     st.cancelled
                 };
@@ -2122,10 +2002,7 @@ impl ConnectionInner {
                 fields: None,
                 requested_schema: Some(requested_schema),
                 on_created: Some(Arc::new(move |eid: &str| {
-                    let mut st = turn_for_created
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut st = turn_for_created.state.lock_or_recover();
                     st.active_server_elicitations
                         .insert(req_key_for_created.clone(), eid.to_string());
                 })),
@@ -2133,7 +2010,7 @@ impl ConnectionInner {
             .await;
 
             let cancelled = {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.active_server_elicitations.remove(&req_key);
                 st.cancelled
             };
@@ -2171,7 +2048,7 @@ impl ConnectionInner {
         let now = now_ms();
 
         let (call_id, turn_num) = {
-            let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = turn.state.lock_or_recover();
             let call_id = item
                 .get("id")
                 .and_then(Value::as_str)
@@ -2194,7 +2071,7 @@ impl ConnectionInner {
 
         if item_type == "commandExecution" {
             {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.reply_tracker.on_tool_call(Some("exec"));
                 st.started_tool_items.insert(call_id.clone(), now);
             }
@@ -2222,7 +2099,7 @@ impl ConnectionInner {
                 .and_then(Value::as_str)
                 .unwrap_or("mcp_tool");
             {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.reply_tracker.on_tool_call(Some(tool_name));
                 st.started_tool_items.insert(call_id.clone(), now);
             }
@@ -2246,7 +2123,7 @@ impl ConnectionInner {
 
         if item_type == "fileChange" {
             {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.reply_tracker.on_tool_call(Some("file_change"));
                 st.started_tool_items.insert(call_id.clone(), now);
             }
@@ -2285,7 +2162,7 @@ impl ConnectionInner {
                 .and_then(Value::as_str)
                 .unwrap_or("collab_agent");
             {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.reply_tracker.on_tool_call(Some(tool_name));
                 st.started_tool_items.insert(call_id.clone(), now);
             }
@@ -2307,7 +2184,7 @@ impl ConnectionInner {
 
         if item_type == "webSearch" {
             {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.reply_tracker.on_tool_call(Some("web_search"));
                 st.started_tool_items.insert(call_id.clone(), now);
             }
@@ -2329,7 +2206,7 @@ impl ConnectionInner {
 
         if is_image_generation_item(item, item_type) {
             {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.reply_tracker.on_tool_call(Some("image_gen"));
                 st.started_tool_items.insert(call_id.clone(), now);
             }
@@ -2361,7 +2238,7 @@ impl ConnectionInner {
 
         if item_type == "imageView" || item_type == "image_view" {
             {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.reply_tracker.on_tool_call(Some("view_image"));
                 st.started_tool_items.insert(call_id.clone(), now);
             }
@@ -2395,7 +2272,7 @@ impl ConnectionInner {
         let parent_call_id = extract_parent_call_id(item);
 
         let (call_id, turn_num, started_at) = {
-            let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = turn.state.lock_or_recover();
             let call_id = item
                 .get("id")
                 .and_then(Value::as_str)
@@ -2446,7 +2323,7 @@ impl ConnectionInner {
         if item_type == "agentMessage" {
             let async_questions = parse_codex_async_questions(item.get("questions"));
             let raw_text = {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.completed_agent_items.insert(call_id.clone());
                 let delta_fallback = st.agent_message_deltas.remove(&call_id).unwrap_or_default();
                 item.get("text")
@@ -2483,8 +2360,7 @@ impl ConnectionInner {
             });
             emit_display(&format!("{clean}\n"));
             turn.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .reply_tracker
                 .push_assistant_message(clean, phase);
             return;
@@ -2492,7 +2368,7 @@ impl ConnectionInner {
 
         if item_type == "plan" {
             let raw_text = {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.completed_agent_items.insert(call_id.clone());
                 let delta_fallback = st.agent_message_deltas.remove(&call_id).unwrap_or_default();
                 item.get("text")
@@ -2513,8 +2389,7 @@ impl ConnectionInner {
             });
             emit_display(&format!("{clean}\n"));
             turn.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .reply_tracker
                 .push_assistant_message(clean, Some(AssistantMessagePhase::FinalAnswer));
             return;
@@ -2522,7 +2397,7 @@ impl ConnectionInner {
 
         if item_type == "reasoning" {
             let delta_fallback = {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.completed_reasoning_items.insert(call_id.clone());
                 st.reasoning_deltas.remove(&call_id).unwrap_or_default()
             };
@@ -2695,8 +2570,7 @@ impl ConnectionInner {
                 .and_then(Value::as_str)
                 .unwrap_or("collab_agent");
             turn.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .reply_tracker
                 .on_tool_call(Some(tool_name));
             let meta = build_collab_agent_meta(item, tool_name);
@@ -2752,8 +2626,7 @@ impl ConnectionInner {
 
         if item_type == "fileChange" {
             turn.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .reply_tracker
                 .on_tool_call(Some("file_change"));
             let changes = item.get("changes").and_then(Value::as_array);
@@ -2820,8 +2693,7 @@ impl ConnectionInner {
 
         if is_image_generation_item(item, item_type) {
             turn.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .reply_tracker
                 .on_tool_call(Some("image_gen"));
             let revised_prompt = item
@@ -2936,8 +2808,7 @@ impl ConnectionInner {
 
         if item_type == "imageView" || item_type == "image_view" {
             turn.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .reply_tracker
                 .on_tool_call(Some("view_image"));
             let img_path = item
@@ -2998,7 +2869,7 @@ impl ConnectionInner {
 
     fn handle_notification(&self, method: &str, params: &Map<String, Value>) {
         let turn = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock_or_recover();
             st.current_turn.clone()
         };
         let Some(turn) = turn else {
@@ -3014,7 +2885,7 @@ impl ConnectionInner {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 if st.thread_id.is_none() {
                     st.thread_id = Some(tid.to_string());
                 }
@@ -3025,7 +2896,7 @@ impl ConnectionInner {
         if method == "turn/started" {
             let closed = self.is_closed();
             let turn_index = {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.turn_index += 1;
                 if let Some(tid) = params
                     .get("turn")
@@ -3053,7 +2924,7 @@ impl ConnectionInner {
             }
             let item_id = params.get("itemId").and_then(Value::as_str).unwrap_or("");
             if !item_id.is_empty() {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.agent_message_deltas
                     .entry(item_id.to_string())
                     .or_default()
@@ -3072,7 +2943,7 @@ impl ConnectionInner {
             }
             let item_id = params.get("itemId").and_then(Value::as_str).unwrap_or("");
             if !item_id.is_empty() {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 st.reasoning_deltas
                     .entry(item_id.to_string())
                     .or_default()
@@ -3096,12 +2967,7 @@ impl ConnectionInner {
                     cb(delta);
                 }
                 if !item_id.is_empty() {
-                    let turn_num = turn
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .turn_index
-                        .max(1);
+                    let turn_num = turn.state.lock_or_recover().turn_index.max(1);
                     if let Some(cb) = &turn.options.on_trace_event {
                         cb(RunTraceEventPayload::ToolProgress {
                             turn_index: turn_num,
@@ -3136,7 +3002,7 @@ impl ConnectionInner {
                     .unwrap_or("");
                 let dedup_key = format!("{name}:{status}:{err_text}");
                 let inserted = {
-                    let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = turn.state.lock_or_recover();
                     st.reported_mcp_statuses.insert(dedup_key)
                 };
                 if inserted {
@@ -3144,10 +3010,7 @@ impl ConnectionInner {
                         cb();
                     }
                     if status == "failed" {
-                        self.state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .active_thread = None;
+                        self.state.lock_or_recover().active_thread = None;
                         let detail = if err_text.is_empty() {
                             String::new()
                         } else {
@@ -3183,12 +3046,7 @@ impl ConnectionInner {
                 if let Some(cb) = &turn.options.on_activity {
                     cb();
                 }
-                let turn_num = turn
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .turn_index
-                    .max(1);
+                let turn_num = turn.state.lock_or_recover().turn_index.max(1);
                 if let Some(cb) = &turn.options.on_trace_event {
                     cb(RunTraceEventPayload::ToolProgress {
                         turn_index: turn_num,
@@ -3202,12 +3060,7 @@ impl ConnectionInner {
         }
 
         if method == "thread/compacted" {
-            let turn_num = turn
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .turn_index
-                .max(1);
+            let turn_num = turn.state.lock_or_recover().turn_index.max(1);
             if let Some(cb) = &turn.options.on_trace_event {
                 cb(RunTraceEventPayload::ContextCompaction {
                     turn_index: turn_num,
@@ -3252,7 +3105,7 @@ impl ConnectionInner {
             );
 
             let (run_usage, turn_num, should_emit) = {
-                let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = turn.state.lock_or_recover();
                 if let Some(nt) = &normalized_total {
                     st.latest_reported_total = Some(nt.clone());
                 }
@@ -3325,7 +3178,7 @@ impl ConnectionInner {
             if let Some(req_id) = params.get("requestId").filter(|v| !v.is_null()) {
                 let req_key = json_id_key(req_id);
                 let eid = {
-                    let mut st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = turn.state.lock_or_recover();
                     st.active_server_elicitations.remove(&req_key)
                 };
                 if let Some(eid) = eid
@@ -3346,7 +3199,7 @@ impl ConnectionInner {
                 .unwrap_or("");
             if !raw_name.is_empty() {
                 let matches_thread = {
-                    let st = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let st = turn.state.lock_or_recover();
                     match (event_thread_id, st.thread_id.as_deref()) {
                         (Some(ev_tid), Some(cur_tid)) => ev_tid == cur_tid,
                         _ => true,
@@ -3395,27 +3248,24 @@ impl ConnectionInner {
             return;
         }
         let turn = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock_or_recover();
             st.current_turn.clone()
         };
         let Some(turn) = turn else {
             return;
         };
         {
-            let tst = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+            let tst = turn.state.lock_or_recover();
             if tst.saw_backend_connection_error {
                 return;
             }
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock_or_recover();
         let mut combined = std::mem::take(&mut st.stderr_tail);
         combined.push_str(chunk);
         if codex_backend_connect_stderr_re().is_match(&combined) {
             drop(st);
-            turn.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .saw_backend_connection_error = true;
+            turn.state.lock_or_recover().saw_backend_connection_error = true;
             return;
         }
         st.stderr_tail = tail_chars(&combined, 512);
@@ -3423,7 +3273,7 @@ impl ConnectionInner {
 
     fn handle_child_exit(&self, code: Option<i32>) {
         let (should_reject, turn) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             st.child_exited = true;
             st.closed = true;
             st.tainted = true;
@@ -3431,15 +3281,10 @@ impl ConnectionInner {
             let turn = st.current_turn.clone();
             let expected_shutdown = match &turn {
                 None => true,
-                Some(t) => {
-                    t.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .run_finished
-                }
+                Some(t) => t.state.lock_or_recover().run_finished,
             };
             if let Some(t) = &turn {
-                let mut tst = t.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut tst = t.state.lock_or_recover();
                 tst.turn_active = false;
                 tst.turn_completed = true;
                 tst.run_finished = true;
@@ -3459,9 +3304,9 @@ impl ConnectionInner {
 
     fn dispose_async(&self, grace_ms: u64, on_settled: Option<Arc<dyn Fn() + Send + Sync>>) {
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             if let Some(turn) = &st.current_turn {
-                let mut tst = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut tst = turn.state.lock_or_recover();
                 tst.turn_active = false;
                 tst.turn_completed = true;
                 tst.run_finished = true;
@@ -3473,7 +3318,7 @@ impl ConnectionInner {
         }
         self.reject_all_pending(RpcError::new("codex app-server disposed"));
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             st.current_turn = None;
         }
         let _ = self.terminate_tx.send(TerminateRequest {
@@ -3490,26 +3335,6 @@ fn format_file_change_summary(files: &[String]) -> String {
         s.push_str(&format!(" (+{})", files.len() - 3));
     }
     s
-}
-
-#[cfg(unix)]
-fn send_codex_process_group_signal(pid: u32, sig: libc::c_int) -> bool {
-    if pid <= 1 || pid == std::process::id() {
-        return false;
-    }
-    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    // SAFETY: sends signal to child's dedicated process group (`-pid`), never our own group.
-    if unsafe { libc::killpg(raw_pid, sig) } == 0 {
-        return true;
-    }
-    // SAFETY: fallback to signaling child PID directly if process group already dissolved.
-    unsafe { libc::kill(raw_pid, sig) == 0 }
-}
-
-fn is_codex_group_gone(pid: u32, child_exited: bool) -> bool {
-    !is_process_group_alive(pid) && (child_exited || !is_process_alive(pid))
 }
 
 async fn run_child_supervisor(
@@ -3572,7 +3397,7 @@ async fn run_child_supervisor(
             exit_code = st.code();
         }
 
-        if !is_codex_group_gone(pid, child_exited) {
+        if !is_process_group_gone(pid, child_exited) {
             if grace_ms > 0 && !child_exited {
                 let sleep = tokio::time::sleep(Duration::from_millis(grace_ms));
                 tokio::pin!(sleep);
@@ -3602,10 +3427,12 @@ async fn run_child_supervisor(
                 }
             }
 
-            if !is_codex_group_gone(pid, child_exited) {
+            if !is_process_group_gone(pid, child_exited) {
                 #[cfg(unix)]
                 {
-                    if !send_codex_process_group_signal(pid, libc::SIGTERM) && !child_exited {
+                    if !signal_child_process_group(pid, child_exited, libc::SIGTERM)
+                        && !child_exited
+                    {
                         let _ = child.start_kill();
                     }
                     let sigkill_deadline = Instant::now() + Duration::from_millis(1000);
@@ -3614,13 +3441,15 @@ async fn run_child_supervisor(
                             child_exited = true;
                             exit_code = st.code();
                         }
-                        if is_codex_group_gone(pid, child_exited) {
+                        if is_process_group_gone(pid, child_exited) {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
-                    if !is_codex_group_gone(pid, child_exited) {
-                        if !send_codex_process_group_signal(pid, libc::SIGKILL) && !child_exited {
+                    if !is_process_group_gone(pid, child_exited) {
+                        if !signal_child_process_group(pid, child_exited, libc::SIGKILL)
+                            && !child_exited
+                        {
                             let _ = child.start_kill();
                         }
                         let final_deadline = Instant::now() + Duration::from_millis(2000);
@@ -3629,7 +3458,7 @@ async fn run_child_supervisor(
                                 child_exited = true;
                                 exit_code = st.code();
                             }
-                            if is_codex_group_gone(pid, child_exited) {
+                            if is_process_group_gone(pid, child_exited) {
                                 break;
                             }
                             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3692,18 +3521,13 @@ impl CodexClientConnection {
     }
 
     pub fn initialized(&self) -> bool {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .initialized
+        self.inner.state.lock_or_recover().initialized
     }
 
     pub fn active_thread_id(&self) -> Option<String> {
         self.inner
             .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .active_thread
             .as_ref()
             .map(|t| t.thread_id.clone())
@@ -3714,11 +3538,7 @@ impl CodexClientConnection {
     }
 
     pub fn mark_tainted(&self) {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .tainted = true;
+        self.inner.state.lock_or_recover().tainted = true;
     }
 
     pub fn dispose_async(
@@ -3744,7 +3564,7 @@ impl CodexClientConnection {
         let (turn, turn_completion_rx) = CodexTurnBinding::new(Arc::clone(&options));
 
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if st.current_turn.is_some() {
                 drop(st);
                 let res = CodexTurnResult {
@@ -3796,17 +3616,13 @@ impl CodexClientConnection {
         let turn_cancel = Arc::clone(&turn);
         let hard_cancel: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let (thread_id, turn_id) = {
-                let mut tst = turn_cancel.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut tst = turn_cancel.state.lock_or_recover();
                 tst.cancelled = true;
                 tst.turn_active = false;
                 tst.turn_completed = true;
                 (tst.thread_id.clone(), tst.turn_id.clone())
             };
-            inner_cancel
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .tainted = true;
+            inner_cancel.state.lock_or_recover().tainted = true;
             if let (Some(tid), Some(turn_id)) = (thread_id, turn_id) {
                 let id = inner_cancel.next_request_id();
                 inner_cancel.write_json_line(&json!({
@@ -3829,23 +3645,11 @@ impl CodexClientConnection {
                 let hard_cancel = Arc::clone(&hard_cancel_gi);
                 let mut settled_rx = settled_rx.clone();
                 Box::pin(async move {
-                    if turn
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .run_finished
-                    {
+                    if turn.state.lock_or_recover().run_finished {
                         return true;
                     }
-                    turn.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .interrupting = true;
-                    inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .tainted = true;
+                    turn.state.lock_or_recover().interrupting = true;
+                    inner.state.lock_or_recover().tainted = true;
 
                     // Allow caller to resolve pending elicitation RPCs so cancel replies flush over
                     // stdio BEFORE we send `turn/interrupt` (while `!turn.cancelled` still permits replies).
@@ -3855,16 +3659,11 @@ impl CodexClientConnection {
                     tokio::task::yield_now().await;
                     tokio::task::yield_now().await;
 
-                    if turn
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .run_finished
-                    {
+                    if turn.state.lock_or_recover().run_finished {
                         return true;
                     }
                     let (thread_id, turn_id) = {
-                        let tst = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let tst = turn.state.lock_or_recover();
                         (tst.thread_id.clone(), tst.turn_id.clone())
                     };
                     if let (Some(tid), Some(turn_id)) = (thread_id, turn_id)
@@ -3905,7 +3704,7 @@ impl CodexClientConnection {
             let turn = Arc::clone(&turn_steer);
             Box::pin(async move {
                 let (closed, is_current) = {
-                    let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let st = inner.state.lock_or_recover();
                     let is_cur = st
                         .current_turn
                         .as_ref()
@@ -3922,7 +3721,7 @@ impl CodexClientConnection {
                     turn_id,
                     turn_index,
                 ) = {
-                    let tst = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let tst = turn.state.lock_or_recover();
                     (
                         tst.cancelled,
                         tst.run_finished,
@@ -3995,12 +3794,8 @@ impl CodexClientConnection {
                         detail: None,
                     },
                     Err(err) => {
-                        let is_stopped = inner.is_closed()
-                            || turn
-                                .state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .cancelled;
+                        let is_stopped =
+                            inner.is_closed() || turn.state.lock_or_recover().cancelled;
                         SteerResult {
                             accepted: false,
                             mode: SteerMode::NativeMidTurn,
@@ -4044,7 +3839,7 @@ impl CodexClientConnection {
         opts: Option<CodexCompactOptions>,
     ) -> CodexCompactResult {
         {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.inner.state.lock_or_recover();
             if st.closed || st.child_exited {
                 return CodexCompactResult {
                     ok: false,
@@ -4076,12 +3871,7 @@ impl CodexClientConnection {
         };
 
         let result: Result<CodexCompactResult, String> = async {
-            let initialized = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .initialized;
+            let initialized = self.inner.state.lock_or_recover().initialized;
             if !initialized {
                 let rem = remaining_ms("initialize")?;
                 self.inner
@@ -4104,15 +3894,11 @@ impl CodexClientConnection {
                     "method": "initialized",
                     "params": {},
                 }));
-                self.inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .initialized = true;
+                self.inner.state.lock_or_recover().initialized = true;
             }
 
             let (needs_resume, prev_thread, existing_cwd) = {
-                let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.inner.state.lock_or_recover();
                 let needs = match &st.active_thread {
                     None => true,
                     Some(at) => {
@@ -4184,7 +3970,7 @@ impl CodexClientConnection {
                     .clone()
                     .or_else(|| prev_thread.as_ref().map(|p| p.cwd.clone()))
                     .unwrap_or_default();
-                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.inner.state.lock_or_recover();
                 st.active_thread = Some(CodexActiveThreadState {
                     thread_id: resolved_thread_id.clone(),
                     cwd: active_cwd.clone(),
@@ -4236,14 +4022,10 @@ impl CodexClientConnection {
                 on_structured_questions: None,
             });
             let (compact_turn, completion_rx) = CodexTurnBinding::new(compact_opts);
-            compact_turn
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .thread_id = Some(resolved_thread_id.clone());
+            compact_turn.state.lock_or_recover().thread_id = Some(resolved_thread_id.clone());
 
             {
-                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.inner.state.lock_or_recover();
                 if st.current_turn.is_some() {
                     return Ok(CodexCompactResult {
                         ok: false,
@@ -4290,11 +4072,7 @@ impl CodexClientConnection {
                         } else {
                             status
                         });
-                    self.inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .tainted = true;
+                    self.inner.state.lock_or_recover().tainted = true;
                     return Ok(CodexCompactResult {
                         ok: false,
                         error: Some(format!("thread/compact did not complete ({detail})")),
@@ -4303,8 +4081,7 @@ impl CodexClientConnection {
                 // Reset cumulative thread usage baseline so post-compaction deltas never underflow.
                 self.inner
                     .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_or_recover()
                     .last_total_usage_by_thread
                     .remove(&resolved_thread_id);
                 Ok(CodexCompactResult {
@@ -4316,7 +4093,7 @@ impl CodexClientConnection {
 
             // Always release `current_turn` when compact finishes.
             {
-                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.inner.state.lock_or_recover();
                 if st
                     .current_turn
                     .as_ref()
@@ -4333,11 +4110,7 @@ impl CodexClientConnection {
         match result {
             Ok(res) => res,
             Err(err_msg) => {
-                self.inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .tainted = true;
+                self.inner.state.lock_or_recover().tainted = true;
                 CodexCompactResult {
                     ok: false,
                     error: Some(err_msg),
@@ -4359,8 +4132,7 @@ async fn run_turn_protocol(
     let step_result: Result<CodexTurnResult, RpcError> = async {
         let already_initialized = inner
             .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .initialized;
         if !already_initialized {
             if let Some(cb) = &options.on_phase {
@@ -4386,8 +4158,7 @@ async fn run_turn_protocol(
             }));
             inner
                 .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .initialized = true;
         }
 
@@ -4406,8 +4177,7 @@ async fn run_turn_protocol(
         let mut effective_approval_policy = {
             let unsupported = inner
                 .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .granular_approval_unsupported;
             if unsupported {
                 CodexNativeApprovalPolicy::Never
@@ -4426,13 +4196,12 @@ async fn run_turn_protocol(
                     Err(err) => {
                         if *effective_policy != CodexNativeApprovalPolicy::Never
                             && !inner.is_closed()
-                            && err.is_granular_approval_rejected()
+                            && is_granular_approval_rejected(&err)
                         {
                             *effective_policy = CodexNativeApprovalPolicy::Never;
                             inner
                                 .state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
+                                .lock_or_recover()
                                 .granular_approval_unsupported = true;
                             inner
                                 .send_request(
@@ -4468,7 +4237,7 @@ async fn run_turn_protocol(
         //   (same threadId, cwd, sandboxMode, mcpSignature).
         // - When `resumed_session_id` is absent, ALWAYS call `thread/start`.
         let hot_hit_info = {
-            let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = inner.state.lock_or_recover();
             options.resumed_session_id.as_deref().and_then(|resumed_id| {
                 st.active_thread.as_ref().and_then(|at| {
                     (at.thread_id == resumed_id
@@ -4492,14 +4261,13 @@ async fn run_turn_protocol(
         if let Some((tid, baseline)) = hot_hit_info {
             resolved_thread_id = tid;
             actually_resumed = Some(true);
-            let mut tst = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tst = turn.state.lock_or_recover();
             tst.actually_resumed_session = true;
             tst.thread_usage_baseline = baseline;
         } else {
             let prev_active_thread = inner
                 .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .active_thread
                 .take();
             let mut thread_result: Option<Map<String, Value>> = None;
@@ -4543,8 +4311,7 @@ async fn run_turn_protocol(
                             thread_result = Some(resumed);
                             actually_resumed = Some(true);
                             turn.state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
+                                .lock_or_recover()
                                 .actually_resumed_session = true;
                         }
                     }
@@ -4648,8 +4415,7 @@ async fn run_turn_protocol(
 
             inner
                 .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .active_thread = Some(CodexActiveThreadState {
                 thread_id: resolved_thread_id.clone(),
                 cwd: options.cwd.clone(),
@@ -4661,8 +4427,7 @@ async fn run_turn_protocol(
         }
 
         turn.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .thread_id = Some(resolved_thread_id.clone());
         if let Some(cb) = &options.on_session_id {
             cb(&resolved_thread_id);
@@ -4693,7 +4458,7 @@ async fn run_turn_protocol(
         }
 
         let (active_model, active_in_plan) = {
-            let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = inner.state.lock_or_recover();
             (
                 st.active_thread.as_ref().and_then(|at| at.model.clone()),
                 st.active_thread
@@ -4767,8 +4532,7 @@ async fn run_turn_protocol(
         }
 
         turn.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .turn_dispatched = true;
 
         let build_turn_start =
@@ -4828,8 +4592,7 @@ async fn run_turn_protocol(
             && let Some((mode_str, _)) = desired_collaboration_mode
             && let Some(at) = inner
                 .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .active_thread
                 .as_mut()
         {
@@ -4844,7 +4607,7 @@ async fn run_turn_protocol(
             .and_then(Value::as_str)
         {
             let closed = inner.is_closed();
-            let mut tst = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tst = turn.state.lock_or_recover();
             tst.turn_id = Some(tid.to_string());
             if !tst.turn_completed && !tst.cancelled && !closed {
                 tst.turn_active = true;
@@ -4867,7 +4630,7 @@ async fn run_turn_protocol(
             latest_reported_total,
             saw_backend_conn_err,
         ) = {
-            let mut tst = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tst = turn.state.lock_or_recover();
             let completed_agents = tst.completed_agent_items.clone();
             let completed_reasonings = tst.completed_reasoning_items.clone();
             let agent_deltas: Vec<String> = std::mem::take(&mut tst.agent_message_deltas)
@@ -4909,8 +4672,7 @@ async fn run_turn_protocol(
                 cb(&format!("{clean}\n"));
             }
             turn.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .reply_tracker
                 .push_assistant_message(clean, None);
         }
@@ -4933,8 +4695,7 @@ async fn run_turn_protocol(
 
         let full_reply = turn
             .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .reply_tracker
             .build_reply();
         if !full_reply.is_empty()
@@ -4960,10 +4721,9 @@ async fn run_turn_protocol(
 
         let reusable = {
             turn.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .run_finished = true;
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = inner.state.lock_or_recover();
             if let Some(total) = latest_reported_total {
                 st.last_total_usage_by_thread
                     .insert(resolved_thread_id.clone(), total);
@@ -5043,7 +4803,7 @@ async fn run_turn_protocol(
         Ok(res) => res,
         Err(err) => {
             let (cancelled, turn_dispatched, thread_id, saw_backend_conn_err) = {
-                let mut tst = turn.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut tst = turn.state.lock_or_recover();
                 tst.run_finished = true;
                 (
                     tst.cancelled,
@@ -5053,7 +4813,7 @@ async fn run_turn_protocol(
                 )
             };
             {
-                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = inner.state.lock_or_recover();
                 st.tainted = true;
                 st.stderr_tail.clear();
                 if st
@@ -5145,7 +4905,7 @@ pub fn create_codex_client_connection(mut child: Child) -> CodexClientConnection
             let inner_act = Arc::clone(&inner_out);
             let activity_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let turn = {
-                    let st = inner_act.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let st = inner_act.state.lock_or_recover();
                     st.current_turn.clone()
                 };
                 if let Some(t) = turn

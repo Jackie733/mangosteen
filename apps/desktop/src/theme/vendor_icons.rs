@@ -286,6 +286,7 @@ mod gui_logos {
 
     use gpui_kit::assets::IconName as LucideIcon;
     use gpui_kit::{AnyElement, Hsla, Image, ImageFormat, IntoElement as _, Styled as _, img, px};
+    use mgs_protocol::MutexExt;
 
     use super::ModelVendorId;
 
@@ -360,7 +361,7 @@ mod gui_logos {
     }
 
     fn cached_logo_image(vendor: ModelVendorId, is_dark: bool) -> Option<Arc<Image>> {
-        let mut cache = LOGO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = LOGO_CACHE.lock_or_recover();
         if let Some(img) = cache.get(&(vendor, is_dark)) {
             return Some(Arc::clone(img));
         }

@@ -20,7 +20,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mgs_protocol::project::GENERAL_WORKSPACE_ID;
@@ -36,7 +36,7 @@ use crate::theme::ui_kit::{
     inline_banner, native_icon_button, native_list_row, recessed_segment_item,
     recessed_segment_track, status_pill,
 };
-use crate::theme::{MangosteenThemeGlobal, MangosteenThemeTokens, model_vendor_icon};
+use crate::theme::{MangosteenThemeTokens, model_vendor_icon};
 use crate::views::chat::{ApprovalRiskTone, ElicitationCardModel, SECRET_MASK_DISPLAY};
 
 use super::branch_picker::{BranchSelectOutcome, BranchWorkspacePickerModel};
@@ -302,14 +302,7 @@ impl ComposerDockView {
     }
 
     fn theme_tokens(&self, cx: &App) -> MangosteenThemeTokens {
-        if let Some(global) = MangosteenThemeGlobal::try_global(cx) {
-            return global.tokens.clone();
-        }
-        if cx.theme().is_dark() {
-            MangosteenThemeTokens::dark()
-        } else {
-            MangosteenThemeTokens::light()
-        }
+        crate::theme::ui_kit::current_tokens(cx)
     }
 
     fn current_draft_key(&self) -> Option<(Option<String>, String, String)> {

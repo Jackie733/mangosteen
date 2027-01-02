@@ -10,13 +10,12 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use mgs_core::shell::default_hub_port;
 use mgs_protocol::{
-    DEFAULT_GITHUB_REPO, HUB_PROTOCOL_VERSION, InstallMode, MangosteenError, MangosteenErrorCode,
-    MangosteenResult, RuntimeBuildMetadata, current_release_target_name,
-    resolve_release_target_name,
+    DEFAULT_GITHUB_REPO, HUB_PROTOCOL_VERSION, InstallMode, MangosteenError, MangosteenResult,
+    RuntimeBuildMetadata, current_release_target_name, resolve_release_target_name,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -29,12 +28,7 @@ const DEFAULT_HUB_HOST: &str = "127.0.0.1";
 static SHA256_HEX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^[0-9a-f]{64}$").expect("valid sha256 regex"));
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -878,22 +872,16 @@ pub async fn perform_hub_upgrade(
         })
         .await;
         if let Some(err) = check.error {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                err,
-            ));
+            return Err(MangosteenError::execution_failed(err));
         }
         if !check.update_available {
             if let Some(ref lv) = check.latest_version
                 && compare_semver(lv, &meta.version) < 0
             {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
-                    format!(
-                        "远端发布版本 (v{lv}) 低于当前版本 (v{})，已拒绝降级",
-                        meta.version
-                    ),
-                ));
+                return Err(MangosteenError::conflict(format!(
+                    "远端发布版本 (v{lv}) 低于当前版本 (v{})，已拒绝降级",
+                    meta.version
+                )));
             }
             return Ok(PerformHubUpgradeResult {
                 ok: true,
@@ -906,14 +894,11 @@ pub async fn perform_hub_upgrade(
             });
         }
         let Some(download_url) = check.download_url else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
-                format!(
-                    "未找到适配当前平台 ({}-{}) 的安装包",
-                    current_node_platform(),
-                    current_node_arch()
-                ),
-            ));
+            return Err(MangosteenError::capability_unsupported(format!(
+                "未找到适配当前平台 ({}-{}) 的安装包",
+                current_node_platform(),
+                current_node_arch()
+            )));
         };
 
         let resp = fetch_with_impl(
@@ -923,17 +908,12 @@ pub async fn perform_hub_upgrade(
             120_000,
         )
         .await
-        .map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("下载新版本失败: {err}"),
-            )
-        })?;
+        .map_err(|err| MangosteenError::execution_failed(format!("下载新版本失败: {err}")))?;
         if !(200..300).contains(&resp.status) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("下载新版本失败 (HTTP {})", resp.status),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "下载新版本失败 (HTTP {})",
+                resp.status
+            )));
         }
         let Some(expected_sha) = check
             .sha256
@@ -941,15 +921,13 @@ pub async fn perform_hub_upgrade(
             .map(str::trim)
             .filter(|s| SHA256_HEX_RE.is_match(s))
         else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
+            return Err(MangosteenError::execution_failed(
                 "发布清单缺少有效的 SHA256 校验值，已中止升级",
             ));
         };
         let actual = hex::encode(Sha256::digest(&resp.body));
         if !actual.eq_ignore_ascii_case(expected_sha) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
+            return Err(MangosteenError::execution_failed(
                 "下载文件 SHA256 校验失败，已中止升级",
             ));
         }
@@ -958,19 +936,13 @@ pub async fn perform_hub_upgrade(
             Some(p) => p,
             None => {
                 let exe = std::env::current_exe().map_err(|err| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        format!("无法定位当前可执行文件: {err}"),
-                    )
+                    MangosteenError::execution_failed(format!("无法定位当前可执行文件: {err}"))
                 })?;
                 canonicalize_clean(&exe).unwrap_or(exe)
             }
         };
         replace_binary_atomic(&exec_path, &resp.body, None, None).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("替换二进制文件失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("替换二进制文件失败: {err}"))
         })?;
 
         let restarting = !opts.skip_restart;
@@ -1010,27 +982,18 @@ pub async fn perform_hub_upgrade(
         .args(["status", "--porcelain"])
         .current_dir(&source_root)
         .output()
-        .map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("源码拉取更新失败：{err}"),
-            )
-        })?;
+        .map_err(|err| MangosteenError::execution_failed(format!("源码拉取更新失败：{err}")))?;
     if !status_out.status.success() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!(
-                "源码拉取更新失败：{}",
-                String::from_utf8_lossy(&status_out.stderr).trim()
-            ),
-        ));
+        return Err(MangosteenError::execution_failed(format!(
+            "源码拉取更新失败：{}",
+            String::from_utf8_lossy(&status_out.stderr).trim()
+        )));
     }
     if !String::from_utf8_lossy(&status_out.stdout)
         .trim()
         .is_empty()
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::Conflict,
+        return Err(MangosteenError::conflict(
             "源码目录存在未提交改动，请先提交或暂存后再执行自动升级",
         ));
     }
@@ -1038,20 +1001,12 @@ pub async fn perform_hub_upgrade(
         .args(["pull", "--ff-only"])
         .current_dir(&source_root)
         .output()
-        .map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("源码拉取更新失败：{err}"),
-            )
-        })?;
+        .map_err(|err| MangosteenError::execution_failed(format!("源码拉取更新失败：{err}")))?;
     if !pull_out.status.success() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!(
-                "源码拉取更新失败：{}",
-                String::from_utf8_lossy(&pull_out.stderr).trim()
-            ),
-        ));
+        return Err(MangosteenError::execution_failed(format!(
+            "源码拉取更新失败：{}",
+            String::from_utf8_lossy(&pull_out.stderr).trim()
+        )));
     }
 
     let restarting = !opts.skip_restart;

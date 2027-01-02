@@ -17,7 +17,7 @@ use mgs_core::fs::{
 use mgs_core::runtime_lease::RUNTIME_CONFLICT_EXIT_CODE;
 use mgs_hub::nodes::node_registry::read_node_client_config;
 use mgs_hub::registry::resolve_hub_dir;
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -131,10 +131,7 @@ pub struct NodeServiceOptions {
 }
 
 fn fail<T>(message: impl Into<String>) -> MangosteenResult<T> {
-    Err(MangosteenError::new(
-        MangosteenErrorCode::ExecutionFailed,
-        message,
-    ))
+    Err(MangosteenError::execution_failed(message))
 }
 
 /// Only bound auxiliary `loginctl` probes/enable calls; lifecycle `systemctl`/`launchctl`
@@ -406,16 +403,10 @@ impl NodeServiceManager {
             return Ok(None);
         }
         let raw_text = fs::read_to_string(&self.config_path).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("读取节点服务配置失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("读取节点服务配置失败: {err}"))
         })?;
         let raw: NodeServiceInstallation = serde_json::from_str(&raw_text).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("节点服务安装记录损坏: {err}"),
-            )
+            MangosteenError::execution_failed(format!("节点服务安装记录损坏: {err}"))
         })?;
         if raw.schema_version != 1 || raw.id.is_empty() || raw.definition_path.is_empty() {
             return Ok(None);
@@ -582,10 +573,7 @@ impl NodeServiceManager {
             let exe_raw = match self.exec_path {
                 Some(ref p) => p.clone(),
                 None => std::env::current_exe().map_err(|err| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        format!("无法解析当前可执行路径: {err}"),
-                    )
+                    MangosteenError::execution_failed(format!("无法解析当前可执行路径: {err}"))
                 })?,
             };
             let bun_path = mgs_core::fs::canonical_root(&exe_raw).unwrap_or(exe_raw);
@@ -664,17 +652,11 @@ impl NodeServiceManager {
             };
 
             create_dir_all_with_mode(&self.hub_dir, 0o700).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("创建 Hub 目录失败: {err}"),
-                )
+                MangosteenError::execution_failed(format!("创建 Hub 目录失败: {err}"))
             })?;
             if let Some(parent) = def_path.parent() {
                 fs::create_dir_all(parent).map_err(|err| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        format!("创建服务定义目录失败: {err}"),
-                    )
+                    MangosteenError::execution_failed(format!("创建服务定义目录失败: {err}"))
                 })?;
             }
             let file_mode = if next.proxy_env.is_some() {

@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 
 use crate::commands::{
     EXCLUDE_PATHSPECS, GIT_TIMEOUT_MS, exec_git, exec_git_default, is_excluded_git_path,
@@ -68,12 +68,7 @@ pub async fn squash_branch_commits_to_single_commit(
 
     let reset_res = exec_git(&wt, &["reset", "--soft", base_ref], 30_000, None, None)
         .await
-        .map_err(|e| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("压缩沙箱提交历史失败: {e}"),
-            )
-        })?;
+        .map_err(|e| MangosteenError::execution_failed(format!("压缩沙箱提交历史失败: {e}")))?;
     if reset_res.code != 0 {
         let stderr = reset_res.stderr_lossy();
         let stdout = reset_res.stdout_lossy();
@@ -82,17 +77,14 @@ pub async fn squash_branch_commits_to_single_commit(
         } else {
             stdout.trim()
         };
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!(
-                "压缩沙箱提交历史失败: {}",
-                if msg.is_empty() {
-                    "git reset --soft 失败"
-                } else {
-                    msg
-                }
-            ),
-        ));
+        return Err(MangosteenError::execution_failed(format!(
+            "压缩沙箱提交历史失败: {}",
+            if msg.is_empty() {
+                "git reset --soft 失败"
+            } else {
+                msg
+            }
+        )));
     }
 
     let inner = async {
@@ -104,10 +96,7 @@ pub async fn squash_branch_commits_to_single_commit(
             let add_res = exec_git(&git_root, &add_args, 30_000, None, None)
                 .await
                 .map_err(|e| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        format!("暂存压缩提交文件失败: {e}"),
-                    )
+                    MangosteenError::execution_failed(format!("暂存压缩提交文件失败: {e}"))
                 })?;
             if add_res.code != 0 {
                 let stderr = add_res.stderr_lossy();
@@ -117,17 +106,14 @@ pub async fn squash_branch_commits_to_single_commit(
                 } else {
                     stdout.trim()
                 };
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!(
-                        "暂存压缩提交文件失败: {}",
-                        if msg.is_empty() {
-                            "git add 失败"
-                        } else {
-                            msg
-                        }
-                    ),
-                ));
+                return Err(MangosteenError::execution_failed(format!(
+                    "暂存压缩提交文件失败: {}",
+                    if msg.is_empty() {
+                        "git add 失败"
+                    } else {
+                        msg
+                    }
+                )));
             }
         }
 
@@ -160,8 +146,7 @@ pub async fn squash_branch_commits_to_single_commit(
             _ => Vec::new(),
         };
         if staged_files.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "沙箱相对基线没有可压缩交付的代码改动",
             ));
         }
@@ -175,12 +160,7 @@ pub async fn squash_branch_commits_to_single_commit(
             Some(&commit_env),
         )
         .await
-        .map_err(|e| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建压缩交付提交失败: {e}"),
-            )
-        })?;
+        .map_err(|e| MangosteenError::execution_failed(format!("创建压缩交付提交失败: {e}")))?;
         if commit_res.code != 0 {
             let stderr = commit_res.stderr_lossy();
             let stdout = commit_res.stdout_lossy();
@@ -189,22 +169,18 @@ pub async fn squash_branch_commits_to_single_commit(
             } else {
                 stdout.trim()
             };
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!(
-                    "创建压缩交付提交失败: {}",
-                    if msg.is_empty() {
-                        "git commit 失败"
-                    } else {
-                        msg
-                    }
-                ),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "创建压缩交付提交失败: {}",
+                if msg.is_empty() {
+                    "git commit 失败"
+                } else {
+                    msg
+                }
+            )));
         }
 
         let Some(head_info) = get_head_commit_info(&wt).await? else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
+            return Err(MangosteenError::execution_failed(
                 "压缩提交已创建但无法读取提交哈希",
             ));
         };

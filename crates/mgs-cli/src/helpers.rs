@@ -2,6 +2,7 @@
 //!
 //! Mirrors `src/cli/helpers.ts` and `hubBindUrl` in `src/core/net.ts`.
 
+use mgs_protocol::MutexExt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -9,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use mgs_core::fs::canonical_root;
 use mgs_core::shell::default_hub_port;
 use mgs_hub::registry::resolve_hub_dir;
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use serde::Serialize;
 
 /// Injectable I/O and environment context so CLI commands can be tested in parallel without
@@ -78,14 +79,14 @@ pub struct SharedBuffer {
 
 impl SharedBuffer {
     pub fn to_string_lossy(&self) -> String {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.lock_or_recover();
         String::from_utf8_lossy(&guard).into_owned()
     }
 }
 
 impl Write for SharedBuffer {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock_or_recover();
         guard.extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -147,10 +148,7 @@ pub fn parse_strict_port(raw: &str) -> MangosteenResult<u16> {
     {
         return Ok(port);
     }
-    Err(MangosteenError::new(
-        MangosteenErrorCode::InvalidInput,
-        format!("无效端口号: {raw}"),
-    ))
+    Err(MangosteenError::invalid_input(format!("无效端口号: {raw}")))
 }
 
 pub fn help_text() -> String {

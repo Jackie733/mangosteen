@@ -4,6 +4,7 @@
 //!
 //! Mirrors `src/hub/executor/post_run_pipeline.ts`.
 
+use mgs_protocol::MutexExt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -356,7 +357,7 @@ impl PostRunPipeline {
             let timed_out = timeout_detail.timed_out;
 
             let (handle_cancelled, handle_skip_worktree, raw_log_snapshot, handle_code_root) = {
-                let g = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let g = handle.lock_or_recover();
                 (
                     g.cancelled,
                     g.skip_post_run_worktree,
@@ -624,8 +625,7 @@ impl PostRunPipeline {
             };
             let pre_metrics = launched
                 .trace_collector
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .snapshot_metrics(Some(ended_at));
             let pre_usage = outputs.authoritative_usage.as_ref().or(pre_metrics.usage.as_ref());
             let pre_peak_ctx = pre_metrics
@@ -679,7 +679,7 @@ impl PostRunPipeline {
             }
 
             let (effective_model, model_fallback, current_raw_log) = {
-                let mut g = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = handle.lock_or_recover();
                 g.status = status;
                 g.ended_at = Some(ended_at);
                 g.exit_code = exit_code;
@@ -772,8 +772,7 @@ impl PostRunPipeline {
             let trace_final = {
                 let mut tc = launched
                     .trace_collector
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_or_recover();
                 tc.finalize_run(FinalizeRunInput {
                     status: terminal_status,
                     exit_code,
@@ -1011,8 +1010,7 @@ impl PostRunPipeline {
 
             let recent_trace_events = launched
                 .trace_collector
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .get_recent_memory_events(2000);
             let steps_summary = summarize_trace_steps(&recent_trace_events, Some(&code_root));
 
@@ -1543,7 +1541,7 @@ impl PostRunPipeline {
         if let Err(err) = settlement_res {
             let ended_at = now_ms();
             let raw_log_snap = {
-                let mut g = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = handle.lock_or_recover();
                 g.status = RunStatus::Failed;
                 g.ended_at = Some(ended_at);
                 g.raw_log.clone()

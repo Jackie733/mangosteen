@@ -26,17 +26,7 @@ fn parse_harness_id(s: &str) -> Option<HarnessId> {
 }
 
 fn parse_reasoning_effort(s: &str) -> Option<ReasoningEffort> {
-    match s {
-        "minimal" => Some(ReasoningEffort::Minimal),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::Xhigh),
-        "max" => Some(ReasoningEffort::Max),
-        "ultra" => Some(ReasoningEffort::Ultra),
-        "auto" => Some(ReasoningEffort::Auto),
-        _ => None,
-    }
+    ReasoningEffort::parse_exact(s)
 }
 
 fn parse_workspace_kind(s: &str) -> Option<WorkspaceKind> {
@@ -73,8 +63,7 @@ fn validate_project_github_config(
         return Ok(None);
     };
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "project.json github 配置必须是对象",
         ));
     };
@@ -89,8 +78,7 @@ fn validate_project_github_config(
             .as_str()
             .is_some_and(|s| GITHUB_REPO_RE.is_match(s.trim()));
         if !valid {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "project.github.repo 格式不合法",
             ));
         }
@@ -100,18 +88,13 @@ fn validate_project_github_config(
             .as_str()
             .is_some_and(|s| is_valid_git_branch_name(s.trim()));
         if !valid {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "project.github.defaultBaseBranch 格式不合法",
             ));
         }
     }
-    let cfg: ProjectGitHubConfig = serde_json::from_value(raw.clone()).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "project.json github 配置损坏",
-        )
-    })?;
+    let cfg: ProjectGitHubConfig = serde_json::from_value(raw.clone())
+        .map_err(|_| MangosteenError::corrupt_record("project.json github 配置损坏"))?;
     Ok(Some(cfg))
 }
 
@@ -120,8 +103,7 @@ fn validate_legacy_project_automation_config(raw: Option<&Value>) -> MangosteenR
         return Ok(());
     };
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "project.json automation 配置必须是对象",
         ));
     };
@@ -135,8 +117,7 @@ fn validate_legacy_project_automation_config(raw: Option<&Value>) -> MangosteenR
         if let Some(val) = obj.get(key)
             && !val.is_boolean()
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "project.automation 字段必须是布尔值",
             ));
         }
@@ -151,8 +132,7 @@ fn validate_project_checks_config(
         return Ok(None);
     };
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "project.json checks 配置必须是对象",
         ));
     };
@@ -163,14 +143,12 @@ fn validate_project_checks_config(
         128,
     )?;
     let Some(raw_commands) = obj.get("commands").and_then(Value::as_array) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "project.checks.commands 必须是最多 16 条的数组",
         ));
     };
     if raw_commands.len() > 16 {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "project.checks.commands 必须是最多 16 条的数组",
         ));
     }
@@ -179,8 +157,7 @@ fn validate_project_checks_config(
         Some(v) => match v.as_bool() {
             Some(b) => Some(b),
             None => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
+                return Err(MangosteenError::corrupt_record(
                     "project.checks.failFast 必须是布尔值",
                 ));
             }
@@ -190,10 +167,7 @@ fn validate_project_checks_config(
     let mut used = HashSet::new();
     for entry in raw_commands {
         let Some(eobj) = entry.as_object() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "check command 必须是对象",
-            ));
+            return Err(MangosteenError::corrupt_record("check command 必须是对象"));
         };
         assert_safe_extension_keys(
             eobj,
@@ -202,8 +176,7 @@ fn validate_project_checks_config(
             128,
         )?;
         let Some(id) = eobj.get("id").and_then(Value::as_str) else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "project.checks.command 字段不合法",
             ));
         };
@@ -224,8 +197,7 @@ fn validate_project_checks_config(
             || !run_on_auto_ok
             || !match_paths_ok
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "project.checks.command 字段不合法",
             ));
         }
@@ -264,8 +236,7 @@ fn validate_project_worktree_config(
         return Ok(None);
     };
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "project.json worktree 配置必须是对象",
         ));
     };
@@ -278,8 +249,7 @@ fn validate_project_worktree_config(
     if let Some(enabled) = obj.get("enabled")
         && !enabled.is_boolean()
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "project.worktree.enabled 必须是布尔值",
         ));
     }
@@ -288,8 +258,7 @@ fn validate_project_worktree_config(
             .as_array()
             .is_some_and(|arr| arr.len() <= 64 && arr.iter().all(|f| is_safe_text(f, 256, false)));
         if !ok {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "project.worktree.copyFiles 格式不合法",
             ));
         }
@@ -297,42 +266,34 @@ fn validate_project_worktree_config(
     if let Some(setup_script) = obj.get("setupScript")
         && !is_safe_text(setup_script, 2048, true)
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "project.worktree.setupScript 格式不合法",
         ));
     }
     if let Some(preview_command) = obj.get("previewCommand")
         && !is_safe_text(preview_command, 2048, true)
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "project.worktree.previewCommand 格式不合法",
         ));
     }
     if let Some(hours) = obj.get("autoCleanupIdleHours")
         && !is_safe_int(hours, 0)
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "project.worktree.autoCleanupIdleHours 必须是非负整数",
         ));
     }
-    let cfg: ProjectWorktreeConfig = serde_json::from_value(raw.clone()).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "project.json worktree 配置损坏",
-        )
-    })?;
+    let cfg: ProjectWorktreeConfig = serde_json::from_value(raw.clone())
+        .map_err(|_| MangosteenError::corrupt_record("project.json worktree 配置损坏"))?;
     Ok(Some(cfg))
 }
 
 pub fn validate_model_target(raw: &Value, label: &str) -> MangosteenResult<ModelTarget> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label} 必须是对象"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label} 必须是对象"
+        )));
     };
     assert_safe_extension_keys(obj, label, MangosteenErrorCode::CorruptRecord, 128)?;
     let raw_harness = obj
@@ -346,26 +307,24 @@ pub fn validate_model_target(raw: &Value, label: &str) -> MangosteenResult<Model
         .map(str::trim)
         .unwrap_or("");
     let Some(harness) = parse_harness_id(raw_harness) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label}.harness 格式不合法: {:?}", obj.get("harness")),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label}.harness 格式不合法: {:?}",
+            obj.get("harness")
+        )));
     };
     if !is_safe_text_str(raw_model, 200, false) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label}.model 格式不合法"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label}.model 格式不合法"
+        )));
     }
     let reasoning_effort = match obj.get("reasoningEffort") {
         None => None,
         Some(v) => match v.as_str().and_then(parse_reasoning_effort) {
             Some(effort) => Some(effort),
             None => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
-                    format!("{label}.reasoningEffort 格式不合法"),
-                ));
+                return Err(MangosteenError::corrupt_record(format!(
+                    "{label}.reasoningEffort 格式不合法"
+                )));
             }
         },
     };
@@ -378,20 +337,14 @@ pub fn validate_model_target(raw: &Value, label: &str) -> MangosteenResult<Model
 
 pub fn validate_project_metadata(raw: &Value) -> MangosteenResult<ProjectMetadata> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "project.json 必须是对象",
-        ));
+        return Err(MangosteenError::corrupt_record("project.json 必须是对象"));
     };
     assert_safe_extension_keys(obj, "project.json", MangosteenErrorCode::CorruptRecord, 128)?;
     if obj.get("schemaVersion").and_then(Value::as_u64) != Some(SCHEMA_VERSION as u64) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::SchemaMismatch,
-            format!(
-                "不支持的 project.json schemaVersion: {:?}（当前需要 v{SCHEMA_VERSION}）",
-                obj.get("schemaVersion")
-            ),
-        ));
+        return Err(MangosteenError::schema_mismatch(format!(
+            "不支持的 project.json schemaVersion: {:?}（当前需要 v{SCHEMA_VERSION}）",
+            obj.get("schemaVersion")
+        )));
     }
     let project_id_ok = obj
         .get("projectId")
@@ -406,8 +359,7 @@ pub fn validate_project_metadata(raw: &Value) -> MangosteenResult<ProjectMetadat
     let created_at_ok = obj.get("createdAt").is_some_and(|v| is_safe_int(v, 0));
     let updated_at_ok = obj.get("updatedAt").is_some_and(|v| is_safe_int(v, 0));
     if !project_id_ok || !name_ok || privacy_mode.is_none() || !created_at_ok || !updated_at_ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "project.json 字段损坏或缺失",
         ));
     }
@@ -417,8 +369,7 @@ pub fn validate_project_metadata(raw: &Value) -> MangosteenResult<ProjectMetadat
         Some(v) => match v.as_str().and_then(parse_workspace_kind) {
             Some(k) => Some(k),
             None => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
+                return Err(MangosteenError::corrupt_record(
                     "project.json kind 格式不合法",
                 ));
             }
@@ -429,8 +380,7 @@ pub fn validate_project_metadata(raw: &Value) -> MangosteenResult<ProjectMetadat
         Some(v) => match v.as_str().and_then(parse_output_language) {
             Some(lang) => Some(lang),
             None => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
+                return Err(MangosteenError::corrupt_record(
                     "project.json outputLanguage 格式不合法",
                 ));
             }
@@ -441,8 +391,7 @@ pub fn validate_project_metadata(raw: &Value) -> MangosteenResult<ProjectMetadat
         Some(v) => match v.as_str().and_then(parse_project_shell_preference) {
             Some(sh) => Some(sh),
             None => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
+                return Err(MangosteenError::corrupt_record(
                     "project.json shell 格式不合法",
                 ));
             }

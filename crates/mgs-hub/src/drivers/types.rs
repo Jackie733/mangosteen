@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_protocol::{
     AgentAction, ApprovalKind, DriverCapabilities, ElicitationField, ElicitationMode,
@@ -25,12 +24,7 @@ use crate::stream_adapters::PartialTraceEvent;
 
 pub use mgs_protocol::{DriverCapabilities as RunDriverCapabilities, SteerMode as DriverSteerMode};
 
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+pub use mgs_protocol::now_ms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

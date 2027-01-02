@@ -15,6 +15,7 @@ pub mod turn_queue;
 pub mod types;
 pub mod worker_pool;
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
@@ -43,10 +44,10 @@ use mgs_core::validate::validate_model_target;
 use mgs_git::capture_git_sync_baseline;
 use mgs_protocol::{
     AgentAction, AgentRunRecord, AttachmentMeta, DeliverySuggestResponse, DriverOsSandboxMode,
-    ElicitationResponsePayload, HarnessId, MAX_HANDOFF_BYTES, MangosteenError, MangosteenErrorCode,
-    MangosteenResult, ModelTarget, PendingElicitationItem, RunBillingMode, RunContextSnapshot,
-    RunHandoffMode, RunRouteCandidate, RunTargetSnapshot, RunTraceEvent, SlashCommandKind,
-    TaskChecksSnapshot, TaskInteractionMode, TaskMessageRole, resolve_configured_output_language,
+    ElicitationResponsePayload, HarnessId, MAX_HANDOFF_BYTES, MangosteenError, MangosteenResult,
+    ModelTarget, PendingElicitationItem, RunBillingMode, RunContextSnapshot, RunHandoffMode,
+    RunRouteCandidate, RunTargetSnapshot, RunTraceEvent, SlashCommandKind, TaskChecksSnapshot,
+    TaskInteractionMode, TaskMessageRole, resolve_configured_output_language,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -342,10 +343,7 @@ impl HubExecutor {
             let weak = weak_for_start.clone();
             Box::pin(async move {
                 let Some(inner) = weak.upgrade() else {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        "HubExecutor 已关闭",
-                    ));
+                    return Err(MangosteenError::execution_failed("HubExecutor 已关闭"));
                 };
                 HubExecutor { inner }.start_run_internal(opts).await
             })
@@ -356,10 +354,7 @@ impl HubExecutor {
             let weak = weak_for_consult.clone();
             Box::pin(async move {
                 let Some(inner) = weak.upgrade() else {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        "HubExecutor 已关闭",
-                    ));
+                    return Err(MangosteenError::execution_failed("HubExecutor 已关闭"));
                 };
                 HubExecutor { inner }
                     .consult_task(&root, &task_id, input)
@@ -486,7 +481,7 @@ impl HubExecutor {
         }
 
         let callbacks: Vec<ExecutorEventEmitter> = {
-            let guard = inner.listeners.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = inner.listeners.lock_or_recover();
             guard.map.values().cloned().collect()
         };
         for cb in callbacks {
@@ -497,11 +492,7 @@ impl HubExecutor {
     /// Subscribes to live executor broadcast events; returns an unsubscribe closure.
     pub fn subscribe(&self, listener: ExecutorEventEmitter) -> Box<dyn FnOnce() + Send> {
         let id = {
-            let mut guard = self
-                .inner
-                .listeners
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.listeners.lock_or_recover();
             let id = guard.next_id;
             guard.next_id += 1;
             guard.map.insert(id, listener);
@@ -510,7 +501,7 @@ impl HubExecutor {
         let weak = Arc::downgrade(&self.inner);
         Box::new(move || {
             if let Some(arc) = weak.upgrade() {
-                let mut guard = arc.listeners.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = arc.listeners.lock_or_recover();
                 guard.map.remove(&id);
             }
         })
@@ -541,11 +532,7 @@ impl HubExecutor {
     }
 
     pub fn start_background_sweep(&self, get_roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>) {
-        let mut slot = self
-            .inner
-            .sweep_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.inner.sweep_handle.lock_or_recover();
         if slot.is_some() {
             return;
         }
@@ -1132,13 +1119,7 @@ impl HubExecutor {
 
     pub async fn shutdown_all(&self) {
         self.inner.harness_catalog.stop();
-        if let Some(handle) = self
-            .inner
-            .sweep_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(handle) = self.inner.sweep_handle.lock_or_recover().take() {
             handle.abort();
         }
         self.inner.supervisor.shutdown_all();
@@ -1286,11 +1267,7 @@ impl HubExecutor {
 
         // Coalesce concurrent identical retries cleanly via watch channel.
         let (existing_rx, tx_opt) = {
-            let mut map = self
-                .inner
-                .pending_review_retries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut map = self.inner.pending_review_retries.lock_or_recover();
             if let Some(rx) = map.get(&key) {
                 (Some(rx.clone()), None)
             } else {
@@ -1328,11 +1305,7 @@ impl HubExecutor {
         .await;
 
         {
-            let mut map = self
-                .inner
-                .pending_review_retries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut map = self.inner.pending_review_retries.lock_or_recover();
             map.remove(&key);
         }
         if let Some(tx) = tx_opt {
@@ -1444,35 +1417,28 @@ impl HubExecutor {
         let base = canonical_root(root)?;
         let question = input.question.trim().to_string();
         if question.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "会诊问题不能为空",
-            ));
+            return Err(MangosteenError::invalid_input("会诊问题不能为空"));
         }
         if question.len() > 32 * 1024 {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "会诊问题过长，请控制在 32KB 以内",
             ));
         }
         let state = read_task_state(&base, task_id)?;
         if state.status == mgs_protocol::TaskStatus::Closed {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidTransition,
+            return Err(MangosteenError::invalid_transition(
                 "任务已关闭，请先重新打开后再发起会诊",
             ));
         }
         if self.inner.supervisor.is_exclusive_op_active(&base, task_id)
             || self.inner.supervisor.is_draining(&base, task_id)
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Conflict,
+            return Err(MangosteenError::conflict(
                 "任务正在执行清理、回退或恢复操作，请稍后再发起会诊",
             ));
         }
         if self.inner.supervisor.has_active_oracle(&base, task_id) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::AlreadyRunning,
+            return Err(MangosteenError::already_running(
                 "当前任务已有进行中的会诊，请等待完成或先停止",
             ));
         }
@@ -1486,8 +1452,7 @@ impl HubExecutor {
             None => self
                 .resolve_default_oracle_target(&harnesses, &state.runs)
                 .ok_or_else(|| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::Forbidden,
+                    MangosteenError::forbidden(
                         "当前节点没有可用于会诊的模型，请检查模型配置或明确选择会诊模型",
                     )
                 })?,
@@ -1816,8 +1781,7 @@ impl HubExecutor {
         let workspace_kind = resolve_workspace_kind(Some(&project_meta));
         let is_general = is_general_workspace_meta(Some(&project_meta));
         if is_general && matches!(opts.action, AgentAction::Review | AgentAction::Summarize) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "通用会话未绑定代码仓库，不支持代码审查或交付总结",
             ));
         }
@@ -1831,10 +1795,7 @@ impl HubExecutor {
                         && m.slash_command == Some(SlashCommandKind::Review)
                 }))
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Forbidden,
-                "尚无通过隔离验证的自动审查后端",
-            ));
+            return Err(MangosteenError::forbidden("尚无通过隔离验证的自动审查后端"));
         }
 
         if let Some(ref r) = opts.runner_override {
@@ -1851,9 +1812,7 @@ impl HubExecutor {
             None if initial => self
                 .eligible_target(&harnesses, opts.action, None, None)
                 .ok_or_else(|| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::Forbidden,
-                        "当前节点没有可用的订阅或免费模型，请检查模型连接、冷却状态或明确选择计费模型",
+                    MangosteenError::forbidden("当前节点没有可用的订阅或免费模型，请检查模型连接、冷却状态或明确选择计费模型",
                     )
                 })?,
             None => resolve_conversation_target(
@@ -1889,10 +1848,7 @@ impl HubExecutor {
                     prefs.model_visibility.as_ref(),
                     strict_catalog,
                 ) {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::Forbidden,
-                        blocked,
-                    ));
+                    return Err(MangosteenError::forbidden(blocked));
                 }
                 let info = catalog.iter().find(|h| h.id == target_c.harness);
                 let caps = inner
@@ -1906,14 +1862,12 @@ impl HubExecutor {
                         custom_acp_lookup: Some(inner.supervisor.custom_acp_lookup()),
                     });
                 let Some(caps) = caps else {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::Forbidden,
+                    return Err(MangosteenError::forbidden(
                         "目标模型不支持当前操作所需的隔离权限",
                     ));
                 };
                 if require_native_retry && caps.os_sandbox != Some(DriverOsSandboxMode::Native) {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::Forbidden,
+                    return Err(MangosteenError::forbidden(
                         "目标模型不支持当前操作所需的隔离权限",
                     ));
                 }
@@ -1934,8 +1888,7 @@ impl HubExecutor {
                         },
                     );
                     if billing.billing_mode == RunBillingMode::Api {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::Forbidden,
+                        return Err(MangosteenError::forbidden(
                             "费用未确认，请明确选择要使用的模型",
                         ));
                     }
@@ -1951,8 +1904,7 @@ impl HubExecutor {
                         .get(&billing.quota_pool)
                         .is_some_and(|&u| u > now);
                     if model_cooling || pool_cooling {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::Forbidden,
+                        return Err(MangosteenError::forbidden(
                             "目标模型正在限流或额度冷却中，请稍后重试或切换其他模型",
                         ));
                     }
@@ -1989,10 +1941,7 @@ impl HubExecutor {
             .as_ref()
             .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                "运行超时",
-            ));
+            return Err(MangosteenError::execution_failed("运行超时"));
         }
 
         let persisted = read_task_state(&base, &opts.task_id)?;
@@ -2037,12 +1986,8 @@ impl HubExecutor {
             .track_summary_run(opts.summarize_token.as_deref(), &run_id);
 
         let runs_dir = task_runs_dir(&base, &opts.task_id)?;
-        fs::create_dir_all(&runs_dir).map_err(|e| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建运行目录失败：{e}"),
-            )
-        })?;
+        fs::create_dir_all(&runs_dir)
+            .map_err(|e| MangosteenError::execution_failed(format!("创建运行目录失败：{e}")))?;
         let log_path = runs_dir.join(format!("{run_id}.log"));
         let trace_path = runs_dir.join(format!("{run_id}.events.jsonl"));
         let context_path = runs_dir.join(format!("{run_id}.context.json"));
@@ -2134,8 +2079,7 @@ impl HubExecutor {
         });
 
         if opts.force_native_compact && !session_ctx.can_resume {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Conflict,
+            return Err(MangosteenError::conflict(
                 "压缩前会话环境已变化，请重试 /compact",
             ));
         }
@@ -2565,10 +2509,7 @@ impl HubExecutor {
             .as_ref()
             .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                "运行超时",
-            ));
+            return Err(MangosteenError::execution_failed("运行超时"));
         }
 
         let handoff_file = task_handoff_path(&base, &opts.task_id)?;
@@ -2787,8 +2728,7 @@ impl HubExecutor {
                     })
                 };
                 if cur_boundary != reuse_key_c {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::Conflict,
+                    return Err(MangosteenError::conflict(
                         "启动前工作区、运行时或工具已变化，请重新发送",
                     ));
                 }
@@ -2970,10 +2910,7 @@ impl HandoffExecutorBridge for HubExecutor {
             )
             .await?;
             serde_json::to_value(res).map_err(|e| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("序列化轮次分发结果失败：{e}"),
-                )
+                MangosteenError::execution_failed(format!("序列化轮次分发结果失败：{e}"))
             })
         })
     }
@@ -3025,10 +2962,7 @@ impl PromoteExecutorBridge for HubExecutor {
             )
             .await?;
             serde_json::to_value(res).map_err(|e| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("序列化轮次分发结果失败：{e}"),
-                )
+                MangosteenError::execution_failed(format!("序列化轮次分发结果失败：{e}"))
             })
         })
     }

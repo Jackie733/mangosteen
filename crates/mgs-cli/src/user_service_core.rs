@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -53,10 +53,7 @@ pub const DEFAULT_SERVICE_TEXT_ERROR: &str =
 
 pub fn validate_service_text<'a>(value: &'a str, error_message: &str) -> MangosteenResult<&'a str> {
     if value.contains('\0') || value.contains('\r') || value.contains('\n') {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            error_message,
-        ));
+        return Err(MangosteenError::invalid_input(error_message));
     }
     Ok(value)
 }
@@ -212,23 +209,20 @@ pub fn resolve_service_proxy_env(
 
 pub fn validate_proxy_env_record(proxy_env: &Value, label_prefix: &str) -> MangosteenResult<()> {
     let Some(map) = proxy_env.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("{label_prefix}: proxyEnv"),
-        ));
+        return Err(MangosteenError::execution_failed(format!(
+            "{label_prefix}: proxyEnv"
+        )));
     };
     for (key, value) in map {
         let Some(val_str) = value.as_str() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("{label_prefix}: proxyEnv.{key}"),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "{label_prefix}: proxyEnv.{key}"
+            )));
         };
         if !PROXY_ENV_KEYS.contains(&key.as_str()) || val_str.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("{label_prefix}: proxyEnv.{key}"),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "{label_prefix}: proxyEnv.{key}"
+            )));
         }
         validate_service_text(val_str, DEFAULT_SERVICE_TEXT_ERROR)?;
     }
@@ -241,10 +235,9 @@ pub fn validate_proxy_env_map(
 ) -> MangosteenResult<()> {
     for (key, value) in proxy_env {
         if !PROXY_ENV_KEYS.contains(&key.as_str()) || value.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("{label_prefix}: proxyEnv.{key}"),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "{label_prefix}: proxyEnv.{key}"
+            )));
         }
         validate_service_text(value, DEFAULT_SERVICE_TEXT_ERROR)?;
     }

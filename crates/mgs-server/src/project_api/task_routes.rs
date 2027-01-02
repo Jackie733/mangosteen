@@ -49,17 +49,17 @@ use mgs_hub::promote::{
 };
 use mgs_hub::terminal::CreateTerminalOptions;
 use mgs_protocol::{
-    AgentAction, AttachmentSource, BranchRefSource, HarnessId, MangosteenError,
-    MangosteenErrorCode, MangosteenResult, ModelTarget, PrivacyMode, ReviewFindingDisposition,
-    RunStatus, TaskBranchMode, TaskFileMention, TaskHandoffOriginMode, TaskInteractionMode,
-    TaskPasteBlockHint, TaskRewindMode, TaskStatus, TaskTier,
+    AgentAction, AttachmentSource, BranchRefSource, HarnessId, MangosteenError, MangosteenResult,
+    ModelTarget, PrivacyMode, ReviewFindingDisposition, RunStatus, TaskBranchMode, TaskFileMention,
+    TaskHandoffOriginMode, TaskInteractionMode, TaskPasteBlockHint, TaskRewindMode, TaskStatus,
+    TaskTier,
 };
 use regex::Regex;
 use serde_json::{Value, json};
 use url::Url;
 
 use super::shared::{
-    ProjectApiContext, bytes_response, json_response, parse_json_body, read_string_array,
+    ProjectApiContext, bytes_response, json_response, ok_json, parse_json_body, read_string_array,
 };
 
 static TASK_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -169,10 +169,7 @@ async fn handle_task_collection_routes(
                 runtime_by_task_id: Some(&runtime),
             },
         )?;
-        return Ok(Some(json_response(
-            json!({ "items": items }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "items": items }))));
     }
 
     // Collection: POST /api/tasks
@@ -189,10 +186,7 @@ async fn handle_task_collection_routes(
             )
             .await?;
             ctx.ensure_watcher(base);
-            ctx.broadcast(json!({
-                "type": "project.updated",
-                "root": base.to_string_lossy(),
-            }));
+            ctx.broadcast_project_updated(base);
         }
 
         let is_general = is_general_workspace(base);
@@ -282,10 +276,7 @@ async fn handle_task_collection_routes(
                 main_dir_branch = Some(switched.branch);
                 main_dir_head = switched.head;
                 if switched.switched {
-                    ctx.broadcast(json!({
-                        "type": "project.updated",
-                        "root": base.to_string_lossy(),
-                    }));
+                    ctx.broadcast_project_updated(base);
                 }
             } else {
                 main_dir_branch = read_current_git_branch(base).await.ok().flatten();
@@ -400,11 +391,7 @@ async fn handle_task_collection_routes(
                 ..Default::default()
             },
         )?;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": created.id,
-        }));
+        ctx.broadcast_task_updated(base, &created.id);
         return Ok(Some(json_response(
             json!({ "detail": detail, "dispatch": dispatch_result }),
             StatusCode::CREATED,
@@ -535,15 +522,8 @@ async fn handle_task_collection_routes(
                 ..Default::default()
             },
         )?;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": promoted.task.id,
-        }));
-        ctx.broadcast(json!({
-            "type": "project.updated",
-            "root": base.to_string_lossy(),
-        }));
+        ctx.broadcast_task_updated(base, &promoted.task.id);
+        ctx.broadcast_project_updated(base);
         let mut out = json!({
             "detail": detail,
             "copiedPlan": promoted.copied_plan,
@@ -649,16 +629,13 @@ async fn handle_task_turn_and_rewind_routes(
             .cloned();
         let pipeline_phase = ctx.executor.get_pipeline_phase(base, task_id);
         let preview = ctx.preview_manager.get_preview(base, task_id, "").ok();
-        return Ok(Some(json_response(
-            json!({
-                "detail": detail,
-                "activeRun": active_run,
-                "activeOracleRun": active_oracle_run,
-                "pipelinePhase": pipeline_phase,
-                "preview": preview,
-            }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({
+            "detail": detail,
+            "activeRun": active_run,
+            "activeOracleRun": active_oracle_run,
+            "pipelinePhase": pipeline_phase,
+            "preview": preview,
+        }))));
     }
 
     if *method == Method::PATCH && sub.is_empty() {
@@ -666,10 +643,7 @@ async fn handle_task_turn_and_rewind_routes(
         if let Some(pinned_val) = body.get("pinned")
             && !pinned_val.is_boolean()
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "pinned 必须是布尔值",
-            ));
+            return Err(MangosteenError::invalid_input("pinned 必须是布尔值"));
         }
         let patch = UpdateTaskMetaPatch {
             title: body
@@ -709,15 +683,8 @@ async fn handle_task_turn_and_rewind_routes(
                 ..Default::default()
             },
         )?;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
-        return Ok(Some(json_response(
-            json!({ "detail": detail }),
-            StatusCode::OK,
-        )));
+        ctx.broadcast_task_updated(base, task_id);
+        return Ok(Some(ok_json(json!({ "detail": detail }))));
     }
 
     if *method == Method::PATCH && sub == "review-findings" {
@@ -728,17 +695,13 @@ async fn handle_task_turn_and_rewind_routes(
             .map(str::trim)
             .unwrap_or("");
         if finding_id.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "缺少审查问题 ID",
-            ));
+            return Err(MangosteenError::invalid_input("缺少审查问题 ID"));
         }
         let disposition = match body.get("disposition").and_then(Value::as_str) {
             Some("open") => ReviewFindingDisposition::Open,
             Some("waived") => ReviewFindingDisposition::Waived,
             _ => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
+                return Err(MangosteenError::invalid_input(
                     "disposition 必须是 open 或 waived",
                 ));
             }
@@ -785,34 +748,25 @@ async fn handle_task_turn_and_rewind_routes(
                 ..Default::default()
             },
         )?;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
-        return Ok(Some(json_response(
-            json!({ "detail": detail }),
-            StatusCode::OK,
-        )));
+        ctx.broadcast_task_updated(base, task_id);
+        return Ok(Some(ok_json(json!({ "detail": detail }))));
     }
 
     if *method == Method::POST && sub == "promote-bundle" {
         if !is_general_workspace(base) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "仅支持从通用会话导出转入数据",
             ));
         }
         let body = parse_json_body(raw_body)?;
         let title = body.get("title").and_then(Value::as_str);
         let bundle = export_general_task_promote_bundle(base, task_id, title)?;
-        return Ok(Some(json_response(bundle, StatusCode::OK)));
+        return Ok(Some(ok_json(bundle)));
     }
 
     if *method == Method::POST && sub == "record-promotion" {
         if !is_general_workspace(base) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "仅支持在通用会话上记录转入结果",
             ));
         }
@@ -830,10 +784,7 @@ async fn handle_task_turn_and_rewind_routes(
             .unwrap_or("")
             .to_string();
         if target_project_id.is_empty() || target_task_id.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "缺少目标项目或任务标识",
-            ));
+            return Err(MangosteenError::invalid_input("缺少目标项目或任务标识"));
         }
         let project_name = body
             .get("projectName")
@@ -858,15 +809,8 @@ async fn handle_task_turn_and_rewind_routes(
             .map(ToString::to_string);
         let expected_source_revision = body.get("expectedSourceRevision").and_then(Value::as_u64);
         let on_source_updated = |src_root: &Path, src_tid: &str| {
-            ctx.broadcast(json!({
-                "type": "task.updated",
-                "root": src_root.to_string_lossy(),
-                "taskId": src_tid,
-            }));
-            ctx.broadcast(json!({
-                "type": "project.updated",
-                "root": src_root.to_string_lossy(),
-            }));
+            ctx.broadcast_task_updated(src_root, src_tid);
+            ctx.broadcast_project_updated(src_root);
         };
         let result = finalize_source_task_promotion(
             FinalizeSourceTaskPromotionInput {
@@ -884,7 +828,7 @@ async fn handle_task_turn_and_rewind_routes(
             Some(&on_source_updated),
         )
         .await?;
-        return Ok(Some(json_response(result, StatusCode::OK)));
+        return Ok(Some(ok_json(result)));
     }
 
     if *method == Method::POST && sub == "consult" {
@@ -895,10 +839,7 @@ async fn handle_task_turn_and_rewind_routes(
             .map(str::trim)
             .unwrap_or("");
         if question.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "会诊问题不能为空",
-            ));
+            return Err(MangosteenError::invalid_input("会诊问题不能为空"));
         }
         let attachment_ids = read_string_array(body.get("stagedAttachmentIds"), 12);
         let claimed = if !attachment_ids.is_empty() {
@@ -939,23 +880,17 @@ async fn handle_task_turn_and_rewind_routes(
                 ..Default::default()
             },
         )?;
-        return Ok(Some(json_response(
-            json!({
-                "runId": result.run_id,
-                "target": result.target,
-                "detail": detail,
-            }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({
+            "runId": result.run_id,
+            "target": result.target,
+            "detail": detail,
+        }))));
     }
 
     if *method == Method::POST && sub == "retry" {
         let body = parse_json_body(raw_body)?;
         let run_id = ctx.executor.retry_review(base, task_id, &body).await?;
-        return Ok(Some(json_response(
-            json!({ "runId": run_id }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "runId": run_id }))));
     }
 
     if *method == Method::POST && sub == "turns" {
@@ -966,10 +901,7 @@ async fn handle_task_turn_and_rewind_routes(
             .map(str::trim)
             .unwrap_or("");
         if text.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "消息内容不能为空",
-            ));
+            return Err(MangosteenError::invalid_input("消息内容不能为空"));
         }
         let attachment_ids = read_string_array(body.get("stagedAttachmentIds"), 12);
         let claimed = if !attachment_ids.is_empty() {
@@ -1029,10 +961,7 @@ async fn handle_task_turn_and_rewind_routes(
                 ..Default::default()
             },
         )?;
-        return Ok(Some(json_response(
-            json!({ "result": result, "detail": detail }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "result": result, "detail": detail }))));
     }
 
     if *method == Method::POST && sub == "stop" {
@@ -1042,15 +971,8 @@ async fn handle_task_turn_and_rewind_routes(
             .executor
             .cancel_task_run(base, task_id, run_id, Default::default())
             .await;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
-        return Ok(Some(json_response(
-            json!({ "cancelled": cancelled }),
-            StatusCode::OK,
-        )));
+        ctx.broadcast_task_updated(base, task_id);
+        return Ok(Some(ok_json(json!({ "cancelled": cancelled }))));
     }
 
     if *method == Method::GET && sub == "rewind/preview" {
@@ -1058,16 +980,10 @@ async fn handle_task_turn_and_rewind_routes(
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         if message_id.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "缺少目标消息 ID",
-            ));
+            return Err(MangosteenError::invalid_input("缺少目标消息 ID"));
         }
         let preview = preview_task_rewind(base, task_id, &message_id).await?;
-        return Ok(Some(json_response(
-            json!({ "preview": preview }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "preview": preview }))));
     }
 
     if *method == Method::POST && sub == "rewind" {
@@ -1079,10 +995,7 @@ async fn handle_task_turn_and_rewind_routes(
             .unwrap_or("")
             .to_string();
         if message_id.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "缺少目标消息 ID",
-            ));
+            return Err(MangosteenError::invalid_input("缺少目标消息 ID"));
         }
         let mode = match body.get("mode").and_then(Value::as_str) {
             Some("conversation_only") => TaskRewindMode::ConversationOnly,
@@ -1142,11 +1055,7 @@ async fn handle_task_turn_and_rewind_routes(
                         let _ =
                             atomic_write_file(&handoff_path, &md, AtomicWriteOptions::default());
                     }
-                    ctx_clone.broadcast(json!({
-                        "type": "task.updated",
-                        "root": base_owned.to_string_lossy(),
-                        "taskId": tid,
-                    }));
+                    ctx_clone.broadcast_task_updated(&base_owned, &tid);
                     let runtime = ctx_clone
                         .executor
                         .get_runtime_signals_for_root(&base_owned)
@@ -1172,10 +1081,7 @@ async fn handle_task_turn_and_rewind_routes(
                 },
             )
             .await?;
-        return Ok(Some(json_response(
-            json!({ "result": result, "detail": detail }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "result": result, "detail": detail }))));
     }
 
     if *method == Method::POST && sub == "rewind/undo" {
@@ -1187,10 +1093,7 @@ async fn handle_task_turn_and_rewind_routes(
             .unwrap_or("")
             .to_string();
         if backup_id.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "缺少回退备份 ID",
-            ));
+            return Err(MangosteenError::invalid_input("缺少回退备份 ID"));
         }
         let base_owned = base.to_path_buf();
         let tid = task_id.to_string();
@@ -1239,11 +1142,7 @@ async fn handle_task_turn_and_rewind_routes(
                         let _ =
                             atomic_write_file(&handoff_path, &md, AtomicWriteOptions::default());
                     }
-                    ctx_clone.broadcast(json!({
-                        "type": "task.updated",
-                        "root": base_owned.to_string_lossy(),
-                        "taskId": tid,
-                    }));
+                    ctx_clone.broadcast_task_updated(&base_owned, &tid);
                     let runtime = ctx_clone
                         .executor
                         .get_runtime_signals_for_root(&base_owned)
@@ -1274,7 +1173,7 @@ async fn handle_task_turn_and_rewind_routes(
                 },
             )
             .await?;
-        return Ok(Some(json_response(resp_json, StatusCode::OK)));
+        return Ok(Some(ok_json(resp_json)));
     }
 
     Ok(None)
@@ -1300,11 +1199,7 @@ async fn handle_task_lifecycle_and_queue_routes(
             UpdateTaskMetaOptions::default(),
         )
         .await?;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
+        ctx.broadcast_task_updated(base, task_id);
         let runtime = ctx
             .executor
             .get_runtime_signals_for_root(base)
@@ -1318,10 +1213,7 @@ async fn handle_task_lifecycle_and_queue_routes(
                 ..Default::default()
             },
         )?;
-        return Ok(Some(json_response(
-            json!({ "detail": detail }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "detail": detail }))));
     }
 
     if *method == Method::POST && sub == "queue/drain" {
@@ -1336,11 +1228,7 @@ async fn handle_task_lifecycle_and_queue_routes(
         )
         .await?;
         ctx.executor.resume_queued_turns(base, task_id).await;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
+        ctx.broadcast_task_updated(base, task_id);
         let runtime = ctx
             .executor
             .get_runtime_signals_for_root(base)
@@ -1354,19 +1242,12 @@ async fn handle_task_lifecycle_and_queue_routes(
                 ..Default::default()
             },
         )?;
-        return Ok(Some(json_response(
-            json!({ "detail": detail }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "detail": detail }))));
     }
 
     if *method == Method::DELETE && sub == "queue" {
         clear_queued_turns(base, task_id).await?;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
+        ctx.broadcast_task_updated(base, task_id);
         let runtime = ctx
             .executor
             .get_runtime_signals_for_root(base)
@@ -1380,10 +1261,7 @@ async fn handle_task_lifecycle_and_queue_routes(
                 ..Default::default()
             },
         )?;
-        return Ok(Some(json_response(
-            json!({ "detail": detail }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "detail": detail }))));
     }
 
     if let Some(q_caps) = QUEUE_ITEM_RE.captures(sub) {
@@ -1391,11 +1269,7 @@ async fn handle_task_lifecycle_and_queue_routes(
         let action = q_caps.get(2).map(|m| m.as_str());
         if *method == Method::DELETE && action.is_none() {
             remove_queued_turn(base, task_id, queued_id).await?;
-            ctx.broadcast(json!({
-                "type": "task.updated",
-                "root": base.to_string_lossy(),
-                "taskId": task_id,
-            }));
+            ctx.broadcast_task_updated(base, task_id);
             let runtime = ctx
                 .executor
                 .get_runtime_signals_for_root(base)
@@ -1409,10 +1283,7 @@ async fn handle_task_lifecycle_and_queue_routes(
                     ..Default::default()
                 },
             )?;
-            return Ok(Some(json_response(
-                json!({ "detail": detail }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "detail": detail }))));
         }
         if *method == Method::PATCH && action.is_none() {
             let body = parse_json_body(raw_body)?;
@@ -1422,17 +1293,10 @@ async fn handle_task_lifecycle_and_queue_routes(
                 .map(str::trim)
                 .unwrap_or("");
             if text.is_empty() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    "消息内容不能为空",
-                ));
+                return Err(MangosteenError::invalid_input("消息内容不能为空"));
             }
             update_queued_turn(base, task_id, queued_id, text).await?;
-            ctx.broadcast(json!({
-                "type": "task.updated",
-                "root": base.to_string_lossy(),
-                "taskId": task_id,
-            }));
+            ctx.broadcast_task_updated(base, task_id);
             let runtime = ctx
                 .executor
                 .get_runtime_signals_for_root(base)
@@ -1446,10 +1310,7 @@ async fn handle_task_lifecycle_and_queue_routes(
                     ..Default::default()
                 },
             )?;
-            return Ok(Some(json_response(
-                json!({ "detail": detail }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "detail": detail }))));
         }
         if *method == Method::POST && action == Some("steer") {
             let state = read_task_state(base, task_id)?;
@@ -1457,9 +1318,7 @@ async fn handle_task_lifecycle_and_queue_routes(
                 .queued_turns
                 .into_iter()
                 .find(|q| q.id == queued_id)
-                .ok_or_else(|| {
-                    MangosteenError::new(MangosteenErrorCode::NotFound, "排队消息不存在")
-                })?;
+                .ok_or_else(|| MangosteenError::not_found("排队消息不存在"))?;
             remove_queued_turn(base, task_id, queued_id).await?;
             let result = ctx
                 .executor
@@ -1479,11 +1338,7 @@ async fn handle_task_lifecycle_and_queue_routes(
                     },
                 )
                 .await?;
-            ctx.broadcast(json!({
-                "type": "task.updated",
-                "root": base.to_string_lossy(),
-                "taskId": task_id,
-            }));
+            ctx.broadcast_task_updated(base, task_id);
             let runtime = ctx
                 .executor
                 .get_runtime_signals_for_root(base)
@@ -1497,10 +1352,7 @@ async fn handle_task_lifecycle_and_queue_routes(
                     ..Default::default()
                 },
             )?;
-            return Ok(Some(json_response(
-                json!({ "result": result, "detail": detail }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "result": result, "detail": detail }))));
         }
     }
 
@@ -1571,19 +1423,12 @@ async fn handle_task_lifecycle_and_queue_routes(
                         ));
                     }
                     close_task(&base_owned, &tid).await?;
-                    ctx_clone.broadcast(json!({
-                        "type": "task.updated",
-                        "root": base_owned.to_string_lossy(),
-                        "taskId": tid,
-                    }));
+                    ctx_clone.broadcast_task_updated(&base_owned, &tid);
                     let detail = get_task(&base_owned, &tid, &GetTaskOptions::default())?;
-                    Ok(json_response(
-                        json!({
+                    Ok(ok_json(json!({
                             "detail": detail,
                             "worktreeCleaned": cleanup.cleaned,
-                        }),
-                        StatusCode::OK,
-                    ))
+                        })))
                 },
             )
             .await?;
@@ -1592,16 +1437,9 @@ async fn handle_task_lifecycle_and_queue_routes(
 
     if *method == Method::POST && sub == "reopen" {
         reopen_task(base, task_id).await?;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
+        ctx.broadcast_task_updated(base, task_id);
         let detail = get_task(base, task_id, &GetTaskOptions::default())?;
-        return Ok(Some(json_response(
-            json!({ "detail": detail }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "detail": detail }))));
     }
 
     if *method == Method::DELETE && sub.is_empty() {
@@ -1612,17 +1450,7 @@ async fn handle_task_lifecycle_and_queue_routes(
         let res = ctx
             .executor
             .with_task_drain_lock(base, task_id, force, Some(5_000), move || async move {
-                ctx_clone
-                    .executor
-                    .evict_task_workers(&base_owned, &tid, Some("task_delete"));
-                let _ = ctx_clone.preview_manager.stop_preview(
-                    &base_owned,
-                    &tid,
-                    StopPreviewReason::Cleanup,
-                );
-                if let Some(tm) = &ctx_clone.terminal_manager {
-                    let _ = tm.close_by_task(&base_owned, &tid);
-                }
+                ctx_clone.evict_and_stop_task(&base_owned, &tid, "task_delete");
                 let cleanup = cleanup_task_worktree(
                     &base_owned,
                     &tid,
@@ -1634,8 +1462,7 @@ async fn handle_task_lifecycle_and_queue_routes(
                 )
                 .await?;
                 if cleanup.had_unsaved_work && !force {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::Conflict,
+                    return Err(MangosteenError::conflict(
                         "沙箱内存在未合并代码改动，请确认后再强制删除任务",
                     ));
                 }
@@ -1645,7 +1472,7 @@ async fn handle_task_lifecycle_and_queue_routes(
                     "root": base_owned.to_string_lossy(),
                     "taskId": tid,
                 }));
-                Ok(json_response(json!({ "deleted": true }), StatusCode::OK))
+                Ok(ok_json(json!({ "deleted": true })))
             })
             .await?;
         return Ok(Some(res));
@@ -1666,37 +1493,20 @@ async fn handle_task_workspace_and_asset_routes(
     if sub == "plan" {
         if *method == Method::GET {
             let md = read_task_plan_markdown(base, task_id)?;
-            return Ok(Some(json_response(
-                json!({ "planMarkdown": md }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "planMarkdown": md }))));
         }
         if *method == Method::PUT {
             let body = parse_json_body(raw_body)?;
             let md = body.get("markdown").and_then(Value::as_str).unwrap_or("");
             save_task_plan(base, task_id, md).await?;
-            ctx.broadcast(json!({
-                "type": "task.updated",
-                "root": base.to_string_lossy(),
-                "taskId": task_id,
-            }));
+            ctx.broadcast_task_updated(base, task_id);
             let saved = read_task_plan_markdown(base, task_id)?;
-            return Ok(Some(json_response(
-                json!({ "planMarkdown": saved }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "planMarkdown": saved }))));
         }
         if *method == Method::DELETE {
             delete_task_plan(base, task_id).await?;
-            ctx.broadcast(json!({
-                "type": "task.updated",
-                "root": base.to_string_lossy(),
-                "taskId": task_id,
-            }));
-            return Ok(Some(json_response(
-                json!({ "planMarkdown": Value::Null }),
-                StatusCode::OK,
-            )));
+            ctx.broadcast_task_updated(base, task_id);
+            return Ok(Some(ok_json(json!({ "planMarkdown": Value::Null }))));
         }
     }
 
@@ -1713,39 +1523,30 @@ async fn handle_task_workspace_and_asset_routes(
             },
         )?;
         if !code_root.exists() {
-            return Ok(Some(json_response(json!({ "files": [] }), StatusCode::OK)));
+            return Ok(Some(ok_json(json!({ "files": [] }))));
         }
         let files = list_code_root_files(&code_root, &q, 40)?;
-        return Ok(Some(json_response(
-            json!({ "files": files }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "files": files }))));
     }
 
     if *method == Method::GET && sub == "repo-file" {
         let raw_rel = query_param(url, "path").unwrap_or_default();
         let preview = read_task_repo_file_preview(base, task_id, &raw_rel).await?;
-        return Ok(Some(json_response(preview, StatusCode::OK)));
+        return Ok(Some(ok_json(preview)));
     }
 
     if *method == Method::GET && sub == "scratch-files" {
         if !is_general_workspace(base) {
-            return Ok(Some(json_response(json!({ "files": [] }), StatusCode::OK)));
+            return Ok(Some(ok_json(json!({ "files": [] }))));
         }
         read_task_state(base, task_id)?;
         let files = list_general_task_scratch_files_in_hub(&ctx.hub_dir, task_id, 200)?;
-        return Ok(Some(json_response(
-            json!({ "files": files }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "files": files }))));
     }
 
     if *method == Method::GET && sub == "scratch-files/content" {
         if !is_general_workspace(base) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "仅通用会话支持临时文件浏览",
-            ));
+            return Err(MangosteenError::invalid_input("仅通用会话支持临时文件浏览"));
         }
         read_task_state(base, task_id)?;
         let rel_path = query_param(url, "path").unwrap_or_default();
@@ -1764,14 +1565,11 @@ async fn handle_task_workspace_and_asset_routes(
                 &file.headers,
             )));
         }
-        return Ok(Some(json_response(
-            json!({
-                "file": file.entry,
-                "content": file.text,
-                "truncated": file.truncated,
-            }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({
+            "file": file.entry,
+            "content": file.text,
+            "truncated": file.truncated,
+        }))));
     }
 
     if *method == Method::GET && sub == "context/preview" {
@@ -1807,19 +1605,13 @@ async fn handle_task_workspace_and_asset_routes(
                 },
             )
             .await?;
-        return Ok(Some(json_response(
-            json!({ "preview": preview }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "preview": preview }))));
     }
 
     if *method == Method::GET && sub == "handoff/preview" {
         let goal = query_param(url, "goal");
         let preview = preview_task_handoff(base, task_id, goal.as_deref()).await?;
-        return Ok(Some(json_response(
-            json!({ "preview": preview }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "preview": preview }))));
     }
 
     if *method == Method::POST && sub == "handoff" {
@@ -1832,22 +1624,11 @@ async fn handle_task_workspace_and_asset_routes(
             .and_then(|v| serde_json::from_value(v.clone()).ok());
 
         let on_source = |root: &Path, src_id: &str| {
-            ctx.broadcast(json!({
-                "type": "task.updated",
-                "root": root.to_string_lossy(),
-                "taskId": src_id,
-            }));
+            ctx.broadcast_task_updated(root, src_id);
         };
         let on_target = |root: &Path, new_task_id: &str| {
-            ctx.broadcast(json!({
-                "type": "task.updated",
-                "root": root.to_string_lossy(),
-                "taskId": new_task_id,
-            }));
-            ctx.broadcast(json!({
-                "type": "project.updated",
-                "root": root.to_string_lossy(),
-            }));
+            ctx.broadcast_task_updated(root, new_task_id);
+            ctx.broadcast_project_updated(root);
         };
         let result = create_handed_off_task(
             CreateHandedOffTaskInput {
@@ -1891,19 +1672,17 @@ async fn handle_task_workspace_and_asset_routes(
         let kind = r_caps.get(2).map(|m| m.as_str()).unwrap_or("");
         if kind == "log" {
             let log = ctx.executor.read_run_log(base, task_id, run_id);
-            return Ok(Some(json_response(json!({ "log": log }), StatusCode::OK)));
+            return Ok(Some(ok_json(json!({ "log": log }))));
         }
         if kind == "context" {
             let context = ctx.executor.read_run_context(base, task_id, run_id);
-            return Ok(Some(json_response(
+            return Ok(Some(ok_json(
                 json!({ "context": context, "hasContext": context.is_some() }),
-                StatusCode::OK,
             )));
         }
         let (events, truncated) = ctx.executor.read_run_trace(base, task_id, run_id);
-        return Ok(Some(json_response(
+        return Ok(Some(ok_json(
             json!({ "events": events, "truncated": truncated }),
-            StatusCode::OK,
         )));
     }
 
@@ -1912,17 +1691,13 @@ async fn handle_task_workspace_and_asset_routes(
     {
         if *method == Method::GET {
             let terminals = tm.list_by_task(base, task_id)?;
-            return Ok(Some(json_response(
-                json!({ "terminals": terminals }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "terminals": terminals }))));
         }
         if *method == Method::POST {
             let body = parse_json_body(raw_body)?;
             let state = read_task_state(base, task_id)?;
             if state.status == TaskStatus::Closed {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidTransition,
+                return Err(MangosteenError::invalid_transition(
                     "任务已关闭，请先重新打开后再打开工作区终端",
                 ));
             }
@@ -1977,10 +1752,7 @@ async fn handle_task_workspace_and_asset_routes(
         let base_str = base.to_string_lossy();
         match info {
             Some(i) if i.task_id == task_id && i.project_root == base_str => {
-                return Ok(Some(json_response(
-                    json!({ "closed": tm.close(term_id) }),
-                    StatusCode::OK,
-                )));
+                return Ok(Some(ok_json(json!({ "closed": tm.close(term_id) }))));
             }
             _ => {
                 return Ok(Some(json_response(
@@ -2003,15 +1775,8 @@ async fn handle_task_workspace_and_asset_routes(
         }
         if *method == Method::DELETE {
             delete_task_attachment(base, task_id, att_id).await?;
-            ctx.broadcast(json!({
-                "type": "task.updated",
-                "root": base.to_string_lossy(),
-                "taskId": task_id,
-            }));
-            return Ok(Some(json_response(
-                json!({ "deleted": true }),
-                StatusCode::OK,
-            )));
+            ctx.broadcast_task_updated(base, task_id);
+            return Ok(Some(ok_json(json!({ "deleted": true }))));
         }
     }
 

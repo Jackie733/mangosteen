@@ -15,7 +15,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_protocol::mobile::{MobileSnapshotResponse, RuntimeTaskKey};
 use rusqlite::types::ValueRef;
@@ -41,12 +40,7 @@ pub enum StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 /// Reads a millisecond timestamp column written either as SQLite `INTEGER` (Rust) or
 /// `REAL` (legacy Swift `LocalStore.swift`).

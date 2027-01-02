@@ -7,13 +7,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use mgs_git::{
     exec_git_default, is_ancestor_commit, resolve_snapshot_parent_head, rev_parse_commit,
 };
 use mgs_protocol::{
-    AgentRunRecord, MangosteenError, MangosteenErrorCode, MangosteenResult, ProviderSessionCursor,
+    AgentRunRecord, MangosteenError, MangosteenResult, ProviderSessionCursor,
     ReviewEvidenceCoverage, RunStatus, SlashCommandKind, TaskBranchMode, TaskDiffStats,
     TaskMessage, TaskMessageCheckpoint, TaskMessageRole, TaskState, TaskStatus,
 };
@@ -73,12 +73,7 @@ pub struct UndoTaskRewindResult {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn now_millis_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis_i64;
 
 fn random_hex_5_bytes() -> String {
     let u = Uuid::new_v4();
@@ -681,15 +676,11 @@ pub async fn preview_task_rewind(
     assert_task_id(task_id)?;
     let state = read_task_state(&base, task_id)?;
     let Some(target_idx) = state.messages.iter().position(|m| m.id == message_id) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "未找到目标消息",
-        ));
+        return Err(MangosteenError::not_found("未找到目标消息"));
     };
     let target_msg = &state.messages[target_idx];
     if target_msg.role != TaskMessageRole::User {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "只能回退到用户发送的消息节点",
         ));
     }
@@ -769,8 +760,7 @@ pub async fn rewind_task_to_message(
 
     let current = read_task_state(&base, task_id)?;
     if current.status == TaskStatus::Closed {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidTransition,
+        return Err(MangosteenError::invalid_transition(
             "任务已关闭，请先重新打开后再执行回退",
         ));
     }
@@ -779,8 +769,7 @@ pub async fn rewind_task_to_message(
             .as_ref()
             .is_some_and(|d| d.status == RunStatus::Running)
     }) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::Conflict,
+        return Err(MangosteenError::conflict(
             "任务仍有运行中的只读委派，请先停止或等待结束后再回退",
         ));
     }
@@ -790,15 +779,11 @@ pub async fn rewind_task_to_message(
         .iter()
         .position(|m| m.id == input.message_id)
     else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "未找到目标消息",
-        ));
+        return Err(MangosteenError::not_found("未找到目标消息"));
     };
     let target_msg = current.messages[target_idx].clone();
     if target_msg.role != TaskMessageRole::User {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "只能回退到用户发送的消息节点",
         ));
     }
@@ -837,8 +822,7 @@ pub async fn rewind_task_to_message(
             .is_some_and(|cp| cp.plan_hash.as_deref() != prev_plan_hash.as_deref());
 
         if resolved_git.git_commit.is_none() && !has_plan_restore {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "该消息缺少可用的代码或方案检查点，请选择「仅回退对话」",
             ));
         }
@@ -852,10 +836,7 @@ pub async fn rewind_task_to_message(
             .await
             {
                 EffectiveBaseHeadCheck::Err(reason) => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidTransition,
-                        reason,
-                    ));
+                    return Err(MangosteenError::invalid_transition(reason));
                 }
                 EffectiveBaseHeadCheck::Ok(override_wbh) => {
                     if let Some(wbh) = override_wbh {
@@ -932,10 +913,7 @@ pub async fn rewind_task_to_message(
             // Step 2: Persist the undo backup JSON record to disk BEFORE executing git reset/clean.
             let backup_dir = task_rewind_backups_dir(&base_c, &tid)?;
             fs::create_dir_all(&backup_dir).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("创建回退备份目录失败: {err}"),
-                )
+                MangosteenError::execution_failed(format!("创建回退备份目录失败: {err}"))
             })?;
             let backup_file_name = format!("{backup_id_c}.json");
             let backup_path = resolve_safe_path(&backup_dir, &[backup_file_name.as_str()])?;
@@ -1093,8 +1071,7 @@ pub async fn rewind_task_to_message(
                             .as_ref()
                             .is_some_and(|d| d.status == RunStatus::Running)
                     }) {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::Conflict,
+                        return Err(MangosteenError::conflict(
                             "任务仍有运行中的只读委派，请先停止或等待结束后再回退",
                         ));
                     }
@@ -1103,10 +1080,7 @@ pub async fn rewind_task_to_message(
                         .iter()
                         .position(|m| m.id == target_id_for_mut)
                     else {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::NotFound,
-                            "目标消息已变更，请刷新后重试",
-                        ));
+                        return Err(MangosteenError::not_found("目标消息已变更，请刷新后重试"));
                     };
 
                     let mut next_worktree = latest.worktree.clone();
@@ -1424,25 +1398,16 @@ pub async fn undo_task_rewind(
     let base = canonical_root(project_root)?;
     assert_task_id(task_id)?;
     if !TOKEN_ID_RE.is_match(backup_id) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "无效的回退备份 ID",
-        ));
+        return Err(MangosteenError::invalid_input("无效的回退备份 ID"));
     }
     let backup_dir = task_rewind_backups_dir(&base, task_id)?;
     if !backup_dir.exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "该回退备份已过期或已被撤销",
-        ));
+        return Err(MangosteenError::not_found("该回退备份已过期或已被撤销"));
     }
     let backup_file = format!("{backup_id}.json");
     let backup_path = resolve_safe_path(&backup_dir, &[backup_file.as_str()])?;
     if !backup_path.exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "该回退备份已过期或已被撤销",
-        ));
+        return Err(MangosteenError::not_found("该回退备份已过期或已被撤销"));
     }
     let backup: PersistedRewindBackup = read_json_strict(&backup_path, 4 * 1024 * 1024)?;
 
@@ -1450,20 +1415,17 @@ pub async fn undo_task_rewind(
     // Fail closed if `postRewindRevision` is missing (e.g. incomplete backup after a mid-rewind crash).
     let current = read_task_state(&base, task_id)?;
     if current.status == TaskStatus::Closed {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidTransition,
+        return Err(MangosteenError::invalid_transition(
             "任务已关闭，请先重新打开后再撤销回退",
         ));
     }
     let Some(expected_post_rev) = backup.post_rewind_revision else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::RevisionConflict,
+        return Err(MangosteenError::revision_conflict(
             "回退之后任务已产生新的对话或变更，为避免覆盖最新记录已拒绝撤销该次历史回退",
         ));
     };
     if current.revision != expected_post_rev {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::RevisionConflict,
+        return Err(MangosteenError::revision_conflict(
             "回退之后任务已产生新的对话或变更，为避免覆盖最新记录已拒绝撤销该次历史回退",
         ));
     }
@@ -1492,14 +1454,12 @@ pub async fn undo_task_rewind(
             // Re-verify revision inside the worktree write lease before touching Git.
             let locked_current = read_task_state(&base_c, &tid)?;
             if locked_current.status == TaskStatus::Closed {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidTransition,
+                return Err(MangosteenError::invalid_transition(
                     "任务已关闭，请先重新打开后再撤销回退",
                 ));
             }
             if locked_current.revision != expected_post_rev {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::RevisionConflict,
+                return Err(MangosteenError::revision_conflict(
                     "回退之后任务已产生新的对话或变更，为避免覆盖最新记录已拒绝撤销该次历史回退",
                 ));
             }
@@ -1516,14 +1476,12 @@ pub async fn undo_task_rewind(
                 .await?;
                 match backup_c.post_rewind_code_tree_hash {
                     None => {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::Conflict,
+                        return Err(MangosteenError::conflict(
                             "回退之后工作区代码已被手动修改，为避免覆盖您的改动已阻止撤销回退",
                         ));
                     }
                     Some(ref expected_hash) if live_fp.code_tree_hash != *expected_hash => {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::Conflict,
+                        return Err(MangosteenError::conflict(
                             "回退之后工作区代码已被手动修改，为避免覆盖您的改动已阻止撤销回退",
                         ));
                     }
@@ -1531,14 +1489,12 @@ pub async fn undo_task_rewind(
                 }
                 match backup_c.post_rewind_index_tree_oid {
                     None => {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::Conflict,
+                        return Err(MangosteenError::conflict(
                             "回退之后 Git 暂存区已被修改，为避免覆盖您的改动已阻止撤销回退",
                         ));
                     }
                     Some(ref expected_idx) if live_fp.index_tree_oid != *expected_idx => {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::Conflict,
+                        return Err(MangosteenError::conflict(
                             "回退之后 Git 暂存区已被修改，为避免覆盖您的改动已阻止撤销回退",
                         ));
                     }
@@ -1552,14 +1508,12 @@ pub async fn undo_task_rewind(
                 let live_plan_hash = live_plan.as_deref().map(compute_task_plan_sha256);
                 match backup_c.post_rewind_plan_hash {
                     None => {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::Conflict,
+                        return Err(MangosteenError::conflict(
                             "回退之后 plan.md 已被修改，为避免覆盖最新方案已阻止撤销回退",
                         ));
                     }
                     Some(ref expected_plan_hash) if live_plan_hash != *expected_plan_hash => {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::Conflict,
+                        return Err(MangosteenError::conflict(
                             "回退之后 plan.md 已被修改，为避免覆盖最新方案已阻止撤销回退",
                         ));
                     }

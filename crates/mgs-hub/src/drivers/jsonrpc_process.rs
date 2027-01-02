@@ -7,55 +7,36 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mgs_core::fs::is_process_alive;
 use mgs_core::process_tree::{
-    KillProcessTreeOptions, configure_tokio_process_group, kill_tokio_child_process_tree,
+    KillProcessTreeOptions, configure_tokio_process_group, is_process_group_alive,
+    kill_tokio_child_process_tree,
 };
 use mgs_core::shell::{ShellResolveDeps, resolve_command_spawn};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::oneshot;
 
 pub const DEFAULT_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 6_000;
 
-/// Incremental UTF-8 newline-delimited JSON-RPC stream framer for persistent stdio workers.
-///
-/// Protects long-lived workers against unbounded buffer growth when an oversized corrupted
-/// line arrives, without losing sync for subsequent newline-terminated lines.
-pub struct LineFramer {
-    on_line: Box<dyn FnMut(&str) + Send>,
-    on_activity: Option<Arc<dyn Fn() + Send + Sync>>,
-    max_line_bytes: usize,
-    utf8_pending: Vec<u8>,
-    line_buf: String,
-    dropping_oversized: bool,
+/// Incremental UTF-8 decoder that buffers incomplete trailing multi-byte sequences across reads.
+#[derive(Default)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
 }
 
-impl LineFramer {
-    pub fn new(
-        on_line: impl FnMut(&str) + Send + 'static,
-        on_activity: Option<Arc<dyn Fn() + Send + Sync>>,
-        max_line_bytes: Option<usize>,
-    ) -> Self {
-        Self {
-            on_line: Box::new(on_line),
-            on_activity,
-            max_line_bytes: max_line_bytes.unwrap_or(DEFAULT_MAX_LINE_BYTES),
-            utf8_pending: Vec::new(),
-            line_buf: String::new(),
-            dropping_oversized: false,
-        }
-    }
-
-    fn decode_utf8_streaming(&mut self, bytes: &[u8]) -> String {
+impl Utf8StreamDecoder {
+    pub fn decode(&mut self, bytes: &[u8]) -> String {
         if bytes.is_empty() {
             return String::new();
         }
         let mut combined;
-        let slice = if self.utf8_pending.is_empty() {
+        let slice = if self.pending.is_empty() {
             bytes
         } else {
-            combined = std::mem::take(&mut self.utf8_pending);
+            combined = std::mem::take(&mut self.pending);
             combined.extend_from_slice(bytes);
             combined.as_slice()
         };
@@ -82,7 +63,7 @@ impl LineFramer {
                             rest = &rest[valid_up_to + invalid_len..];
                         }
                         None => {
-                            self.utf8_pending.extend_from_slice(&rest[valid_up_to..]);
+                            self.pending.extend_from_slice(&rest[valid_up_to..]);
                             break;
                         }
                     }
@@ -92,12 +73,161 @@ impl LineFramer {
         out
     }
 
-    fn finish_utf8(&mut self) -> String {
-        if self.utf8_pending.is_empty() {
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
             return String::new();
         }
-        let pending = std::mem::take(&mut self.utf8_pending);
+        let pending = std::mem::take(&mut self.pending);
         String::from_utf8_lossy(&pending).into_owned()
+    }
+}
+
+/// Shared JSON-RPC 2.0 error payload returned by stdio driver connections.
+#[derive(Debug, Clone)]
+pub struct RpcError {
+    pub message: String,
+    pub rpc_code: Option<i64>,
+}
+
+impl RpcError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            rpc_code: None,
+        }
+    }
+
+    pub fn with_code(message: impl Into<String>, rpc_code: Option<i64>) -> Self {
+        Self {
+            message: message.into(),
+            rpc_code,
+        }
+    }
+}
+
+/// Pending JSON-RPC 2.0 request awaiting a response from the child worker.
+pub struct PendingRpc {
+    pub method: String,
+    pub tx: oneshot::Sender<Result<Value, RpcError>>,
+}
+
+/// Coerces a JSON-RPC `id` field (number or decimal string) into `i64`.
+pub fn json_rpc_id_to_i64(id: &Value) -> Option<i64> {
+    id.as_i64()
+        .or_else(|| id.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| id.as_str().and_then(|s| s.parse::<i64>().ok()))
+}
+
+/// Dispatches a JSON-RPC response object (`result` or `error`) to its waiting [`PendingRpc`].
+pub fn resolve_pending_rpc(req: PendingRpc, msg: &Map<String, Value>) {
+    if let Some(err_val) = msg.get("error").filter(|v| v.is_object()) {
+        let err_rec = err_val.as_object().expect("checked is_object");
+        let err_msg = err_rec
+            .get("message")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| err_val.to_string());
+        let rpc_code = err_rec.get("code").and_then(Value::as_i64);
+        let _ = req.tx.send(Err(RpcError::with_code(
+            format!("{}: {err_msg}", req.method),
+            rpc_code,
+        )));
+    } else {
+        let result = msg.get("result").cloned().unwrap_or(Value::Null);
+        let _ = req.tx.send(Ok(result));
+    }
+}
+
+/// Awaits a pending JSON-RPC oneshot response with optional timeout and cleanup callback.
+pub async fn await_rpc_response<F>(
+    rx: oneshot::Receiver<Result<Value, RpcError>>,
+    timeout_ms: Option<u64>,
+    closed_msg: impl Into<String>,
+    timeout_msg: impl Into<String>,
+    on_timeout: F,
+) -> Result<Value, RpcError>
+where
+    F: FnOnce(),
+{
+    let closed_msg = closed_msg.into();
+    if let Some(ms) = timeout_ms {
+        match tokio::time::timeout(Duration::from_millis(ms), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(RpcError::new(closed_msg)),
+            Err(_) => {
+                on_timeout();
+                Err(RpcError::new(timeout_msg))
+            }
+        }
+    } else {
+        match rx.await {
+            Ok(res) => res,
+            Err(_) => Err(RpcError::new(closed_msg)),
+        }
+    }
+}
+
+/// Sends a POSIX signal to a child's dedicated process group, falling back to the child PID.
+#[cfg(unix)]
+pub fn signal_child_process_group(pid: u32, child_exited: bool, sig: libc::c_int) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `killpg` targets the child's dedicated process group (never our own PID/group).
+    if unsafe { libc::killpg(raw_pid, sig) } == 0 {
+        return true;
+    }
+    let err = std::io::Error::last_os_error().raw_os_error();
+    if err == Some(libc::ESRCH) && child_exited {
+        return false;
+    }
+    // SAFETY: fallback signal to the child PID when it is not a process group leader.
+    unsafe { libc::kill(raw_pid, sig) == 0 }
+}
+
+/// Returns true once neither the child process group nor the child PID itself is still alive.
+pub fn is_process_group_gone(pid: u32, child_exited: bool) -> bool {
+    !is_process_group_alive(pid) && (child_exited || !is_process_alive(pid))
+}
+
+/// Incremental UTF-8 newline-delimited JSON-RPC stream framer for persistent stdio workers.
+///
+/// Protects long-lived workers against unbounded buffer growth when an oversized corrupted
+/// line arrives, without losing sync for subsequent newline-terminated lines.
+pub struct LineFramer {
+    on_line: Box<dyn FnMut(&str) + Send>,
+    on_activity: Option<Arc<dyn Fn() + Send + Sync>>,
+    max_line_bytes: usize,
+    utf8: Utf8StreamDecoder,
+    line_buf: String,
+    dropping_oversized: bool,
+}
+
+impl LineFramer {
+    pub fn new(
+        on_line: impl FnMut(&str) + Send + 'static,
+        on_activity: Option<Arc<dyn Fn() + Send + Sync>>,
+        max_line_bytes: Option<usize>,
+    ) -> Self {
+        Self {
+            on_line: Box::new(on_line),
+            on_activity,
+            max_line_bytes: max_line_bytes.unwrap_or(DEFAULT_MAX_LINE_BYTES),
+            utf8: Utf8StreamDecoder::default(),
+            line_buf: String::new(),
+            dropping_oversized: false,
+        }
+    }
+
+    fn decode_utf8_streaming(&mut self, bytes: &[u8]) -> String {
+        self.utf8.decode(bytes)
+    }
+
+    fn finish_utf8(&mut self) -> String {
+        self.utf8.finish()
     }
 
     fn emit_line(&mut self, raw: &str) {

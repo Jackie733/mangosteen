@@ -5,11 +5,11 @@
 //! Noise_XX pairing + SAS approval, Noise_IK 1-RTT session, chunked RPC, `stream_resume` seq
 //! replay, and instant revocation parity.
 
+use mgs_protocol::MutexExt;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -24,7 +24,7 @@ use mgs_crypto::noise::{
     MANGOSTEEN_NOISE_PROLOGUE, NoiseHandshake, NoiseHandshakeOptions, NoisePattern, NoiseRole,
     NoiseTransport,
 };
-use mgs_protocol::{GENERAL_WORKSPACE_ID, MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{GENERAL_WORKSPACE_ID, MangosteenError, MangosteenResult};
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -84,29 +84,9 @@ struct ActiveMobileSession {
     closed: bool,
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
-fn system_hostname() -> String {
-    #[cfg(unix)]
-    {
-        if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Mangosteen".to_string())
-}
+use crate::runtime_stack::system_hostname;
 
 fn frame_binary(tag: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + payload.len());
@@ -202,19 +182,12 @@ impl MobileChannelManager {
             req_chunks: HashMap::new(),
             closed: false,
         }));
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), sess);
+        self.sessions.lock_or_recover().insert(id.clone(), sess);
         id
     }
 
     pub fn close_session(&self, session_id: &str) {
-        let removed = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id);
+        let removed = self.sessions.lock_or_recover().remove(session_id);
         if let Some(sess_arc) = removed {
             if let Ok(mut guard) = sess_arc.try_lock() {
                 guard.closed = true;
@@ -236,13 +209,8 @@ impl MobileChannelManager {
     }
 
     pub fn get_active_client_session_count(&self, client_id: Option<&str>) -> usize {
-        let arcs: Vec<Arc<AsyncMutex<ActiveMobileSession>>> = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
+        let arcs: Vec<Arc<AsyncMutex<ActiveMobileSession>>> =
+            self.sessions.lock_or_recover().values().cloned().collect();
         let mut count = 0;
         for arc in arcs {
             if let Ok(guard) = arc.try_lock()
@@ -260,8 +228,7 @@ impl MobileChannelManager {
     pub async fn revoke_active_client(&self, client_id: &str, reason: &str) -> usize {
         let entries: Vec<(String, Arc<AsyncMutex<ActiveMobileSession>>)> = self
             .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
@@ -286,10 +253,7 @@ impl MobileChannelManager {
             guard.req_chunks.clear();
             let sink = Arc::clone(&guard.sink);
             drop(guard);
-            self.sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&sid);
+            self.sessions.lock_or_recover().remove(&sid);
             sink.close(Some(4001), Some("client revoked"));
         }
         disconnected
@@ -298,8 +262,7 @@ impl MobileChannelManager {
     pub fn close_all(&self) {
         let entries: Vec<Arc<AsyncMutex<ActiveMobileSession>>> = self
             .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .drain()
             .map(|(_, v)| v)
             .collect();
@@ -340,21 +303,12 @@ impl MobileChannelManager {
             sub.unsubscribe();
         }
         sess.req_chunks.clear();
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&sess.id);
+        self.sessions.lock_or_recover().remove(&sess.id);
         sess.sink.close(Some(ws_code), Some(code));
     }
 
     pub async fn handle_binary_message(&self, session_id: &str, raw_data: &[u8]) {
-        let sess_arc = {
-            self.sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(session_id)
-                .cloned()
-        };
+        let sess_arc = { self.sessions.lock_or_recover().get(session_id).cloned() };
         let Some(sess_arc) = sess_arc else {
             return;
         };
@@ -414,8 +368,7 @@ impl MobileChannelManager {
                 return Ok(());
             }
             if sess.mode == SessionMode::Session {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidTransition,
+                return Err(MangosteenError::invalid_transition(
                     "会话通道不允许切换为配对握手",
                 ));
             }
@@ -433,9 +386,8 @@ impl MobileChannelManager {
 
                 // Step 1: read -> e
                 let step1 = hs.read_message(body).map_err(crypto_error_to_mangosteen)?;
-                let meta: Value = serde_json::from_slice(&step1.payload).map_err(|_| {
-                    MangosteenError::new(MangosteenErrorCode::InvalidInput, "配对握手首包格式无效")
-                })?;
+                let meta: Value = serde_json::from_slice(&step1.payload)
+                    .map_err(|_| MangosteenError::invalid_input("配对握手首包格式无效"))?;
                 let invite_id = meta
                     .get("inviteId")
                     .and_then(Value::as_str)
@@ -448,22 +400,17 @@ impl MobileChannelManager {
                     self.deps.invite_store.get_invite(&invite_id)
                 };
                 let Some(invite) = invite else {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::NotFound,
-                        "配对邀请不存在或已清理",
-                    )
-                    .with_detail("reason", json!("invite_not_found")));
+                    return Err(MangosteenError::not_found("配对邀请不存在或已清理")
+                        .with_detail("reason", json!("invite_not_found")));
                 };
                 if invite.status == PairingInviteStatus::Expired {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::Conflict,
+                    return Err(MangosteenError::conflict(
                         "配对邀请已过期，请在电脑端重新生成二维码",
                     )
                     .with_detail("reason", json!("invite_expired")));
                 }
                 if invite.status != PairingInviteStatus::WaitingScan {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::Conflict,
+                    return Err(MangosteenError::conflict(
                         "该配对邀请已被使用或取消，无法重复使用",
                     )
                     .with_detail("reason", json!("invite_used")));
@@ -487,10 +434,7 @@ impl MobileChannelManager {
 
             // Step 3: read -> s, se -> finalize Noise_XX and derive 6-digit SAS code
             if sess.handshake.is_none() || sess.transport.is_some() || sess.invite_id.is_none() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidTransition,
-                    "配对握手状态异常",
-                ));
+                return Err(MangosteenError::invalid_transition("配对握手状态异常"));
             }
             let invite_id = sess.invite_id.clone().expect("checked");
             let step3 = sess
@@ -499,9 +443,9 @@ impl MobileChannelManager {
                 .expect("checked")
                 .read_message(body)
                 .map_err(crypto_error_to_mangosteen)?;
-            let transport = step3.transport.ok_or_else(|| {
-                MangosteenError::new(MangosteenErrorCode::ExecutionFailed, "配对握手未完成")
-            })?;
+            let transport = step3
+                .transport
+                .ok_or_else(|| MangosteenError::execution_failed("配对握手未完成"))?;
             let client_pub = *transport.remote_static_public_key();
             let sas_code = transport.sas_code();
             sess.transport = Some(transport);
@@ -604,10 +548,7 @@ impl MobileChannelManager {
             return Ok(());
         }
         if sess.mode != SessionMode::Unknown {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidTransition,
-                "会话握手不能重复发起",
-            ));
+            return Err(MangosteenError::invalid_transition("会话握手不能重复发起"));
         }
         sess.mode = SessionMode::Session;
         let mut hs = NoiseHandshake::new(NoiseHandshakeOptions {
@@ -623,10 +564,7 @@ impl MobileChannelManager {
         // Noise_IK msg 1: -> e, es, s, ss
         hs.read_message(body).map_err(crypto_error_to_mangosteen)?;
         let Some(client_pub) = hs.remote_static_public_key().copied() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Forbidden,
-                "缺少客户端身份公钥",
-            ));
+            return Err(MangosteenError::forbidden("缺少客户端身份公钥"));
         };
 
         let client = find_paired_mobile_client_by_public_key(&client_pub, &self.deps.hub_dir)
@@ -654,12 +592,9 @@ impl MobileChannelManager {
         let step2 = hs
             .write_message(&ack_payload)
             .map_err(crypto_error_to_mangosteen)?;
-        let transport = step2.transport.ok_or_else(|| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                "Noise_IK 会话建立失败",
-            )
-        })?;
+        let transport = step2
+            .transport
+            .ok_or_else(|| MangosteenError::execution_failed("Noise_IK 会话建立失败"))?;
 
         let client_id = client.id.clone();
         sess.handshake = Some(hs);
@@ -698,10 +633,7 @@ impl MobileChannelManager {
                 || sess.transport.is_none()
                 || sess.client.is_none()
             {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Forbidden,
-                    "尚未完成 Noise 认证握手",
-                ));
+                return Err(MangosteenError::forbidden("尚未完成 Noise 认证握手"));
             }
 
             let cur_pub = sess
@@ -727,12 +659,8 @@ impl MobileChannelManager {
                 .expect("checked")
                 .decrypt(body)
                 .map_err(crypto_error_to_mangosteen)?;
-            let msg: Value = serde_json::from_slice(&plaintext).map_err(|_| {
-                MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    "解密后的消息不是合法 JSON",
-                )
-            })?;
+            let msg: Value = serde_json::from_slice(&plaintext)
+                .map_err(|_| MangosteenError::invalid_input("解密后的消息不是合法 JSON"))?;
 
             let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
             match msg_type {
@@ -771,16 +699,10 @@ impl MobileChannelManager {
                     let total = msg.get("total").and_then(Value::as_u64).map(|v| v as usize);
                     let data_b64 = msg.get("dataB64").and_then(Value::as_str).unwrap_or("");
                     let (Some(idx), Some(tot)) = (index, total) else {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
-                            "无效的分块请求帧",
-                        ));
+                        return Err(MangosteenError::invalid_input("无效的分块请求帧"));
                     };
                     if req_id.is_empty() || tot == 0 || tot > 512 || idx >= tot {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
-                            "无效的分块请求帧",
-                        ));
+                        return Err(MangosteenError::invalid_input("无效的分块请求帧"));
                     }
                     let chunk_bytes = BASE64_STANDARD.decode(data_b64).unwrap_or_default();
                     let entry =
@@ -795,8 +717,7 @@ impl MobileChannelManager {
                         entry.total_bytes += chunk_bytes.len();
                         if entry.total_bytes > MAX_CHUNKED_REQ_BYTES {
                             sess.req_chunks.remove(&req_id);
-                            return Err(MangosteenError::new(
-                                MangosteenErrorCode::PayloadTooLarge,
+                            return Err(MangosteenError::payload_too_large(
                                 "分块请求总大小超过上限",
                             ));
                         }
@@ -807,20 +728,12 @@ impl MobileChannelManager {
                         let mut assembled_bytes = Vec::with_capacity(completed.total_bytes);
                         for i in 0..completed.total {
                             let Some(part) = completed.parts.get(&i) else {
-                                return Err(MangosteenError::new(
-                                    MangosteenErrorCode::InvalidInput,
-                                    "分块请求缺少片段",
-                                ));
+                                return Err(MangosteenError::invalid_input("分块请求缺少片段"));
                             };
                             assembled_bytes.extend_from_slice(part);
                         }
-                        let assembled: Value =
-                            serde_json::from_slice(&assembled_bytes).map_err(|_| {
-                                MangosteenError::new(
-                                    MangosteenErrorCode::InvalidInput,
-                                    "分块请求不是合法 JSON",
-                                )
-                            })?;
+                        let assembled: Value = serde_json::from_slice(&assembled_bytes)
+                            .map_err(|_| MangosteenError::invalid_input("分块请求不是合法 JSON"))?;
                         if assembled.get("type").and_then(Value::as_str) == Some("rpc_req") {
                             let rpc_req = MobileRpcRequest {
                                 req_id: assembled

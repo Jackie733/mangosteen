@@ -170,7 +170,7 @@ async fn invoke_gh(
         Some(f) => f(gh_bin, args, options).await,
         None => default_run_gh(gh_bin, args, options).await,
     };
-    res.map_err(|e| MangosteenError::new(MangosteenErrorCode::ExecutionFailed, e))
+    res.map_err(MangosteenError::execution_failed)
 }
 
 /// Extracts canonical `"owner/repo"` from SSH or HTTPS GitHub remote URLs, or `None` if non-GitHub.

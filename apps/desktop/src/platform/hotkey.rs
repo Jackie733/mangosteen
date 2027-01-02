@@ -180,6 +180,7 @@ mod native {
 
     use global_hotkey::hotkey::{Code, HotKey, Modifiers};
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+    use mgs_protocol::RwLockExt;
     use tokio::sync::mpsc;
 
     use super::{HotkeyEvent, HotkeyStatus, ParsedShortcut, parse_shortcut};
@@ -268,8 +269,7 @@ mod native {
                                     && ev.id == expected
                                     && ev.state == HotKeyState::Pressed
                                 {
-                                    let shortcut_str =
-                                        sc_bg.read().unwrap_or_else(|e| e.into_inner()).clone();
+                                    let shortcut_str = sc_bg.read_or_recover().clone();
                                     let _ = tx.send(HotkeyEvent {
                                         shortcut: shortcut_str,
                                     });
@@ -325,10 +325,7 @@ mod native {
                     let id = next_hk.id();
                     self.current_hotkey = Some(next_hk);
                     self.active_id.store(id, Ordering::SeqCst);
-                    *self
-                        .active_shortcut
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()) = shortcut.to_string();
+                    *self.active_shortcut.write_or_recover() = shortcut.to_string();
                     self.status = HotkeyStatus {
                         ready: true,
                         shortcut: shortcut.to_string(),

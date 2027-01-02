@@ -18,9 +18,7 @@ use mgs_core::process_tree::{
 use mgs_core::shell::{ShellResolveDeps, resolve_command_spawn, which_in_path};
 use mgs_core::task_engine::{EnvSanitizePurpose, SanitizeEnvOptions, build_sanitized_child_env};
 use mgs_core::validate::is_safe_text_str;
-use mgs_protocol::{
-    MangosteenError, MangosteenErrorCode, MangosteenResult, REASONING_EFFORTS, ReasoningEffort,
-};
+use mgs_protocol::{MangosteenError, MangosteenResult, REASONING_EFFORTS, ReasoningEffort};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -112,23 +110,13 @@ pub struct SanitizedCustomAcpAgent {
 }
 
 fn corrupt_field(message: impl Into<String>, field: &str) -> MangosteenError {
-    MangosteenError::new(MangosteenErrorCode::CorruptRecord, message)
+    MangosteenError::corrupt_record(message)
         .with_detail("messageKey", json!("acp.errConfigCorrupt"))
         .with_detail("messageParams", json!({ "field": field }))
 }
 
 fn parse_reasoning_effort_str(raw: &str) -> Option<ReasoningEffort> {
-    match raw {
-        "minimal" => Some(ReasoningEffort::Minimal),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::Xhigh),
-        "max" => Some(ReasoningEffort::Max),
-        "ultra" => Some(ReasoningEffort::Ultra),
-        "auto" => Some(ReasoningEffort::Auto),
-        _ => None,
-    }
+    ReasoningEffort::parse_exact(raw)
 }
 
 fn validate_effort_list(raw: &Value, field_path: &str) -> MangosteenResult<Vec<ReasoningEffort>> {
@@ -486,32 +474,28 @@ pub fn validate_custom_acp_agent(
 /// Rejects the entire file if `schemaVersion` is invalid or ANY agent entry is malformed or duplicated.
 pub fn validate_acp_config_file(raw: &Value) -> MangosteenResult<AcpConfigFile> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "acp.json 根节点必须是 JSON 对象",
-        )
-        .with_detail("messageKey", json!("acp.errConfigCorrupt")));
+        return Err(
+            MangosteenError::corrupt_record("acp.json 根节点必须是 JSON 对象")
+                .with_detail("messageKey", json!("acp.errConfigCorrupt")),
+        );
     };
     if obj.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "acp.json 的 schemaVersion 必须为 1",
-        )
-        .with_detail("messageKey", json!("acp.errConfigCorrupt")));
+        return Err(
+            MangosteenError::corrupt_record("acp.json 的 schemaVersion 必须为 1")
+                .with_detail("messageKey", json!("acp.errConfigCorrupt")),
+        );
     }
     let Some(arr) = obj.get("agents").and_then(Value::as_array) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "acp.json 的 agents 必须是数组且不超过 32 项",
-        )
-        .with_detail("messageKey", json!("acp.errConfigCorrupt")));
+        return Err(
+            MangosteenError::corrupt_record("acp.json 的 agents 必须是数组且不超过 32 项")
+                .with_detail("messageKey", json!("acp.errConfigCorrupt")),
+        );
     };
     if arr.len() > MAX_CUSTOM_ACP_AGENTS {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "acp.json 的 agents 必须是数组且不超过 32 项",
-        )
-        .with_detail("messageKey", json!("acp.errConfigCorrupt")));
+        return Err(
+            MangosteenError::corrupt_record("acp.json 的 agents 必须是数组且不超过 32 项")
+                .with_detail("messageKey", json!("acp.errConfigCorrupt")),
+        );
     }
 
     let mut seen_ids = HashSet::new();
@@ -519,10 +503,10 @@ pub fn validate_acp_config_file(raw: &Value) -> MangosteenResult<AcpConfigFile> 
     for (i, item) in arr.iter().enumerate() {
         let validated = validate_custom_acp_agent(item, &format!("agents[{i}]"))?;
         if !seen_ids.insert(validated.id.clone()) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("acp.json 中存在重复的 agent id: {}", validated.id),
-            )
+            return Err(MangosteenError::corrupt_record(format!(
+                "acp.json 中存在重复的 agent id: {}",
+                validated.id
+            ))
             .with_detail("messageKey", json!("acp.errConfigCorrupt"))
             .with_detail("messageParams", json!({ "id": validated.id })));
         }
@@ -544,11 +528,8 @@ pub fn read_acp_config_file(hub_dir: Option<&Path>) -> MangosteenResult<AcpConfi
         });
     }
     let raw = read_json_strict::<Value>(&file_path, 256 * 1024).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("读取 acp.json 失败：{}", err.message),
-        )
-        .with_detail("messageKey", json!("acp.errConfigCorrupt"))
+        MangosteenError::corrupt_record(format!("读取 acp.json 失败：{}", err.message))
+            .with_detail("messageKey", json!("acp.errConfigCorrupt"))
     })?;
     validate_acp_config_file(&raw)
 }
@@ -594,20 +575,13 @@ pub fn write_acp_config_file(
     config: &AcpConfigFile,
     hub_dir: Option<&Path>,
 ) -> MangosteenResult<AcpConfigFile> {
-    let as_val = serde_json::to_value(config).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("序列化 acp.json 失败: {err}"),
-        )
-    })?;
+    let as_val = serde_json::to_value(config)
+        .map_err(|err| MangosteenError::corrupt_record(format!("序列化 acp.json 失败: {err}")))?;
     let validated = validate_acp_config_file(&as_val)?;
     let file_path = acp_config_path(hub_dir);
     if let Some(parent) = file_path.parent() {
         create_dir_all_with_mode(parent, 0o700).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建目录失败 {}: {err}", parent.display()),
-            )
+            MangosteenError::execution_failed(format!("创建目录失败 {}: {err}", parent.display()))
         })?;
     }
     atomic_write_json(&file_path, &validated, AtomicWriteOptions::with_mode(0o600))?;
@@ -647,10 +621,9 @@ pub fn delete_custom_acp_agent(
 ) -> MangosteenResult<DeleteCustomAcpAgentResult> {
     let clean_id = agent_id.trim();
     if !CUSTOM_ACP_AGENT_ID_RE.is_match(clean_id) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效的自定义 ACP Agent ID: {agent_id}"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "无效的自定义 ACP Agent ID: {agent_id}"
+        )));
     }
     let current = read_acp_config_file(hub_dir)?;
     let prev_len = current.agents.len();

@@ -3,9 +3,10 @@
 //!
 //! Mirrors `src/server/event_bus.ts` with 100% behavioral parity.
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use mgs_hub::nodes::{LOCAL_NODE_ID, parse_scoped_project_id};
 use mgs_protocol::GENERAL_WORKSPACE_ID;
@@ -100,12 +101,7 @@ pub enum RuntimeEventReplayResult {
     },
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 fn has_remote_node_marker(record: &Map<String, Value>) -> bool {
     if let Some(node_id) = record.get("nodeId").and_then(Value::as_str)
@@ -346,20 +342,11 @@ impl RuntimeEventBus {
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .subscribers
-            .len()
+        self.inner.state.lock_or_recover().subscribers.len()
     }
 
     pub fn current_seq(&self) -> u64 {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .next_seq
+        self.inner.state.lock_or_recover().next_seq
     }
 
     pub fn replay_since(
@@ -367,7 +354,7 @@ impl RuntimeEventBus {
         since_seq: u64,
         filter: Option<&RuntimeEventFilter>,
     ) -> RuntimeEventReplayResult {
-        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.inner.state.lock_or_recover();
         let current_seq = state.next_seq;
         if since_seq > current_seq || since_seq < state.evicted_up_to_seq {
             return RuntimeEventReplayResult::WindowExceeded {
@@ -397,7 +384,7 @@ impl RuntimeEventBus {
         filter: Option<RuntimeEventFilter>,
         handler: RuntimeEventHandler,
     ) -> RuntimeEventSubscription {
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.inner.state.lock_or_recover();
         if state.disposed {
             return RuntimeEventSubscription {
                 bus: self.clone(),
@@ -420,7 +407,7 @@ impl RuntimeEventBus {
     }
 
     fn remove_subscriber(&self, sub_id: u64) {
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.inner.state.lock_or_recover();
         state.subscribers.retain(|s| s.id != sub_id);
         if state.subscribers.is_empty() {
             Self::clear_pending_streams_locked(&mut state);
@@ -441,7 +428,7 @@ impl RuntimeEventBus {
 
         // Fast-path check before enriching when coalescable and no subscribers exist.
         {
-            let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.inner.state.lock_or_recover();
             if state.disposed {
                 return;
             }
@@ -477,7 +464,7 @@ impl RuntimeEventBus {
 
         if let Some(event_type) = coalescable_type {
             let enriched_val = Value::Object(enriched_map);
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.state.lock_or_recover();
             if state.disposed || state.subscribers.is_empty() {
                 return;
             }
@@ -557,7 +544,7 @@ impl RuntimeEventBus {
 
         // Structural / discrete event: assign monotonic seq, record in replay buffer, flush pending streams first.
         let (enriched_val, pending_to_flush, subscribers_snapshot) = {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.state.lock_or_recover();
             if state.disposed {
                 return;
             }
@@ -604,7 +591,7 @@ impl RuntimeEventBus {
 
     pub fn flush(&self) {
         let (batch, subs) = {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.state.lock_or_recover();
             if let Some(handle) = state.flush_timer.take() {
                 handle.abort();
             }
@@ -632,7 +619,7 @@ impl RuntimeEventBus {
     }
 
     pub fn dispose(&self) {
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.inner.state.lock_or_recover();
         state.disposed = true;
         Self::clear_pending_streams_locked(&mut state);
         state.subscribers.clear();

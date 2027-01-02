@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use mgs_protocol::reply_segments::is_brief_pre_tool_commentary;
 use mgs_protocol::runs::{
@@ -25,12 +25,7 @@ pub const MAX_STREAM_LOG_LINES: usize = 2000;
 /// 60Hz coalescing frame interval (~16ms).
 pub const DEFAULT_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 pub fn pipeline_phase_key(project_id: Option<&str>, task_id: &str) -> String {
     format!("{}::{task_id}", project_id.unwrap_or("__local__"))

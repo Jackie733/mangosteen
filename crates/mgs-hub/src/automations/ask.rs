@@ -12,9 +12,7 @@ use mgs_core::engine::read_task_state;
 use mgs_core::fs::canonical_root;
 use mgs_core::general_workspace::{general_workspace_root, is_general_workspace};
 use mgs_core::validate::assert_task_id;
-use mgs_protocol::{
-    GENERAL_WORKSPACE_ID, MangosteenError, MangosteenErrorCode, MangosteenResult, RunStatus,
-};
+use mgs_protocol::{GENERAL_WORKSPACE_ID, MangosteenError, MangosteenResult, RunStatus};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -83,24 +81,16 @@ pub fn resolve_local_root(
     if project_id == GENERAL_WORKSPACE_ID {
         let root = resolver.general_workspace_root();
         if !is_general_workspace(&root) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                "未找到通用对话工作区",
-            ));
+            return Err(MangosteenError::not_found("未找到通用对话工作区"));
         }
         return canonical_root(&root);
     }
     if is_remote_scoped_project_id(project_id) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::Forbidden,
-            "自动化只能查询当前设备上的任务",
-        ));
+        return Err(MangosteenError::forbidden("自动化只能查询当前设备上的任务"));
     }
     resolver
         .resolve_local_project_root(project_id)
-        .ok_or_else(|| {
-            MangosteenError::new(MangosteenErrorCode::NotFound, "未找到自动化关联的本地项目")
-        })
+        .ok_or_else(|| MangosteenError::not_found("未找到自动化关联的本地项目"))
 }
 
 pub async fn query_automation_task(
@@ -116,18 +106,12 @@ pub async fn query_automation_task(
             question,
         } => (project_id.as_str(), task_id.as_str(), question.as_str()),
         _ => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "未知的自动化操作",
-            ));
+            return Err(MangosteenError::invalid_input("未知的自动化操作"));
         }
     };
 
     if cancel.is_cancelled() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            "只读会诊已取消",
-        ));
+        return Err(MangosteenError::execution_failed("只读会诊已取消"));
     }
 
     let task_id = assert_task_id(raw_task_id)?;
@@ -170,10 +154,7 @@ pub async fn query_automation_task(
         let _ = executor
             .cancel_task_run(&root, task_id, &run_id, true)
             .await;
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            "只读会诊已取消",
-        ));
+        return Err(MangosteenError::execution_failed("只读会诊已取消"));
     }
 
     let state = read_task_state(&root, task_id)?;
@@ -188,10 +169,7 @@ pub async fn query_automation_task(
             .and_then(|r| r.error_summary.as_deref())
             .filter(|s| !s.is_empty())
             .unwrap_or(reason);
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            msg,
-        ));
+        return Err(MangosteenError::execution_failed(msg));
     }
 
     let report = state
@@ -204,9 +182,7 @@ pub async fn query_automation_task(
                 None
             }
         })
-        .ok_or_else(|| {
-            MangosteenError::new(MangosteenErrorCode::ExecutionFailed, "只读会诊未返回结果")
-        })?;
+        .ok_or_else(|| MangosteenError::execution_failed("只读会诊未返回结果"))?;
 
     Ok(AutomationReport {
         summary: report.summary.clone(),

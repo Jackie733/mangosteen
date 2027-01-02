@@ -2,12 +2,13 @@
 //!
 //! Mirrors `src/cli/commands.ts` with 100% subcommand, flag, JSON output, and exit-code parity.
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderValue, Method as AxumMethod};
 use chrono::{DateTime, Local, Utc};
@@ -30,7 +31,6 @@ use mgs_core::shell::default_hub_port;
 use mgs_hub::diagnostics::{
     CollectDiagnosticsOptions, collect_diagnostics, write_diagnostics_bundle,
 };
-use mgs_hub::executor::{HubExecutor, HubExecutorOptions};
 use mgs_hub::nodes::node_registry::{
     create_registered_node, list_registered_nodes, read_node_client_config, remove_registered_node,
     rotate_registered_node_token, write_node_client_config,
@@ -45,25 +45,21 @@ use mgs_hub::nodes::{
     NodeProjectSnapshot, NodeRuntimeSnapshot, TunnelHttpBody, TunnelHttpResponse,
 };
 use mgs_hub::pr_watcher::{PrWatcher, PrWatcherOptions};
-use mgs_hub::preview::{PreviewManager, PreviewManagerOptions};
-use mgs_hub::project_watchers::create_project_watchers;
 use mgs_hub::registry::{
-    RegisterHubProjectOptions, find_hub_project_id_by_root_in_hub,
-    is_auto_registrable_project_root, read_daemon_info_in_hub, read_hub_config_in_hub,
-    register_hub_project_in_hub,
+    RegisterHubProjectOptions, is_auto_registrable_project_root, read_daemon_info_in_hub,
+    read_hub_config_in_hub, register_hub_project_in_hub,
 };
 use mgs_hub::self_update::default_runtime_build_metadata;
 use mgs_hub::telemetry::summarize_telemetry;
-use mgs_hub::terminal::TerminalManager;
 use mgs_protocol::{
     AgentAction, GENERAL_WORKSPACE_ID, MangosteenError, MangosteenErrorCode, MangosteenResult,
     PrivacyMode, RunStatus, normalize_output_language,
 };
 use mgs_server::{
-    HubApiDeps, HubApiHandler, HubServerConfig, HubServerDeps, ProjectApiContext, ProjectApiDeps,
-    ProjectApiRequestContext, RuntimeEventBus, RuntimeEventBusOptions, RuntimeEventFilter,
-    RuntimeEventSource, RuntimeRole, build_local_project_snapshot, ensure_auth_credentials,
-    error_response, is_loopback_bind, reset_auth_password, start_hub_server,
+    CoreHubComponents, CoreHubComponentsOptions, HubApiDeps, HubApiHandler, HubServerConfig,
+    HubServerDeps, ProjectApiRequestContext, RuntimeEventFilter, RuntimeEventSource, RuntimeRole,
+    build_local_project_snapshot, ensure_auth_credentials, error_response, is_loopback_bind,
+    reset_auth_password, start_hub_server,
 };
 use reqwest::Method as ReqwestMethod;
 use serde_json::{Map, Value, json};
@@ -73,7 +69,7 @@ use crate::args::{FlagValue, ParsedArgs, resolve_foreground_serve_port};
 use crate::check::{DeploymentCheckOptions, run_deployment_check};
 use crate::daemon::{
     StartDaemonOptions, get_daemon_status, get_daemon_status_with_health, is_daemon_healthy,
-    lan_url_for, open_url_in_browser, start_daemon, stop_daemon,
+    lan_url_for, open_url_in_browser, resolve_daemon_host, start_daemon, stop_daemon,
 };
 use crate::helpers::{CliContext, parse_strict_port};
 use crate::hub_http::request_local_hub_json;
@@ -174,12 +170,7 @@ fn encode_uri_component(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 #[derive(Debug, Clone)]
 struct NodeExportApiStatus {
@@ -231,14 +222,7 @@ async fn call_local_hub_node_export(
     if !is_daemon_healthy(&daemon, hub_dir).await {
         return LocalHubExportCallResult::Unreachable;
     }
-    let host = if !daemon.hostname.trim().is_empty() {
-        daemon.hostname.clone()
-    } else {
-        Url::parse(&daemon.url)
-            .ok()
-            .and_then(|u| u.host_str().map(ToString::to_string))
-            .unwrap_or_else(|| "127.0.0.1".to_string())
-    };
+    let host = resolve_daemon_host(&daemon);
     match request_local_hub_json(
         &host,
         daemon.port,
@@ -421,8 +405,7 @@ pub async fn execute_cli_command(
                     | "hold"
             );
             if !valid_action || positionals.len() != 1 {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
+                return Err(MangosteenError::invalid_input(
                     "用法: mgs service install [--port <1..65535>] [--host <addr>] [--no-linger] [--clear-proxy] | start | stop | restart | status | password | hold [--interval <ms>] | uninstall",
                 ));
             }
@@ -434,10 +417,9 @@ pub async fn execute_cli_command(
                         && matches!(flag.as_str(), "port" | "host" | "no-linger" | "clear-proxy"))
                     || (action == "hold" && flag == "interval");
                 if !allowed {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("未知服务参数: --{flag}"),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "未知服务参数: --{flag}"
+                    )));
                 }
             }
 
@@ -455,15 +437,12 @@ pub async fn execute_cli_command(
                     match parsed_iv {
                         Some(v) => interval_ms = v,
                         None => {
-                            return Err(MangosteenError::new(
-                                MangosteenErrorCode::InvalidInput,
-                                format!(
-                                    "无效保活检查间隔 --interval: {}（需为 {}..{} 毫秒的整数）",
-                                    iv.display_value(),
-                                    MIN_SERVICE_HOLD_INTERVAL_MS,
-                                    MAX_SERVICE_HOLD_INTERVAL_MS
-                                ),
-                            ));
+                            return Err(MangosteenError::invalid_input(format!(
+                                "无效保活检查间隔 --interval: {}（需为 {}..{} 毫秒的整数）",
+                                iv.display_value(),
+                                MIN_SERVICE_HOLD_INTERVAL_MS,
+                                MAX_SERVICE_HOLD_INTERVAL_MS
+                            )));
                         }
                     }
                 }
@@ -498,40 +477,34 @@ pub async fn execute_cli_command(
                 None => None,
                 Some(FlagValue::Str(s)) => Some(parse_strict_port(s)?),
                 Some(other) => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("无效端口号: {}", other.display_value()),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "无效端口号: {}",
+                        other.display_value()
+                    )));
                 }
             };
             let host_opt = match flags.get("host") {
                 None => None,
                 Some(FlagValue::Str(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
                 Some(other) => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("无效监听地址: {}", other.display_value()),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "无效监听地址: {}",
+                        other.display_value()
+                    )));
                 }
             };
             let no_linger = match flags.get("no-linger") {
                 None => false,
                 Some(FlagValue::Bool(true)) => true,
                 Some(_) => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        "--no-linger 不接受参数值",
-                    ));
+                    return Err(MangosteenError::invalid_input("--no-linger 不接受参数值"));
                 }
             };
             let clear_proxy = match flags.get("clear-proxy") {
                 None => false,
                 Some(FlagValue::Bool(true)) => true,
                 Some(_) => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        "--clear-proxy 不接受参数值",
-                    ));
+                    return Err(MangosteenError::invalid_input("--clear-proxy 不接受参数值"));
                 }
             };
 
@@ -578,10 +551,10 @@ pub async fn execute_cli_command(
             let port = match port_flag {
                 Some(FlagValue::Str(s)) => parse_strict_port(s)?,
                 Some(other) => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("无效端口号: {}", other.display_value()),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "无效端口号: {}",
+                        other.display_value()
+                    )));
                 }
                 None => installation
                     .as_ref()
@@ -597,13 +570,10 @@ pub async fn execute_cli_command(
                     || hostname != expected_host
                     || matches!(host_flag, Some(FlagValue::Bool(true))))
             {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!(
-                        "已托管的 Hub 固定监听 {expected_host}:{}；请使用 mgs service install --port <端口> --host <地址> 修改安装配置",
-                        inst.port
-                    ),
-                ));
+                return Err(MangosteenError::invalid_input(format!(
+                    "已托管的 Hub 固定监听 {expected_host}:{}；请使用 mgs service install --port <端口> --host <地址> 修改安装配置",
+                    inst.port
+                )));
             }
             let maybe_git_or_mgs = is_auto_registrable_project_root(root).unwrap_or(false);
             if maybe_git_or_mgs {
@@ -737,10 +707,10 @@ pub async fn execute_cli_command(
             let port = match port_flag {
                 Some(FlagValue::Str(s)) => parse_strict_port(s)?,
                 Some(other) => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("无效端口号: {}", other.display_value()),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "无效端口号: {}",
+                        other.display_value()
+                    )));
                 }
                 None => installation
                     .as_ref()
@@ -756,13 +726,10 @@ pub async fn execute_cli_command(
                     || hostname != expected_host
                     || matches!(host_flag, Some(FlagValue::Bool(true)))
                 {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!(
-                            "已托管的 Hub 固定监听 {expected_host}:{}；请使用 mgs service install --port <端口> --host <地址> 修改安装配置",
-                            inst.port
-                        ),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "已托管的 Hub 固定监听 {expected_host}:{}；请使用 mgs service install --port <端口> --host <地址> 修改安装配置",
+                        inst.port
+                    )));
                 }
                 let service = services
                     .control_user_service(ServiceAction::Restart)
@@ -974,13 +941,10 @@ pub async fn execute_cli_command(
                 });
                 let host_mismatch = host_flag.is_some_and(|hf| hf.as_str() != Some(expected_host));
                 if port_mismatch || host_mismatch {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!(
-                            "已托管的 Hub 固定监听 {expected_host}:{}；请使用 mgs service install --port <端口> --host <地址> 修改安装配置",
-                            inst.port
-                        ),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "已托管的 Hub 固定监听 {expected_host}:{}；请使用 mgs service install --port <端口> --host <地址> 修改安装配置",
+                        inst.port
+                    )));
                 }
             }
             let open_general = parsed.flag_bool("general");
@@ -1011,14 +975,12 @@ pub async fn execute_cli_command(
             if installation.is_some() {
                 let service = services.control_user_service(ServiceAction::Start).await?;
                 let Some(ref svc_url) = service.url else {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
+                    return Err(MangosteenError::execution_failed(
                         "用户服务未通过健康检查，不能打开 Web",
                     ));
                 };
                 if !service.healthy {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
+                    return Err(MangosteenError::execution_failed(
                         "用户服务未通过健康检查，不能打开 Web",
                     ));
                 }
@@ -1042,20 +1004,20 @@ pub async fn execute_cli_command(
                 None => None,
                 Some(FlagValue::Str(s)) => Some(parse_strict_port(s)?),
                 Some(other) => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("无效端口号: {}", other.display_value()),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "无效端口号: {}",
+                        other.display_value()
+                    )));
                 }
             };
             let hostname = match host_flag {
                 None => None,
                 Some(FlagValue::Str(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
                 Some(other) => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("无效监听地址: {}", other.display_value()),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "无效监听地址: {}",
+                        other.display_value()
+                    )));
                 }
             };
             let res = start_daemon(StartDaemonOptions {
@@ -1084,18 +1046,16 @@ pub async fn execute_cli_command(
         "check" => {
             for flag in flags.keys() {
                 if !matches!(flag.as_str(), "json" | "url" | "root" | "hub-dir") {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("未知检查参数: --{flag}"),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "未知检查参数: --{flag}"
+                    )));
                 }
             }
             let url_opt = match flags.get("url") {
                 None => None,
                 Some(FlagValue::Str(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
                 Some(_) => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
+                    return Err(MangosteenError::invalid_input(
                         "--url requires an HTTP(S) Hub origin.",
                     ));
                 }
@@ -1104,8 +1064,7 @@ pub async fn execute_cli_command(
                 None => None,
                 Some(FlagValue::Str(s)) if !s.trim().is_empty() => Some(PathBuf::from(s.trim())),
                 Some(_) => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
+                    return Err(MangosteenError::invalid_input(
                         "--root requires an absolute path.",
                     ));
                 }
@@ -1183,13 +1142,10 @@ pub async fn execute_cli_command(
                 match parsed_days {
                     Some(d) => days = d,
                     None => {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
-                            format!(
-                                "无效天数参数 --days: {}（需为 1..90 的整数）",
-                                d_flag.display_value()
-                            ),
-                        ));
+                        return Err(MangosteenError::invalid_input(format!(
+                            "无效天数参数 --days: {}（需为 1..90 的整数）",
+                            d_flag.display_value()
+                        )));
                     }
                 }
             }
@@ -1312,17 +1268,15 @@ pub async fn execute_cli_command(
 
         "node" => execute_node_command(ctx, parsed, root, as_json, services).await,
 
-        "desktop-feishu" => Err(MangosteenError::new(
-            MangosteenErrorCode::CapabilityUnsupported,
+        "desktop-feishu" => Err(MangosteenError::capability_unsupported(
             "desktop-feishu 独立守护模式尚未在 Rust CLI 中启用；请使用 mgs serve 运行内嵌 Feishu 通道",
         )),
 
         "mobile" => execute_mobile_command(ctx, parsed, as_json).await,
 
-        _ => Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("未知命令: {command}（运行 mgs --help 查看可用命令）"),
-        )),
+        _ => Err(MangosteenError::invalid_input(format!(
+            "未知命令: {command}（运行 mgs --help 查看可用命令）"
+        ))),
     }
 }
 
@@ -1393,9 +1347,7 @@ async fn execute_nodes_command(
                 Duration::from_secs(5),
             )
             .await
-            .map_err(|err| {
-                MangosteenError::new(MangosteenErrorCode::ExecutionFailed, err.message)
-            })?;
+            .map_err(|err| MangosteenError::execution_failed(err.message))?;
             Ok(Some(res))
         }
     };
@@ -1452,8 +1404,7 @@ async fn execute_nodes_command(
                 .map(String::as_str)
                 .filter(|s| !s.is_empty())
             else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
+                return Err(MangosteenError::invalid_input(
                     "用法: mgs nodes add <id> [--name <显示名>] [--hub <url>]",
                 ));
             };
@@ -1540,8 +1491,7 @@ async fn execute_nodes_command(
                 .map(String::as_str)
                 .filter(|s| !s.is_empty())
             else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
+                return Err(MangosteenError::invalid_input(
                     "用法: mgs nodes rotate-token <id> [--hub <url>]",
                 ));
             };
@@ -1617,8 +1567,7 @@ async fn execute_nodes_command(
                 .map(String::as_str)
                 .filter(|s| !s.is_empty())
             else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
+                return Err(MangosteenError::invalid_input(
                     "用法: mgs nodes remove <id>",
                 ));
             };
@@ -1651,8 +1600,7 @@ async fn execute_nodes_command(
             Ok(0)
         }
 
-        _ => Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        _ => Err(MangosteenError::invalid_input(
             "用法: mgs nodes list | add <id> [--name <显示名>] | rotate-token <id> | remove <id>",
         )),
     }
@@ -1669,10 +1617,7 @@ async fn execute_node_command(
     let flags = &parsed.flags;
     let node_usage = "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only] | run | export enable [--allow-insecure-lan] | disable | status | status | install [--no-linger] | start | stop | restart | uninstall";
     let Some(action) = positionals.first().map(String::as_str) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            node_usage,
-        ));
+        return Err(MangosteenError::invalid_input(node_usage));
     };
 
     if action == "connect" {
@@ -1680,8 +1625,7 @@ async fn execute_node_command(
         let node_id = parsed.flag_str("id").unwrap_or("");
         let token = parsed.flag_str("token").unwrap_or("");
         if hub_url.is_empty() || node_id.is_empty() || token.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only]",
             ));
         }
@@ -1730,9 +1674,7 @@ async fn execute_node_command(
         let lease = acquire_runtime_lease(Some(&hub_dir), RuntimeLeaseOptions::default()).await?;
         let run_res = async {
             let Some(saved) = read_node_client_config(Some(&hub_dir))? else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NotInitialized,
-                    "尚未配置节点连接信息；请先运行 mgs node connect <hubUrl> --id <id> --token <token>",
+                return Err(MangosteenError::not_initialized("尚未配置节点连接信息；请先运行 mgs node connect <hubUrl> --id <id> --token <token>",
                 ));
             };
             let runtime_id = ensure_runtime_id(Some(&hub_dir))?;
@@ -1759,10 +1701,7 @@ async fn execute_node_command(
             "用法: mgs node export enable [--allow-insecure-lan] | disable | status [--json]";
         let sub_action = positionals.get(1).map(String::as_str).unwrap_or("");
         if !matches!(sub_action, "enable" | "disable" | "status") || positionals.len() != 2 {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                export_usage,
-            ));
+            return Err(MangosteenError::invalid_input(export_usage));
         }
         for flag in flags.keys() {
             let allowed = flag == "json"
@@ -1770,18 +1709,16 @@ async fn execute_node_command(
                 || flag == "hub-dir"
                 || (sub_action == "enable" && flag == "allow-insecure-lan");
             if !allowed {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("未知节点共享参数: --{flag}"),
-                ));
+                return Err(MangosteenError::invalid_input(format!(
+                    "未知节点共享参数: --{flag}"
+                )));
             }
         }
         let allow_insecure = match flags.get("allow-insecure-lan") {
             None => false,
             Some(FlagValue::Bool(true)) => true,
             Some(_) => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
+                return Err(MangosteenError::invalid_input(
                     "--allow-insecure-lan 不接受参数值",
                 ));
             }
@@ -1791,8 +1728,7 @@ async fn execute_node_command(
 
         if sub_action == "enable" {
             let Some(client) = read_node_client_config(Some(hub_dir))? else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NotInitialized,
+                return Err(MangosteenError::not_initialized(
                     "尚未配置节点连接信息 (node_client.json)；请先运行 mgs node connect <hubUrl> --id <id> --token <token> --save-only",
                 ));
             };
@@ -1809,10 +1745,7 @@ async fn execute_node_command(
             if let NodeExportValidationResult::Err { message, .. } =
                 validate_node_export_against_client(&export_candidate, Some(&client_like))
             {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    message,
-                ));
+                return Err(MangosteenError::invalid_input(message));
             }
 
             let mut warning: Option<String> = None;
@@ -2121,10 +2054,7 @@ async fn execute_node_command(
 
     if let Some(svc_action) = NodeServiceAction::parse(action) {
         if positionals.len() != 1 {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                node_usage,
-            ));
+            return Err(MangosteenError::invalid_input(node_usage));
         }
         for flag in flags.keys() {
             let allowed = flag == "json"
@@ -2133,30 +2063,23 @@ async fn execute_node_command(
                 || (svc_action == NodeServiceAction::Install
                     && matches!(flag.as_str(), "no-linger" | "clear-proxy"));
             if !allowed {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("未知节点服务参数: --{flag}"),
-                ));
+                return Err(MangosteenError::invalid_input(format!(
+                    "未知节点服务参数: --{flag}"
+                )));
             }
         }
         let no_linger = match flags.get("no-linger") {
             None => false,
             Some(FlagValue::Bool(true)) => true,
             Some(_) => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    "--no-linger 不接受参数值",
-                ));
+                return Err(MangosteenError::invalid_input("--no-linger 不接受参数值"));
             }
         };
         let clear_proxy = match flags.get("clear-proxy") {
             None => false,
             Some(FlagValue::Bool(true)) => true,
             Some(_) => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    "--clear-proxy 不接受参数值",
-                ));
+                return Err(MangosteenError::invalid_input("--clear-proxy 不接受参数值"));
             }
         };
         let ctrl_opts = if svc_action == NodeServiceAction::Install {
@@ -2201,10 +2124,7 @@ async fn execute_node_command(
         return Ok(0);
     }
 
-    Err(MangosteenError::new(
-        MangosteenErrorCode::InvalidInput,
-        node_usage,
-    ))
+    Err(MangosteenError::invalid_input(node_usage))
 }
 
 /// Runs a headless standalone Mangosteen Node runtime (`mgs node connect` / `mgs node run`),
@@ -2224,7 +2144,6 @@ async fn run_standalone_node_runtime(
     let hub_dir_buf = hub_dir.to_path_buf();
     let default_root_buf = default_root.to_path_buf();
 
-    let executor = HubExecutor::new(HubExecutorOptions::default());
     let hub_dir_roots = hub_dir_buf.clone();
     let get_managed_roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync> = Arc::new(move || {
         let mut seen = HashSet::new();
@@ -2238,98 +2157,34 @@ async fn run_standalone_node_runtime(
         out
     });
 
-    let hub_dir_bus = hub_dir_buf.clone();
-    let hub_dir_gen = hub_dir_buf.clone();
-    let event_bus = RuntimeEventBus::new(RuntimeEventBusOptions {
-        resolve_project_id_by_root: Some(Arc::new(move |r: &str| {
-            find_hub_project_id_by_root_in_hub(&hub_dir_bus, r)
-        })),
-        is_general_workspace_root: Some(Arc::new(move |r: &str| {
-            is_general_workspace_path_in_hub(&hub_dir_gen, Path::new(r))
-        })),
-        ..Default::default()
-    });
-
-    let bus_pub = event_bus.clone();
-    let publish_local_event: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |mut ev: Value| {
-        if ev.get("type").and_then(Value::as_str) == Some("elicitation.pending")
-            && ev.get("root").is_none()
-            && let Some(item_root) = ev
-                .get("item")
-                .and_then(|i| i.get("root"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-            && let Some(obj) = ev.as_object_mut()
-        {
-            obj.insert("root".to_string(), json!(item_root));
-        }
-        bus_pub.publish(ev, RuntimeEventSource::Local);
-    });
-
-    let managed_roots = get_managed_roots();
-    executor.recover_orphaned_runs(&managed_roots).await;
-    executor.start_background_sweep(Arc::clone(&get_managed_roots));
-
-    let pub_exec = Arc::clone(&publish_local_event);
-    let unsub_executor = executor.subscribe(Arc::new(move |ev| {
-        pub_exec(ev.clone());
-    }));
-
-    let pub_watch = Arc::clone(&publish_local_event);
-    let watchers = Arc::new(create_project_watchers(
-        Arc::new(move |ev| {
-            if let Ok(val) = serde_json::to_value(&ev) {
-                pub_watch(val);
-            }
-        }),
-        None,
-    ));
-    for r in &managed_roots {
-        watchers.ensure_watcher_for(&r.to_string_lossy());
-    }
-
-    let pub_prev = Arc::clone(&publish_local_event);
-    let preview_manager = Arc::new(PreviewManager::new(PreviewManagerOptions {
-        on_change: Some(Arc::new(move |info| {
-            pub_prev(json!({
-                "type": "task.updated",
-                "reason": "preview.updated",
-                "root": info.project_root,
-                "taskId": info.task_id,
-                "previewState": info.state,
-                "previewPort": info.port,
-                "at": now_ms(),
-            }));
-        })),
-        ..Default::default()
-    }));
-
-    let terminal_manager = Arc::new(TerminalManager::new());
-
-    let watchers_ens = Arc::clone(&watchers);
-    let ensure_watcher_for: Arc<dyn Fn(&Path) + Send + Sync> = Arc::new(move |p: &Path| {
-        watchers_ens.ensure_watcher_for(&p.to_string_lossy());
-    });
-    let watchers_cls = Arc::clone(&watchers);
-    let close_watcher_for: Arc<dyn Fn(&Path) + Send + Sync> = Arc::new(move |p: &Path| {
-        watchers_cls.close_watcher_for(&p.to_string_lossy());
-    });
-    let prev_stop = Arc::clone(&preview_manager);
-    let term_stop = Arc::clone(&terminal_manager);
-    let stop_project_previews: Arc<dyn Fn(&Path) + Send + Sync> = Arc::new(move |p: &Path| {
-        prev_stop.stop_project_previews(p);
-        let _ = term_stop.close_by_project(p);
-    });
-
-    let project_api_ctx = ProjectApiContext::new(ProjectApiDeps {
-        executor: executor.clone(),
-        preview_manager: Arc::clone(&preview_manager),
-        terminal_manager: Some(Arc::clone(&terminal_manager)),
-        broadcast_ui: Arc::clone(&publish_local_event),
-        ensure_watcher_for: Some(Arc::clone(&ensure_watcher_for)),
-        github_deps: None,
+    let core = CoreHubComponents::build(CoreHubComponentsOptions {
         hub_dir: hub_dir_buf.clone(),
+        hub_mode: true,
+        executor: None,
+        wire_hub_preferences: false,
+        preview_excluded_ports: None,
+        github_deps: None,
     });
+    let managed_roots = get_managed_roots();
+    core.executor.recover_orphaned_runs(&managed_roots).await;
+    core.executor
+        .start_background_sweep(Arc::clone(&get_managed_roots));
+    let unsub_executor = core.subscribe_executor_to_bus();
+    for r in &managed_roots {
+        core.watchers.ensure_watcher_for(&r.to_string_lossy());
+    }
+    let CoreHubComponents {
+        executor,
+        event_bus,
+        broadcast_ui: publish_local_event,
+        watchers,
+        ensure_watcher_for,
+        close_watcher_for,
+        preview_manager,
+        terminal_manager,
+        stop_project_previews,
+        project_api_ctx,
+    } = core;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let shutdown_tx_slot = Arc::new(std::sync::Mutex::new(Some(shutdown_tx)));
@@ -2358,11 +2213,7 @@ async fn run_standalone_node_runtime(
         reload_node_export: None,
         get_bind_target: None,
         shutdown_self: Some(Arc::new(move || {
-            if let Some(tx) = shutdown_tx_api
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
+            if let Some(tx) = shutdown_tx_api.lock_or_recover().take() {
                 let _ = tx.send(());
             }
         })),

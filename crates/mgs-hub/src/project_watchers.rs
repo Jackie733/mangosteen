@@ -3,10 +3,11 @@
 //!
 //! Mirrors `src/hub/project_watchers.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::registry::canonicalize_clean;
 use mgs_protocol::MANGOSTEEN_DIR;
@@ -42,12 +43,7 @@ static TASK_REL_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^tasks/(task-[A-Za-z0-9_-]+)/").expect("valid task rel path regex")
 });
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 /// Returns `true` when a relative path inside `.mangosteen/` is a noisy internal write
 /// that should be ignored (temp files, lock files, run logs/traces, handoff, checks, rewind backups).
@@ -108,7 +104,7 @@ impl ProjectWatchersController {
 
     pub fn ensure_watcher_for(&self, project_root: &str) {
         {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.state.lock_or_recover();
             if guard.watchers.contains_key(project_root) {
                 return;
             }
@@ -186,12 +182,12 @@ impl ProjectWatchersController {
             return;
         }
 
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock_or_recover();
         guard.watchers.insert(project_root.to_string(), watcher);
     }
 
     pub fn close_watcher_for(&self, project_root: &str) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock_or_recover();
         if let Some(pending) = guard.debounces.remove(project_root)
             && let Some(timer) = pending.timer
         {
@@ -201,7 +197,7 @@ impl ProjectWatchersController {
     }
 
     pub fn close_all(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock_or_recover();
         guard.watchers.clear();
         for (_, pending) in guard.debounces.drain() {
             if let Some(timer) = pending.timer {
@@ -260,7 +256,7 @@ fn schedule_debounced_notify(
     debounce_ms: u64,
     runtime: Option<&Handle>,
 ) {
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state.lock_or_recover();
     let entry = guard
         .debounces
         .entry(project_root.to_string())
@@ -304,7 +300,7 @@ fn flush_pending(
     project_root: &str,
 ) {
     let pending = {
-        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = state.lock_or_recover();
         guard.debounces.remove(project_root)
     };
     let Some(pending) = pending else {

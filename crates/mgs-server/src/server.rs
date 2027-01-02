@@ -4,13 +4,14 @@
 //!
 //! Mirrors `src/server/index.ts` with 100% security, route, and protocol parity.
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -45,8 +46,7 @@ use mgs_hub::automations::service::{
 };
 use mgs_hub::automations::types::AutomationAction;
 use mgs_hub::diagnostics::{append_hub_lifecycle_event_in_hub, lifecycle_payload};
-use mgs_hub::executor::types::HubPreferences;
-use mgs_hub::executor::{HubExecutor, HubExecutorOptions};
+use mgs_hub::executor::HubExecutor;
 use mgs_hub::nodes::node_registry::read_node_client_config;
 use mgs_hub::nodes::node_runtime::{
     AttachNodeTransportOptions, AttachedNodeTransportHandle, FnHttpDispatcher,
@@ -65,8 +65,8 @@ use mgs_hub::notifications::{
     send_webhook_notification,
 };
 use mgs_hub::pr_watcher::{OwnedGitHubCommandDeps, PrAttentionKind, PrWatcher, PrWatcherOptions};
-use mgs_hub::preview::{PreviewManager, PreviewManagerOptions};
-use mgs_hub::project_watchers::{ProjectWatchersController, create_project_watchers};
+use mgs_hub::preview::PreviewManager;
+use mgs_hub::project_watchers::ProjectWatchersController;
 use mgs_hub::registry::{
     RegisterHubProjectOptions, find_hub_project_id_by_root_in_hub,
     is_auto_registrable_project_root, read_daemon_info_in_hub, read_hub_config_in_hub,
@@ -96,8 +96,8 @@ use crate::auth::{
     record_login_failure, session_cookie_header, verify_login_password,
 };
 use crate::event_bus::{
-    RuntimeEventBus, RuntimeEventBusOptions, RuntimeEventFilter, RuntimeEventScope,
-    RuntimeEventSource, create_ui_scope_filter,
+    RuntimeEventBus, RuntimeEventFilter, RuntimeEventScope, RuntimeEventSource,
+    create_ui_scope_filter,
 };
 use crate::feishu_channel::{BuildHubFeishuServiceParams, build_hub_feishu_service};
 use crate::hub_api::{FeishuChannelService, HubApiDeps, HubApiHandler, RuntimeRole};
@@ -106,9 +106,10 @@ use crate::mobile::{
     MobileSubsystemDeps,
 };
 use crate::project_api::shared::{
-    ProjectApiContext, ProjectApiDeps, ProjectApiRequestContext, build_local_project_snapshot,
-    error_response, json_response, parse_json_body,
+    ProjectApiRequestContext, build_local_project_snapshot, error_response, json_response, ok_json,
+    parse_json_body,
 };
+use crate::runtime_stack::{CoreHubComponents, CoreHubComponentsOptions, enrich_elicitation_root};
 use crate::web_assets::WebAssetsService;
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -122,12 +123,7 @@ static TASK_TERMINAL_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^/api/tasks/[^/]+/terminals(?:/.*)?$").expect("valid task terminal regex")
 });
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 fn hub_bind_url(hostname: &str, port: u16) -> String {
     let display = if hostname == "0.0.0.0" {
@@ -320,7 +316,7 @@ impl HubServerState {
             return;
         }
         {
-            let mut ex = self.export_state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ex = self.export_state.lock_or_recover();
             ex.stopped = true;
             ex.attempt_gen += 1;
             if let Some(handle) = ex.active_transport.take() {
@@ -339,12 +335,7 @@ impl HubServerState {
         if let Some(nt) = &self.node_tunnel {
             nt.stop();
         }
-        if let Some(unsub) = self
-            .unsub_executor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(unsub) = self.unsub_executor.lock_or_recover().take() {
             unsub();
         }
         self.pr_watcher.stop();
@@ -379,23 +370,14 @@ pub struct HubServerHandle {
 impl HubServerHandle {
     pub fn stop(&self) {
         self.state.shutdown_sync();
-        if let Some(tx) = self
-            .shutdown_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(tx) = self.shutdown_tx.lock_or_recover().take() {
             let _ = tx.send(());
         }
     }
 
     pub async fn wait_for_shutdown(&self) {
         self.state.executor.shutdown_all().await;
-        let handle = self
-            .join_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let handle = self.join_handle.lock_or_recover().take();
         if let Some(h) = handle {
             let _ = h.await;
         }
@@ -603,21 +585,6 @@ pub fn create_hub_server(
         None => parse_allowed_origins(std::env::var("MANGOSTEEN_ALLOW_ORIGINS").ok().as_deref()),
     };
 
-    let hub_dir_prefs = hub_dir.clone();
-    let executor = deps.executor.unwrap_or_else(|| {
-        HubExecutor::new(HubExecutorOptions {
-            get_hub_preferences: Some(Arc::new(move || {
-                let cfg = read_hub_config_in_hub(&hub_dir_prefs);
-                HubPreferences {
-                    output_language: cfg.output_language,
-                    model_visibility: cfg.model_visibility,
-                    observability: cfg.observability,
-                }
-            })),
-            ..Default::default()
-        })
-    });
-
     if hub_mode && is_auto_registrable_project_root(&default_root).unwrap_or(false) {
         let _ = register_hub_project_in_hub(
             &hub_dir,
@@ -636,56 +603,30 @@ pub fn create_hub_server(
         None
     };
 
-    let hub_dir_bus_pid = hub_dir.clone();
-    let hub_dir_bus_gen = hub_dir.clone();
-    let event_bus = RuntimeEventBus::new(RuntimeEventBusOptions {
-        resolve_project_id_by_root: Some(Arc::new(move |root| {
-            if hub_mode {
-                find_hub_project_id_by_root_in_hub(&hub_dir_bus_pid, root)
-            } else {
-                None
-            }
-        })),
-        is_general_workspace_root: Some(Arc::new(move |root| {
-            hub_mode && is_general_workspace_path_in_hub(&hub_dir_bus_gen, Path::new(root))
-        })),
-        ..Default::default()
-    });
-
-    let bus_for_broadcast = event_bus.clone();
-    let broadcast_ui: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |ev| {
-        bus_for_broadcast.publish(ev, RuntimeEventSource::Local);
-    });
-
     let bound_port = Arc::new(AtomicU16::new(config.port));
     let local_ui_sockets: Arc<Mutex<HashMap<u64, LocalUiAutomationSocket>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let remote_terminal_sockets: Arc<Mutex<HashMap<u64, RemoteClientTerminalSocket>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
-    let bus_for_watchers = event_bus.clone();
-    let watchers = Arc::new(create_project_watchers(
-        Arc::new(move |ev| {
-            if let Ok(val) = serde_json::to_value(&ev) {
-                bus_for_watchers.publish(val, RuntimeEventSource::Local);
-            }
-        }),
-        None,
-    ));
-
-    let watchers_ensure = Arc::clone(&watchers);
-    let ensure_watcher_for: Arc<dyn Fn(&Path) + Send + Sync> = Arc::new(move |root| {
-        watchers_ensure.ensure_watcher_for(&root.to_string_lossy());
-    });
-    let watchers_close = Arc::clone(&watchers);
-    let close_watcher_for: Arc<dyn Fn(&Path) + Send + Sync> = Arc::new(move |root| {
-        watchers_close.close_watcher_for(&root.to_string_lossy());
-    });
-
     let port_for_preview = Arc::clone(&bound_port);
-    let bus_for_preview = event_bus.clone();
-    let preview_manager = Arc::new(PreviewManager::new(PreviewManagerOptions {
-        get_excluded_ports: Some(Arc::new(move || {
+    let CoreHubComponents {
+        executor,
+        event_bus,
+        broadcast_ui,
+        watchers,
+        ensure_watcher_for,
+        close_watcher_for,
+        preview_manager,
+        terminal_manager,
+        stop_project_previews,
+        project_api_ctx,
+    } = CoreHubComponents::build(CoreHubComponentsOptions {
+        hub_dir: hub_dir.clone(),
+        hub_mode,
+        executor: deps.executor,
+        wire_hub_preferences: true,
+        preview_excluded_ports: Some(Arc::new(move || {
             let p = port_for_preview.load(Ordering::SeqCst);
             let mut set = HashSet::new();
             if p > 0 {
@@ -693,32 +634,6 @@ pub fn create_hub_server(
             }
             set
         })),
-        on_change: Some(Arc::new(move |info| {
-            bus_for_preview.publish(
-                json!({
-                    "type": "task.updated",
-                    "reason": "preview.updated",
-                    "root": info.project_root,
-                    "taskId": info.task_id,
-                    "previewState": info.state,
-                    "previewPort": info.port,
-                    "at": now_ms(),
-                }),
-                RuntimeEventSource::Local,
-            );
-        })),
-        ..Default::default()
-    }));
-
-    let terminal_manager = Arc::new(TerminalManager::new());
-
-    let project_api_ctx = ProjectApiContext::new(ProjectApiDeps {
-        hub_dir: hub_dir.clone(),
-        executor: executor.clone(),
-        preview_manager: Arc::clone(&preview_manager),
-        terminal_manager: Some(Arc::clone(&terminal_manager)),
-        broadcast_ui: Arc::clone(&broadcast_ui),
-        ensure_watcher_for: Some(Arc::clone(&ensure_watcher_for)),
         github_deps: deps.github_deps.clone(),
     });
 
@@ -741,10 +656,7 @@ pub fn create_hub_server(
                     && ev.get("reason").and_then(Value::as_str) == Some("preview.updated")
                     && let Some(tid) = ev.get("taskId").and_then(Value::as_str)
                     && ev.get("previewState").and_then(Value::as_str) != Some("running")
-                    && let Some(rpp) = rpp_for_ev
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
+                    && let Some(rpp) = rpp_for_ev.lock_or_recover().as_ref()
                 {
                     rpp.close_for_node_task(node_id, tid);
                 }
@@ -758,17 +670,12 @@ pub fn create_hub_server(
                 );
             })),
             on_node_state_change: Some(Arc::new(move |node_id, online| {
-                if !online
-                    && let Some(rpp) = rpp_for_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                {
+                if !online && let Some(rpp) = rpp_for_state.lock_or_recover().as_ref() {
                     rpp.close_for_node(node_id);
                 }
             })),
             on_node_terminal_disabled: Some(Arc::new(move |node_id| {
-                let mut guard = rts_for_disable.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = rts_for_disable.lock_or_recover();
                 let ids: Vec<u64> = guard
                     .iter()
                     .filter(|(_, s)| s.node_id.as_deref() == Some(node_id))
@@ -824,7 +731,7 @@ pub fn create_hub_server(
                 allowed_origins: allowed_origins.clone(),
             },
         ));
-        *rpp_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&rpp));
+        *rpp_slot.lock_or_recover() = Some(Arc::clone(&rpp));
         rpp
     });
 
@@ -866,10 +773,9 @@ pub fn create_hub_server(
                         })
                         .await
                         .map_err(|err| {
-                            MangosteenError::new(
-                                mgs_protocol::MangosteenErrorCode::ExecutionFailed,
-                                format!("自动化查询任务异常退出: {err}"),
-                            )
+                            MangosteenError::execution_failed(format!(
+                                "自动化查询任务异常退出: {err}"
+                            ))
                         })??;
                         Ok(AutomationQueryResult {
                             report: out.report,
@@ -887,7 +793,7 @@ pub fn create_hub_server(
                 obj.insert("type".into(), json!("automation.updated"));
             }
             let text = val.to_string();
-            let guard = ui_sockets_auto.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = ui_sockets_auto.lock_or_recover();
             for sock in guard.values() {
                 let _ = sock.tx.send(AxumWsMessage::Text(text.clone().into()));
             }
@@ -913,7 +819,7 @@ pub fn create_hub_server(
     let export_for_status = Arc::clone(&export_state);
     let get_node_export_status: Arc<dyn Fn() -> NodeExportStatus + Send + Sync> =
         Arc::new(move || {
-            let ex = export_for_status.lock().unwrap_or_else(|e| e.into_inner());
+            let ex = export_for_status.lock_or_recover();
             let connected = ex
                 .active_transport
                 .as_ref()
@@ -977,13 +883,8 @@ pub fn create_hub_server(
                 st.transport_error = None;
             };
 
-            if !hub_mode
-                || export_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .stopped
-            {
-                let mut st = export_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !hub_mode || export_state.lock_or_recover().stopped {
+                let mut st = export_state.lock_or_recover();
                 teardown(&mut st);
                 st.enabled = false;
                 st.node_id = None;
@@ -996,7 +897,7 @@ pub fn create_hub_server(
             let export_cfg = match read_node_export_config(Some(&hub_dir)) {
                 Ok(Some(cfg)) => cfg,
                 Ok(None) => {
-                    let mut st = export_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = export_state.lock_or_recover();
                     teardown(&mut st);
                     st.enabled = false;
                     st.node_id = None;
@@ -1006,7 +907,7 @@ pub fn create_hub_server(
                     return get_status();
                 }
                 Err(err) => {
-                    let mut st = export_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = export_state.lock_or_recover();
                     teardown(&mut st);
                     st.enabled = false;
                     st.node_id = None;
@@ -1020,7 +921,7 @@ pub fn create_hub_server(
             let client_cfg = match read_node_client_config(Some(&hub_dir)) {
                 Ok(cfg) => cfg,
                 Err(err) => {
-                    let mut st = export_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = export_state.lock_or_recover();
                     teardown(&mut st);
                     st.enabled = true;
                     st.node_id = Some(export_cfg.node_id);
@@ -1040,7 +941,7 @@ pub fn create_hub_server(
                 match validate_node_export_against_client(&export_cfg, client_like.as_ref()) {
                     NodeExportValidationResult::Ok { hub_url, node_id } => (hub_url, node_id),
                     NodeExportValidationResult::Err { message, .. } => {
-                        let mut st = export_state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = export_state.lock_or_recover();
                         teardown(&mut st);
                         st.enabled = true;
                         st.node_id = Some(export_cfg.node_id);
@@ -1053,7 +954,7 @@ pub fn create_hub_server(
             let token = client_cfg.expect("validated").token;
 
             {
-                let mut st = export_state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = export_state.lock_or_recover();
                 let same = st.active_transport.is_some()
                     && st.active_key.as_ref()
                         == Some(&(
@@ -1084,10 +985,7 @@ pub fn create_hub_server(
                 st.transport_error = None;
             }
 
-            let attempt_gen = export_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .attempt_gen;
+            let attempt_gen = export_state.lock_or_recover().attempt_gen;
 
             let (settle_tx, settle_rx) = oneshot::channel::<()>();
             let settle_slot = Arc::new(Mutex::new(Some(settle_tx)));
@@ -1355,7 +1253,7 @@ pub fn create_hub_server(
             let on_status_change =
                 Arc::new(move |status: NodeClientStatus, detail: Option<String>| {
                     {
-                        let mut st = export_for_cb.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = export_for_cb.lock_or_recover();
                         if attempt_gen != st.attempt_gen {
                             return;
                         }
@@ -1368,10 +1266,7 @@ pub fn create_hub_server(
                         }
                     }
                     if status != NodeClientStatus::Connecting
-                        && let Some(tx) = settle_for_cb
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take()
+                        && let Some(tx) = settle_for_cb.lock_or_recover().take()
                     {
                         let _ = tx.send(());
                     }
@@ -1418,7 +1313,7 @@ pub fn create_hub_server(
 
             let initial_status = transport.get_status();
             {
-                let mut st = export_state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = export_state.lock_or_recover();
                 if st.stopped {
                     transport.stop();
                     drop(st);
@@ -1446,21 +1341,12 @@ pub fn create_hub_server(
     let get_bind_target =
         Arc::new(move || (hostname_bind.clone(), port_bind.load(Ordering::SeqCst)));
 
-    let pm_for_stop = Arc::clone(&preview_manager);
-    let tm_for_stop = Arc::clone(&terminal_manager);
-    let stop_project_previews: Arc<dyn Fn(&Path) + Send + Sync> = Arc::new(move |root| {
-        pm_for_stop.stop_project_previews(root);
-        let _ = tm_for_stop.close_by_project(root);
-    });
-
     let rts_for_disable_pref = Arc::clone(&remote_terminal_sockets);
     let export_for_disable_pref = Arc::clone(&export_state);
     let on_disable_remote_terminal: crate::hub_api::OnDisableRemoteTerminalFn =
         Arc::new(move |node_id| {
             {
-                let mut guard = rts_for_disable_pref
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut guard = rts_for_disable_pref.lock_or_recover();
                 let ids: Vec<u64> = guard
                     .iter()
                     .filter(|(_, s)| match node_id {
@@ -1480,8 +1366,7 @@ pub fn create_hub_server(
             }
             if node_id.is_none()
                 && let Some(handle) = export_for_disable_pref
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_or_recover()
                     .active_transport
                     .as_ref()
             {
@@ -1567,18 +1452,7 @@ pub fn create_hub_server(
     let hub_dir_exec = hub_dir.clone();
     let mobile_exec = mobile.clone();
     let unsub_executor = executor.subscribe(Arc::new(move |ev| {
-        let mut enriched = ev;
-        if enriched.get("type").and_then(Value::as_str) == Some("elicitation.pending")
-            && enriched.get("root").is_none()
-            && let Some(root_val) = enriched
-                .get("item")
-                .and_then(Value::as_object)
-                .and_then(|o| o.get("root"))
-                .cloned()
-            && let Some(obj) = enriched.as_object_mut()
-        {
-            obj.insert("root".into(), root_val);
-        }
+        let enriched = enrich_elicitation_root(ev);
         bus_exec.publish(enriched.clone(), RuntimeEventSource::Local);
         dispatch_attention_webhook(&hub_dir_exec, hub_mode, &enriched, None);
         dispatch_mobile_bark(&mobile_exec, &hub_dir_exec, hub_mode, &enriched);
@@ -1733,17 +1607,11 @@ pub async fn start_hub_server(
     let state = built.state;
 
     let listener = TcpListener::bind(&bind_addr).await.map_err(|err| {
-        MangosteenError::new(
-            mgs_protocol::MangosteenErrorCode::ExecutionFailed,
-            format!("绑定监听地址 {bind_addr} 失败: {err}"),
-        )
+        MangosteenError::execution_failed(format!("绑定监听地址 {bind_addr} 失败: {err}"))
     })?;
-    let local_addr = listener.local_addr().map_err(|err| {
-        MangosteenError::new(
-            mgs_protocol::MangosteenErrorCode::ExecutionFailed,
-            format!("读取监听地址失败: {err}"),
-        )
-    })?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|err| MangosteenError::execution_failed(format!("读取监听地址失败: {err}")))?;
     let actual_port = local_addr.port();
     state.bound_port.store(actual_port, Ordering::SeqCst);
 
@@ -1984,10 +1852,7 @@ async fn handle_http_or_ws_inner(state: Arc<HubServerState>, req: Request) -> Re
 
     // 4. Auth status / login / logout endpoints.
     if pathname == "/api/auth/status" && method == Method::GET {
-        return json_response(
-            json!({ "required": !local, "authenticated": authed }),
-            StatusCode::OK,
-        );
+        return ok_json(json!({ "required": !local, "authenticated": authed }));
     }
     if pathname == "/api/auth/login" && method == Method::POST {
         let locked_ms = login_lock_remaining_ms(remote_addr.as_deref());
@@ -2300,8 +2165,7 @@ async fn serve_ui_ws(
         }
         state
             .local_ui_sockets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .insert(ws_id, LocalUiAutomationSocket { tx: out_tx.clone() });
     }
 
@@ -2349,11 +2213,7 @@ async fn serve_ui_ws(
 
     sub.unsubscribe();
     if register_auto {
-        state
-            .local_ui_sockets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&ws_id);
+        state.local_ui_sockets.lock_or_recover().remove(&ws_id);
     }
     drop(out_tx);
     let _ = writer.await;
@@ -2502,17 +2362,13 @@ async fn serve_local_terminal_ws(
     let ws_id = state.next_ws_id.fetch_add(1, Ordering::SeqCst);
 
     if !is_local {
-        state
-            .remote_terminal_sockets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                ws_id,
-                RemoteClientTerminalSocket {
-                    node_id: None,
-                    tx: out_tx.clone(),
-                },
-            );
+        state.remote_terminal_sockets.lock_or_recover().insert(
+            ws_id,
+            RemoteClientTerminalSocket {
+                node_id: None,
+                tx: out_tx.clone(),
+            },
+        );
     }
 
     let replay_msg = json!({
@@ -2586,8 +2442,7 @@ async fn serve_local_terminal_ws(
     if !is_local {
         state
             .remote_terminal_sockets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .remove(&ws_id);
     }
     drop(out_tx);
@@ -2618,17 +2473,13 @@ async fn serve_remote_terminal_ws(
     let ws_id = state.next_ws_id.fetch_add(1, Ordering::SeqCst);
 
     if !is_local {
-        state
-            .remote_terminal_sockets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                ws_id,
-                RemoteClientTerminalSocket {
-                    node_id: Some(node_id.clone()),
-                    tx: out_tx.clone(),
-                },
-            );
+        state.remote_terminal_sockets.lock_or_recover().insert(
+            ws_id,
+            RemoteClientTerminalSocket {
+                node_id: Some(node_id.clone()),
+                tx: out_tx.clone(),
+            },
+        );
     }
 
     let out_tx_msg = out_tx.clone();
@@ -2645,10 +2496,7 @@ async fn serve_remote_terminal_ws(
             }),
             on_binary: None,
             on_close: Arc::new(move |code, reason| {
-                rts_close
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&ws_id);
+                rts_close.lock_or_recover().remove(&ws_id);
                 let _ = out_tx_close.send(AxumWsMessage::Close(Some(CloseFrame {
                     code: code.unwrap_or(1000),
                     reason: reason.unwrap_or_default().into(),
@@ -2662,8 +2510,7 @@ async fn serve_remote_terminal_ws(
         Err(err) => {
             state
                 .remote_terminal_sockets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .remove(&ws_id);
             let _ = ws_sink
                 .send(AxumWsMessage::Close(Some(CloseFrame {
@@ -2706,8 +2553,7 @@ async fn serve_remote_terminal_ws(
 
     state
         .remote_terminal_sockets
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_or_recover()
         .remove(&ws_id);
     stream.close(close_code, close_reason);
     drop(out_tx);

@@ -13,12 +13,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use mgs_core::fs::canonical_root;
 use mgs_core::shell::{ShellResolveDeps, resolve_interactive_terminal_shell};
 use mgs_core::task_engine::{EnvSanitizePurpose, SanitizeEnvOptions, build_sanitized_child_env};
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -31,12 +31,7 @@ pub const TERMINAL_COALESCE_BYTES: usize = 16 * 1024;
 pub const TERMINAL_MIN_DIM: u16 = 1;
 pub const TERMINAL_MAX_DIM: u16 = 500;
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -230,10 +225,9 @@ pub fn validate_terminal_dimensions(
         || r < i64::from(TERMINAL_MIN_DIM)
         || r > i64::from(TERMINAL_MAX_DIM)
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("终端尺寸必须在 {TERMINAL_MIN_DIM}..{TERMINAL_MAX_DIM} 之间"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "终端尺寸必须在 {TERMINAL_MIN_DIM}..{TERMINAL_MAX_DIM} 之间"
+        )));
     }
     Ok((c as u16, r as u16))
 }
@@ -592,10 +586,10 @@ impl TerminalManager {
 
         let cwd_meta = std::fs::metadata(&options.cwd);
         if !cwd_meta.map(|m| m.is_dir()).unwrap_or(false) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                format!("终端工作目录不存在：{}", options.cwd.display()),
-            ));
+            return Err(MangosteenError::not_found(format!(
+                "终端工作目录不存在：{}",
+                options.cwd.display()
+            )));
         }
 
         // Check existing sessions for this task under lock (reuse or cap-check + prune exited).
@@ -629,10 +623,9 @@ impl TerminalManager {
                 return Ok(info);
             }
             if live_count >= MAX_TERMINALS_PER_TASK {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("单个任务最多同时打开 {MAX_TERMINALS_PER_TASK} 个终端会话"),
-                ));
+                return Err(MangosteenError::invalid_input(format!(
+                    "单个任务最多同时打开 {MAX_TERMINALS_PER_TASK} 个终端会话"
+                )));
             }
             for stale_id in stale_ids {
                 sessions.remove(&stale_id);
@@ -654,12 +647,7 @@ impl TerminalManager {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("创建 PTY 失败: {err}"),
-                )
-            })?;
+            .map_err(|err| MangosteenError::execution_failed(format!("创建 PTY 失败: {err}")))?;
 
         let mut cmd_builder = CommandBuilder::new(&shell.cmd);
         cmd_builder.args(&shell.args);
@@ -669,27 +657,19 @@ impl TerminalManager {
             cmd_builder.env(k, v);
         }
 
-        let child = pair.slave.spawn_command(cmd_builder).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("启动终端进程失败: {err}"),
-            )
-        })?;
+        let child = pair
+            .slave
+            .spawn_command(cmd_builder)
+            .map_err(|err| MangosteenError::execution_failed(format!("启动终端进程失败: {err}")))?;
         let child_pid = child.process_id();
         // Drop slave handle immediately so EOF propagates cleanly on child exit.
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader().map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("打开 PTY 读取流失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("打开 PTY 读取流失败: {err}"))
         })?;
         let writer = pair.master.take_writer().map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("打开 PTY 写入流失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("打开 PTY 写入流失败: {err}"))
         })?;
 
         let session = Arc::new(InternalTerminalSession {
@@ -817,7 +797,7 @@ impl TerminalManager {
                 .expect("terminal manager lock poisoned");
             sessions.get(term_id).cloned()
         }
-        .ok_or_else(|| MangosteenError::new(MangosteenErrorCode::NotFound, "终端会话不存在"))?;
+        .ok_or_else(|| MangosteenError::not_found("终端会话不存在"))?;
 
         {
             let st = session
@@ -830,8 +810,7 @@ impl TerminalManager {
         }
 
         if data.len() > MAX_TERMINAL_INPUT_BYTES {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "单次终端输入超过 1 MiB 限制",
             ));
         }
@@ -853,7 +832,7 @@ impl TerminalManager {
                 .expect("terminal manager lock poisoned");
             sessions.get(term_id).cloned()
         }
-        .ok_or_else(|| MangosteenError::new(MangosteenErrorCode::NotFound, "终端会话不存在"))?;
+        .ok_or_else(|| MangosteenError::not_found("终端会话不存在"))?;
 
         let (c, r) = validate_terminal_dimensions(Some(cols), Some(rows))?;
         let is_running = {

@@ -9,10 +9,9 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_core::engine::read_task_state_or_null;
-use mgs_protocol::{GENERAL_WORKSPACE_ID, MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{GENERAL_WORKSPACE_ID, MangosteenError, MangosteenResult};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -38,12 +37,7 @@ use crate::types::{HarnessInfo, HubFeishuConfig};
 
 const TEST_MESSAGE: &str = "Mangosteen · 测试消息：飞书机器人连接正常。发送 /help 查看可用命令。";
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -607,8 +601,7 @@ impl FeishuChannelManager {
         input: FeishuSettingsUpdate,
     ) -> MangosteenResult<FeishuSettingsView> {
         if Self::env_managed(&self.env_config()) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Conflict,
+            return Err(MangosteenError::conflict(
                 "飞书机器人当前由环境变量 MANGOSTEEN_FEISHU_* 管理，请先移除环境变量",
             ));
         }
@@ -631,8 +624,7 @@ impl FeishuChannelManager {
             let requested = requested_raw.trim();
             if !requested.is_empty() && requested != GENERAL_WORKSPACE_ID {
                 if !registered_ids.contains(requested) {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
+                    return Err(MangosteenError::invalid_input(
                         "默认工作空间不存在，请选择有效项目或通用会话",
                     ));
                 }
@@ -656,16 +648,14 @@ impl FeishuChannelManager {
         if let Some(app_id) = next.app_id.as_deref()
             && !is_valid_feishu_app_id(app_id)
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "App ID 格式不正确，应以 cli_ 开头",
             ));
         }
         if let Some(open_id) = next.open_id.as_deref()
             && !is_valid_feishu_open_id(open_id)
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "open_id 格式不正确，应以 ou_ 开头",
             ));
         }
@@ -676,10 +666,7 @@ impl FeishuChannelManager {
             .unwrap_or("")
             .to_string();
         if !secret.is_empty() && (secret.len() > 256 || secret.chars().any(char::is_whitespace)) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "App Secret 格式不正确",
-            ));
+            return Err(MangosteenError::invalid_input("App Secret 格式不正确"));
         }
         let clear_secret = input.clear_secret == Some(true);
         let will_have_secret = if !secret.is_empty() {
@@ -690,8 +677,7 @@ impl FeishuChannelManager {
             read_feishu_secret_in_hub(&self.inner.hub_dir).is_some()
         };
         if next_enabled && (next.app_id.is_none() || next.open_id.is_none() || !will_have_secret) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "启用前请填写 App ID、App Secret 和 open_id",
             ));
         }
@@ -740,8 +726,7 @@ impl FeishuChannelManager {
             st.handle.clone()
         };
         let Some(handle) = handle else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "飞书机器人未启用，请先保存并启用",
             ));
         };
@@ -750,10 +735,7 @@ impl FeishuChannelManager {
                 Some(code) => format!("，飞书错误码 {code}"),
                 None => "，请检查网络和凭证".to_string(),
             };
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("测试消息发送失败{suffix}"),
-            )
+            MangosteenError::execution_failed(format!("测试消息发送失败{suffix}"))
         })
     }
 
@@ -780,8 +762,7 @@ impl FeishuChannelManager {
         if let Some(expected) = expected_task_id
             && current.as_ref().map(|f| f.task_id.as_str()) != Some(expected)
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Conflict,
+            return Err(MangosteenError::conflict(
                 "手机端当前任务已变化，请刷新后重试",
             ));
         }

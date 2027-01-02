@@ -13,9 +13,9 @@ use mgs_core::attachments::StageUploadInput;
 use mgs_core::engine::{TaskDiffResponse, TaskPromotionCloseSkippedReason};
 use mgs_protocol::{
     AttachmentMeta, CascadeSyncItemResult, DeliverySuggestResponse, DiscoveredSkill,
-    ElicitationResponsePayload, HarnessId, MangosteenError, MangosteenErrorCode, MangosteenResult,
-    ModelTarget, PendingElicitationItem, ReasoningEffort, TaskDeliveryState, TaskInteractionMode,
-    TaskPrLink, TaskState, TaskSummary,
+    ElicitationResponsePayload, HarnessId, MangosteenError, MangosteenResult, ModelTarget,
+    PendingElicitationItem, ReasoningEffort, TaskDeliveryState, TaskInteractionMode, TaskPrLink,
+    TaskState, TaskSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -317,8 +317,7 @@ pub trait ChannelWorkspaceBackend: Send + Sync {
         _task_id: &'a str,
     ) -> BoxFuture<'a, MangosteenResult<TaskDiffResponse>> {
         Box::pin(async {
-            Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
+            Err(MangosteenError::capability_unsupported(
                 "当前后端不支持查看 Diff",
             ))
         })
@@ -348,8 +347,7 @@ pub trait ChannelWorkspaceBackend: Send + Sync {
         _opts: SuggestDeliveryBackendOptions,
     ) -> BoxFuture<'a, MangosteenResult<DeliverySuggestResponse>> {
         Box::pin(async {
-            Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
+            Err(MangosteenError::capability_unsupported(
                 "当前后端不支持 AI 生成提交信息",
             ))
         })
@@ -362,8 +360,7 @@ pub trait ChannelWorkspaceBackend: Send + Sync {
         _opts: MergeTaskBackendOptions,
     ) -> BoxFuture<'a, MangosteenResult<MergeTaskBackendResult>> {
         Box::pin(async {
-            Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
+            Err(MangosteenError::capability_unsupported(
                 "当前后端不支持合入主干",
             ))
         })
@@ -376,8 +373,7 @@ pub trait ChannelWorkspaceBackend: Send + Sync {
         _opts: CommitBranchBackendOptions,
     ) -> BoxFuture<'a, MangosteenResult<CommitBranchBackendResult>> {
         Box::pin(async {
-            Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
+            Err(MangosteenError::capability_unsupported(
                 "当前后端不支持直接提交附着分支",
             ))
         })
@@ -390,8 +386,7 @@ pub trait ChannelWorkspaceBackend: Send + Sync {
         _opts: PushDeliveryBackendOptions,
     ) -> BoxFuture<'a, MangosteenResult<PushDeliveryBackendResult>> {
         Box::pin(async {
-            Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
+            Err(MangosteenError::capability_unsupported(
                 "当前后端不支持推送主干",
             ))
         })
@@ -404,8 +399,7 @@ pub trait ChannelWorkspaceBackend: Send + Sync {
         _opts: CreatePrBackendOptions,
     ) -> BoxFuture<'a, MangosteenResult<CreatePrBackendResult>> {
         Box::pin(async {
-            Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
+            Err(MangosteenError::capability_unsupported(
                 "当前后端不支持创建 PR",
             ))
         })
@@ -417,8 +411,7 @@ pub trait ChannelWorkspaceBackend: Send + Sync {
         _task_id: &'a str,
     ) -> BoxFuture<'a, MangosteenResult<SyncPrBackendResult>> {
         Box::pin(async {
-            Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
+            Err(MangosteenError::capability_unsupported(
                 "当前后端不支持同步 PR 状态",
             ))
         })
@@ -430,8 +423,7 @@ pub trait ChannelWorkspaceBackend: Send + Sync {
         _task_id: &'a str,
     ) -> BoxFuture<'a, MangosteenResult<SyncWorktreeBackendResult>> {
         Box::pin(async {
-            Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
+            Err(MangosteenError::capability_unsupported(
                 "当前后端不支持同步主干",
             ))
         })
@@ -444,8 +436,7 @@ pub trait ChannelWorkspaceBackend: Send + Sync {
         _opts: CloseTaskBackendOptions,
     ) -> BoxFuture<'a, MangosteenResult<ChannelCloseTaskResult>> {
         Box::pin(async {
-            Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
+            Err(MangosteenError::capability_unsupported(
                 "当前后端不支持关闭任务",
             ))
         })
@@ -459,8 +450,7 @@ pub trait ChannelWorkspaceBackend: Send + Sync {
         _opts: PromoteTaskBackendOptions,
     ) -> BoxFuture<'a, MangosteenResult<ChannelPromoteTaskResult>> {
         Box::pin(async {
-            Err(MangosteenError::new(
-                MangosteenErrorCode::CapabilityUnsupported,
+            Err(MangosteenError::capability_unsupported(
                 "当前后端不支持将通用会话转入项目",
             ))
         })

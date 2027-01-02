@@ -6,7 +6,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_core::attachments::{attachment_file_name, task_attachments_dir};
 use mgs_core::review_report::strip_review_verdict_prefix;
@@ -41,8 +40,8 @@ use crate::context_brief::{
     BuildHotBriefInput, BuiltPromptSectionEntry, ExternalCodeChangeReport, UpstreamBaseDriftReport,
     WorkspaceSignalSummary, build_hot_brief_entries, compute_plan_hash,
     digest_messages_fairly_with_metrics_refs, is_original_user_request, max_min_fair_allocations,
-    recent_requirements_refs, should_inline_plan, slice_chars_head,
-    slice_messages_after_compaction_refs,
+    recent_requirements_refs, severity_wire_str, should_inline_plan, slice_chars_head,
+    slice_messages_after_compaction_refs, split_crlf_lines, verdict_wire_str,
 };
 pub use crate::drivers::types::NativeSlashPromptPayload;
 use crate::drivers::types::estimate_tokens;
@@ -50,12 +49,7 @@ use crate::drivers::types::estimate_tokens;
 pub const WORKTREE_DIFF_INLINE_MAX_BYTES: usize = 8 * 1024;
 const CORE_DIRECTIVE_FALLBACK_MAX_BYTES: usize = 512;
 
-fn now_millis_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis_i64;
 
 fn random_hex(num_bytes: usize) -> String {
     let mut bytes = Vec::with_capacity(num_bytes);
@@ -67,12 +61,6 @@ fn random_hex(num_bytes: usize) -> String {
     hex::encode(bytes)
 }
 
-fn split_crlf_lines(text: &str) -> Vec<&str> {
-    text.split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect()
-}
-
 fn json_value_to_js_string(val: Option<&Value>, fallback: &str) -> String {
     match val {
         None | Some(Value::Null) => fallback.to_string(),
@@ -80,22 +68,6 @@ fn json_value_to_js_string(val: Option<&Value>, fallback: &str) -> String {
         Some(Value::Bool(b)) => b.to_string(),
         Some(Value::Number(n)) => n.to_string(),
         Some(other) => other.to_string(),
-    }
-}
-
-fn severity_wire_str(sev: ReviewFindingSeverity) -> &'static str {
-    match sev {
-        ReviewFindingSeverity::High => "high",
-        ReviewFindingSeverity::Medium => "medium",
-        ReviewFindingSeverity::Low => "low",
-    }
-}
-
-fn verdict_wire_str(verdict: ReviewVerdict) -> &'static str {
-    match verdict {
-        ReviewVerdict::Pass => "pass",
-        ReviewVerdict::Concern => "concern",
-        ReviewVerdict::Block => "block",
     }
 }
 

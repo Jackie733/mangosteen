@@ -245,9 +245,10 @@ pub struct PlanCardPayload {
     pub open_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliverCardPhase {
+    #[default]
     Confirm,
     Submitting,
     Succeeded,
@@ -256,9 +257,10 @@ pub enum DeliverCardPhase {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliverCardMode {
+    #[default]
     Merge,
     Commit,
     Pr,
@@ -292,7 +294,7 @@ pub struct DeliverCardExistingPr {
     pub title: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeliverCardPayload {
     pub project_id: String,
@@ -617,6 +619,22 @@ impl ChannelCardActionResult {
             },
             card: None,
         }
+    }
+
+    pub fn info(content: impl Into<String>) -> Self {
+        Self::toast(CardToastType::Info, content)
+    }
+
+    pub fn success(content: impl Into<String>) -> Self {
+        Self::toast(CardToastType::Success, content)
+    }
+
+    pub fn warning(content: impl Into<String>) -> Self {
+        Self::toast(CardToastType::Warning, content)
+    }
+
+    pub fn error(content: impl Into<String>) -> Self {
+        Self::toast(CardToastType::Error, content)
     }
 
     pub fn with_card(

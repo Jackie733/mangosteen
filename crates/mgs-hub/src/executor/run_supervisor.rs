@@ -3,6 +3,7 @@
 //!
 //! Mirrors `src/hub/executor/run_supervisor.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
@@ -350,25 +351,15 @@ impl LaunchedRunContext {
     pub fn take_session_done(
         &self,
     ) -> Option<Pin<Box<dyn Future<Output = DriverRunResult> + Send>>> {
-        self.session_done
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        self.session_done.lock_or_recover().take()
     }
 
     pub fn get_protocol_setup_ms(&self) -> Option<u64> {
-        *self
-            .protocol_setup_ms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        *self.protocol_setup_ms.lock_or_recover()
     }
 
     pub fn is_timed_out(&self) -> bool {
-        let state_timed_out = self
-            .timeout_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .timed_out;
+        let state_timed_out = self.timeout_state.lock_or_recover().timed_out;
         state_timed_out
             || self
                 .summary_signal
@@ -377,11 +368,7 @@ impl LaunchedRunContext {
     }
 
     pub fn get_timeout_detail(&self) -> TimeoutDetail {
-        let mut detail = self
-            .timeout_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let mut detail = self.timeout_state.lock_or_recover().clone();
         if self
             .summary_signal
             .as_ref()
@@ -393,17 +380,11 @@ impl LaunchedRunContext {
     }
 
     pub fn get_hibernation_state(&self) -> HibernationState {
-        self.hibernation_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.hibernation_state.lock_or_recover().clone()
     }
 
     pub fn read_runtime_outputs(&self) -> RuntimeOutputsSnapshot {
-        self.runtime_outputs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.runtime_outputs.lock_or_recover().clone()
     }
 
     pub async fn resolve_reusable_checks(
@@ -512,7 +493,7 @@ impl RunSupervisor {
 
     pub fn release_worker_for_run(&self, run_id: &str, healthy: bool, reason: Option<&str>) {
         let worker_id = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             st.worker_by_run_id.remove(run_id)
         };
         if let Some(wid) = worker_id {
@@ -761,12 +742,12 @@ impl RunSupervisor {
     }
 
     pub fn add_pending_start(&self, task_key: &str) {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock_or_recover();
         st.pending_run_starts.insert(task_key.to_string());
     }
 
     pub fn remove_pending_start(&self, task_key: &str) {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock_or_recover();
         st.pending_run_starts.remove(task_key);
         drop(st);
         self.inner.idle_notify.notify_waiters();
@@ -774,13 +755,13 @@ impl RunSupervisor {
 
     pub fn is_exclusive_op_active(&self, root: &Path, task_id: &str) -> bool {
         let key = make_task_key(root, task_id);
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         st.exclusive_ops.contains(&key)
     }
 
     pub fn is_draining(&self, root: &Path, task_id: &str) -> bool {
         let key = make_task_key(root, task_id);
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         st.draining_tasks.contains(&key)
     }
 
@@ -797,18 +778,15 @@ impl RunSupervisor {
     {
         let key = make_task_key(root, task_id);
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if Self::is_task_key_busy_locked(&st, &key, false, false) {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::AlreadyRunning,
-                    busy_message,
-                ));
+                return Err(MangosteenError::already_running(busy_message));
             }
             st.exclusive_ops.insert(key.clone());
         }
         let res = f().await;
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             st.exclusive_ops.remove(&key);
         }
         self.inner.idle_notify.notify_waiters();
@@ -830,10 +808,9 @@ impl RunSupervisor {
         let base = canonical_root(root)?;
         let key = make_task_key(&base, task_id);
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if st.draining_tasks.contains(&key) || st.exclusive_ops.contains(&key) {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
+                return Err(MangosteenError::conflict(
                     "任务正在执行清理、关闭或回退操作，请稍后再试",
                 ));
             }
@@ -857,10 +834,7 @@ impl RunSupervisor {
             .await?;
 
             if self.is_task_busy(&base, task_id, true) {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
-                    "等待当前运行结束后再清理任务",
-                ));
+                return Err(MangosteenError::conflict("等待当前运行结束后再清理任务"));
             }
             if let Ok(state) = read_task_state(&base, task_id)
                 && state.messages.iter().any(|m| {
@@ -869,8 +843,7 @@ impl RunSupervisor {
                         .is_some_and(|d| d.status == RunStatus::Running)
                 })
             {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
+                return Err(MangosteenError::conflict(
                     "任务仍有未落盘结束的运行记录，请稍后重试",
                 ));
             }
@@ -879,7 +852,7 @@ impl RunSupervisor {
         .await;
 
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             st.draining_tasks.remove(&key);
             st.exclusive_ops.remove(&key);
         }
@@ -888,7 +861,7 @@ impl RunSupervisor {
     }
 
     pub fn add_pipeline_busy(&self, task_key: &str, run_id: &str) {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock_or_recover();
         st.pipeline_busy_tasks
             .entry(task_key.to_string())
             .or_default()
@@ -897,7 +870,7 @@ impl RunSupervisor {
 
     pub fn remove_pipeline_busy(&self, task_key: &str, run_id: &str) {
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if let Some(set) = st.pipeline_busy_tasks.get_mut(task_key) {
                 set.remove(run_id);
                 if set.is_empty() {
@@ -919,7 +892,7 @@ impl RunSupervisor {
         let base_str = canonical_or_self_str(root);
         let key = format!("{base_str}::{task_id}");
         let started_at = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let started_at = match st.pipeline_phases.get(&key) {
                 Some(prev) if prev.source_run_id == source_run_id && prev.phase == phase => {
                     prev.started_at
@@ -957,7 +930,7 @@ impl RunSupervisor {
         let base_str = canonical_or_self_str(root);
         let key = format!("{base_str}::{task_id}");
         let removed = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if st
                 .pipeline_phases
                 .get(&key)
@@ -982,13 +955,13 @@ impl RunSupervisor {
 
     pub fn get_pipeline_phase(&self, root: &Path, task_id: &str) -> Option<PipelinePhaseState> {
         let key = make_task_key(root, task_id);
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         st.pipeline_phases.get(&key).cloned()
     }
 
     pub fn set_waiting_elicitation_count(&self, run_id: &str, count: usize) {
         let handle = {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.inner.state.lock_or_recover();
             st.runs.get(run_id).cloned()
         };
         if let Some(h) = handle
@@ -1004,7 +977,7 @@ impl RunSupervisor {
         task_id: &str,
     ) -> Option<Arc<Mutex<LiveRunHandle>>> {
         let key = make_task_key(root, task_id);
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         let rid = st.active_run_by_task.get(&key)?;
         st.runs.get(rid).cloned()
     }
@@ -1015,33 +988,28 @@ impl RunSupervisor {
         task_id: &str,
     ) -> Option<Arc<Mutex<LiveRunHandle>>> {
         let key = make_task_key(root, task_id);
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         let rid = st.active_oracle_by_task.get(&key)?;
         st.runs.get(rid).cloned()
     }
 
     pub fn has_active_oracle(&self, root: &Path, task_id: &str) -> bool {
         let key = make_task_key(root, task_id);
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         st.active_oracle_by_task.contains_key(&key)
     }
 
     pub fn get_run_handle(&self, run_id: &str) -> Option<Arc<Mutex<LiveRunHandle>>> {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         st.runs.get(run_id).cloned()
     }
 
     pub fn get_live_run_count(&self) -> usize {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .runs
-            .len()
+        self.inner.state.lock_or_recover().runs.len()
     }
 
     pub fn clear_active_task_run(&self, task_key: &str, run_id: &str) {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock_or_recover();
         if st.active_run_by_task.get(task_key).map(String::as_str) == Some(run_id) {
             st.active_run_by_task.remove(task_key);
         }
@@ -1052,7 +1020,7 @@ impl RunSupervisor {
 
     pub fn evict_run(&self, run_id: &str, task_key: Option<&str>) {
         let removed_key = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let derived_key = task_key.map(ToString::to_string).or_else(|| {
                 st.runs
                     .get(run_id)
@@ -1104,13 +1072,13 @@ impl RunSupervisor {
 
     pub fn is_task_busy(&self, root: &Path, task_id: &str, ignore_exclusive: bool) -> bool {
         let key = make_task_key(root, task_id);
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         Self::is_task_key_busy_locked(&st, &key, false, ignore_exclusive)
     }
 
     pub fn is_lead_busy(&self, root: &Path, task_id: &str) -> bool {
         let key = make_task_key(root, task_id);
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         Self::is_task_key_busy_locked(&st, &key, true, false)
     }
 
@@ -1126,13 +1094,13 @@ impl RunSupervisor {
         loop {
             let notified = self.inner.idle_notify.notified();
             {
-                let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.inner.state.lock_or_recover();
                 if !Self::is_task_key_busy_locked(&st, &key, false, ignore_exclusive) {
                     return true;
                 }
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.inner.state.lock_or_recover();
                 return !Self::is_task_key_busy_locked(&st, &key, false, ignore_exclusive);
             }
         }
@@ -1141,7 +1109,7 @@ impl RunSupervisor {
     pub fn get_active_task_ids_for_root(&self, root: &Path) -> HashSet<String> {
         let base_str = canonical_or_self_str(root);
         let prefix = format!("{base_str}::");
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         let mut ids = HashSet::new();
         for handle in st.runs.values() {
             if let Ok(g) = handle.lock()
@@ -1167,7 +1135,7 @@ impl RunSupervisor {
     pub fn get_runtime_signals_for_root(&self, root: &Path) -> HashMap<String, RuntimeTaskSignals> {
         let base_str = canonical_or_self_str(root);
         let prefix = format!("{base_str}::");
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         let mut map = HashMap::new();
         for handle in st.runs.values() {
             if let Ok(g) = handle.lock() {
@@ -1205,7 +1173,7 @@ impl RunSupervisor {
     pub fn list_active_runs(&self, root: Option<&Path>) -> Vec<ActiveRunSummary> {
         let base_filter = root.map(canonical_or_self_str);
         let now = now_ms();
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         let mut out = Vec::new();
         for handle in st.runs.values() {
             if let Ok(g) = handle.lock() {
@@ -1306,7 +1274,7 @@ impl RunSupervisor {
     }
 
     pub fn begin_pipeline_cancellation_scope(&self, task_key: &str) -> Arc<CancellationToken> {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock_or_recover();
         if let Some(existing) = st.pipeline_abort_tokens.get(task_key)
             && !existing.is_cancelled()
         {
@@ -1319,7 +1287,7 @@ impl RunSupervisor {
     }
 
     pub fn end_pipeline_cancellation_scope(&self, task_key: &str, token: &Arc<CancellationToken>) {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock_or_recover();
         let same = st
             .pipeline_abort_tokens
             .get(task_key)
@@ -1341,7 +1309,7 @@ impl RunSupervisor {
         let key = format!("{base_str}::{task_id}");
 
         let (active_ids_to_cancel, pipeline_token_to_abort) = {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.inner.state.lock_or_recover();
             if let Some(rid) = run_id {
                 let is_active = st.active_run_by_task.get(&key).map(String::as_str) == Some(rid)
                     || st.active_oracle_by_task.get(&key).map(String::as_str) == Some(rid);
@@ -1431,7 +1399,7 @@ impl RunSupervisor {
 
         for active_id in active_ids_to_cancel {
             let (handle_opt, is_pipeline_busy, has_worker) = {
-                let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.inner.state.lock_or_recover();
                 (
                     st.runs.get(&active_id).cloned(),
                     st.pipeline_busy_tasks
@@ -1442,7 +1410,7 @@ impl RunSupervisor {
             };
             if let Some(handle) = handle_opt {
                 let (was_running, session_opt, child_pid, marked_pipeline_cancel) = {
-                    let mut g = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut g = handle.lock_or_recover();
                     if g.status == RunStatus::Running {
                         g.cancelled = true;
                         if opts.skip_post_run_worktree {
@@ -1483,10 +1451,7 @@ impl RunSupervisor {
                 .wait_for_task_settled(&base, task_id, wait_ms, opts.ignore_exclusive)
                 .await;
             if !settled {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
-                    "等待当前运行结束后再清理任务",
-                ));
+                return Err(MangosteenError::conflict("等待当前运行结束后再清理任务"));
             }
         }
 
@@ -1495,7 +1460,7 @@ impl RunSupervisor {
 
     pub fn abort_running_handle(&self, run_id: &str) {
         let (handle_opt, has_worker) = {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.inner.state.lock_or_recover();
             (
                 st.runs.get(run_id).cloned(),
                 st.worker_by_run_id.contains_key(run_id),
@@ -1517,7 +1482,7 @@ impl RunSupervisor {
 
     pub fn force_cleanup_partial_run(&self, run_id: &str, task_key: &str) {
         let (handle_opt, has_worker) = {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.inner.state.lock_or_recover();
             (
                 st.runs.get(run_id).cloned(),
                 st.worker_by_run_id.contains_key(run_id),
@@ -1525,7 +1490,7 @@ impl RunSupervisor {
         };
         if let Some(handle) = handle_opt {
             let child_pid = {
-                let mut g = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = handle.lock_or_recover();
                 if let Some(mut lease) = g.lock_lease.take() {
                     lease.release();
                 }
@@ -1628,7 +1593,7 @@ impl RunSupervisor {
 
     pub fn shutdown_all(&self) {
         let (abort_tokens, live_handles, phase_keys) = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let abort_tokens: Vec<_> = st
                 .pipeline_abort_tokens
                 .drain()
@@ -1660,7 +1625,7 @@ impl RunSupervisor {
         }
         for (run_id, handle, has_worker) in live_handles {
             let (was_running, session_opt, child_pid) = {
-                let mut g = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = handle.lock_or_recover();
                 if g.status == RunStatus::Running {
                     g.cancelled = true;
                     (true, g.session.clone(), g.child_pid)
@@ -1682,7 +1647,7 @@ impl RunSupervisor {
         }
         self.inner.worker_pool.shutdown_all();
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             st.worker_by_run_id.clear();
         }
         for (key, source_run_id) in phase_keys {
@@ -1744,10 +1709,7 @@ impl RunSupervisor {
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                "运行超时",
-            ));
+            return Err(MangosteenError::execution_failed("运行超时"));
         }
 
         if is_review
@@ -1759,10 +1721,7 @@ impl RunSupervisor {
                 || !input.input_attachments.is_empty()
                 || !input.fallback_input_attachments.is_empty())
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Forbidden,
-                "审查必须使用独立的固定输入",
-            ));
+            return Err(MangosteenError::forbidden("审查必须使用独立的固定输入"));
         }
         if let Some(ref retry) = input.retry
             && (!is_review
@@ -1770,8 +1729,7 @@ impl RunSupervisor {
                 || input.can_resume
                 || (retry.input.native_read_only && !native_read_only))
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Forbidden,
+            return Err(MangosteenError::forbidden(
                 "目标模型无法保持原审查的只读隔离，请选择同等隔离的模型",
             ));
         }
@@ -1825,8 +1783,7 @@ impl RunSupervisor {
         // Phase 2: acquire code-root lock and execute all stateful startup inside RAII rollback.
         let task_key = make_task_key(&input.base, &input.task_id);
         if is_ask && self.has_active_oracle(&input.base, &input.task_id) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::AlreadyRunning,
+            return Err(MangosteenError::already_running(
                 "当前任务已有进行中的会诊，请等待完成或先停止",
             ));
         }
@@ -1857,8 +1814,7 @@ impl RunSupervisor {
                         MangosteenErrorCode::AlreadyRunning | MangosteenErrorCode::RevisionConflict
                     )
                 {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::AlreadyRunning,
+                    return Err(MangosteenError::already_running(
                         "主程正在修改工作区，请待本轮结束后再会诊",
                     ));
                 }
@@ -2020,9 +1976,7 @@ impl RunSupervisor {
                     UpsertTaskRunOptions::default(),
                 )
                 .await;
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    "运行超时",
+                return Err(MangosteenError::execution_failed("运行超时",
                 ));
             }
 
@@ -2056,7 +2010,7 @@ impl RunSupervisor {
             }));
 
             {
-                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.inner.state.lock_or_recover();
                 st.runs.insert(input.run_id.clone(), Arc::clone(&handle_arc));
                 if is_ask {
                     st.active_oracle_by_task
@@ -2174,9 +2128,7 @@ impl RunSupervisor {
                     configure_tokio_process_group(&mut cmd);
                     hide_tokio_command_window(&mut cmd);
                     let child = cmd.spawn().map_err(|err| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            format!("启动运行进程失败（{}）：{err}", resolved_spawn.command),
+                        MangosteenError::execution_failed(format!("启动运行进程失败（{}）：{err}", resolved_spawn.command),
                         )
                     })?;
                     (RunWorkerMode::Ephemeral, None, Some(child))
@@ -2198,7 +2150,7 @@ impl RunSupervisor {
             }
 
             if let Some(ref w) = leased_worker {
-                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.inner.state.lock_or_recover();
                 st.worker_by_run_id
                     .insert(input.run_id.clone(), w.id.clone());
             }
@@ -2876,20 +2828,20 @@ impl RunSupervisor {
                     loop {
                         interval.tick().await;
                         let (cancelled, waiting_count, status) = {
-                            let g = handle_w.lock().unwrap_or_else(|e| e.into_inner());
+                            let g = handle_w.lock_or_recover();
                             (g.cancelled, g.waiting_elicitation_count, g.status)
                         };
                         if cancelled || status != RunStatus::Running {
                             return;
                         }
-                        if timeout_w.lock().unwrap_or_else(|e| e.into_inner()).timed_out {
+                        if timeout_w.lock_or_recover().timed_out {
                             return;
                         }
                         let now = now_ms();
                         if (now - started_at_w).max(0) as u64 > max_duration_ms {
                             let msg = "运行超过最大时长上限，已自动终止";
                             {
-                                let mut t = timeout_w.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut t = timeout_w.lock_or_recover();
                                 t.timed_out = true;
                                 t.reason = Some(WatchdogTimeoutReason::MaxDuration);
                                 t.message = Some(msg.to_string());
@@ -2900,8 +2852,7 @@ impl RunSupervisor {
                             let has_worker = sup
                                 .inner
                                 .state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
+                                .lock_or_recover()
                                 .worker_by_run_id
                                 .contains_key(&run_id_w);
                             if has_worker {
@@ -2942,7 +2893,7 @@ impl RunSupervisor {
                                 let supports_graceful = session_w.supports_graceful_interrupt();
                                 {
                                     let mut hb =
-                                        hibernate_w.lock().unwrap_or_else(|e| e.into_inner());
+                                        hibernate_w.lock_or_recover();
                                     hb.hibernated = true;
                                     hb.questions = questions;
                                     hb.clean = supports_graceful;
@@ -2969,8 +2920,7 @@ impl RunSupervisor {
                                     let has_worker = sup
                                         .inner
                                         .state
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
+                                        .lock_or_recover()
                                         .worker_by_run_id
                                         .contains_key(&run_id_w);
                                     if has_worker {
@@ -2987,7 +2937,7 @@ impl RunSupervisor {
                                 let msg = "外部授权或敏感表单等待超时，已自动取消并释放工作区锁，请重新触发";
                                 {
                                     let mut t =
-                                        timeout_w.lock().unwrap_or_else(|e| e.into_inner());
+                                        timeout_w.lock_or_recover();
                                     t.timed_out = true;
                                     t.reason = Some(WatchdogTimeoutReason::ElicitationTtl);
                                     t.message = Some(msg.to_string());
@@ -3000,8 +2950,7 @@ impl RunSupervisor {
                                     let has_worker = sup
                                         .inner
                                         .state
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
+                                        .lock_or_recover()
                                         .worker_by_run_id
                                         .contains_key(&run_id_w);
                                     if has_worker {
@@ -3022,7 +2971,7 @@ impl RunSupervisor {
                         if (now - last_act).max(0) as u64 > idle_timeout_ms {
                             let msg = "运行长时间无输出，已自动终止";
                             {
-                                let mut t = timeout_w.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut t = timeout_w.lock_or_recover();
                                 t.timed_out = true;
                                 t.reason = Some(WatchdogTimeoutReason::Idle);
                                 t.message = Some(msg.to_string());
@@ -3033,8 +2982,7 @@ impl RunSupervisor {
                             let has_worker = sup
                                 .inner
                                 .state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
+                                .lock_or_recover()
                                 .worker_by_run_id
                                 .contains_key(&run_id_w);
                             if has_worker {
@@ -3098,8 +3046,7 @@ impl RunSupervisor {
                 let has_worker = self
                     .inner
                     .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_or_recover()
                     .worker_by_run_id
                     .contains_key(&input.run_id);
                 if has_worker {

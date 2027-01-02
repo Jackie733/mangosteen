@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use futures_util::SinkExt;
 use mgs_hub::registry::read_daemon_info_in_hub;
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult, SCHEMA_VERSION};
+use mgs_protocol::{MangosteenError, MangosteenResult, SCHEMA_VERSION};
 use regex::Regex;
 use reqwest::redirect::Policy as RedirectPolicy;
 use serde::Serialize;
@@ -66,8 +66,7 @@ pub struct DeploymentCheckOptions {
 
 pub fn normalize_check_url(raw: &str, map_wildcard: bool) -> MangosteenResult<String> {
     let mut url = Url::parse(raw).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        MangosteenError::invalid_input(
             "--url 必须是合法的 HTTP(S) Hub origin（不含路径、查询参数或凭据）",
         )
     })?;
@@ -78,8 +77,7 @@ pub fn normalize_check_url(raw: &str, map_wildcard: bool) -> MangosteenResult<St
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "--url must be an HTTP(S) Hub origin without credentials, path, query, or fragment.",
         ));
     }
@@ -175,8 +173,7 @@ pub async fn run_deployment_check(
     if let Some(ref root) = options.root
         && !root.is_absolute()
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "--root must be an absolute path.",
         ));
     }
@@ -188,8 +185,7 @@ pub async fn run_deployment_check(
             None => false,
         };
         if !healthy {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
+            return Err(MangosteenError::execution_failed(
                 "No healthy Hub daemon record in the current MANGOSTEEN_HUB_DIR. Supply --url or start the Hub explicitly; this check never starts it.",
             ));
         }

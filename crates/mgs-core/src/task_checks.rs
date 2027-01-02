@@ -3,19 +3,19 @@
 //!
 //! Mirrors `src/core/task_checks.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use mgs_git::{SnapshotOptions, observe_git_snapshot};
 use mgs_protocol::{
-    CheckOutcome, MAX_CHECK_LOG_BYTES, MangosteenError, MangosteenErrorCode, MangosteenResult,
-    ProjectCheckCommand, ProjectShellPreference, TaskCheckResult, TaskChecksSnapshot,
-    TaskDiffStats, TaskMessageRole,
+    CheckOutcome, MAX_CHECK_LOG_BYTES, MangosteenError, MangosteenResult, ProjectCheckCommand,
+    ProjectShellPreference, TaskCheckResult, TaskChecksSnapshot, TaskDiffStats, TaskMessageRole,
 };
 use regex::Regex;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -95,12 +95,7 @@ pub struct RunTaskChecksOptions {
 // Internal time, ID, and preview helpers
 // ---------------------------------------------------------------------------
 
-fn now_millis_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis_i64;
 
 fn random_hex_4_bytes() -> String {
     let u = Uuid::new_v4();
@@ -202,9 +197,7 @@ struct CheckSlotGuard;
 
 impl Drop for CheckSlotGuard {
     fn drop(&mut self) {
-        let mut state = global_check_slots()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut state = global_check_slots().lock_or_recover();
         state.active = state.active.saturating_sub(1);
         wake_next_check_waiter_locked(&mut state);
     }
@@ -228,9 +221,7 @@ where
 
     loop {
         let wait_rx = {
-            let mut state = global_check_slots()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut state = global_check_slots().lock_or_recover();
             let limit = resolve_max_concurrent_checks();
             if state.active < limit {
                 state.active += 1;
@@ -269,8 +260,7 @@ where
             _ = wait_for_abort(&mut sig_clone) => {
                 // Remove waiter from queue if still queued; if already popped/woken, wake the next waiter.
                 let mut state = global_check_slots()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_or_recover();
                 let prev_len = state.waiters.len();
                 state.waiters.retain(|w| w.id != waiter_id);
                 let was_still_queued = state.waiters.len() < prev_len;
@@ -286,9 +276,7 @@ where
 
         if !acquired || is_aborted(signal.as_ref()) {
             if acquired {
-                let mut state = global_check_slots()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut state = global_check_slots().lock_or_recover();
                 wake_next_check_waiter_locked(&mut state);
             }
             return Ok(None);
@@ -471,7 +459,7 @@ async fn drain_into_shared_buffer<R: AsyncRead + Unpin>(
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = shared.lock_or_recover();
                 if guard.len() < max_bytes {
                     let take = n.min(max_bytes - guard.len());
                     guard.extend_from_slice(&chunk[..take]);
@@ -618,7 +606,7 @@ async fn exec_check_command(
     }
 
     let output = {
-        let guard = shared_buf.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = shared_buf.lock_or_recover();
         String::from_utf8_lossy(&guard).into_owned()
     };
     let raw_output = if cancelled && output.trim().is_empty() {
@@ -962,12 +950,8 @@ pub async fn claim_verified_task_checks(
     }
 
     let snap_id = format!("chk-{}", random_hex_4_bytes());
-    fs::create_dir_all(&checks_dir).map_err(|e| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("无法创建检查日志目录: {e}"),
-        )
-    })?;
+    fs::create_dir_all(&checks_dir)
+        .map_err(|e| MangosteenError::execution_failed(format!("无法创建检查日志目录: {e}")))?;
 
     let mut results = Vec::new();
     let short_hash: String = code_tree_hash.chars().take(10).collect();
@@ -1074,8 +1058,7 @@ pub async fn run_task_checks(
     let base = canonical_root(project_root)?;
     let project_meta = read_project_meta(&base)?;
     if is_general_workspace_meta(Some(&project_meta)) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码项目，不支持项目 Checks",
         ));
     }
@@ -1104,12 +1087,8 @@ pub async fn run_task_checks(
 
     let snap_id = format!("chk-{}", random_hex_4_bytes());
     let checks_dir = task_checks_dir(&base, task_id)?;
-    fs::create_dir_all(&checks_dir).map_err(|e| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("无法创建检查日志目录: {e}"),
-        )
-    })?;
+    fs::create_dir_all(&checks_dir)
+        .map_err(|e| MangosteenError::execution_failed(format!("无法创建检查日志目录: {e}")))?;
 
     let needs_path_filter = !force_all_selected
         && selected

@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_protocol::{
     MANGOSTEEN_DIR, MangosteenError, MangosteenErrorCode, MangosteenResult, ProjectMetadata,
@@ -22,12 +21,7 @@ const MAX_PROJECT_META_BYTES: u64 = 256 * 1024;
 const MAX_TASK_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Returns current Unix timestamp in milliseconds.
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+pub use mgs_protocol::now_ms;
 
 /// Normalizes a Windows drive letter prefix (`c:\repo` -> `C:\repo`) and strips `\\?\` verbatim prefixes.
 pub fn normalize_platform_path(path: PathBuf) -> PathBuf {
@@ -59,30 +53,24 @@ pub fn canonical_root(root: impl AsRef<Path>) -> MangosteenResult<PathBuf> {
     let root_path = root.as_ref();
     let raw = root_path.to_string_lossy();
     if raw.is_empty() || raw.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            "项目路径无效",
-        ));
+        return Err(MangosteenError::invalid_path("项目路径无效"));
     }
     let resolved = fs::canonicalize(root_path)
         .map(normalize_platform_path)
         .map_err(|_| {
-            MangosteenError::new(
-                MangosteenErrorCode::InvalidPath,
-                format!("项目目录不存在或无法访问: {}", root_path.display()),
-            )
+            MangosteenError::invalid_path(format!(
+                "项目目录不存在或无法访问: {}",
+                root_path.display()
+            ))
         })?;
     let meta = fs::metadata(&resolved).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            format!("项目目录不存在或无法访问: {}", root_path.display()),
-        )
+        MangosteenError::invalid_path(format!("项目目录不存在或无法访问: {}", root_path.display()))
     })?;
     if !meta.is_dir() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            format!("项目路径不是目录: {}", root_path.display()),
-        ));
+        return Err(MangosteenError::invalid_path(format!(
+            "项目路径不是目录: {}",
+            root_path.display()
+        )));
     }
     Ok(resolved)
 }

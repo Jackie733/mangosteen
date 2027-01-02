@@ -9,9 +9,7 @@ use std::io;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use mgs_protocol::{
-    MangosteenError, MangosteenErrorCode, MangosteenResult, ProjectShellPreference,
-};
+use mgs_protocol::{MangosteenError, MangosteenResult, ProjectShellPreference};
 use regex::Regex;
 
 pub const DEFAULT_HUB_PORT_POSIX: u16 = 4318;
@@ -550,8 +548,7 @@ pub fn resolve_interactive_terminal_shell(
 /// Escapes a single argument safely for Windows `cmd.exe /d /s /c`.
 pub fn escape_windows_cmd_arg(arg: &str) -> MangosteenResult<String> {
     if arg.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "Windows 命令参数不能包含控制字符或换行符",
         ));
     }

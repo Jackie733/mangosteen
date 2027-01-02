@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -110,8 +110,7 @@ pub fn hash_idempotency_request(method: &str, route_path: &str, body: Option<&Va
 pub fn validate_idempotency_key(raw: Option<&str>) -> MangosteenResult<String> {
     let cleaned = raw.map(str::trim).unwrap_or("");
     if !IDEMPOTENCY_KEY_RE.is_match(cleaned) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "变更操作必须提供合法的 Idempotency-Key（8-128 位字母/数字/._:-）",
         ));
     }

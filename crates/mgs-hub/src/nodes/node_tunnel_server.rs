@@ -3,11 +3,12 @@
 //! Mirrors `src/hub/nodes/node_tunnel_server.ts` with 100% wire, security,
 //! multiplexing, streaming, heartbeat, registry-revalidation, and `RemotePromoteBridge` parity.
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -101,12 +102,7 @@ const PREVIEW_HOP_BY_HOP_RESPONSE_HEADERS: &[&str] = &[
 
 const NULL_BODY_STATUSES: &[u16] = &[101, 204, 205, 304];
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 fn is_in_header_set(name: &str, list: &[&str]) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -454,6 +450,23 @@ struct ServerState {
     registry_watcher: Option<RecommendedWatcher>,
 }
 
+impl ServerState {
+    fn touch_session_mut(
+        &mut self,
+        node_id: &str,
+        conn_id: u64,
+        now: i64,
+        require_handshaked: bool,
+    ) -> Option<&mut ConnectedNodeSession> {
+        let session = self.sessions.get_mut(node_id)?;
+        if session.conn_id != conn_id || (require_handshaked && !session.handshaked) {
+            return None;
+        }
+        session.last_pong_at = now;
+        Some(session)
+    }
+}
+
 struct CleanedSessionActions {
     node_id: String,
     node_name: String,
@@ -530,7 +543,7 @@ impl NodeTunnelServer {
                     srv.tick_heartbeat();
                 }
             });
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             st.heartbeat_abort = Some(hb_task.abort_handle());
             drop(st);
 
@@ -577,7 +590,7 @@ impl NodeTunnelServer {
                 .watch(&self.inner.hub_dir, RecursiveMode::NonRecursive)
                 .is_ok()
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             st.registry_watcher = Some(watcher);
         }
     }
@@ -585,7 +598,7 @@ impl NodeTunnelServer {
     /// Disconnects any live session whose node record was removed or whose token hash changed on disk.
     pub fn revalidate_sessions_against_registry(&self) {
         let live_sessions: Vec<(String, String)> = {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.inner.state.lock_or_recover();
             if st.sessions.is_empty() {
                 return;
             }
@@ -661,7 +674,7 @@ impl NodeTunnelServer {
         let now = now_millis();
 
         let replaced_actions = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let replaced = st.sessions.remove(node_id).map(|prev| {
                 Self::extract_cleanup_actions(
                     &mut st.elicitation_owner,
@@ -738,7 +751,7 @@ impl NodeTunnelServer {
                 let proto_version = protocol_version.unwrap_or(RUNTIME_PROTOCOL_VERSION);
                 if proto_version != NODE_PROTOCOL_VERSION {
                     let cleanup = {
-                        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = self.inner.state.lock_or_recover();
                         let matches = st
                             .sessions
                             .get(node_id)
@@ -774,14 +787,10 @@ impl NodeTunnelServer {
                     });
 
                 let (node_name, out_tx, snap_effects) = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(session) = st.sessions.get_mut(node_id) else {
+                    let mut st = self.inner.state.lock_or_recover();
+                    let Some(session) = st.touch_session_mut(node_id, conn_id, now, false) else {
                         return;
                     };
-                    if session.conn_id != conn_id {
-                        return;
-                    }
-                    session.last_pong_at = now;
                     session.handshaked = true;
                     session.meta = StoredNodeMeta {
                         platform: Some(platform),
@@ -838,14 +847,10 @@ impl NodeTunnelServer {
 
             NodeToHubFrame::Snapshot { snapshot } => {
                 let (node_name, effects) = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(session) = st.sessions.get_mut(node_id) else {
+                    let mut st = self.inner.state.lock_or_recover();
+                    let Some(session) = st.touch_session_mut(node_id, conn_id, now, true) else {
                         return;
                     };
-                    if session.conn_id != conn_id || !session.handshaked {
-                        return;
-                    }
-                    session.last_pong_at = now;
                     let node_name = session.name.clone();
                     let effects = Self::apply_snapshot_locked(&mut st, node_id, snapshot, false);
                     (node_name, effects)
@@ -872,14 +877,10 @@ impl NodeTunnelServer {
                     return;
                 }
                 let scoped = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(session) = st.sessions.get_mut(node_id) else {
+                    let mut st = self.inner.state.lock_or_recover();
+                    let Some(session) = st.touch_session_mut(node_id, conn_id, now, true) else {
                         return;
                     };
-                    if session.conn_id != conn_id || !session.handshaked {
-                        return;
-                    }
-                    session.last_pong_at = now;
                     let node_name = session.name.clone();
                     let scoped = scope_event_for_node(node_id, &node_name, &event);
                     let event_type = scoped.get("type").and_then(Value::as_str).unwrap_or("");
@@ -960,7 +961,7 @@ impl NodeTunnelServer {
             }
 
             NodeToHubFrame::Pong { at: _ } => {
-                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.inner.state.lock_or_recover();
                 if let Some(session) = st.sessions.get_mut(node_id)
                     && session.conn_id == conn_id
                 {
@@ -977,14 +978,10 @@ impl NodeTunnelServer {
                     oneshot::Sender<MangosteenResult<TunnelHttpResponse>>,
                     TunnelHttpResponse,
                 )> = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(session) = st.sessions.get_mut(node_id) else {
+                    let mut st = self.inner.state.lock_or_recover();
+                    let Some(session) = st.touch_session_mut(node_id, conn_id, now, false) else {
                         return;
                     };
-                    if session.conn_id != conn_id {
-                        return;
-                    }
-                    session.last_pong_at = now;
                     let Some(pending) = session.pending_http.get_mut(&req_id) else {
                         return;
                     };
@@ -1063,14 +1060,10 @@ impl NodeTunnelServer {
                     return;
                 };
                 let body_tx = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(session) = st.sessions.get_mut(node_id) else {
+                    let mut st = self.inner.state.lock_or_recover();
+                    let Some(session) = st.touch_session_mut(node_id, conn_id, now, false) else {
                         return;
                     };
-                    if session.conn_id != conn_id {
-                        return;
-                    }
-                    session.last_pong_at = now;
                     let Some(pending) = session.pending_http.get_mut(&req_id) else {
                         return;
                     };
@@ -1093,8 +1086,7 @@ impl NodeTunnelServer {
                         }
                         mpsc::error::TrySendError::Full(_) => {
                             // Backpressure cap exceeded: abort cleanly instead of OOMing.
-                            let _ = body_tx.try_send(Err(MangosteenError::new(
-                                MangosteenErrorCode::NodeUnreachable,
+                            let _ = body_tx.try_send(Err(MangosteenError::node_unreachable(
                                 "响应流背压缓冲区已满",
                             )));
                             self.abort_pending_http(node_id, conn_id, &req_id);
@@ -1105,14 +1097,10 @@ impl NodeTunnelServer {
 
             NodeToHubFrame::HttpResEnd { req_id, error } => {
                 let finished = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(session) = st.sessions.get_mut(node_id) else {
+                    let mut st = self.inner.state.lock_or_recover();
+                    let Some(session) = st.touch_session_mut(node_id, conn_id, now, false) else {
                         return;
                     };
-                    if session.conn_id != conn_id {
-                        return;
-                    }
-                    session.last_pong_at = now;
                     let node_name = session.name.clone();
                     session
                         .pending_http
@@ -1132,20 +1120,14 @@ impl NodeTunnelServer {
                         if let Some(head_tx) = pending.head_tx.take() {
                             let msg = error
                                 .unwrap_or_else(|| format!("远端节点 {node_name} 返回了无效响应"));
-                            let _ = head_tx.send(Err(MangosteenError::new(
-                                MangosteenErrorCode::NodeUnreachable,
-                                msg,
-                            )));
+                            let _ = head_tx.send(Err(MangosteenError::node_unreachable(msg)));
                         }
                         return;
                     }
                     if let Some(body_tx) = pending.body_tx.take()
                         && let Some(err_msg) = error
                     {
-                        let _ = body_tx.try_send(Err(MangosteenError::new(
-                            MangosteenErrorCode::NodeUnreachable,
-                            err_msg,
-                        )));
+                        let _ = body_tx.try_send(Err(MangosteenError::node_unreachable(err_msg)));
                     }
                 }
             }
@@ -1155,14 +1137,10 @@ impl NodeTunnelServer {
                 protocol,
             } => {
                 let on_open = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(session) = st.sessions.get_mut(node_id) else {
+                    let mut st = self.inner.state.lock_or_recover();
+                    let Some(session) = st.touch_session_mut(node_id, conn_id, now, false) else {
                         return;
                     };
-                    if session.conn_id != conn_id {
-                        return;
-                    }
-                    session.last_pong_at = now;
                     session
                         .streams
                         .get(&stream_id)
@@ -1179,14 +1157,10 @@ impl NodeTunnelServer {
                 data_base64,
             } => {
                 let handler = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(session) = st.sessions.get_mut(node_id) else {
+                    let mut st = self.inner.state.lock_or_recover();
+                    let Some(session) = st.touch_session_mut(node_id, conn_id, now, false) else {
                         return;
                     };
-                    if session.conn_id != conn_id {
-                        return;
-                    }
-                    session.last_pong_at = now;
                     session.streams.get(&stream_id).cloned()
                 };
                 let Some(handler) = handler else {
@@ -1219,14 +1193,10 @@ impl NodeTunnelServer {
                 reason,
             } => {
                 let handler = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(session) = st.sessions.get_mut(node_id) else {
+                    let mut st = self.inner.state.lock_or_recover();
+                    let Some(session) = st.touch_session_mut(node_id, conn_id, now, false) else {
                         return;
                     };
-                    if session.conn_id != conn_id {
-                        return;
-                    }
-                    session.last_pong_at = now;
                     session.streams.remove(&stream_id)
                 };
                 if let Some(handler) = handler {
@@ -1244,7 +1214,7 @@ impl NodeTunnelServer {
         reason: Option<&str>,
     ) {
         let actions = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let matches = st
                 .sessions
                 .get(node_id)
@@ -1270,7 +1240,7 @@ impl NodeTunnelServer {
     pub fn disconnect_node(&self, node_id: &str, reason: Option<&str>) {
         let reason_str = reason.unwrap_or("disconnected");
         let actions = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             st.sessions.remove(node_id).map(|session| {
                 Self::extract_cleanup_actions(
                     &mut st.elicitation_owner,
@@ -1356,12 +1326,12 @@ impl NodeTunnelServer {
         if node_id == LOCAL_NODE_ID {
             return true;
         }
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         st.sessions.get(node_id).is_some_and(|s| s.handshaked)
     }
 
     pub fn find_node_for_elicitation(&self, elicitation_id: &str) -> Option<String> {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         if let Some(mapped) = st.elicitation_owner.get(elicitation_id) {
             let online =
                 mapped == LOCAL_NODE_ID || st.sessions.get(mapped).is_some_and(|s| s.handshaked);
@@ -1386,7 +1356,7 @@ impl NodeTunnelServer {
     }
 
     pub fn find_node_for_run(&self, run_id: &str) -> Option<String> {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         for session in st.sessions.values() {
             if !session.handshaked {
                 continue;
@@ -1399,7 +1369,7 @@ impl NodeTunnelServer {
     }
 
     pub fn list_online_node_ids(&self) -> Vec<String> {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         st.sessions
             .values()
             .filter(|s| s.handshaked)
@@ -1421,7 +1391,7 @@ impl NodeTunnelServer {
             runtime_id_counts.insert(rid.clone(), 1);
         }
 
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         let now = now_millis();
 
         struct RemoteEntry {
@@ -1564,7 +1534,7 @@ impl NodeTunnelServer {
 
     pub fn list_remote_projects(&self) -> MangosteenResult<Vec<AggregatedProjectSummary>> {
         let registered = list_registered_nodes(Some(&self.inner.hub_dir))?;
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         let mut out = Vec::new();
         for rec in registered {
             let session = st.sessions.get(&rec.id);
@@ -1620,7 +1590,7 @@ impl NodeTunnelServer {
     }
 
     pub fn list_remote_active_runs(&self) -> Vec<ScopedRemoteRun> {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         let mut out = Vec::new();
         for session in st.sessions.values() {
             if !session.handshaked {
@@ -1643,7 +1613,7 @@ impl NodeTunnelServer {
     }
 
     pub fn list_remote_pending_elicitations(&self) -> Vec<ScopedRemoteElicitation> {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         let mut out = Vec::new();
         for session in st.sessions.values() {
             if !session.handshaked {
@@ -1670,7 +1640,7 @@ impl NodeTunnelServer {
             return "本机".to_string();
         }
         {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.inner.state.lock_or_recover();
             if let Some(sess) = st.sessions.get(node_id) {
                 return sess.name.clone();
             }
@@ -1683,7 +1653,7 @@ impl NodeTunnelServer {
     }
 
     pub fn get_node_terminal_allowed(&self, node_id: &str) -> bool {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         st.sessions
             .get(node_id)
             .filter(|s| s.handshaked)
@@ -1694,7 +1664,7 @@ impl NodeTunnelServer {
 
     pub fn set_node_terminal_allowed(&self, node_id: &str, allow_remote: bool) {
         let existed = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if let Some(session) = st.sessions.get_mut(node_id) {
                 let mut term = session.snapshot.terminal.clone().unwrap_or_default();
                 term.allow_remote = Some(allow_remote);
@@ -1744,21 +1714,19 @@ impl NodeTunnelServer {
         let (head_tx, head_rx) = oneshot::channel();
 
         let (conn_id, out_tx) = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let Some(session) = st.sessions.get_mut(node_id) else {
                 drop(st);
                 let display_name = self.get_node_display_name(node_id);
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NodeOffline,
-                    format!("设备节点「{display_name}」当前离线"),
-                ));
+                return Err(MangosteenError::node_offline(format!(
+                    "设备节点「{display_name}」当前离线"
+                )));
             };
             if !session.handshaked {
                 let display_name = session.name.clone();
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NodeOffline,
-                    format!("设备节点「{display_name}」当前离线"),
-                ));
+                return Err(MangosteenError::node_offline(format!(
+                    "设备节点「{display_name}」当前离线"
+                )));
             }
             let conn_id = session.conn_id;
             let timer_abort =
@@ -1803,13 +1771,10 @@ impl NodeTunnelServer {
         }
 
         head_rx.await.map_err(|_| {
-            MangosteenError::new(
-                MangosteenErrorCode::NodeOffline,
-                format!(
-                    "设备节点「{}」已断开连接",
-                    self.get_node_display_name(node_id)
-                ),
-            )
+            MangosteenError::node_offline(format!(
+                "设备节点「{}」已断开连接",
+                self.get_node_display_name(node_id)
+            ))
         })?
     }
 
@@ -1824,10 +1789,7 @@ impl NodeTunnelServer {
         let mut req = TunnelHttpRequest::new(method, target_path);
         if let Some(payload) = body {
             let bytes = serde_json::to_vec(payload).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("序列化请求体失败: {err}"),
-                )
+                MangosteenError::invalid_input(format!("序列化请求体失败: {err}"))
             })?;
             req = req
                 .with_header("content-type", "application/json")
@@ -1874,10 +1836,7 @@ impl NodeTunnelServer {
         }
         let value = parsed.unwrap_or(Value::Null);
         serde_json::from_value(value).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("解析远端节点 JSON 响应失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("解析远端节点 JSON 响应失败: {err}"))
         })
     }
 
@@ -1917,21 +1876,19 @@ impl NodeTunnelServer {
         let (head_tx, head_rx) = oneshot::channel();
 
         let (conn_id, out_tx) = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let Some(session) = st.sessions.get_mut(node_id) else {
                 drop(st);
                 let display_name = self.get_node_display_name(node_id);
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NodeOffline,
-                    format!("设备节点「{display_name}」当前离线"),
-                ));
+                return Err(MangosteenError::node_offline(format!(
+                    "设备节点「{display_name}」当前离线"
+                )));
             };
             if !session.handshaked {
                 let display_name = session.name.clone();
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NodeOffline,
-                    format!("设备节点「{display_name}」当前离线"),
-                ));
+                return Err(MangosteenError::node_offline(format!(
+                    "设备节点「{display_name}」当前离线"
+                )));
             }
             let conn_id = session.conn_id;
             let timer_abort =
@@ -1977,13 +1934,10 @@ impl NodeTunnelServer {
         }
 
         head_rx.await.map_err(|_| {
-            MangosteenError::new(
-                MangosteenErrorCode::NodeOffline,
-                format!(
-                    "设备节点「{}」已断开连接",
-                    self.get_node_display_name(node_id)
-                ),
-            )
+            MangosteenError::node_offline(format!(
+                "设备节点「{}」已断开连接",
+                self.get_node_display_name(node_id)
+            ))
         })?
     }
 
@@ -1998,22 +1952,19 @@ impl NodeTunnelServer {
     ) -> MangosteenResult<TunnelStreamHandle> {
         let stream_id = Uuid::new_v4().to_string();
         let (conn_id, out_tx) = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let Some(session) = st.sessions.get_mut(node_id) else {
                 drop(st);
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NodeOffline,
-                    format!(
-                        "设备节点「{}」当前离线",
-                        self.get_node_display_name(node_id)
-                    ),
-                ));
+                return Err(MangosteenError::node_offline(format!(
+                    "设备节点「{}」当前离线",
+                    self.get_node_display_name(node_id)
+                )));
             };
             if !session.handshaked {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NodeOffline,
-                    format!("设备节点「{}」当前离线", session.name),
-                ));
+                return Err(MangosteenError::node_offline(format!(
+                    "设备节点「{}」当前离线",
+                    session.name
+                )));
             }
             session.streams.insert(stream_id.clone(), callbacks);
             (session.conn_id, session.out_tx.clone())
@@ -2045,22 +1996,19 @@ impl NodeTunnelServer {
     ) -> MangosteenResult<TunnelStreamHandle> {
         let stream_id = Uuid::new_v4().to_string();
         let (conn_id, out_tx) = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let Some(session) = st.sessions.get_mut(node_id) else {
                 drop(st);
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NodeOffline,
-                    format!(
-                        "设备节点「{}」当前离线",
-                        self.get_node_display_name(node_id)
-                    ),
-                ));
+                return Err(MangosteenError::node_offline(format!(
+                    "设备节点「{}」当前离线",
+                    self.get_node_display_name(node_id)
+                )));
             };
             if !session.handshaked {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NodeOffline,
-                    format!("设备节点「{}」当前离线", session.name),
-                ));
+                return Err(MangosteenError::node_offline(format!(
+                    "设备节点「{}」当前离线",
+                    session.name
+                )));
             }
             session.streams.insert(stream_id.clone(), callbacks);
             (session.conn_id, session.out_tx.clone())
@@ -2083,7 +2031,7 @@ impl NodeTunnelServer {
     pub fn stop(&self) {
         self.inner.stopped.store(true, Ordering::SeqCst);
         let actions_list = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if let Some(hb) = st.heartbeat_abort.take() {
                 hb.abort();
             }
@@ -2122,11 +2070,7 @@ impl NodeTunnelServer {
         let sid_text = stream_id.clone();
         let send_text_fn: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text| {
             let out_tx = {
-                let st = srv_text
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let st = srv_text.inner.state.lock_or_recover();
                 st.sessions
                     .get(&nid_text)
                     .filter(|s| s.conn_id == conn_id && s.streams.contains_key(&sid_text))
@@ -2150,11 +2094,7 @@ impl NodeTunnelServer {
             let sid_bin = stream_id.clone();
             Some(Arc::new(move |bytes: Vec<u8>| {
                 let out_tx = {
-                    let st = srv_bin
-                        .inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let st = srv_bin.inner.state.lock_or_recover();
                     st.sessions
                         .get(&nid_bin)
                         .filter(|s| s.conn_id == conn_id && s.streams.contains_key(&sid_bin))
@@ -2179,11 +2119,7 @@ impl NodeTunnelServer {
         let close_fn: Arc<dyn Fn(Option<u16>, Option<String>) + Send + Sync> =
             Arc::new(move |code, reason| {
                 let out_tx = {
-                    let mut st = srv_close
-                        .inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut st = srv_close.inner.state.lock_or_recover();
                     let Some(sess) = st.sessions.get_mut(&node_id) else {
                         return;
                     };
@@ -2281,7 +2217,7 @@ impl NodeTunnelServer {
     }
 
     fn is_pending_http_active(&self, node_id: &str, conn_id: u64, req_id: &str) -> bool {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         st.sessions
             .get(node_id)
             .is_some_and(|s| s.conn_id == conn_id && s.pending_http.contains_key(req_id))
@@ -2289,7 +2225,7 @@ impl NodeTunnelServer {
 
     fn fail_pending_upload(&self, node_id: &str, conn_id: u64, req_id: &str, err: MangosteenError) {
         let extracted = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let Some(sess) = st.sessions.get_mut(node_id) else {
                 return;
             };
@@ -2324,7 +2260,7 @@ impl NodeTunnelServer {
 
     fn abort_pending_http(&self, node_id: &str, conn_id: u64, req_id: &str) {
         let extracted = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let Some(sess) = st.sessions.get_mut(node_id) else {
                 return;
             };
@@ -2391,7 +2327,7 @@ impl NodeTunnelServer {
                 return;
             };
             let extracted = {
-                let mut st = srv.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = srv.inner.state.lock_or_recover();
                 let Some(sess) = st.sessions.get_mut(&nid) else {
                     return;
                 };
@@ -2410,10 +2346,8 @@ impl NodeTunnelServer {
                     handle.abort();
                 }
                 Self::send_frame_on(&out_tx, &HubToNodeFrame::HttpReqAbort { req_id: rid });
-                let err = MangosteenError::new(
-                    MangosteenErrorCode::NodeUnreachable,
-                    format!("远端节点「{node_name}」{label}"),
-                );
+                let err =
+                    MangosteenError::node_unreachable(format!("远端节点「{node_name}」{label}"));
                 if !pending.head_resolved {
                     if let Some(head_tx) = pending.head_tx.take() {
                         let _ = head_tx.send(Err(err));
@@ -2537,7 +2471,7 @@ impl NodeTunnelServer {
             conflicts.push(LOCAL_NODE_ID.to_string());
         }
         if let Ok(records) = list_registered_nodes(Some(&self.inner.hub_dir)) {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.inner.state.lock_or_recover();
             for rec in records {
                 if rec.id == node_id {
                     continue;
@@ -2575,7 +2509,7 @@ impl NodeTunnelServer {
         let timeout_ms = self.inner.heartbeat_timeout_ms as i64;
 
         let (timed_out, ping_targets) = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let mut timed_out_ids = Vec::new();
             let mut ping_targets = Vec::new();
             for (nid, session) in &st.sessions {
@@ -2664,10 +2598,8 @@ impl NodeTunnelServer {
     }
 
     fn finish_cleanup_actions(&self, actions: CleanedSessionActions) {
-        let err = MangosteenError::new(
-            MangosteenErrorCode::NodeOffline,
-            format!("设备节点「{}」已断开连接", actions.node_name),
-        );
+        let err =
+            MangosteenError::node_offline(format!("设备节点「{}」已断开连接", actions.node_name));
         for tx in actions.pending_heads {
             let _ = tx.send(Err(err.clone()));
         }
@@ -2815,10 +2747,7 @@ impl RemotePromoteBridge for NodeTunnelPromoteBridge {
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("跨设备转入时附件上传失败");
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    message,
-                ));
+                return Err(MangosteenError::execution_failed(message));
             }
             Ok(attachments.unwrap_or_default())
         })

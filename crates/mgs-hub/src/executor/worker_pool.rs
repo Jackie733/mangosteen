@@ -2,6 +2,7 @@
 //!
 //! Mirrors `src/hub/executor/worker_pool.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,9 +13,7 @@ use std::time::Duration;
 use mgs_core::fs::{AtomicWriteOptions, atomic_write_json, is_process_alive, read_json_strict};
 use mgs_core::process_tree::configure_tokio_process_group;
 use mgs_core::shell::{ShellResolveDeps, resolve_command_spawn};
-use mgs_protocol::{
-    HarnessId, MangosteenError, MangosteenErrorCode, MangosteenResult, RunWorkerMode,
-};
+use mgs_protocol::{HarnessId, MangosteenError, MangosteenResult, RunWorkerMode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -482,7 +481,7 @@ impl ProtocolWorkerPool {
         let mut reused: Option<AcquireWorkerResult> = None;
 
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
 
             // 1. Check for a healthy idle worker with exact matching lease_key.
             let candidate_ids: Vec<String> = st
@@ -639,10 +638,10 @@ impl ProtocolWorkerPool {
         hide_tokio_command_window(&mut cmd);
 
         let child = cmd.spawn().map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("启动热进程失败（{}）：{err}", resolved_spawn.command),
-            )
+            MangosteenError::execution_failed(format!(
+                "启动热进程失败（{}）：{err}",
+                resolved_spawn.command
+            ))
         })?;
         let pid = child.id();
         let worker_identity = pid.and_then(read_process_identity);
@@ -652,12 +651,9 @@ impl ProtocolWorkerPool {
                 WarmWorkerConnectionHandle::Codex(create_codex_client_connection(child))
             }
             WarmWorkerProtocol::Acp => {
-                let profile = req.profile.ok_or_else(|| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        "ACP 热进程池缺少驱动配置",
-                    )
-                })?;
+                let profile = req
+                    .profile
+                    .ok_or_else(|| MangosteenError::invalid_input("ACP 热进程池缺少驱动配置"))?;
                 WarmWorkerConnectionHandle::Acp(create_acp_client_connection(child, profile))
             }
         };
@@ -691,7 +687,7 @@ impl ProtocolWorkerPool {
         };
 
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             st.workers.insert(worker_id, slot);
         }
         self.persist_registry_safe();
@@ -706,7 +702,7 @@ impl ProtocolWorkerPool {
         let now = now_ms();
         let mut to_dispose: Vec<(WarmWorkerSlot, u64)> = Vec::new();
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let Some(entry) = st.workers.get(worker_id) else {
                 return;
             };
@@ -786,7 +782,7 @@ impl ProtocolWorkerPool {
 
     fn dispose_if_idle(&self, worker_id: &str, grace_ms: u64) {
         let removed = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if st
                 .workers
                 .get(worker_id)
@@ -804,7 +800,7 @@ impl ProtocolWorkerPool {
 
     pub fn can_switch_to_plan(&self, reuse_key: &str) -> bool {
         let now = now_ms();
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         st.workers.values().any(|w| {
             w.protocol == WarmWorkerProtocol::Acp
                 && w.state == WorkerState::Idle
@@ -832,7 +828,7 @@ impl ProtocolWorkerPool {
         let mut leased = None;
 
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let candidates: Vec<String> = st
                 .workers
                 .values()
@@ -910,7 +906,7 @@ impl ProtocolWorkerPool {
         let mut affected = 0usize;
         let mut to_dispose = Vec::new();
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let ids: Vec<String> = st
                 .workers
                 .values()
@@ -940,7 +936,7 @@ impl ProtocolWorkerPool {
 
     pub fn shutdown_all(&self) {
         let (slots, disposing_conns): (Vec<WarmWorkerSlot>, Vec<WarmWorkerConnectionHandle>) = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let slots: Vec<WarmWorkerSlot> = st.workers.drain().map(|(_, v)| v).collect();
             let disposing_conns: Vec<WarmWorkerConnectionHandle> = st
                 .disposing
@@ -963,7 +959,7 @@ impl ProtocolWorkerPool {
         loop {
             let notified = self.inner.disposed_notify.notified();
             {
-                let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.inner.state.lock_or_recover();
                 if st.disposing.is_empty() {
                     return;
                 }
@@ -990,7 +986,7 @@ impl ProtocolWorkerPool {
         let mut recovered = 0usize;
 
         let (live_ids, disposing_ids): (HashSet<String>, HashSet<String>) = {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.inner.state.lock_or_recover();
             (
                 st.workers.keys().cloned().collect(),
                 st.disposing.keys().cloned().collect(),
@@ -1035,7 +1031,7 @@ impl ProtocolWorkerPool {
     }
 
     pub fn snapshot_stats(&self) -> WorkerPoolStats {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock_or_recover();
         let mut leased = 0usize;
         let mut idle = 0usize;
         let mut by_harness: BTreeMap<String, HarnessPoolCounts> = BTreeMap::new();
@@ -1090,7 +1086,7 @@ impl ProtocolWorkerPool {
                 harness: slot.harness,
                 created_at: slot.created_at,
             };
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             st.disposing.insert(
                 wid.clone(),
                 DisposingWorkerRecord {
@@ -1102,11 +1098,7 @@ impl ProtocolWorkerPool {
         let pool_cb = self.clone();
         let on_settled: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let removed = {
-                let mut st = pool_cb
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut st = pool_cb.inner.state.lock_or_recover();
                 let r = st.disposing.remove(&wid).is_some();
                 let empty = st.disposing.is_empty();
                 (r, empty)
@@ -1140,7 +1132,7 @@ impl ProtocolWorkerPool {
 
         let mut seen_ids = HashSet::new();
         {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.inner.state.lock_or_recover();
             for entry in st.workers.values() {
                 if entry.state == WorkerState::Disposed {
                     continue;

@@ -355,38 +355,31 @@ pub struct ImportPromotedTaskInput {
 pub fn read_verified_promoted_attachment_bytes(
     item: &PromotedAttachmentPayload,
 ) -> MangosteenResult<Vec<u8>> {
-    let stat = fs::symlink_metadata(&item.full_path).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("源附件文件缺失: {}", item.meta.name),
-        )
-    })?;
+    let stat = fs::symlink_metadata(&item.full_path)
+        .map_err(|_| MangosteenError::not_found(format!("源附件文件缺失: {}", item.meta.name)))?;
     if stat.file_type().is_symlink() || !stat.is_file() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("源附件不是普通文件: {}", item.meta.name),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "源附件不是普通文件: {}",
+            item.meta.name
+        )));
     }
     let bytes = fs::read(&item.full_path).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("读取源附件失败 {}: {err}", item.meta.name),
-        )
+        MangosteenError::execution_failed(format!("读取源附件失败 {}: {err}", item.meta.name))
     })?;
     if bytes.len() as u64 != item.meta.size {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("源附件大小校验失败: {}", item.meta.name),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "源附件大小校验失败: {}",
+            item.meta.name
+        )));
     }
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     let actual_sha = hex::encode(hasher.finalize());
     if actual_sha != item.meta.sha256 {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("源附件完整性校验失败: {}", item.meta.name),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "源附件完整性校验失败: {}",
+            item.meta.name
+        )));
     }
     Ok(bytes)
 }
@@ -400,10 +393,7 @@ pub fn prepare_general_task_promote_bundle(
 ) -> MangosteenResult<GeneralTaskPromoteBundle> {
     let source_base = canonical_root(source_root)?;
     if !is_general_workspace(&source_base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "仅支持从通用会话转入项目",
-        ));
+        return Err(MangosteenError::invalid_input("仅支持从通用会话转入项目"));
     }
     let source_task = read_task_state(&source_base, source_task_id)?;
     let source_plan = read_task_plan_markdown(&source_base, source_task_id)?;
@@ -512,8 +502,7 @@ where
 {
     let target_base = canonical_root(&input.target_root)?;
     if is_general_workspace(&target_base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "目标项目不能是内置通用会话空间",
         ));
     }
@@ -780,8 +769,7 @@ pub async fn promote_general_task_to_project(
 ) -> MangosteenResult<PromoteGeneralTaskResult> {
     let source_base = canonical_root(&input.source_root)?;
     if !is_general_workspace(&source_base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "仅支持从通用会话转入本地项目",
         ));
     }
@@ -992,8 +980,7 @@ pub async fn finalize_source_task_promotion(
 ) -> MangosteenResult<FinalizeSourceTaskPromotionResult> {
     let source_root = canonical_root(&input.source_root)?;
     if !is_general_workspace(&source_root) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "仅支持在通用会话上记录转入结果",
         ));
     }
@@ -1106,14 +1093,10 @@ async fn finalize_source_promotion_with_options(
                         )
                         .await?;
                     slot.lock().ok().and_then(|mut g| g.take()).ok_or_else(|| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            "记录通用会话转入信息失败",
-                        )
+                        MangosteenError::execution_failed("记录通用会话转入信息失败")
                     })
                 } else if executor.is_task_busy(source_root, source_task_id) {
-                    Err(MangosteenError::new(
-                        MangosteenErrorCode::AlreadyRunning,
+                    Err(MangosteenError::already_running(
                         "源通用会话正在运行，转入后将保持打开",
                     ))
                 } else {
@@ -1206,17 +1189,11 @@ pub async fn orchestrate_promote_general_task(
 ) -> MangosteenResult<OrchestratePromoteGeneralTaskResult> {
     let source_root = canonical_root(&input.source_root)?;
     if !is_general_workspace(&source_root) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "仅支持从通用会话转入项目",
-        ));
+        return Err(MangosteenError::invalid_input("仅支持从通用会话转入项目"));
     }
     let target_project_id = input.target_project_id.trim().to_string();
     if target_project_id.is_empty() || target_project_id == GENERAL_WORKSPACE_ID {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "请选择有效的目标项目",
-        ));
+        return Err(MangosteenError::invalid_input("请选择有效的目标项目"));
     }
     let want_close_source = input.close_source != Some(false);
     let trimmed_prompt = input
@@ -1229,14 +1206,12 @@ pub async fn orchestrate_promote_general_task(
     let scoped_target = parse_scoped_project_id(&target_project_id);
     if scoped_target.is_remote {
         let Some(tunnel) = deps.node_tunnel else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NodeOffline,
+            return Err(MangosteenError::node_offline(
                 "目标远端节点当前离线，请待节点上线后再转入",
             ));
         };
         if !tunnel.is_node_online(&scoped_target.node_id) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NodeOffline,
+            return Err(MangosteenError::node_offline(
                 "目标远端节点当前离线，请待节点上线后再转入",
             ));
         }
@@ -1245,10 +1220,9 @@ pub async fn orchestrate_promote_general_task(
             .into_iter()
             .find(|p| p.id == target_project_id)
         else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                format!("未找到目标远端项目: {target_project_id}"),
-            ));
+            return Err(MangosteenError::not_found(format!(
+                "未找到目标远端项目: {target_project_id}"
+            )));
         };
 
         let bundle = prepare_general_task_promote_bundle(
@@ -1274,14 +1248,11 @@ pub async fn orchestrate_promote_general_task(
                 .upload_attachments(&scoped_target.node_id, upload_files)
                 .await
                 .map_err(|err| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        if err.message.is_empty() {
-                            "跨设备转入时附件上传失败".to_string()
-                        } else {
-                            err.message
-                        },
-                    )
+                    MangosteenError::execution_failed(if err.message.is_empty() {
+                        "跨设备转入时附件上传失败".to_string()
+                    } else {
+                        err.message
+                    })
                 })?;
             staged_attachment_ids = uploaded.iter().map(|att| att.id.clone()).collect();
             for (index, att) in uploaded.iter().enumerate() {
@@ -1461,10 +1432,9 @@ pub async fn orchestrate_promote_general_task(
     }
 
     let Some(target_project) = (deps.resolve_local_project)(&target_project_id) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未找到目标项目: {target_project_id}"),
-        ));
+        return Err(MangosteenError::not_found(format!(
+            "未找到目标项目: {target_project_id}"
+        )));
     };
     let effective_use_worktree = input
         .use_worktree

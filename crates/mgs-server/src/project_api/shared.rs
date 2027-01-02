@@ -2,6 +2,7 @@
 //!
 //! Mirrors `src/server/project_api/shared.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -19,8 +20,7 @@ use mgs_hub::pr_watcher::OwnedGitHubCommandDeps;
 use mgs_hub::preview::PreviewManager;
 use mgs_hub::terminal::TerminalManager;
 use mgs_protocol::{
-    ErrorEnvelope, MangosteenError, MangosteenErrorCode, MangosteenResult, TaskDerivedStatus,
-    TaskSummary,
+    ErrorEnvelope, MangosteenError, MangosteenResult, TaskDerivedStatus, TaskSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -86,15 +86,40 @@ impl ProjectApiContext {
     }
 
     pub(crate) fn main_dir_lock(&self, base: &Path) -> Arc<AsyncMutex<()>> {
-        let mut guard = self
-            .main_dir_create_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.main_dir_create_locks.lock_or_recover();
         Arc::clone(
             guard
                 .entry(base.to_path_buf())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
         )
+    }
+
+    pub(crate) fn broadcast_task_updated(&self, base: &Path, task_id: &str) {
+        self.broadcast(serde_json::json!({
+            "type": "task.updated",
+            "root": base.to_string_lossy(),
+            "taskId": task_id,
+        }));
+    }
+
+    pub(crate) fn broadcast_project_updated(&self, base: &Path) {
+        self.broadcast(serde_json::json!({
+            "type": "project.updated",
+            "root": base.to_string_lossy(),
+        }));
+    }
+
+    pub(crate) fn evict_and_stop_task(&self, base: &Path, task_id: &str, reason: &str) {
+        self.executor
+            .evict_task_workers(base, task_id, Some(reason));
+        let _ = self.preview_manager.stop_preview(
+            base,
+            task_id,
+            mgs_hub::preview::StopPreviewReason::Cleanup,
+        );
+        if let Some(tm) = &self.terminal_manager {
+            let _ = tm.close_by_task(base, task_id);
+        }
     }
 }
 
@@ -163,6 +188,10 @@ pub fn json_response(data: impl Serialize, status: StatusCode) -> Response {
         .expect("valid json response")
 }
 
+pub fn ok_json(data: impl Serialize) -> Response {
+    json_response(data, StatusCode::OK)
+}
+
 pub fn bytes_response(
     bytes: Vec<u8>,
     status: StatusCode,
@@ -200,9 +229,7 @@ pub fn parse_json_body(raw: &[u8]) -> MangosteenResult<Value> {
     if raw.is_empty() || raw.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(json!({}));
     }
-    serde_json::from_slice(raw).map_err(|_| {
-        MangosteenError::new(MangosteenErrorCode::InvalidInput, "请求体不是合法的 JSON")
-    })
+    serde_json::from_slice(raw).map_err(|_| MangosteenError::invalid_input("请求体不是合法的 JSON"))
 }
 
 pub fn read_string_array(raw: Option<&Value>, max: usize) -> Vec<String> {

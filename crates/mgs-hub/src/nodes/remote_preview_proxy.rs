@@ -4,6 +4,7 @@
 //! Mirrors `src/hub/nodes/remote_preview_proxy.ts` with 100% security, origin-isolation,
 //! cookie/auth-stripping, and RFC 6455 WebSocket subprotocol/close-code parity.
 
+use mgs_protocol::MutexExt;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -14,7 +15,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -296,7 +297,7 @@ impl RemotePreviewProxyManager {
         let key = Self::make_key(&input.node_id, &input.local_project_id, &input.task_id);
         let url_host = resolve_proxy_host(&self.bind_host, input.request_host_header.as_deref());
 
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock_or_recover();
         if let Some(existing) = entries.get(&key)
             && existing.remote_port == input.remote_port
         {
@@ -311,32 +312,22 @@ impl RemotePreviewProxyManager {
 
         let bind_addr = format_bind_addr(&self.bind_host, 0);
         let std_listener = StdTcpListener::bind(&bind_addr).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("绑定远端预览代理端口失败 ({bind_addr}): {err}"),
-            )
+            MangosteenError::execution_failed(format!(
+                "绑定远端预览代理端口失败 ({bind_addr}): {err}"
+            ))
         })?;
         std_listener.set_nonblocking(true).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("设置预览代理非阻塞模式失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("设置预览代理非阻塞模式失败: {err}"))
         })?;
         let local_port = std_listener
             .local_addr()
             .map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("读取预览代理端口失败: {err}"),
-                )
+                MangosteenError::execution_failed(format!("读取预览代理端口失败: {err}"))
             })?
             .port();
 
         let tokio_listener = TcpListener::from_std(std_listener).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("初始化预览代理异步监听器失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("初始化预览代理异步监听器失败: {err}"))
         })?;
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -436,7 +427,7 @@ impl RemotePreviewProxyManager {
     pub fn close_for_task(&self, node_id: &str, local_project_id: &str, task_id: &str) {
         let key = Self::make_key(node_id, local_project_id, task_id);
         let entry = {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = self.entries.lock_or_recover();
             entries.remove(&key)
         };
         if let Some(entry) = entry {
@@ -446,7 +437,7 @@ impl RemotePreviewProxyManager {
 
     pub fn close_for_node_task(&self, node_id: &str, task_id: &str) {
         let removed: Vec<RemotePreviewProxyEntry> = {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = self.entries.lock_or_recover();
             let keys: Vec<String> = entries
                 .iter()
                 .filter(|(_, e)| e.node_id == node_id && e.task_id == task_id)
@@ -463,7 +454,7 @@ impl RemotePreviewProxyManager {
 
     pub fn close_for_node(&self, node_id: &str) {
         let removed: Vec<RemotePreviewProxyEntry> = {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = self.entries.lock_or_recover();
             let keys: Vec<String> = entries
                 .iter()
                 .filter(|(_, e)| e.node_id == node_id)
@@ -480,7 +471,7 @@ impl RemotePreviewProxyManager {
 
     pub fn stop_all(&self) {
         let removed: Vec<RemotePreviewProxyEntry> = {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = self.entries.lock_or_recover();
             entries.drain().map(|(_, e)| e).collect()
         };
         for entry in removed {
@@ -1018,7 +1009,7 @@ async fn handle_ws_upgrade(
     let on_open = {
         let slot = Arc::clone(&open_tx_slot);
         Arc::new(move |proto: Option<String>| {
-            if let Some(tx) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(tx) = slot.lock_or_recover().take() {
                 let _ = tx.send(Ok(proto));
             }
         })
@@ -1027,7 +1018,7 @@ async fn handle_ws_upgrade(
         let slot = Arc::clone(&open_tx_slot);
         let tx = ev_tx.clone();
         Arc::new(move |text: String| {
-            if let Some(otx) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(otx) = slot.lock_or_recover().take() {
                 let _ = otx.send(Ok(None));
             }
             let _ = tx.send(WsBridgeEvent::Text(text));
@@ -1037,7 +1028,7 @@ async fn handle_ws_upgrade(
         let slot = Arc::clone(&open_tx_slot);
         let tx = ev_tx.clone();
         Arc::new(move |bytes: Vec<u8>| {
-            if let Some(otx) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(otx) = slot.lock_or_recover().take() {
                 let _ = otx.send(Ok(None));
             }
             let _ = tx.send(WsBridgeEvent::Binary(bytes));
@@ -1047,7 +1038,7 @@ async fn handle_ws_upgrade(
         let slot = Arc::clone(&open_tx_slot);
         let tx = ev_tx.clone();
         Arc::new(move |code: Option<u16>, reason: Option<String>| {
-            if let Some(otx) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(otx) = slot.lock_or_recover().take() {
                 let msg = reason
                     .filter(|r| !r.is_empty())
                     .unwrap_or_else(|| "远端预览 WebSocket 连接失败".to_string());

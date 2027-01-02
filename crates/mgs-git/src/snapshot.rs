@@ -3,13 +3,14 @@
 //!
 //! Mirrors `src/core/git/snapshot.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-use mgs_protocol::{BaselineSnapshot, MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{BaselineSnapshot, MangosteenError, MangosteenResult};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
@@ -232,10 +233,9 @@ async fn build_temp_index_tree_oid(
         Ok(d) => d,
         Err(e) => {
             if opts.strict {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("创建临时索引目录失败: {e}"),
-                ));
+                return Err(MangosteenError::execution_failed(format!(
+                    "创建临时索引目录失败: {e}"
+                )));
             }
             return Ok(None);
         }
@@ -258,8 +258,7 @@ async fn build_temp_index_tree_oid(
         .await;
         if !matches!(read_res, Ok(ref r) if r.code == 0) {
             if opts.strict {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
+                return Err(MangosteenError::execution_failed(
                     "初始化临时 Git 索引失败，已中止快照以防数据丢失",
                 ));
             }
@@ -303,10 +302,9 @@ async fn build_temp_index_tree_oid(
                         .await;
                         if !matches!(force_res, Ok(ref r) if r.code == 0) {
                             if opts.strict {
-                                return Err(MangosteenError::new(
-                                    MangosteenErrorCode::ExecutionFailed,
-                                    format!("无法快照工作区文件 {p}，已中止回退以防数据丢失"),
-                                ));
+                                return Err(MangosteenError::execution_failed(format!(
+                                    "无法快照工作区文件 {p}，已中止回退以防数据丢失"
+                                )));
                             }
                             if !opts.strip_tracked_excluded_dirs.is_empty() {
                                 return Ok(None);
@@ -331,10 +329,9 @@ async fn build_temp_index_tree_oid(
                     .await;
                     if !matches!(rm_res, Ok(ref r) if r.code == 0) {
                         if opts.strict {
-                            return Err(MangosteenError::new(
-                                MangosteenErrorCode::ExecutionFailed,
-                                format!("无法快照已删除文件 {p}，已中止回退以防数据丢失"),
-                            ));
+                            return Err(MangosteenError::execution_failed(format!(
+                                "无法快照已删除文件 {p}，已中止回退以防数据丢失"
+                            )));
                         }
                         if !opts.strip_tracked_excluded_dirs.is_empty() {
                             return Ok(None);
@@ -407,16 +404,14 @@ async fn compute_working_tree_content_tree_oid(
     if !head.is_empty() && unique_dirty_paths.is_empty() {
         let excl_cache_key = format!("{}\0{head}\0{excluded_key}", git_root.display());
         let cached = tracked_excluded_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .get(&excl_cache_key);
         let has_tracked_excluded = if let Some(val) = cached {
             Some(val)
         } else if let Some(val) = gix_fast::commit_has_excluded_dirs(git_root, head, &excluded_dirs)
         {
             tracked_excluded_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .set(excl_cache_key, val);
             Some(val)
         } else {
@@ -428,8 +423,7 @@ async fn compute_working_tree_content_tree_oid(
                 Ok(res) if res.code == 0 => {
                     let has_any = !res.stdout_lossy().trim().is_empty();
                     tracked_excluded_cache()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_or_recover()
                         .set(excl_cache_key, has_any);
                     Some(has_any)
                 }
@@ -463,10 +457,7 @@ async fn compute_working_tree_content_tree_oid(
     let dirty_cache_key = build_dirty_paths_content_key(git_root, &unique_dirty_paths)
         .map(|k| format!("{}\0{head}\0{excluded_key}\0{k}", git_root.display()));
     if let Some(ref key) = dirty_cache_key
-        && let Some(cached_oid) = dirty_tree_oid_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
+        && let Some(cached_oid) = dirty_tree_oid_cache().lock_or_recover().get(key)
     {
         return Some(cached_oid);
     }
@@ -486,8 +477,7 @@ async fn compute_working_tree_content_tree_oid(
 
     if let (Some(oid_str), Some(key)) = (&oid, dirty_cache_key) {
         dirty_tree_oid_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .set(key, oid_str.clone());
     }
     oid
@@ -641,9 +631,7 @@ pub async fn observe_git_snapshot_with_entries(
     }
 
     let (tx_opt, mut rx) = {
-        let mut guard = in_flight_snapshots()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = in_flight_snapshots().lock_or_recover();
         if let Some(existing) = guard.get(&base) {
             (None, existing.clone())
         } else {
@@ -657,10 +645,7 @@ pub async fn observe_git_snapshot_with_entries(
         let result = compute_git_snapshot_uncached(&base).await;
         let shared = Arc::new(result.clone());
         let _ = tx.send(Some(shared));
-        in_flight_snapshots()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&base);
+        in_flight_snapshots().lock_or_recover().remove(&base);
         return Ok(result);
     }
 
@@ -725,8 +710,7 @@ pub async fn capture_working_tree_tree_oid(
 
     let status_ok = matches!(status_res, Ok(ref r) if r.code == 0);
     if opts.strict && !status_ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
+        return Err(MangosteenError::execution_failed(
             "无法读取工作区状态，已中止快照以防数据丢失",
         ));
     }
@@ -770,10 +754,7 @@ pub async fn capture_working_tree_tree_oid(
     };
 
     if let Some(ref key) = wip_cache_key {
-        let cached = wip_commit_oid_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key);
+        let cached = wip_commit_oid_cache().lock_or_recover().get(key);
         if let Some(cached_commit) = cached {
             let spec = format!("{cached_commit}^{{commit}}");
             if matches!(
@@ -782,10 +763,7 @@ pub async fn capture_working_tree_tree_oid(
             ) {
                 return Ok(cached_commit);
             }
-            wip_commit_oid_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(key);
+            wip_commit_oid_cache().lock_or_recover().remove(key);
         }
     }
 
@@ -837,8 +815,7 @@ pub async fn capture_working_tree_tree_oid(
             if is_valid_oid(&commit_oid) {
                 if let Some(key) = wip_cache_key {
                     wip_commit_oid_cache()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_or_recover()
                         .set(key, commit_oid.clone());
                 }
                 return Ok(commit_oid);
@@ -847,8 +824,7 @@ pub async fn capture_working_tree_tree_oid(
     }
 
     if opts.strict {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
+        return Err(MangosteenError::execution_failed(
             "生成工作区快照提交对象失败，已中止回退以防数据丢失",
         ));
     }

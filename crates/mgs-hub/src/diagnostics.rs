@@ -9,7 +9,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{SecondsFormat, Utc};
 use mgs_core::engine::{
@@ -21,8 +20,8 @@ use mgs_core::fs::{
 };
 use mgs_core::general_workspace::general_workspace_root_in_hub;
 use mgs_protocol::{
-    GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME, MangosteenError, MangosteenErrorCode,
-    MangosteenResult, RunStatus, TaskStatus,
+    GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME, MangosteenError, MangosteenResult, RunStatus,
+    TaskStatus,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -376,12 +375,7 @@ pub struct CollectDiagnosticsOptions {
     pub version: Option<String>,
 }
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 fn current_node_platform() -> &'static str {
     if cfg!(windows) {
@@ -895,29 +889,19 @@ pub async fn write_diagnostics_bundle(
             .join(format!("mangosteen-diagnose-{stamp}.json")),
     };
 
-    let mut serialized = serde_json::to_string_pretty(&bundle).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("序列化诊断报告失败: {err}"),
-        )
-    })?;
+    let mut serialized = serde_json::to_string_pretty(&bundle)
+        .map_err(|err| MangosteenError::execution_failed(format!("序列化诊断报告失败: {err}")))?;
     serialized.push('\n');
 
     if target_path.to_string_lossy().ends_with(".gz") {
         let gz = gzip_encode_stored(serialized.as_bytes());
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("创建诊断目录失败: {err}"),
-                )
+                MangosteenError::execution_failed(format!("创建诊断目录失败: {err}"))
             })?;
         }
         fs::write(&target_path, &gz).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("写入诊断压缩包失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("写入诊断压缩包失败: {err}"))
         })?;
         return Ok(WrittenDiagnosticsBundle {
             path: target_path,

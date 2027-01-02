@@ -6,10 +6,11 @@
 //!
 //! Mirrors `src/server/mobile/mobile_relay_client.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -75,8 +76,7 @@ impl MobileConnectionSink for RelayVirtualSink {
 
     fn close(&self, code: Option<u16>, reason: Option<&str>) {
         self.virtual_to_local
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .remove(&self.remote_sid);
         let mut frame = json!({
             "type": "session_close",
@@ -115,12 +115,7 @@ pub struct MobileRelayClient {
     virtual_to_local: Arc<Mutex<HashMap<String, String>>>,
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 impl MobileRelayClient {
     pub fn new(opts: MobileRelayClientOptions) -> Arc<Self> {
@@ -148,7 +143,7 @@ impl MobileRelayClient {
     }
 
     pub fn get_status(&self) -> MobileRelayStatusSnapshot {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock_or_recover();
         MobileRelayStatusSnapshot {
             status: st.status,
             mailbox_id: self.mailbox_id.clone(),
@@ -159,7 +154,7 @@ impl MobileRelayClient {
 
     fn set_status(&self, next: MobileRelayClientStatus, detail: Option<String>) {
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             st.status = next;
             st.last_error = detail.clone();
         }
@@ -171,8 +166,7 @@ impl MobileRelayClient {
     fn close_all_virtual_sessions(&self) {
         let drained: Vec<String> = self
             .virtual_to_local
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .drain()
             .map(|(_, v)| v)
             .collect();
@@ -217,21 +211,12 @@ impl MobileRelayClient {
         let handle = tokio::spawn(async move {
             client.run_loop().await;
         });
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .task_abort = Some(handle.abort_handle());
+        self.state.lock_or_recover().task_abort = Some(handle.abort_handle());
     }
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        if let Some(abort) = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .task_abort
-            .take()
-        {
+        if let Some(abort) = self.state.lock_or_recover().task_abort.take() {
             abort.abort();
         }
         self.close_all_virtual_sessions();
@@ -241,12 +226,7 @@ impl MobileRelayClient {
     async fn run_loop(self: Arc<Self>) {
         let mut attempt: u32 = 0;
         while !self.stopped.load(Ordering::SeqCst) {
-            let prev_err = self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .last_error
-                .clone();
+            let prev_err = self.state.lock_or_recover().last_error.clone();
             self.set_status(
                 if attempt == 0 {
                     MobileRelayClientStatus::Connecting
@@ -388,8 +368,7 @@ impl MobileRelayClient {
                     });
                     let local_id = self.channel_manager.open_session(sink);
                     self.virtual_to_local
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_or_recover()
                         .insert(remote_sid.to_string(), local_id);
                 }
             }
@@ -400,8 +379,7 @@ impl MobileRelayClient {
                 ) {
                     let local_id = self
                         .virtual_to_local
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_or_recover()
                         .get(remote_sid)
                         .cloned();
                     if let Some(local_id) = local_id
@@ -416,11 +394,7 @@ impl MobileRelayClient {
             }
             "session_close" => {
                 if let Some(remote_sid) = frame.get("sessionId").and_then(Value::as_str) {
-                    let local_id = self
-                        .virtual_to_local
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(remote_sid);
+                    let local_id = self.virtual_to_local.lock_or_recover().remove(remote_sid);
                     if let Some(local_id) = local_id {
                         self.channel_manager.close_session(&local_id);
                     }

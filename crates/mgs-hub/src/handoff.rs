@@ -8,7 +8,6 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_core::code_lock::{CodeRootLockMode, CodeRootLockOwner, with_code_root_lock};
 use mgs_core::engine::{
@@ -45,12 +44,7 @@ use crate::context_brief::{
 
 pub const MAX_USER_HANDOFF_BRIEF_BYTES: usize = 16_000;
 
-fn now_millis_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis_i64;
 
 pub type BoxHandoffFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type BoxExclusiveTaskOp =
@@ -368,8 +362,7 @@ pub async fn create_handed_off_task(
                         rev_parse_commit(&src_root_clone, "HEAD")
                             .await
                             .ok_or_else(|| {
-                                MangosteenError::new(
-                                    MangosteenErrorCode::ExecutionFailed,
+                                MangosteenError::execution_failed(
                                     "无法读取源工作区 HEAD，无法携带当前改动",
                                 )
                             })?;
@@ -686,15 +679,12 @@ pub async fn create_handed_off_task(
                             }),
                         )
                         .await?;
-                    slot.lock().ok().and_then(|mut g| g.take()).ok_or_else(|| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            "记录任务交接链接失败",
-                        )
-                    })
+                    slot.lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                        .ok_or_else(|| MangosteenError::execution_failed("记录任务交接链接失败"))
                 } else if deps.executor.is_task_busy(&base, &source_task.id) {
-                    Err(MangosteenError::new(
-                        MangosteenErrorCode::AlreadyRunning,
+                    Err(MangosteenError::already_running(
                         "源任务正在运行，交接后将保持打开",
                     ))
                 } else {

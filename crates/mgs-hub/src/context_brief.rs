@@ -83,7 +83,7 @@ pub(crate) fn slice_chars_tail(s: &str, max_chars: usize) -> &str {
     }
 }
 
-fn split_crlf_lines(text: &str) -> Vec<&str> {
+pub(crate) fn split_crlf_lines(text: &str) -> Vec<&str> {
     text.split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect()
@@ -158,7 +158,7 @@ fn mode_wire_str(mode: TaskInteractionMode) -> &'static str {
     }
 }
 
-fn verdict_wire_str(verdict: ReviewVerdict) -> &'static str {
+pub(crate) fn verdict_wire_str(verdict: ReviewVerdict) -> &'static str {
     match verdict {
         ReviewVerdict::Pass => "pass",
         ReviewVerdict::Concern => "concern",
@@ -166,7 +166,7 @@ fn verdict_wire_str(verdict: ReviewVerdict) -> &'static str {
     }
 }
 
-fn severity_wire_str(sev: mgs_protocol::ReviewFindingSeverity) -> &'static str {
+pub(crate) fn severity_wire_str(sev: mgs_protocol::ReviewFindingSeverity) -> &'static str {
     match sev {
         mgs_protocol::ReviewFindingSeverity::High => "high",
         mgs_protocol::ReviewFindingSeverity::Medium => "medium",

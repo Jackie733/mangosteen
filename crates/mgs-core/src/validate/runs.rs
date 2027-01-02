@@ -56,10 +56,7 @@ pub fn is_finite_non_neg(v: &Value) -> bool {
 
 fn validate_run_token_usage(raw: &Value) -> MangosteenResult<()> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "agentRun.usage 必须是对象",
-        ));
+        return Err(MangosteenError::corrupt_record("agentRun.usage 必须是对象"));
     };
     assert_safe_extension_keys(
         obj,
@@ -77,10 +74,7 @@ fn validate_run_token_usage(raw: &Value) -> MangosteenResult<()> {
         "totalTokens",
     ] {
         if !obj.get(field).is_some_and(|v| is_safe_int(v, 0)) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "agentRun.usage 数值损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("agentRun.usage 数值损坏"));
         }
     }
     Ok(())
@@ -88,10 +82,7 @@ fn validate_run_token_usage(raw: &Value) -> MangosteenResult<()> {
 
 fn validate_run_cost_summary(raw: &Value) -> MangosteenResult<()> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "agentRun.cost 必须是对象",
-        ));
+        return Err(MangosteenError::corrupt_record("agentRun.cost 必须是对象"));
     };
     assert_safe_extension_keys(
         obj,
@@ -114,8 +105,7 @@ fn validate_run_cost_summary(raw: &Value) -> MangosteenResult<()> {
             .is_some_and(|v| is_safe_text(v, 128, false))
         && obj.get("currency").and_then(Value::as_str) == Some("USD");
     if !ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "agentRun.cost 数值或枚举损坏",
         ));
     }
@@ -124,10 +114,7 @@ fn validate_run_cost_summary(raw: &Value) -> MangosteenResult<()> {
 
 pub fn validate_agent_run_record(raw: &Value) -> MangosteenResult<AgentRunRecord> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "agentRun 记录必须是对象",
-        ));
+        return Err(MangosteenError::corrupt_record("agentRun 记录必须是对象"));
     };
     assert_safe_extension_keys(obj, "agentRun", MangosteenErrorCode::CorruptRecord, 128)?;
 
@@ -189,10 +176,7 @@ pub fn validate_agent_run_record(raw: &Value) -> MangosteenResult<AgentRunRecord
             true
         })();
         if !valid_input {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "审查输入记录损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("审查输入记录损坏"));
         }
         if let Some(iobj) = inp.as_object() {
             assert_safe_extension_keys(
@@ -228,10 +212,7 @@ pub fn validate_agent_run_record(raw: &Value) -> MangosteenResult<AgentRunRecord
                         .is_some_and(|s| SHA256_RE.is_match(s))
             });
         if !valid_retry {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "审查重试记录损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("审查重试记录损坏"));
         }
         if let Some(robj) = ret.as_object() {
             assert_safe_extension_keys(
@@ -346,10 +327,7 @@ pub fn validate_agent_run_record(raw: &Value) -> MangosteenResult<AgentRunRecord
         });
 
     if !core_ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "agentRun 记录损坏",
-        ));
+        return Err(MangosteenError::corrupt_record("agentRun 记录损坏"));
     }
 
     if let Some(usage) = obj.get("usage") {
@@ -360,15 +338,14 @@ pub fn validate_agent_run_record(raw: &Value) -> MangosteenResult<AgentRunRecord
     }
 
     serde_json::from_value(raw.clone())
-        .map_err(|_| MangosteenError::new(MangosteenErrorCode::CorruptRecord, "agentRun 记录损坏"))
+        .map_err(|_| MangosteenError::corrupt_record("agentRun 记录损坏"))
 }
 
 pub fn validate_provider_sessions(
     raw: &Value,
 ) -> MangosteenResult<BTreeMap<String, ProviderSessionCursor>> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "providerSessions 必须是对象",
         ));
     };
@@ -382,10 +359,9 @@ pub fn validate_provider_sessions(
     let mut out = BTreeMap::new();
     for (key, entry) in obj {
         let Some(eobj) = entry.as_object() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("providerSessions[{key}] 必须是对象"),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "providerSessions[{key}] 必须是对象"
+            )));
         };
         assert_safe_extension_keys(
             eobj,
@@ -429,17 +405,13 @@ pub fn validate_provider_sessions(
                 .is_none_or(|v| v.as_str().is_some_and(|s| SHA256_RE.is_match(s)))
             && opt_nullable_text("lastSyncedMcpSignature", 128);
         if !valid {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("providerSessions[{key}] 字段损坏"),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "providerSessions[{key}] 字段损坏"
+            )));
         }
         let parsed: ProviderSessionCursor =
             serde_json::from_value(entry.clone()).map_err(|_| {
-                MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
-                    format!("providerSessions[{key}] 字段损坏"),
-                )
+                MangosteenError::corrupt_record(format!("providerSessions[{key}] 字段损坏"))
             })?;
         out.insert(key.clone(), parsed);
     }

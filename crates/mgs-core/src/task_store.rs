@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_protocol::{
     MANGOSTEEN_DIR, MAX_PLAN_BYTES, MAX_TASK_BYTES, MangosteenError, MangosteenErrorCode,
@@ -187,10 +186,7 @@ pub fn write_project_meta(
     meta: &ProjectMetadata,
 ) -> MangosteenResult<ProjectMetadata> {
     let raw = serde_json::to_value(meta).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("project.json 序列化失败: {err}"),
-        )
+        MangosteenError::corrupt_record(format!("project.json 序列化失败: {err}"))
     })?;
     let validated = validate_project_metadata(&raw)?;
     let path = project_meta_path(root)?;
@@ -932,21 +928,13 @@ fn serialize_task_state_within_limit(state: &TaskState) -> Option<String> {
 
 fn serialize_task_state_or_throw(state: &TaskState) -> MangosteenResult<String> {
     serialize_task_state_within_limit(state).ok_or_else(|| {
-        MangosteenError::new(
-            MangosteenErrorCode::PayloadTooLarge,
-            format!(
-                "task.json 序列化后超过上限（{MAX_TASK_BYTES} 字节），已拒绝写入以保留原记录可读"
-            ),
-        )
+        MangosteenError::payload_too_large(format!(
+            "task.json 序列化后超过上限（{MAX_TASK_BYTES} 字节），已拒绝写入以保留原记录可读"
+        ))
     })
 }
 
-fn now_millis_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis_i64;
 
 pub async fn create_task_record(
     root: &Path,
@@ -960,22 +948,15 @@ pub async fn create_task_record(
     with_project_write_lock(&base, move || async move {
         let base = base_for_closure;
         let raw = serde_json::to_value(&state_clone).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("task.json 序列化失败: {err}"),
-            )
+            MangosteenError::corrupt_record(format!("task.json 序列化失败: {err}"))
         })?;
         let validated = validate_task_state(&raw)?;
         let serialized = serialize_task_state_or_throw(&validated)?;
         if let Some(plan) = plan_clone.as_deref() {
             validate_markdown_content(plan, MarkdownKind::Plan, true)?;
         }
-        fs::create_dir_all(task_dir(&base, &validated.id)?).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建任务目录失败: {err}"),
-            )
-        })?;
+        fs::create_dir_all(task_dir(&base, &validated.id)?)
+            .map_err(|err| MangosteenError::execution_failed(format!("创建任务目录失败: {err}")))?;
         atomic_write_file(
             &task_json_path(&base, &validated.id)?,
             &serialized,
@@ -1069,10 +1050,7 @@ where
             now.max(candidate.updated_at)
         };
         let raw = serde_json::to_value(&candidate).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("task.json 序列化失败: {err}"),
-            )
+            MangosteenError::corrupt_record(format!("task.json 序列化失败: {err}"))
         })?;
         let next = validate_task_state(&raw)?;
         let serialized = serialize_task_state_or_throw(&next)?;

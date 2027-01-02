@@ -59,17 +59,7 @@ static CLEAN_LABEL_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub fn parse_reasoning_effort(raw: &str) -> Option<ReasoningEffort> {
-    match raw {
-        "minimal" => Some(ReasoningEffort::Minimal),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::Xhigh),
-        "max" => Some(ReasoningEffort::Max),
-        "ultra" => Some(ReasoningEffort::Ultra),
-        "auto" => Some(ReasoningEffort::Auto),
-        _ => None,
-    }
+    ReasoningEffort::parse_exact(raw)
 }
 
 pub fn is_reasoning_effort(v: &str) -> bool {
@@ -177,6 +167,24 @@ pub struct InferredEffortSpec {
     pub effort_locked: Option<bool>,
 }
 
+impl InferredEffortSpec {
+    fn none() -> Self {
+        Self {
+            supported_efforts: Vec::new(),
+            default_effort: None,
+            effort_locked: None,
+        }
+    }
+
+    fn of(supported: &[ReasoningEffort], default: ReasoningEffort) -> Self {
+        Self {
+            supported_efforts: supported.to_vec(),
+            default_effort: Some(default),
+            effort_locked: None,
+        }
+    }
+}
+
 /// Infers vendor/model-family reasoning effort tiers for models without explicit CLI capability metadata.
 pub fn infer_vendor_model_effort_spec(
     model_id: &str,
@@ -243,215 +251,86 @@ pub fn infer_vendor_model_effort_spec(
         });
     }
 
+    use ReasoningEffort as E;
+    const LOW_MED_HIGH: &[E] = &[E::Low, E::Medium, E::High];
+    const MIN_TO_HIGH: &[E] = &[E::Minimal, E::Low, E::Medium, E::High];
+    const LOW_TO_XHIGH: &[E] = &[E::Low, E::Medium, E::High, E::Xhigh];
+
     let lower = bare.to_ascii_lowercase();
 
     if CLAUDE_PREFIX_RE.is_match(&lower) {
         if CLAUDE_3_LEGACY_RE.is_match(&lower) {
-            return Some(InferredEffortSpec {
-                supported_efforts: Vec::new(),
-                default_effort: None,
-                effort_locked: None,
-            });
+            return Some(InferredEffortSpec::none());
         }
         if CLAUDE_OPUS_NEW_RE.is_match(&lower) {
-            return Some(InferredEffortSpec {
-                supported_efforts: vec![
-                    ReasoningEffort::Low,
-                    ReasoningEffort::Medium,
-                    ReasoningEffort::High,
-                    ReasoningEffort::Xhigh,
-                    ReasoningEffort::Max,
-                ],
-                default_effort: Some(ReasoningEffort::High),
-                effort_locked: None,
-            });
+            return Some(InferredEffortSpec::of(
+                &[E::Low, E::Medium, E::High, E::Xhigh, E::Max],
+                E::High,
+            ));
         }
         if lower.starts_with("claude-haiku-") {
-            return Some(InferredEffortSpec {
-                supported_efforts: vec![
-                    ReasoningEffort::Low,
-                    ReasoningEffort::Medium,
-                    ReasoningEffort::High,
-                ],
-                default_effort: Some(ReasoningEffort::Medium),
-                effort_locked: None,
-            });
+            return Some(InferredEffortSpec::of(LOW_MED_HIGH, E::Medium));
         }
-        return Some(InferredEffortSpec {
-            supported_efforts: vec![
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-                ReasoningEffort::Max,
-            ],
-            default_effort: Some(ReasoningEffort::Medium),
-            effort_locked: None,
-        });
+        return Some(InferredEffortSpec::of(
+            &[E::Low, E::Medium, E::High, E::Max],
+            E::Medium,
+        ));
     }
 
     if GPT_PREFIX_RE.is_match(&lower) {
         if GPT_LEGACY_RE.is_match(&lower) {
-            return Some(InferredEffortSpec {
-                supported_efforts: Vec::new(),
-                default_effort: None,
-                effort_locked: None,
-            });
+            return Some(InferredEffortSpec::none());
         }
         if O_SERIES_RE.is_match(&lower) {
-            return Some(InferredEffortSpec {
-                supported_efforts: vec![
-                    ReasoningEffort::Low,
-                    ReasoningEffort::Medium,
-                    ReasoningEffort::High,
-                ],
-                default_effort: Some(ReasoningEffort::Medium),
-                effort_locked: None,
-            });
+            return Some(InferredEffortSpec::of(LOW_MED_HIGH, E::Medium));
         }
         if GPT_FRONTIER_RE.is_match(&lower) {
-            return Some(InferredEffortSpec {
-                supported_efforts: vec![
-                    ReasoningEffort::Low,
-                    ReasoningEffort::Medium,
-                    ReasoningEffort::High,
-                    ReasoningEffort::Xhigh,
-                ],
-                default_effort: Some(ReasoningEffort::Medium),
-                effort_locked: None,
-            });
+            return Some(InferredEffortSpec::of(LOW_TO_XHIGH, E::Medium));
         }
-        return Some(InferredEffortSpec {
-            supported_efforts: vec![
-                ReasoningEffort::Minimal,
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-            ],
-            default_effort: Some(ReasoningEffort::Medium),
-            effort_locked: None,
-        });
+        return Some(InferredEffortSpec::of(MIN_TO_HIGH, E::Medium));
     }
 
     if GEMINI_PREFIX_RE.is_match(&lower) {
-        if GEMINI_LEGACY_RE.is_match(&lower) && !lower.contains("thinking") {
-            return Some(InferredEffortSpec {
-                supported_efforts: Vec::new(),
-                default_effort: None,
-                effort_locked: None,
-            });
-        }
-        if lower.contains("orchestrator") {
-            return Some(InferredEffortSpec {
-                supported_efforts: Vec::new(),
-                default_effort: None,
-                effort_locked: None,
-            });
+        if (GEMINI_LEGACY_RE.is_match(&lower) && !lower.contains("thinking"))
+            || lower.contains("orchestrator")
+        {
+            return Some(InferredEffortSpec::none());
         }
         if lower.contains("hydrogen") || lower.contains("ultra") {
-            return Some(InferredEffortSpec {
-                supported_efforts: vec![
-                    ReasoningEffort::Low,
-                    ReasoningEffort::Medium,
-                    ReasoningEffort::High,
-                    ReasoningEffort::Xhigh,
-                ],
-                default_effort: Some(ReasoningEffort::High),
-                effort_locked: None,
-            });
+            return Some(InferredEffortSpec::of(LOW_TO_XHIGH, E::High));
         }
         if lower.contains("flash") {
-            return Some(InferredEffortSpec {
-                supported_efforts: vec![
-                    ReasoningEffort::Minimal,
-                    ReasoningEffort::Low,
-                    ReasoningEffort::Medium,
-                    ReasoningEffort::High,
-                ],
-                default_effort: Some(ReasoningEffort::Medium),
-                effort_locked: None,
-            });
+            return Some(InferredEffortSpec::of(MIN_TO_HIGH, E::Medium));
         }
-        return Some(InferredEffortSpec {
-            supported_efforts: vec![
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-            ],
-            default_effort: Some(ReasoningEffort::Medium),
-            effort_locked: None,
-        });
+        return Some(InferredEffortSpec::of(LOW_MED_HIGH, E::Medium));
     }
 
     if DEEPSEEK_PREFIX_RE.is_match(&lower) {
         if DEEPSEEK_REASONER_RE.is_match(&lower) {
-            return Some(InferredEffortSpec {
-                supported_efforts: vec![
-                    ReasoningEffort::Low,
-                    ReasoningEffort::Medium,
-                    ReasoningEffort::High,
-                ],
-                default_effort: Some(ReasoningEffort::High),
-                effort_locked: None,
-            });
+            return Some(InferredEffortSpec::of(LOW_MED_HIGH, E::High));
         }
         if let Some(caps) = DEEPSEEK_NON_REASONER_RE.captures(&lower) {
             let after_sep = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             if !after_sep.starts_with("reasoner") {
-                return Some(InferredEffortSpec {
-                    supported_efforts: Vec::new(),
-                    default_effort: None,
-                    effort_locked: None,
-                });
+                return Some(InferredEffortSpec::none());
             }
         }
-        return Some(InferredEffortSpec {
-            supported_efforts: vec![
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-            ],
-            default_effort: Some(ReasoningEffort::Medium),
-            effort_locked: None,
-        });
+        return Some(InferredEffortSpec::of(LOW_MED_HIGH, E::Medium));
     }
 
     if QWEN_PREFIX_RE.is_match(&lower) {
         if QWEN_LEGACY_RE.is_match(&lower) {
-            return Some(InferredEffortSpec {
-                supported_efforts: Vec::new(),
-                default_effort: None,
-                effort_locked: None,
-            });
+            return Some(InferredEffortSpec::none());
         }
-        return Some(InferredEffortSpec {
-            supported_efforts: vec![
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-            ],
-            default_effort: Some(ReasoningEffort::Medium),
-            effort_locked: None,
-        });
+        return Some(InferredEffortSpec::of(LOW_MED_HIGH, E::Medium));
     }
 
     if OTHER_REASONING_RE.is_match(&lower) {
-        return Some(InferredEffortSpec {
-            supported_efforts: vec![
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-            ],
-            default_effort: Some(ReasoningEffort::Medium),
-            effort_locked: None,
-        });
+        return Some(InferredEffortSpec::of(LOW_MED_HIGH, E::Medium));
     }
 
     if OLD_OPEN_RE.is_match(&lower) {
-        return Some(InferredEffortSpec {
-            supported_efforts: Vec::new(),
-            default_effort: None,
-            effort_locked: None,
-        });
+        return Some(InferredEffortSpec::none());
     }
 
     None

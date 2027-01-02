@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -92,24 +92,18 @@ pub fn node_export_lock_path(hub_dir: Option<&Path>) -> PathBuf {
 }
 
 fn normalize_export_hub_url(raw: &str) -> MangosteenResult<String> {
-    let parsed = Url::parse(raw.trim()).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效的共享目标 Hub 地址: {raw}"),
-        )
-    })?;
+    let parsed = Url::parse(raw.trim())
+        .map_err(|_| MangosteenError::invalid_input(format!("无效的共享目标 Hub 地址: {raw}")))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("共享目标 Hub 地址必须以 http:// 或 https:// 开头: {raw}"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "共享目标 Hub 地址必须以 http:// 或 https:// 开头: {raw}"
+        )));
     }
     let origin = parsed.origin().ascii_serialization();
     if origin == "null" {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效的共享目标 Hub 地址: {raw}"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "无效的共享目标 Hub 地址: {raw}"
+        )));
     }
     Ok(origin)
 }
@@ -117,12 +111,9 @@ fn normalize_export_hub_url(raw: &str) -> MangosteenResult<String> {
 fn normalize_export_node_id(raw: &str) -> MangosteenResult<String> {
     let cleaned = raw.trim().to_ascii_lowercase();
     if cleaned.is_empty() || cleaned == LOCAL_NODE_ID || !NODE_ID_RE.is_match(&cleaned) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!(
-                "共享节点 ID 无效（需由小写字母、数字或连字符组成，长度 1-32，且不可为 local）: {raw}"
-            ),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "共享节点 ID 无效（需由小写字母、数字或连字符组成，长度 1-32，且不可为 local）: {raw}"
+        )));
     }
     Ok(cleaned)
 }
@@ -172,55 +163,49 @@ pub fn read_node_export_config(
         Ok(st) => st,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("无法读取节点共享授权配置: {}", file.display()),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "无法读取节点共享授权配置: {}",
+                file.display()
+            )));
         }
     };
     if stat.file_type().is_symlink() || !stat.is_file() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("拒绝读取非普通文件的节点共享授权配置: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "拒绝读取非普通文件的节点共享授权配置: {}",
+            file.display()
+        )));
     }
     let raw: Value = read_json_strict(&file, NODE_EXPORT_MAX_BYTES)?;
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点共享授权配置损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "节点共享授权配置损坏: {}",
+            file.display()
+        )));
     };
     if obj.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点共享授权配置损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "节点共享授权配置损坏: {}",
+            file.display()
+        )));
     }
     let Some(raw_hub_url) = obj.get("hubUrl").and_then(Value::as_str) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点共享授权配置损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "节点共享授权配置损坏: {}",
+            file.display()
+        )));
     };
     let Some(raw_node_id) = obj.get("nodeId").and_then(Value::as_str) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点共享授权配置损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "节点共享授权配置损坏: {}",
+            file.display()
+        )));
     };
 
     let hub_url = normalize_export_hub_url(raw_hub_url).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点共享授权配置字段无效: {}", file.display()),
-        )
+        MangosteenError::corrupt_record(format!("节点共享授权配置字段无效: {}", file.display()))
     })?;
     let node_id = normalize_export_node_id(raw_node_id).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点共享授权配置字段无效: {}", file.display()),
-        )
+        MangosteenError::corrupt_record(format!("节点共享授权配置字段无效: {}", file.display()))
     })?;
     Ok(Some(NodeExportConfig {
         schema_version: 1,
@@ -261,10 +246,7 @@ pub async fn write_node_export_config(
         NamedAdvisoryLockOptions::default(),
         move || async move {
             create_dir_all_with_mode(&dir, 0o700).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("创建 hubDir 目录失败: {err}"),
-                )
+                MangosteenError::execution_failed(format!("创建 hubDir 目录失败: {err}"))
             })?;
             atomic_write_json(
                 &node_export_config_path(Some(&dir)),
@@ -301,10 +283,9 @@ pub async fn remove_node_export_config(
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     Ok(RemoveNodeExportResult { removed: false })
                 }
-                Err(err) => Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("删除节点共享授权配置失败: {err}"),
-                )),
+                Err(err) => Err(MangosteenError::execution_failed(format!(
+                    "删除节点共享授权配置失败: {err}"
+                ))),
             }
         },
     )

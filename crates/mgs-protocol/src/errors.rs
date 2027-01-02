@@ -177,6 +177,45 @@ impl MangosteenError {
     }
 }
 
+macro_rules! define_error_ctors {
+    ($($fn_name:ident => $variant:ident),* $(,)?) => {
+        impl MangosteenError {
+            $(
+                pub fn $fn_name(message: impl Into<String>) -> Self {
+                    Self::new(MangosteenErrorCode::$variant, message)
+                }
+            )*
+        }
+    };
+}
+
+define_error_ctors!(
+    not_initialized => NotInitialized,
+    already_initialized => AlreadyInitialized,
+    invalid_path => InvalidPath,
+    symlink_not_allowed => SymlinkNotAllowed,
+    invalid_input => InvalidInput,
+    forbidden => Forbidden,
+    payload_too_large => PayloadTooLarge,
+    not_found => NotFound,
+    revision_conflict => RevisionConflict,
+    conflict => Conflict,
+    already_running => AlreadyRunning,
+    runtime_already_running => RuntimeAlreadyRunning,
+    invalid_transition => InvalidTransition,
+    approval_required => ApprovalRequired,
+    acceptance_gate_failed => AcceptanceGateFailed,
+    corrupt_record => CorruptRecord,
+    capability_unsupported => CapabilityUnsupported,
+    unsupported_schema => UnsupportedSchema,
+    schema_mismatch => SchemaMismatch,
+    lock_timeout => LockTimeout,
+    node_offline => NodeOffline,
+    node_unreachable => NodeUnreachable,
+    protocol_mismatch => ProtocolMismatch,
+    execution_failed => ExecutionFailed,
+);
+
 /// Standard HTTP / Mobile RPC error body envelope `{ "error": { ... } }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorEnvelope {

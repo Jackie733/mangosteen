@@ -5,16 +5,14 @@
 //! while providing native in-process `FeishuChannelManager`, `AutomationService`,
 //! `PreviewManager`, `TerminalManager`, and `ProjectWatchersController`.
 
+use mgs_protocol::MutexExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_client::transport::{LocalInProcessTransport, TransportError, TransportResult};
 use mgs_core::fs::canonical_root;
-use mgs_core::general_workspace::{
-    ensure_general_workspace_initialized_sync_in_hub, is_general_workspace_path_in_hub,
-};
+use mgs_core::general_workspace::ensure_general_workspace_initialized_sync_in_hub;
 use mgs_core::node_export::read_node_export_config;
 use mgs_core::runtime_lease::{
     RuntimeCapabilitiesOptions, build_runtime_capabilities, ensure_runtime_id,
@@ -30,35 +28,26 @@ use mgs_hub::channels::{
     ChannelWorkspace, FeishuChannelManager, FeishuChannelManagerOptions, FeishuManagerChannelDeps,
     ProjectsResolver,
 };
-use mgs_hub::executor::types::HubPreferences;
-use mgs_hub::executor::{HubExecutor, HubExecutorOptions};
+use mgs_hub::executor::HubExecutor;
 use mgs_hub::nodes::{LOCAL_NODE_ID, NodeExportStatus};
 use mgs_hub::pr_watcher::{PrWatcher, PrWatcherOptions};
-use mgs_hub::preview::{PreviewManager, PreviewManagerOptions};
-use mgs_hub::project_watchers::{ProjectWatchersController, create_project_watchers};
+use mgs_hub::preview::PreviewManager;
+use mgs_hub::project_watchers::ProjectWatchersController;
 use mgs_hub::registry::{
-    RegisterHubProjectOptions, find_hub_project_id_by_root_in_hub,
-    is_auto_registrable_project_root, read_hub_config_in_hub, register_hub_project_in_hub,
-    resolve_hub_dir,
+    RegisterHubProjectOptions, is_auto_registrable_project_root, read_hub_config_in_hub,
+    register_hub_project_in_hub, resolve_hub_dir,
 };
 use mgs_hub::terminal::TerminalManager;
-use mgs_protocol::{GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME};
-use mgs_server::event_bus::{RuntimeEventBus, RuntimeEventBusOptions, RuntimeEventSource};
+use mgs_protocol::{GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME, now_ms};
+use mgs_server::event_bus::RuntimeEventSource;
 use mgs_server::feishu_channel::{
     FeishuManagerServiceAdapter, HubChannelWorkspaceBackend, HubChannelWorkspaceBackendDeps,
 };
 use mgs_server::hub_api::{FeishuChannelService, HubApiDeps, HubApiHandler, RuntimeRole};
 use mgs_server::mobile::{MobileSubsystem, MobileSubsystemDeps};
-use mgs_server::project_api::{ProjectApiContext, ProjectApiDeps};
-use serde_json::{Value, json};
+use mgs_server::runtime_stack::{CoreHubComponents, CoreHubComponentsOptions};
+use serde_json::json;
 use uuid::Uuid;
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
 
 /// Configuration for booting the embedded zero-hop local Hub stack.
 #[derive(Clone)]
@@ -113,7 +102,7 @@ struct LocalHubInner {
 impl Drop for LocalHubInner {
     fn drop(&mut self) {
         self.shutdown_sync();
-        if let Some(rt) = self.hub_rt.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(rt) = self.hub_rt.lock_or_recover().take() {
             rt.shutdown_background();
         }
     }
@@ -124,12 +113,7 @@ impl LocalHubInner {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Some(unsub) = self
-            .unsub_executor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(unsub) = self.unsub_executor.lock_or_recover().take() {
             unsub();
         }
         self.feishu.stop();
@@ -172,21 +156,6 @@ impl LocalHubStack {
             automations: true,
         }));
 
-        let hub_dir_prefs = hub_dir.clone();
-        let executor = options.executor.unwrap_or_else(|| {
-            HubExecutor::new(HubExecutorOptions {
-                get_hub_preferences: Some(Arc::new(move || {
-                    let cfg = read_hub_config_in_hub(&hub_dir_prefs);
-                    HubPreferences {
-                        output_language: cfg.output_language,
-                        model_visibility: cfg.model_visibility,
-                        observability: cfg.observability,
-                    }
-                })),
-                ..Default::default()
-            })
-        });
-
         if is_auto_registrable_project_root(&default_root).unwrap_or(false) {
             let _ = register_hub_project_in_hub(
                 &hub_dir,
@@ -201,60 +170,27 @@ impl LocalHubStack {
             .map(|gw| gw.root)
             .unwrap_or_else(|_| hub_dir.join("general-workspace"));
 
-        let hub_dir_bus_pid = hub_dir.clone();
-        let hub_dir_bus_gen = hub_dir.clone();
-        let event_bus = RuntimeEventBus::new(RuntimeEventBusOptions {
-            resolve_project_id_by_root: Some(Arc::new(move |root| {
-                find_hub_project_id_by_root_in_hub(&hub_dir_bus_pid, root)
-            })),
-            is_general_workspace_root: Some(Arc::new(move |root| {
-                is_general_workspace_path_in_hub(&hub_dir_bus_gen, Path::new(root))
-            })),
-            ..Default::default()
+        let core = CoreHubComponents::build(CoreHubComponentsOptions {
+            hub_dir: hub_dir.clone(),
+            hub_mode: true,
+            executor: options.executor,
+            wire_hub_preferences: true,
+            preview_excluded_ports: None,
+            github_deps: None,
         });
-
-        let bus_for_broadcast = event_bus.clone();
-        let broadcast_ui: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |ev| {
-            bus_for_broadcast.publish(ev, RuntimeEventSource::Local);
-        });
-
-        let bus_for_watchers = event_bus.clone();
-        let watchers = Arc::new(create_project_watchers(
-            Arc::new(move |ev| {
-                if let Ok(val) = serde_json::to_value(&ev) {
-                    bus_for_watchers.publish(val, RuntimeEventSource::Local);
-                }
-            }),
-            None,
-        ));
-        let watchers_ensure = Arc::clone(&watchers);
-        let ensure_watcher_for: Arc<dyn Fn(&Path) + Send + Sync> = Arc::new(move |root| {
-            watchers_ensure.ensure_watcher_for(&root.to_string_lossy());
-        });
-        let watchers_close = Arc::clone(&watchers);
-        let close_watcher_for: Arc<dyn Fn(&Path) + Send + Sync> = Arc::new(move |root| {
-            watchers_close.close_watcher_for(&root.to_string_lossy());
-        });
-
-        let bus_for_preview = event_bus.clone();
-        let preview_manager = Arc::new(PreviewManager::new(PreviewManagerOptions {
-            on_change: Some(Arc::new(move |info| {
-                bus_for_preview.publish(
-                    json!({
-                        "type": "task.updated",
-                        "reason": "preview.updated",
-                        "root": info.project_root,
-                        "taskId": info.task_id,
-                        "previewState": info.state,
-                        "previewPort": info.port,
-                        "at": now_ms(),
-                    }),
-                    RuntimeEventSource::Local,
-                );
-            })),
-            ..Default::default()
-        }));
-        let terminal_manager = Arc::new(TerminalManager::new());
+        let unsub_executor = core.subscribe_executor_to_bus();
+        let CoreHubComponents {
+            executor,
+            event_bus,
+            broadcast_ui,
+            watchers,
+            ensure_watcher_for,
+            close_watcher_for,
+            preview_manager,
+            terminal_manager,
+            stop_project_previews,
+            project_api_ctx,
+        } = core;
 
         // Native in-process FeishuChannelManager (replaces legacy external Feishu daemon).
         let hub_dir_proj = hub_dir.clone();
@@ -376,10 +312,9 @@ impl LocalHubStack {
                         })
                         .await
                         .map_err(|e| {
-                            mgs_protocol::MangosteenError::new(
-                                mgs_protocol::MangosteenErrorCode::ExecutionFailed,
-                                format!("自动化查询任务异常: {e}"),
-                            )
+                            mgs_protocol::MangosteenError::execution_failed(format!(
+                                "自动化查询任务异常: {e}"
+                            ))
                         })??;
                         Ok(AutomationQueryResult {
                             report: out.report,
@@ -414,18 +349,6 @@ impl LocalHubStack {
             automations.start();
         }
 
-        let project_api_ctx = ProjectApiContext::new(ProjectApiDeps {
-            hub_dir: hub_dir.clone(),
-            executor: executor.clone(),
-            preview_manager: Arc::clone(&preview_manager),
-            terminal_manager: Some(Arc::clone(&terminal_manager)),
-            broadcast_ui: Arc::clone(&broadcast_ui),
-            ensure_watcher_for: Some(Arc::clone(&ensure_watcher_for)),
-            github_deps: None,
-        });
-
-        let pm_stop = Arc::clone(&preview_manager);
-        let tm_stop = Arc::clone(&terminal_manager);
         let hub_dir_export = hub_dir.clone();
         let get_node_export_status: Arc<dyn Fn() -> NodeExportStatus + Send + Sync> = Arc::new(
             move || match read_node_export_config(Some(&hub_dir_export)) {
@@ -486,10 +409,7 @@ impl LocalHubStack {
             broadcast_ui,
             ensure_watcher_for,
             close_watcher_for: Some(close_watcher_for),
-            stop_project_previews: Some(Arc::new(move |root| {
-                pm_stop.stop_project_previews(root);
-                let _ = tm_stop.close_by_project(root);
-            })),
+            stop_project_previews: Some(stop_project_previews),
             on_disable_remote_terminal: None,
         })
         .map_err(|e| TransportError::Internal(format!("初始化本地 HubApiHandler 失败: {e}")))?;
@@ -550,23 +470,6 @@ impl LocalHubStack {
             None
         };
 
-        let bus_exec = event_bus.clone();
-        let unsub_executor = executor.subscribe(Arc::new(move |ev| {
-            let mut enriched = ev;
-            if enriched.get("type").and_then(Value::as_str) == Some("elicitation.pending")
-                && enriched.get("root").is_none()
-                && let Some(root_val) = enriched
-                    .get("item")
-                    .and_then(Value::as_object)
-                    .and_then(|o| o.get("root"))
-                    .cloned()
-                && let Some(obj) = enriched.as_object_mut()
-            {
-                obj.insert("root".into(), root_val);
-            }
-            bus_exec.publish(enriched, RuntimeEventSource::Local);
-        }));
-
         let transport =
             LocalInProcessTransport::from_parts_with_mobile(hub_api, event_bus, executor, mobile);
 
@@ -592,8 +495,7 @@ impl LocalHubStack {
     pub fn hub_runtime_handle(&self) -> Option<tokio::runtime::Handle> {
         self.inner
             .hub_rt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .as_ref()
             .map(|rt| rt.handle().clone())
     }
@@ -672,13 +574,7 @@ impl LocalHubStack {
                 transport.shutdown_async().await;
             })
             .await;
-        if let Some(rt) = self
-            .inner
-            .hub_rt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(rt) = self.inner.hub_rt.lock_or_recover().take() {
             rt.shutdown_background();
         }
     }

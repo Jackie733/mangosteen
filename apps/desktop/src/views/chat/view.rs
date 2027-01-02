@@ -266,14 +266,7 @@ impl ChatStageView {
     }
 
     fn theme_tokens(&self, cx: &App) -> MangosteenThemeTokens {
-        if let Some(global) = MangosteenThemeGlobal::try_global(cx) {
-            return global.tokens.clone();
-        }
-        if cx.theme().is_dark() {
-            MangosteenThemeTokens::dark()
-        } else {
-            MangosteenThemeTokens::light()
-        }
+        crate::theme::ui_kit::current_tokens(cx)
     }
 
     fn current_task_key(&self) -> Option<(Option<String>, String, String)> {

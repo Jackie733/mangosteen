@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 
 use crate::branches::{list_git_worktrees, read_current_git_branch};
 use crate::commands::{
@@ -247,8 +247,7 @@ pub async fn merge_into_unchecked_out_branch(
         .unwrap_or("origin");
     let safe_remote = validate_git_remote_name(remote_raw)?;
     if !is_valid_oid(&options.task_head_oid) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "无效的任务提交 SHA，无法执行合入",
         ));
     }
@@ -271,12 +270,9 @@ pub async fn merge_into_unchecked_out_branch(
             w.branch.as_deref() == Some(safe_target.as_str()) && !(w.prunable && w.missing)
         })
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::Conflict,
-            format!(
-                "目标分支 {safe_target} 当前已在工作区检出，拒绝通过对象层直接更新引用以避免工作区与 HEAD 脱节"
-            ),
-        ));
+        return Err(MangosteenError::conflict(format!(
+            "目标分支 {safe_target} 当前已在工作区检出，拒绝通过对象层直接更新引用以避免工作区与 HEAD 脱节"
+        )));
     }
 
     let local_tip = rev_parse_commit(&base, &target_ref).await;
@@ -287,10 +283,9 @@ pub async fn merge_into_unchecked_out_branch(
     };
     let creating_local_branch = local_tip.is_none();
     let Some(old_target_oid) = local_tip.or_else(|| remote_tip.clone()) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未找到目标分支 {safe_target}（本地与 {safe_remote} 均不存在）"),
-        ));
+        return Err(MangosteenError::not_found(format!(
+            "未找到目标分支 {safe_target}（本地与 {safe_remote} 均不存在）"
+        )));
     };
 
     let expected_old = if creating_local_branch {
@@ -324,10 +319,9 @@ pub async fn merge_into_unchecked_out_branch(
             )
             .await
             .map_err(|e| {
-                MangosteenError::new(
-                    MangosteenErrorCode::RevisionConflict,
-                    format!("目标分支 {safe_target} 在合入期间已发生变更，请重试合入：{e}"),
-                )
+                MangosteenError::revision_conflict(format!(
+                    "目标分支 {safe_target} 在合入期间已发生变更，请重试合入：{e}"
+                ))
             })?;
             if upd.code != 0 {
                 let stderr = upd.stderr_lossy();
@@ -338,17 +332,14 @@ pub async fn merge_into_unchecked_out_branch(
                     stdout.trim()
                 };
                 let (detail, _) = sanitize_output(raw, 400);
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::RevisionConflict,
-                    format!(
-                        "目标分支 {safe_target} 在合入期间已发生变更，请重试合入{}",
-                        if detail.is_empty() {
-                            String::new()
-                        } else {
-                            format!("：{detail}")
-                        }
-                    ),
-                ));
+                return Err(MangosteenError::revision_conflict(format!(
+                    "目标分支 {safe_target} 在合入期间已发生变更，请重试合入{}",
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("：{detail}")
+                    }
+                )));
             }
             if creating_local_branch && has_remote_tip {
                 let upstream_flag = format!("--set-upstream-to={safe_remote}/{safe_target}");
@@ -399,10 +390,9 @@ pub async fn merge_into_unchecked_out_branch(
     )
     .await
     .map_err(|e| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("当前 Git 版本不支持对象层合入 {safe_target}（需要 Git >= 2.38）：{e}"),
-        )
+        MangosteenError::execution_failed(format!(
+            "当前 Git 版本不支持对象层合入 {safe_target}（需要 Git >= 2.38）：{e}"
+        ))
     })?;
 
     if mt_res.code == 0 {
@@ -418,8 +408,7 @@ pub async fn merge_into_unchecked_out_branch(
             .unwrap_or_default()
             .to_string();
         if !is_full_oid(&tree_oid) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
+            return Err(MangosteenError::execution_failed(
                 "对象层合并返回的 Tree OID 无效",
             ));
         }
@@ -441,30 +430,21 @@ pub async fn merge_into_unchecked_out_branch(
             Some(&commit_env),
         )
         .await
-        .map_err(|e| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("生成合入提交失败：{e}"),
-            )
-        })?;
+        .map_err(|e| MangosteenError::execution_failed(format!("生成合入提交失败：{e}")))?;
         if commit_res.code != 0 {
             let (detail, _) = sanitize_output(commit_res.stderr_lossy().trim(), 400);
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!(
-                    "生成合入提交失败{}",
-                    if detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!("：{detail}")
-                    }
-                ),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "生成合入提交失败{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!("：{detail}")
+                }
+            )));
         }
         let merge_commit_oid = commit_res.stdout_lossy().trim().to_string();
         if !is_full_oid(&merge_commit_oid) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
+            return Err(MangosteenError::execution_failed(
                 "生成合入提交返回的 Commit OID 无效",
             ));
         }
@@ -498,24 +478,18 @@ pub async fn merge_into_unchecked_out_branch(
         } else {
             String::new()
         };
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::Conflict,
-            format!(
-                "合入 {safe_target} 存在冲突{file_hint}，未改写当前任务分支。建议先同步 {safe_target} 并在对话中让 Agent 解决冲突。"
-            ),
-        ));
+        return Err(MangosteenError::conflict(format!(
+            "合入 {safe_target} 存在冲突{file_hint}，未改写当前任务分支。建议先同步 {safe_target} 并在对话中让 Agent 解决冲突。"
+        )));
     }
 
     let (detail, _) = sanitize_output(mt_res.stderr_lossy().trim(), 400);
-    Err(MangosteenError::new(
-        MangosteenErrorCode::ExecutionFailed,
-        format!(
-            "当前 Git 版本不支持对象层合入 {safe_target}（需要 Git >= 2.38）{}",
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!("：{detail}")
-            }
-        ),
-    ))
+    Err(MangosteenError::execution_failed(format!(
+        "当前 Git 版本不支持对象层合入 {safe_target}（需要 Git >= 2.38）{}",
+        if detail.is_empty() {
+            String::new()
+        } else {
+            format!("：{detail}")
+        }
+    )))
 }

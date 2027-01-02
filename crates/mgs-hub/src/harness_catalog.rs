@@ -3,11 +3,12 @@
 //!
 //! Mirrors `src/hub/harness_catalog.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -69,12 +70,7 @@ struct CatalogState {
     started: bool,
 }
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 fn needs_refresh(probe: &HarnessProbe, now: i64) -> bool {
     let Some(cached) = &probe.cached else {
@@ -130,11 +126,7 @@ impl HarnessCatalog {
 
         let catalog = Self { inner };
         {
-            let mut guard = catalog
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = catalog.inner.state.lock_or_recover();
             let attached = catalog.attach_slash_commands_locked(&guard, initial_raw);
             guard.items = attached;
         }
@@ -142,12 +134,7 @@ impl HarnessCatalog {
     }
 
     pub fn snapshot(&self) -> Vec<HarnessInfo> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .items
-            .clone()
+        self.inner.state.lock_or_recover().items.clone()
     }
 
     pub async fn installed_ids(&self) -> HashSet<HarnessId> {
@@ -168,7 +155,7 @@ impl HarnessCatalog {
 
     pub fn start(&self) {
         let token = {
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.state.lock_or_recover();
             if guard.started {
                 return;
             }
@@ -194,11 +181,7 @@ impl HarnessCatalog {
                     }
                 }
             });
-            self.inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .timer_handle = Some(handle);
+            self.inner.state.lock_or_recover().timer_handle = Some(handle);
         } else if self.inner.harness_probe.is_some() {
             let catalog_bg = self.clone();
             tokio::spawn(async move {
@@ -209,7 +192,7 @@ impl HarnessCatalog {
 
     pub async fn refresh(&self) -> Vec<HarnessInfo> {
         let (token, existing_waiter) = {
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.state.lock_or_recover();
             if guard.cancel.is_cancelled() {
                 return guard.items.clone();
             }
@@ -239,7 +222,7 @@ impl HarnessCatalog {
         }
 
         let waiter = {
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.state.lock_or_recover();
             guard.manual_refresh_waiters.take()
         };
         if let Some(notify) = waiter {
@@ -252,7 +235,7 @@ impl HarnessCatalog {
     /// Trigger a non-forced refresh (e.g. after re-enabling a previously disabled CLI).
     pub fn check_now(&self) {
         let token = {
-            let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.inner.state.lock_or_recover();
             if !guard.started || self.inner.discovery.is_none() || guard.cancel.is_cancelled() {
                 return;
             }
@@ -266,7 +249,7 @@ impl HarnessCatalog {
 
     pub fn stop(&self) {
         let (handle, pending_notifies, refresh_notify) = {
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.state.lock_or_recover();
             guard.started = false;
             guard.cancel.cancel();
             let handle = guard.timer_handle.take();
@@ -324,7 +307,7 @@ impl HarnessCatalog {
                 return;
             }
             let existing = {
-                let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.inner.state.lock_or_recover();
                 if let Some(flight) = guard.pending.get(&probe.id).cloned() {
                     Some((flight.identity == probe.identity, flight.done.clone()))
                 } else {
@@ -366,7 +349,7 @@ impl HarnessCatalog {
             }
 
             let removed = {
-                let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.inner.state.lock_or_recover();
                 guard.pending.remove(&probe_id)
             };
             if let Some(flight) = removed {
@@ -395,7 +378,7 @@ impl HarnessCatalog {
         });
 
         let changed = {
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.state.lock_or_recover();
             guard
                 .native_compact_support
                 .insert(runtime_key.clone(), advertises_compact);
@@ -462,7 +445,7 @@ impl HarnessCatalog {
             return;
         }
         let changed = {
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.state.lock_or_recover();
             let mut by_id: HashMap<String, DiscoveredCustomAcpModel> = guard
                 .discovered_custom_acp_models
                 .get(clean_agent_id)
@@ -545,7 +528,7 @@ impl HarnessCatalog {
         runtime_identity: &str,
         harness_id: HarnessId,
     ) -> Option<Vec<HarnessSlashCommand>> {
-        let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.state.lock_or_recover();
         if let Some(exact) = guard.runtime_slash_commands.get(runtime_identity) {
             return Some(exact.clone());
         }
@@ -562,7 +545,7 @@ impl HarnessCatalog {
     }
 
     pub fn supports_native_compact(&self, runtime_identity: &str, harness_id: HarnessId) -> bool {
-        let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.state.lock_or_recover();
         if let Some(&v) = guard.native_compact_support.get(runtime_identity) {
             return v;
         }
@@ -730,7 +713,7 @@ impl HarnessCatalog {
 
     fn publish(&self, items: Vec<HarnessInfo>) {
         let changed = {
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.state.lock_or_recover();
             let with_slash = self.attach_slash_commands_locked(&guard, items);
             let enriched = self.attach_discovered_custom_acp_models_locked(&guard, with_slash);
             if enriched == guard.items {

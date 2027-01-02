@@ -22,7 +22,7 @@ use mgs_core::task_engine::{
     EnvSanitizePurpose, SanitizeEnvOptions, build_local_no_proxy_env, build_sanitized_child_env,
 };
 use mgs_core::validate::{is_safe_text_str, sanitize_output};
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult, SkippedMcpServer};
+use mgs_protocol::{MangosteenError, MangosteenResult, SkippedMcpServer};
 use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -90,30 +90,26 @@ fn validate_kv_map(
         return Ok(None);
     }
     let Some(obj) = val.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label} 必须是键值对象"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label} 必须是键值对象"
+        )));
     };
     if obj.len() > MAX_MCP_KV_ENTRIES {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label} 条目过多（最多 {MAX_MCP_KV_ENTRIES} 项）"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label} 条目过多（最多 {MAX_MCP_KV_ENTRIES} 项）"
+        )));
     }
     let mut out = BTreeMap::new();
     for (k, v) in obj {
         let Some(val_str) = v.as_str() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("{label}.{k} 格式不合法"),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "{label}.{k} 格式不合法"
+            )));
         };
         if !key_re.is_match(k) || val_str.len() > 4096 || val_str.contains('\0') {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("{label}.{k} 格式不合法"),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "{label}.{k} 格式不合法"
+            )));
         }
         out.insert(k.clone(), val_str.to_string());
     }
@@ -122,10 +118,9 @@ fn validate_kv_map(
 
 pub fn validate_mcp_server_config(raw: &Value, label: &str) -> MangosteenResult<McpServerConfig> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label} 必须是对象"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label} 必须是对象"
+        )));
     };
     let id = obj
         .get("id")
@@ -133,10 +128,9 @@ pub fn validate_mcp_server_config(raw: &Value, label: &str) -> MangosteenResult<
         .map(str::trim)
         .unwrap_or("");
     if !MCP_SERVER_ID_RE.is_match(id) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("{label}.id 不合法（仅允许 1-48 位小写字母、数字、连字符或下划线）"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "{label}.id 不合法（仅允许 1-48 位小写字母、数字、连字符或下划线）"
+        )));
     }
     let name = obj
         .get("name")
@@ -144,10 +138,9 @@ pub fn validate_mcp_server_config(raw: &Value, label: &str) -> MangosteenResult<
         .map(str::trim)
         .unwrap_or("");
     if name.is_empty() || !is_safe_text_str(name, 80, false) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("{label}.name 不能为空或包含非法字符"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "{label}.name 不能为空或包含非法字符"
+        )));
     }
     let transport_str = obj
         .get("transport")
@@ -158,10 +151,9 @@ pub fn validate_mcp_server_config(raw: &Value, label: &str) -> MangosteenResult<
         "stdio" => McpTransportType::Stdio,
         "http" => McpTransportType::Http,
         _ => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("{label}.transport 必须是 stdio 或 http"),
-            ));
+            return Err(MangosteenError::invalid_input(format!(
+                "{label}.transport 必须是 stdio 或 http"
+            )));
         }
     };
     // Match TS: `raw.enabled === undefined ? true : Boolean(raw.enabled)`
@@ -185,40 +177,35 @@ pub fn validate_mcp_server_config(raw: &Value, label: &str) -> MangosteenResult<
             || !is_safe_text_str(command, 512, false)
             || command.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("{label}.command 不能为空或包含控制字符"),
-            ));
+            return Err(MangosteenError::invalid_input(format!(
+                "{label}.command 不能为空或包含控制字符"
+            )));
         }
         let mut args = None;
         if let Some(raw_args) = obj.get("args")
             && !raw_args.is_null()
         {
             let Some(arr) = raw_args.as_array() else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("{label}.args 必须是最多 {MAX_MCP_ARGS} 项的字符串数组"),
-                ));
+                return Err(MangosteenError::invalid_input(format!(
+                    "{label}.args 必须是最多 {MAX_MCP_ARGS} 项的字符串数组"
+                )));
             };
             if arr.len() > MAX_MCP_ARGS {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("{label}.args 必须是最多 {MAX_MCP_ARGS} 项的字符串数组"),
-                ));
+                return Err(MangosteenError::invalid_input(format!(
+                    "{label}.args 必须是最多 {MAX_MCP_ARGS} 项的字符串数组"
+                )));
             }
             let mut parsed = Vec::with_capacity(arr.len());
             for arg in arr {
                 let Some(s) = arg.as_str() else {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("{label}.args 包含非法参数"),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "{label}.args 包含非法参数"
+                    )));
                 };
                 if !is_safe_text_str(s, 1024, true) || s.contains('\0') {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("{label}.args 包含非法参数"),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "{label}.args 包含非法参数"
+                    )));
                 }
                 parsed.push(s.to_string());
             }
@@ -232,24 +219,21 @@ pub fn validate_mcp_server_config(raw: &Value, label: &str) -> MangosteenResult<
             && !raw_cwd.is_null()
         {
             let Some(s) = raw_cwd.as_str() else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("{label}.cwd 格式不合法"),
-                ));
+                return Err(MangosteenError::invalid_input(format!(
+                    "{label}.cwd 格式不合法"
+                )));
             };
             if s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("{label}.cwd 格式不合法"),
-                ));
+                return Err(MangosteenError::invalid_input(format!(
+                    "{label}.cwd 格式不合法"
+                )));
             }
             let trimmed = s.trim();
             if !trimmed.is_empty() {
                 if !is_safe_text_str(trimmed, 512, false) {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("{label}.cwd 格式不合法"),
-                    ));
+                    return Err(MangosteenError::invalid_input(format!(
+                        "{label}.cwd 格式不合法"
+                    )));
                 }
                 cwd = Some(trimmed.to_string());
             }
@@ -280,22 +264,17 @@ pub fn validate_mcp_server_config(raw: &Value, label: &str) -> MangosteenResult<
         || raw_url.len() > 2048
         || raw_url.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("{label}.url 不能为空或过长"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "{label}.url 不能为空或过长"
+        )));
     }
     let parsed_url = Url::parse(raw_url).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("{label}.url 不是有效的 HTTP(S) URL"),
-        )
+        MangosteenError::invalid_input(format!("{label}.url 不是有效的 HTTP(S) URL"))
     })?;
     if !matches!(parsed_url.scheme(), "http" | "https") {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("{label}.url 仅支持 http:// 或 https:// 协议"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "{label}.url 仅支持 http:// 或 https:// 协议"
+        )));
     }
     let headers = validate_kv_map(
         obj.get("headers"),
@@ -318,38 +297,34 @@ pub fn validate_mcp_server_config(raw: &Value, label: &str) -> MangosteenResult<
 
 pub fn validate_mcp_config_file(raw: &Value) -> MangosteenResult<McpConfigFile> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "MCP 配置文件根节点必须是 JSON 对象",
         ));
     };
     if obj.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "MCP 配置文件 schemaVersion 必须为 1",
         ));
     }
     let Some(arr) = obj.get("servers").and_then(Value::as_array) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("MCP 配置文件 servers 必须是数组且不超过 {MAX_MCP_SERVERS} 项"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "MCP 配置文件 servers 必须是数组且不超过 {MAX_MCP_SERVERS} 项"
+        )));
     };
     if arr.len() > MAX_MCP_SERVERS {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("MCP 配置文件 servers 必须是数组且不超过 {MAX_MCP_SERVERS} 项"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "MCP 配置文件 servers 必须是数组且不超过 {MAX_MCP_SERVERS} 项"
+        )));
     }
     let mut seen = HashSet::new();
     let mut servers = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
         let validated = validate_mcp_server_config(item, &format!("servers[{i}]"))?;
         if !seen.insert(validated.id.clone()) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("MCP 配置存在重复的 id: {}", validated.id),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "MCP 配置存在重复的 id: {}",
+                validated.id
+            )));
         }
         servers.push(validated);
     }
@@ -371,19 +346,12 @@ fn read_mcp_file(file_path: &Path) -> MangosteenResult<McpConfigFile> {
 }
 
 fn write_mcp_file(file_path: &Path, file: &McpConfigFile) -> MangosteenResult<McpConfigFile> {
-    let as_val = serde_json::to_value(file).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("序列化 MCP 配置失败: {err}"),
-        )
-    })?;
+    let as_val = serde_json::to_value(file)
+        .map_err(|err| MangosteenError::corrupt_record(format!("序列化 MCP 配置失败: {err}")))?;
     let validated = validate_mcp_config_file(&as_val)?;
     if let Some(parent) = file_path.parent() {
         create_dir_all_with_mode(parent, 0o700).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建目录失败 {}: {err}", parent.display()),
-            )
+            MangosteenError::execution_failed(format!("创建目录失败 {}: {err}", parent.display()))
         })?;
     }
     atomic_write_json(file_path, &validated, AtomicWriteOptions::with_mode(0o600))?;
@@ -538,10 +506,9 @@ fn upsert_mcp_server_in_file(
     let id = input.id.trim();
     let idx = current.servers.iter().position(|s| s.id == id);
     if mode == UpsertMode::Create && idx.is_some() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::Conflict,
-            format!("MCP Server \"{id}\" 已存在，请更换 ID 或编辑现有配置"),
-        ));
+        return Err(MangosteenError::conflict(format!(
+            "MCP Server \"{id}\" 已存在，请更换 ID 或编辑现有配置"
+        )));
     }
     let existing = idx.map(|i| &current.servers[i]);
     let next_server = merge_upsert_server(existing, input)?;
@@ -550,10 +517,9 @@ fn upsert_mcp_server_in_file(
         next_servers[i] = next_server;
     } else {
         if next_servers.len() >= MAX_MCP_SERVERS {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("最多允许配置 {MAX_MCP_SERVERS} 个 MCP Server"),
-            ));
+            return Err(MangosteenError::invalid_input(format!(
+                "最多允许配置 {MAX_MCP_SERVERS} 个 MCP Server"
+            )));
         }
         next_servers.push(next_server);
     }

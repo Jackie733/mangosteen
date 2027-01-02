@@ -7,7 +7,6 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -15,7 +14,7 @@ use mgs_core::fs::{
     AtomicWriteOptions, atomic_write_json, create_dir_all_with_mode, read_json_strict,
 };
 use mgs_crypto::scrypt::{encode_scrypt_secret, verify_scrypt_secret};
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use regex::Regex;
@@ -35,12 +34,7 @@ const CLIENT_CONFIG_MAX_BYTES: usize = 16 * 1024;
 static NON_NODE_ID_CHARS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-z0-9-]+").expect("valid regex"));
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 fn resolve_dir(hub_dir: Option<&Path>) -> PathBuf {
     hub_dir
@@ -63,12 +57,8 @@ fn generate_node_token() -> String {
 }
 
 fn encode_token_hash(token: &str) -> MangosteenResult<String> {
-    encode_scrypt_secret(token).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("节点令牌哈希计算失败: {err}"),
-        )
-    })
+    encode_scrypt_secret(token)
+        .map_err(|err| MangosteenError::execution_failed(format!("节点令牌哈希计算失败: {err}")))
 }
 
 fn verify_token_hash(token: &str, encoded: &str) -> bool {
@@ -81,12 +71,9 @@ pub fn normalize_node_id(raw: &str) -> MangosteenResult<String> {
     let trimmed = replaced.trim_matches('-');
     let cleaned: String = trimmed.chars().take(32).collect();
     if !is_valid_remote_node_id(&cleaned) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!(
-                "节点 ID 无效（需由小写字母、数字或连字符组成，长度 1-32，且不可为 local）: {raw}"
-            ),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "节点 ID 无效（需由小写字母、数字或连字符组成，长度 1-32，且不可为 local）: {raw}"
+        )));
     }
     Ok(cleaned)
 }
@@ -102,37 +89,37 @@ pub fn read_nodes_registry(hub_dir: Option<&Path>) -> MangosteenResult<NodeRegis
             });
         }
         Err(_) => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("拒绝读取非普通文件的节点注册表: {}", file.display()),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "拒绝读取非普通文件的节点注册表: {}",
+                file.display()
+            )));
         }
     };
     if stat.file_type().is_symlink() || !stat.is_file() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("拒绝读取非普通文件的节点注册表: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "拒绝读取非普通文件的节点注册表: {}",
+            file.display()
+        )));
     }
 
     let raw: Value = read_json_strict(&file, REGISTRY_MAX_BYTES)?;
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点注册表损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "节点注册表损坏: {}",
+            file.display()
+        )));
     };
     if obj.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点注册表损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "节点注册表损坏: {}",
+            file.display()
+        )));
     }
     let Some(raw_nodes) = obj.get("nodes").and_then(Value::as_array) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点注册表损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "节点注册表损坏: {}",
+            file.display()
+        )));
     };
 
     let mut nodes = Vec::with_capacity(raw_nodes.len());
@@ -189,10 +176,7 @@ fn write_nodes_registry(
 ) -> MangosteenResult<()> {
     let dir = resolve_dir(hub_dir);
     create_dir_all_with_mode(&dir, 0o700).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建 Hub 目录失败 {}: {err}", dir.display()),
-        )
+        MangosteenError::execution_failed(format!("创建 Hub 目录失败 {}: {err}", dir.display()))
     })?;
     atomic_write_json(
         &nodes_registry_path(Some(&dir)),
@@ -238,10 +222,9 @@ pub fn create_registered_node(
     };
     let mut reg = read_nodes_registry(hub_dir)?;
     if reg.nodes.iter().any(|n| n.id == normalized_id) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::Conflict,
-            format!("节点已存在: {normalized_id}"),
-        ));
+        return Err(MangosteenError::conflict(format!(
+            "节点已存在: {normalized_id}"
+        )));
     }
     let token = generate_node_token();
     let node = StoredNodeRecord {
@@ -264,10 +247,7 @@ pub fn rotate_registered_node_token(
 ) -> MangosteenResult<CreatedNodeRecord> {
     let mut reg = read_nodes_registry(hub_dir)?;
     let Some(target) = reg.nodes.iter_mut().find(|n| n.id == node_id) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未找到节点: {node_id}"),
-        ));
+        return Err(MangosteenError::not_found(format!("未找到节点: {node_id}")));
     };
     let token = generate_node_token();
     target.token_hash = encode_token_hash(&token)?;
@@ -287,10 +267,7 @@ pub fn remove_registered_node(
     let prev_len = reg.nodes.len();
     let next: Vec<StoredNodeRecord> = reg.nodes.into_iter().filter(|n| n.id != node_id).collect();
     if next.len() == prev_len {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未找到节点: {node_id}"),
-        ));
+        return Err(MangosteenError::not_found(format!("未找到节点: {node_id}")));
     }
     write_nodes_registry(
         &NodeRegistryFile {
@@ -383,24 +360,18 @@ pub fn update_registered_node_cache(
 }
 
 pub fn normalize_hub_url(raw: &str) -> MangosteenResult<String> {
-    let parsed = Url::parse(raw.trim()).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效的 Hub 地址: {raw}"),
-        )
-    })?;
+    let parsed = Url::parse(raw.trim())
+        .map_err(|_| MangosteenError::invalid_input(format!("无效的 Hub 地址: {raw}")))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("Hub 地址必须以 http:// 或 https:// 开头: {raw}"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "Hub 地址必须以 http:// 或 https:// 开头: {raw}"
+        )));
     }
     let origin = parsed.origin().ascii_serialization();
     if origin == "null" {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效的 Hub 地址: {raw}"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "无效的 Hub 地址: {raw}"
+        )));
     }
     Ok(origin)
 }
@@ -413,49 +384,49 @@ pub fn read_node_client_config(
         Ok(st) => st,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("拒绝读取非普通文件的节点客户端配置: {}", file.display()),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "拒绝读取非普通文件的节点客户端配置: {}",
+                file.display()
+            )));
         }
     };
     if stat.file_type().is_symlink() || !stat.is_file() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("拒绝读取非普通文件的节点客户端配置: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "拒绝读取非普通文件的节点客户端配置: {}",
+            file.display()
+        )));
     }
 
     let raw: Value = read_json_strict(&file, CLIENT_CONFIG_MAX_BYTES)?;
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点客户端配置损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "节点客户端配置损坏: {}",
+            file.display()
+        )));
     };
     if obj.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点客户端配置损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "节点客户端配置损坏: {}",
+            file.display()
+        )));
     }
     let Some(hub_url) = obj.get("hubUrl").and_then(Value::as_str) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点客户端配置损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "节点客户端配置损坏: {}",
+            file.display()
+        )));
     };
     let Some(node_id) = obj.get("nodeId").and_then(Value::as_str) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点客户端配置损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "节点客户端配置损坏: {}",
+            file.display()
+        )));
     };
     let Some(token) = obj.get("token").and_then(Value::as_str) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("节点客户端配置损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "节点客户端配置损坏: {}",
+            file.display()
+        )));
     };
     let updated_at = obj
         .get("updatedAt")
@@ -479,10 +450,7 @@ pub fn write_node_client_config(
 ) -> MangosteenResult<NodeClientConfig> {
     let trimmed_token = token.trim();
     if trimmed_token.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "节点访问令牌不能为空",
-        ));
+        return Err(MangosteenError::invalid_input("节点访问令牌不能为空"));
     }
     let config = NodeClientConfig {
         schema_version: 1,
@@ -493,10 +461,7 @@ pub fn write_node_client_config(
     };
     let dir = resolve_dir(hub_dir);
     create_dir_all_with_mode(&dir, 0o700).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建 Hub 目录失败 {}: {err}", dir.display()),
-        )
+        MangosteenError::execution_failed(format!("创建 Hub 目录失败 {}: {err}", dir.display()))
     })?;
     atomic_write_json(
         &node_client_config_path(Some(&dir)),

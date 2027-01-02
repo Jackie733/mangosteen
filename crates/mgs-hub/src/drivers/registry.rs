@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use mgs_protocol::{DriverCapabilities, MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{DriverCapabilities, MangosteenError, MangosteenResult};
 
 use crate::drivers::acp_driver::{create_acp_driver, create_custom_acp_driver};
 use crate::drivers::acp_profiles::agy_acp_profile;
@@ -64,10 +64,10 @@ impl RunDriverRegistry {
                 });
             }
         }
-        Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("未找到可处理 {} 的运行驱动", ctx.target.harness.as_str()),
-        ))
+        Err(MangosteenError::invalid_input(format!(
+            "未找到可处理 {} 的运行驱动",
+            ctx.target.harness.as_str()
+        )))
     }
 }
 

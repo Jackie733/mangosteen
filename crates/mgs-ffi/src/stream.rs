@@ -5,7 +5,6 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_client::stream::{
     ApplyOutcome, DeltaKind, EndedPhaseInfo, EndedRunInfo, LiveDeltaState, LiveLogLine,
@@ -19,12 +18,7 @@ use serde_json::Value;
 
 use crate::error::FfiError;
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 /// Outcome returned after applying a JSON stream event to [`FfiStreamReducer`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

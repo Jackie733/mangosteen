@@ -7,9 +7,8 @@ use std::sync::LazyLock;
 
 use mgs_core::validate::validate_model_target;
 use mgs_protocol::{
-    AgentAction, MangosteenError, MangosteenErrorCode, MangosteenResult, ModelTarget,
-    RunDispatchReason, RunReviewRetry, RunStatus, SlashCommandKind, TaskMessageRole, TaskState,
-    TaskStatus,
+    AgentAction, MangosteenError, MangosteenResult, ModelTarget, RunDispatchReason, RunReviewRetry,
+    RunStatus, SlashCommandKind, TaskMessageRole, TaskState, TaskStatus,
 };
 use regex::Regex;
 use serde_json::{Value, json};
@@ -21,15 +20,11 @@ static TOKEN_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$").expect("valid token re"));
 
 fn invalid<T>() -> MangosteenResult<T> {
-    Err(MangosteenError::new(
-        MangosteenErrorCode::InvalidInput,
-        "审查重试参数无效",
-    ))
+    Err(MangosteenError::invalid_input("审查重试参数无效"))
 }
 
 pub fn unavailable_review<T>() -> MangosteenResult<T> {
-    Err(MangosteenError::new(
-        MangosteenErrorCode::Conflict,
+    Err(MangosteenError::conflict(
         "原审查版本不可用，请使用 /review 重新审查当前版本",
     ))
 }
@@ -142,10 +137,7 @@ pub fn resolve_review_retry(
                 .map(|r| r.request_hash.as_str())
                 != Some(receipt.request_hash.as_str())
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Conflict,
-                "重试请求已失效或参数不同",
-            ));
+            return Err(MangosteenError::conflict("重试请求已失效或参数不同"));
         }
         return Ok(ResolvedReviewRetry::ExistingRun(accepted.id.clone()));
     }
@@ -162,8 +154,7 @@ pub fn resolve_review_retry(
                 .is_some_and(|r| r.retry_of_run_id == source.id)
         })
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::RevisionConflict,
+        return Err(MangosteenError::revision_conflict(
             "任务已更新，请刷新后重试",
         ));
     }

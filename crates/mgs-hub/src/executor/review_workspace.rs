@@ -25,9 +25,9 @@ use mgs_git::{
     resolve_snapshot_parent_head, rev_parse_commit,
 };
 use mgs_protocol::{
-    AgentAction, ChangedFile, MangosteenError, MangosteenErrorCode, MangosteenResult,
-    OutputLanguage, ReviewEvidenceCoverage, ReviewReport, ReviewSnapshotInput, RunDispatchReason,
-    RunReviewInput, RunStatus, TaskDiffStats, TaskState, TaskStatus,
+    AgentAction, ChangedFile, MangosteenError, MangosteenResult, OutputLanguage,
+    ReviewEvidenceCoverage, ReviewReport, ReviewSnapshotInput, RunDispatchReason, RunReviewInput,
+    RunStatus, TaskDiffStats, TaskState, TaskStatus,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -792,10 +792,9 @@ pub async fn prepare_review(
             .as_deref()
             .or(task.worktree.base_ref.as_deref())
             .unwrap_or("基线分支");
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("无法解析审查基线分支（{label}），请确认该分支存在或更新任务基线后再发起审查"),
-        ));
+        return Err(MangosteenError::not_found(format!(
+            "无法解析审查基线分支（{label}），请确认该分支存在或更新任务基线后再发起审查"
+        )));
     };
 
     let runs_dir = task_runs_dir(base, &task.id)?;
@@ -841,8 +840,7 @@ pub async fn prepare_review(
         if let Some(budget) = options.budget_bytes
             && manifest.prompt.prompt.len() > budget
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "原审查输入超过目标模型窗口，请选择更大窗口的模型",
             ));
         }
@@ -890,10 +888,7 @@ pub async fn prepare_review(
             if retry.is_some() {
                 return unavailable_review();
             }
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Conflict,
-                "捕获期间审查基线已变化，请重试",
-            ));
+            return Err(MangosteenError::conflict("捕获期间审查基线已变化，请重试"));
         }
         let Ok(Some(code_tree_hash)) =
             compute_commit_content_tree_fingerprint(code_root, &commit).await
@@ -1127,12 +1122,8 @@ pub async fn prepare_review(
             incremental: inc.as_ref().map(|d| d.text.clone()).unwrap_or_default(),
             prompt: prompt.clone(),
         };
-        let raw = serde_json::to_string(&manifest).map_err(|e| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("序列化审查清单失败：{e}"),
-            )
-        })?;
+        let raw = serde_json::to_string(&manifest)
+            .map_err(|e| MangosteenError::execution_failed(format!("序列化审查清单失败：{e}")))?;
         atomic_write_file(&manifest_path, &raw, AtomicWriteOptions::default())?;
         let manifest_hash = sha256_hex(raw.as_bytes());
         let input = RunReviewInput {

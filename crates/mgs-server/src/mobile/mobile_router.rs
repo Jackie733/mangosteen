@@ -7,6 +7,7 @@
 //! - Mandatory `Idempotency-Key` on mutating endpoints
 //! - Strict exclusion of admin, node-proxy, and interactive terminal surfaces
 
+use mgs_protocol::MutexExt;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -161,22 +162,7 @@ pub fn crypto_error_to_mangosteen(err: CryptoError) -> MangosteenError {
     out
 }
 
-fn system_hostname() -> String {
-    #[cfg(unix)]
-    {
-        if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Mangosteen".to_string())
-}
+use crate::runtime_stack::system_hostname;
 
 fn percent_decode(raw: &str) -> String {
     url::form_urlencoded::parse(format!("v={raw}").as_bytes())
@@ -220,18 +206,11 @@ impl MobileV1Router {
         internal_path_with_query: &str,
         body: Option<&Value>,
     ) -> MangosteenResult<(u16, Value)> {
-        let method = Method::from_bytes(method_str.as_bytes()).map_err(|_| {
-            MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("无效 HTTP 方法: {method_str}"),
-            )
-        })?;
+        let method = Method::from_bytes(method_str.as_bytes())
+            .map_err(|_| MangosteenError::invalid_input(format!("无效 HTTP 方法: {method_str}")))?;
         let url =
             Url::parse(&format!("http://127.0.0.1{internal_path_with_query}")).map_err(|_| {
-                MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("无效路径: {internal_path_with_query}"),
-                )
+                MangosteenError::invalid_input(format!("无效路径: {internal_path_with_query}"))
             })?;
         let mut headers = HeaderMap::new();
         let raw_body = if let Some(b) = body
@@ -293,11 +272,7 @@ impl MobileV1Router {
         let key = validate_idempotency_key(req.idempotency_key.as_deref())?;
         let request_hash = hash_idempotency_request(&req.method, &req.path, req.body.as_ref());
         let gate = {
-            let mut store = self
-                .deps
-                .idempotency_store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut store = self.deps.idempotency_store.lock_or_recover();
             store.begin(&client.id, &key, &request_hash)?
         };
         match gate {
@@ -310,29 +285,23 @@ impl MobileV1Router {
                 });
             }
             IdempotencyBeginResult::InProgress => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
+                return Err(MangosteenError::conflict(
                     "相同 Idempotency-Key 的请求正在执行中，请稍候查询状态",
                 )
                 .with_detail("reason", json!("idempotency_in_progress")));
             }
             IdempotencyBeginResult::PayloadMismatch => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
-                    "相同 Idempotency-Key 不能用于不同请求参数",
-                )
-                .with_detail("reason", json!("idempotency_payload_mismatch")));
+                return Err(
+                    MangosteenError::conflict("相同 Idempotency-Key 不能用于不同请求参数")
+                        .with_detail("reason", json!("idempotency_payload_mismatch")),
+                );
             }
             IdempotencyBeginResult::Acquired => {}
         }
 
         match executor_fn().await {
             Ok((status, body)) => {
-                let mut store = self
-                    .deps
-                    .idempotency_store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut store = self.deps.idempotency_store.lock_or_recover();
                 if (400..500).contains(&status) && status != 409 {
                     let _ = store.abort(&client.id, &key);
                 } else {
@@ -347,11 +316,7 @@ impl MobileV1Router {
             }
             Err(err) => {
                 let status = err.http_status();
-                let mut store = self
-                    .deps
-                    .idempotency_store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut store = self.deps.idempotency_store.lock_or_recover();
                 if (400..500).contains(&status) && status != 409 {
                     let _ = store.abort(&client.id, &key);
                 } else {
@@ -368,12 +333,8 @@ impl MobileV1Router {
         req: &MobileRpcRequest,
     ) -> MangosteenResult<MobileRpcResponse> {
         let method = req.method.to_ascii_uppercase();
-        let parsed_url = Url::parse(&format!("http://127.0.0.1{}", req.path)).map_err(|_| {
-            MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("无效移动端路径: {}", req.path),
-            )
-        })?;
+        let parsed_url = Url::parse(&format!("http://127.0.0.1{}", req.path))
+            .map_err(|_| MangosteenError::invalid_input(format!("无效移动端路径: {}", req.path)))?;
         let pathname = parsed_url.path();
 
         if is_forbidden_mobile_path(pathname) {
@@ -504,11 +465,7 @@ impl MobileV1Router {
                 .map_err(crypto_error_to_mangosteen)?;
             let key = caps.get(1).map(|m| m.as_str()).unwrap_or("");
             let receipt = {
-                let mut store = self
-                    .deps
-                    .idempotency_store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut store = self.deps.idempotency_store.lock_or_recover();
                 store.lookup(&client.id, key)?
             };
             let body = match receipt {
@@ -557,8 +514,7 @@ impl MobileV1Router {
                 let cfg =
                     read_mobile_config(&self.deps.hub_dir).map_err(crypto_error_to_mangosteen)?;
                 let Some(bark_cfg) = cfg.bark else {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidTransition,
+                    return Err(MangosteenError::invalid_transition(
                         "电脑端尚未配置 Bark 推送服务，请先运行 mgs mobile bark set",
                     ));
                 };
@@ -621,10 +577,7 @@ impl MobileV1Router {
                 .cloned()
                 .unwrap_or_default();
             if raw_files.is_empty() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    "请选择至少一个附件文件",
-                ));
+                return Err(MangosteenError::invalid_input("请选择至少一个附件文件"));
             }
             let mut total_bytes = 0usize;
             let mut inputs = Vec::with_capacity(raw_files.len());
@@ -640,13 +593,10 @@ impl MobileV1Router {
                 let bytes = BASE64_STANDARD.decode(data_b64).unwrap_or_default();
                 total_bytes += bytes.len();
                 if total_bytes > MAX_ATTACHMENT_TOTAL_BYTES {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::PayloadTooLarge,
-                        format!(
-                            "附件总大小超过 {} MB 上限",
-                            MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
-                        ),
-                    ));
+                    return Err(MangosteenError::payload_too_large(format!(
+                        "附件总大小超过 {} MB 上限",
+                        MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
+                    )));
                 }
                 inputs.push(StageUploadInput { name, bytes });
             }
@@ -685,8 +635,7 @@ impl MobileV1Router {
                         .map(|p| p.id.clone())
                         .unwrap_or_else(|| GENERAL_WORKSPACE_ID.to_string());
                     if !is_project_allowed_for_mobile_client(client, &pid) {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::Forbidden,
+                        return Err(MangosteenError::forbidden(
                             "当前移动设备未被授权查看该交互请求",
                         ));
                     }
@@ -706,8 +655,7 @@ impl MobileV1Router {
                         .map(|p| p.id.clone())
                         .unwrap_or_else(|| GENERAL_WORKSPACE_ID.to_string());
                     if !is_project_allowed_for_mobile_client(client, &pid) {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::Forbidden,
+                        return Err(MangosteenError::forbidden(
                             "当前移动设备未被授权查看该交互请求",
                         ));
                     }
@@ -753,17 +701,13 @@ impl MobileV1Router {
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     if action_str != "accept" && action_str != "decline" && action_str != "cancel" {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
-                            format!("无效的提问响应动作: {action_str}"),
-                        ));
+                        return Err(MangosteenError::invalid_input(format!(
+                            "无效的提问响应动作: {action_str}"
+                        )));
                     }
                     let payload: ElicitationResponsePayload = serde_json::from_value(raw_payload)
                         .map_err(|e| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
-                            format!("无效的提问响应体: {e}"),
-                        )
+                        MangosteenError::invalid_input(format!("无效的提问响应体: {e}"))
                     })?;
                     let resolved = self.deps.executor.resolve_elicitation(
                         &run_id,
@@ -781,8 +725,7 @@ impl MobileV1Router {
             let project_id = percent_decode(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
             let sub_path = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             if project_id.contains("::") {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CapabilityUnsupported,
+                return Err(MangosteenError::capability_unsupported(
                     "移动端接口仅访问当前设备的本机项目，不支持二跳代理",
                 ));
             }
@@ -951,8 +894,7 @@ impl MobileV1Router {
                                 && let Some(current_hash) = insp.code_tree_hash
                                 && current_hash != expected
                             {
-                                return Err(MangosteenError::new(
-                                    MangosteenErrorCode::RevisionConflict,
+                                return Err(MangosteenError::revision_conflict(
                                     "工作区代码快照已发生变化，请刷新 Diff 与检查结果后再确认交付",
                                 )
                                 .with_detail("expectedCodeTreeHash", json!(expected))
@@ -1058,9 +1000,8 @@ impl MobileV1Router {
             }
         }
 
-        Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未知移动端接口: {method} {pathname}"),
-        ))
+        Err(MangosteenError::not_found(format!(
+            "未知移动端接口: {method} {pathname}"
+        )))
     }
 }

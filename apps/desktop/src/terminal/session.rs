@@ -16,7 +16,7 @@ use mgs_hub::terminal::{
     CreateTerminalOptions, TerminalEvent, TerminalManager, TerminalSessionStatus,
     TerminalSubscription,
 };
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use super::vt::{
@@ -337,10 +337,9 @@ impl TerminalTabManager {
         options: CreateTerminalOptions,
     ) -> MangosteenResult<TerminalTabInfo> {
         if !options.reuse_existing && self.is_full() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("单个任务最多同时打开 {MAX_TERMINALS_PER_TASK} 个终端会话"),
-            ));
+            return Err(MangosteenError::invalid_input(format!(
+                "单个任务最多同时打开 {MAX_TERMINALS_PER_TASK} 个终端会话"
+            )));
         }
 
         let restart_spec = HubRestartSpec {
@@ -367,10 +366,9 @@ impl TerminalTabManager {
 
         if self.is_full() {
             let _ = manager.close(&info.id);
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("单个任务最多同时打开 {MAX_TERMINALS_PER_TASK} 个终端会话"),
-            ));
+            return Err(MangosteenError::invalid_input(format!(
+                "单个任务最多同时打开 {MAX_TERMINALS_PER_TASK} 个终端会话"
+            )));
         }
 
         self.attach_hub_term_internal(manager, &info.id, None, true, Some(restart_spec))
@@ -395,10 +393,9 @@ impl TerminalTabManager {
             return Ok(existing_info);
         }
         if self.is_full() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("单个任务最多同时打开 {MAX_TERMINALS_PER_TASK} 个终端会话"),
-            ));
+            return Err(MangosteenError::invalid_input(format!(
+                "单个任务最多同时打开 {MAX_TERMINALS_PER_TASK} 个终端会话"
+            )));
         }
         self.attach_hub_term_internal(manager, term_id, title, close_on_drop, None)
     }
@@ -411,12 +408,9 @@ impl TerminalTabManager {
         close_on_drop: bool,
         restart_spec: Option<HubRestartSpec>,
     ) -> MangosteenResult<TerminalTabInfo> {
-        let replay = manager.replay(term_id, None).ok_or_else(|| {
-            MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                format!("终端会话不存在: {term_id}"),
-            )
-        })?;
+        let replay = manager
+            .replay(term_id, None)
+            .ok_or_else(|| MangosteenError::not_found(format!("终端会话不存在: {term_id}")))?;
 
         let cols = usize::from(replay.info.cols).max(2);
         let rows = usize::from(replay.info.rows).max(1);

@@ -31,6 +31,46 @@ use super::model::{
     CheckBadgeStatus, ChecksTabViewModel, ContextTabViewModel, format_compact_tokens,
 };
 
+async fn run_hub_result<T, F, Fut>(
+    controller: &Arc<DesktopAppController>,
+    f: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<DesktopAppController>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    let ctrl = Arc::clone(controller);
+    controller
+        .local_hub()
+        .run_on_hub(f(ctrl))
+        .await
+        .and_then(|inner| inner)
+}
+
+async fn send_auto_turn(
+    controller: &Arc<DesktopAppController>,
+    profile_id: Option<String>,
+    project_id: String,
+    task_id: String,
+    text: String,
+) -> Result<serde_json::Value, String> {
+    run_hub_result(controller, move |ctrl| async move {
+        ctrl.send_turn(
+            profile_id.as_deref(),
+            &project_id,
+            &task_id,
+            SendTurnRequest {
+                text,
+                mode: Some("auto".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+    })
+    .await
+}
+
 // ============================================================================
 // ChecksTabView
 // ============================================================================
@@ -190,18 +230,11 @@ impl ChecksTabView {
         }
 
         let task = cx.spawn(async move |this, cx| {
-            let ctrl = Arc::clone(&controller);
-            let pid = profile_id.clone();
-            let proj = project_id.clone();
-            let tid = task_id.clone();
-            let res = controller
-                .local_hub()
-                .run_on_hub(async move {
-                    ctrl.run_checks(pid.as_deref(), &proj, &tid, Some(payload))
-                        .await
-                })
-                .await
-                .and_then(|inner| inner);
+            let res = run_hub_result(&controller, move |ctrl| async move {
+                ctrl.run_checks(profile_id.as_deref(), &project_id, &task_id, Some(payload))
+                    .await
+            })
+            .await;
 
             let _ = this.update(cx, |this, cx| {
                 this.model.is_running = false;
@@ -244,18 +277,14 @@ impl ChecksTabView {
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
-            let ctrl = Arc::clone(&controller);
-            let pid = profile_id.clone();
             let proj = project_id.clone();
             let tid = task_id.clone();
             let rid = result_id.clone();
-            let res = controller
-                .local_hub()
-                .run_on_hub(
-                    async move { ctrl.get_check_log(pid.as_deref(), &proj, &tid, &rid).await },
-                )
-                .await
-                .and_then(|inner| inner);
+            let res = run_hub_result(&controller, move |ctrl| async move {
+                ctrl.get_check_log(profile_id.as_deref(), &proj, &tid, &rid)
+                    .await
+            })
+            .await;
 
             let _ = this.update(cx, |this, cx| {
                 if this.loading_log_id.as_deref() == Some(result_id.as_str()) {
@@ -317,27 +346,7 @@ impl ChecksTabView {
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
-            let ctrl = Arc::clone(&controller);
-            let pid = profile_id.clone();
-            let proj = project_id.clone();
-            let tid = task_id.clone();
-            let res = controller
-                .local_hub()
-                .run_on_hub(async move {
-                    ctrl.send_turn(
-                        pid.as_deref(),
-                        &proj,
-                        &tid,
-                        SendTurnRequest {
-                            text: prompt,
-                            mode: Some("auto".to_string()),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                })
-                .await
-                .and_then(|inner| inner);
+            let res = send_auto_turn(&controller, profile_id, project_id, task_id, prompt).await;
 
             let _ = this.update(cx, |this, cx| {
                 this.model.busy_action = None;
@@ -927,27 +936,14 @@ impl ContextTabView {
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
-            let ctrl = Arc::clone(&controller);
-            let pid = profile_id.clone();
-            let proj = project_id.clone();
-            let tid = task_id.clone();
-            let res = controller
-                .local_hub()
-                .run_on_hub(async move {
-                    ctrl.send_turn(
-                        pid.as_deref(),
-                        &proj,
-                        &tid,
-                        SendTurnRequest {
-                            text: "/review".to_string(),
-                            mode: Some("auto".to_string()),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                })
-                .await
-                .and_then(|inner| inner);
+            let res = send_auto_turn(
+                &controller,
+                profile_id,
+                project_id,
+                task_id,
+                "/review".to_string(),
+            )
+            .await;
 
             let _ = this.update(cx, |this, cx| {
                 this.starting_review = false;
@@ -988,25 +984,19 @@ impl ContextTabView {
         let disp_str = next_disp.to_string();
 
         let task = cx.spawn(async move |this, cx| {
-            let ctrl = Arc::clone(&controller);
-            let pid = profile_id.clone();
             let proj = project_id.clone();
             let tid = task_id.clone();
-            let fid = finding_id.clone();
-            let res = controller
-                .local_hub()
-                .run_on_hub(async move {
-                    ctrl.update_review_finding_disposition(
-                        pid.as_deref(),
-                        &proj,
-                        &tid,
-                        &fid,
-                        &disp_str,
-                    )
-                    .await
-                })
+            let res = run_hub_result(&controller, move |ctrl| async move {
+                ctrl.update_review_finding_disposition(
+                    profile_id.as_deref(),
+                    &proj,
+                    &tid,
+                    &finding_id,
+                    &disp_str,
+                )
                 .await
-                .and_then(|inner| inner);
+            })
+            .await;
 
             let _ = this.update(cx, |this, cx| {
                 if this.project_id.as_deref() != Some(project_id.as_str())
@@ -1043,27 +1033,7 @@ impl ContextTabView {
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
-            let ctrl = Arc::clone(&controller);
-            let pid = profile_id.clone();
-            let proj = project_id.clone();
-            let tid = task_id.clone();
-            let res = controller
-                .local_hub()
-                .run_on_hub(async move {
-                    ctrl.send_turn(
-                        pid.as_deref(),
-                        &proj,
-                        &tid,
-                        SendTurnRequest {
-                            text: prompt,
-                            mode: Some("auto".to_string()),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                })
-                .await
-                .and_then(|inner| inner);
+            let res = send_auto_turn(&controller, profile_id, project_id, task_id, prompt).await;
 
             let _ = this.update(cx, |this, cx| {
                 this.sending_review_fix = false;

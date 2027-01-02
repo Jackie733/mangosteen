@@ -59,8 +59,7 @@ pub fn parse_slash_command(raw: &str) -> Option<SlashCommandKind> {
 
 pub fn validate_attachment_meta(raw: &Value) -> MangosteenResult<AttachmentMeta> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "attachment 元数据必须是对象",
         ));
     };
@@ -92,25 +91,15 @@ pub fn validate_attachment_meta(raw: &Value) -> MangosteenResult<AttachmentMeta>
             .get("caption")
             .is_none_or(|v| is_safe_text(v, MAX_ATTACHMENT_CAPTION_CHARS, true));
     if !ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "attachment 元数据字段损坏",
-        ));
+        return Err(MangosteenError::corrupt_record("attachment 元数据字段损坏"));
     }
-    serde_json::from_value(raw.clone()).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "attachment 元数据字段损坏",
-        )
-    })
+    serde_json::from_value(raw.clone())
+        .map_err(|_| MangosteenError::corrupt_record("attachment 元数据字段损坏"))
 }
 
 pub fn validate_review_report(raw: &Value) -> MangosteenResult<ReviewReport> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "reviewReport 必须是对象",
-        ));
+        return Err(MangosteenError::corrupt_record("reviewReport 必须是对象"));
     };
     assert_safe_extension_keys(obj, "reviewReport", MangosteenErrorCode::CorruptRecord, 128)?;
 
@@ -173,22 +162,17 @@ pub fn validate_review_report(raw: &Value) -> MangosteenResult<ReviewReport> {
         && obj.get("reviewedAt").is_some_and(|v| is_safe_int(v, 0));
 
     if !ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "reviewReport 字段损坏",
-        ));
+        return Err(MangosteenError::corrupt_record("reviewReport 字段损坏"));
     }
 
     if let Some(findings) = obj.get("findings") {
         let Some(arr) = findings.as_array() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "reviewReport.findings 必须是数组",
             ));
         };
         if arr.len() > 64 {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "reviewReport.findings 必须是数组",
             ));
         }
@@ -212,8 +196,7 @@ pub fn validate_review_report(raw: &Value) -> MangosteenResult<ReviewReport> {
                     && fobj.get("waivedAt").is_none_or(|v| is_safe_int(v, 0))
             });
             if !valid {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
+                return Err(MangosteenError::corrupt_record(
                     "reviewReport.findings 项损坏",
                 ));
             }
@@ -222,14 +205,12 @@ pub fn validate_review_report(raw: &Value) -> MangosteenResult<ReviewReport> {
 
     if let Some(checks) = obj.get("verifiedChecks") {
         let Some(arr) = checks.as_array() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "reviewReport.verifiedChecks 必须是数组",
             ));
         };
         if arr.len() > 64 {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "reviewReport.verifiedChecks 必须是数组",
             ));
         }
@@ -243,25 +224,20 @@ pub fn validate_review_report(raw: &Value) -> MangosteenResult<ReviewReport> {
                         .is_some_and(|s| REVIEW_CHECK_STATUS_STRS.contains(&s))
             });
             if !valid {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
+                return Err(MangosteenError::corrupt_record(
                     "reviewReport.verifiedChecks 项损坏",
                 ));
             }
         }
     }
 
-    serde_json::from_value(raw.clone()).map_err(|_| {
-        MangosteenError::new(MangosteenErrorCode::CorruptRecord, "reviewReport 字段损坏")
-    })
+    serde_json::from_value(raw.clone())
+        .map_err(|_| MangosteenError::corrupt_record("reviewReport 字段损坏"))
 }
 
 pub fn validate_consultation_report(raw: &Value) -> MangosteenResult<TaskConsultationReport> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "consultation 必须是对象",
-        ));
+        return Err(MangosteenError::corrupt_record("consultation 必须是对象"));
     };
     assert_safe_extension_keys(obj, "consultation", MangosteenErrorCode::CorruptRecord, 128)?;
     let hash_ok = match obj.get("consultedCodeTreeHash") {
@@ -290,29 +266,23 @@ pub fn validate_consultation_report(raw: &Value) -> MangosteenResult<TaskConsult
         && hash_ok
         && obj.get("consultedAt").is_some_and(|v| is_safe_int(v, 0));
     if !ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "consultation 字段损坏",
-        ));
+        return Err(MangosteenError::corrupt_record("consultation 字段损坏"));
     }
 
     if let Some(recs) = obj.get("recommendations") {
         let Some(arr) = recs.as_array() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "consultation.recommendations 必须是数组",
             ));
         };
         if arr.len() > 32 {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "consultation.recommendations 必须是数组",
             ));
         }
         for rec in arr {
             let Some(robj) = rec.as_object() else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
+                return Err(MangosteenError::corrupt_record(
                     "consultation.recommendations 项损坏",
                 ));
             };
@@ -329,8 +299,7 @@ pub fn validate_consultation_report(raw: &Value) -> MangosteenResult<TaskConsult
                     })
                 });
             if !valid {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
+                return Err(MangosteenError::corrupt_record(
                     "consultation.recommendations 项损坏",
                 ));
             }
@@ -343,17 +312,13 @@ pub fn validate_consultation_report(raw: &Value) -> MangosteenResult<TaskConsult
         }
     }
 
-    serde_json::from_value(raw.clone()).map_err(|_| {
-        MangosteenError::new(MangosteenErrorCode::CorruptRecord, "consultation 字段损坏")
-    })
+    serde_json::from_value(raw.clone())
+        .map_err(|_| MangosteenError::corrupt_record("consultation 字段损坏"))
 }
 
 pub fn validate_task_checks_snapshot(raw: &Value) -> MangosteenResult<TaskChecksSnapshot> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "checksSnapshot 必须是对象",
-        ));
+        return Err(MangosteenError::corrupt_record("checksSnapshot 必须是对象"));
     };
     assert_safe_extension_keys(
         obj,
@@ -371,10 +336,7 @@ pub fn validate_task_checks_snapshot(raw: &Value) -> MangosteenResult<TaskChecks
         Some(v) => is_safe_text(v, 128, false),
     };
     let Some(results) = obj.get("results").and_then(Value::as_array) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "checksSnapshot 字段损坏",
-        ));
+        return Err(MangosteenError::corrupt_record("checksSnapshot 字段损坏"));
     };
     let ok = obj
         .get("id")
@@ -387,10 +349,7 @@ pub fn validate_task_checks_snapshot(raw: &Value) -> MangosteenResult<TaskChecks
         && obj.get("partial").is_none_or(Value::is_boolean)
         && obj.get("applicableCount").is_none_or(|v| is_safe_int(v, 0));
     if !ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "checksSnapshot 字段损坏",
-        ));
+        return Err(MangosteenError::corrupt_record("checksSnapshot 字段损坏"));
     }
     for item in results {
         let valid = item.as_object().is_some_and(|iobj| {
@@ -399,40 +358,32 @@ pub fn validate_task_checks_snapshot(raw: &Value) -> MangosteenResult<TaskChecks
                 && iobj.get("reusedFromRun").is_none_or(Value::is_boolean)
         });
         if !valid {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "checksSnapshot.results 项损坏",
             ));
         }
     }
-    serde_json::from_value(raw.clone()).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "checksSnapshot 字段损坏",
-        )
-    })
+    serde_json::from_value(raw.clone())
+        .map_err(|_| MangosteenError::corrupt_record("checksSnapshot 字段损坏"))
 }
 
 fn validate_paste_blocks(raw: &Value, text_utf16_len: usize, label: &str) -> MangosteenResult<()> {
     let Some(arr) = raw.as_array() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label}.pasteBlocks 损坏"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label}.pasteBlocks 损坏"
+        )));
     };
     if arr.len() > MAX_PASTE_BLOCKS {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label}.pasteBlocks 损坏"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label}.pasteBlocks 损坏"
+        )));
     }
     let mut prev_end: i64 = 0;
     for item in arr {
         let Some(iobj) = item.as_object() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("{label}.pasteBlocks 项损坏"),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "{label}.pasteBlocks 项损坏"
+            )));
         };
         let start = iobj.get("start").and_then(as_safe_int);
         let end = iobj.get("end").and_then(as_safe_int);
@@ -453,10 +404,9 @@ fn validate_paste_blocks(raw: &Value, text_utf16_len: usize, label: &str) -> Man
                 prev_end = e;
             }
             _ => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
-                    format!("{label}.pasteBlocks 项损坏"),
-                ));
+                return Err(MangosteenError::corrupt_record(format!(
+                    "{label}.pasteBlocks 项损坏"
+                )));
             }
         }
     }
@@ -465,17 +415,13 @@ fn validate_paste_blocks(raw: &Value, text_utf16_len: usize, label: &str) -> Man
 
 fn validate_message_step_summary(raw: Option<&Value>, label: &str) -> MangosteenResult<()> {
     let Some(obj) = raw.and_then(Value::as_object) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label} 必须是对象"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label} 必须是对象"
+        )));
     };
     assert_safe_extension_keys(obj, label, MangosteenErrorCode::CorruptRecord, 128)?;
     let Some(edited_files) = obj.get("editedFiles").and_then(Value::as_array) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label} 字段损坏"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!("{label} 字段损坏")));
     };
     let ok = obj.get("readFiles").is_some_and(|v| is_safe_int(v, 0))
         && obj.get("commandsRun").is_some_and(|v| is_safe_int(v, 0))
@@ -487,17 +433,13 @@ fn validate_message_step_summary(raw: Option<&Value>, label: &str) -> Mangosteen
             .get("editedFilesCount")
             .is_none_or(|v| is_safe_int(v, 0));
     if !ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label} 字段损坏"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!("{label} 字段损坏")));
     }
     for file in edited_files {
         if !is_safe_text(file, 1024, false) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("{label}.editedFiles 项损坏"),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "{label}.editedFiles 项损坏"
+            )));
         }
     }
     Ok(())
@@ -505,23 +447,20 @@ fn validate_message_step_summary(raw: Option<&Value>, label: &str) -> Mangosteen
 
 pub fn validate_message_blocks(raw: &Value, label: &str) -> MangosteenResult<()> {
     let Some(arr) = raw.as_array() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label} 必须是长度不超过 {MAX_MESSAGE_BLOCKS} 的数组"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label} 必须是长度不超过 {MAX_MESSAGE_BLOCKS} 的数组"
+        )));
     };
     if arr.len() > MAX_MESSAGE_BLOCKS {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label} 必须是长度不超过 {MAX_MESSAGE_BLOCKS} 的数组"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label} 必须是长度不超过 {MAX_MESSAGE_BLOCKS} 的数组"
+        )));
     }
     for block in arr {
         let Some(bobj) = block.as_object() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("{label} 项必须是对象"),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "{label} 项必须是对象"
+            )));
         };
         assert_safe_extension_keys(bobj, label, MangosteenErrorCode::CorruptRecord, 128)?;
         match bobj.get("kind").and_then(Value::as_str) {
@@ -534,10 +473,9 @@ pub fn validate_message_blocks(raw: &Value, label: &str) -> MangosteenResult<()>
                     .is_some_and(|v| is_safe_text(v, 512 * 1024, true))
                     && bobj.get("commentary").is_none_or(Value::is_boolean);
                 if !ok {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::CorruptRecord,
-                        format!("{label}.text 损坏"),
-                    ));
+                    return Err(MangosteenError::corrupt_record(format!(
+                        "{label}.text 损坏"
+                    )));
                 }
             }
             Some("question") => {
@@ -552,17 +490,15 @@ pub fn validate_message_blocks(raw: &Value, label: &str) -> MangosteenResult<()>
                         .is_none_or(|v| is_safe_text(v, 64 * 1024, true))
                     && bobj.get("durationMs").is_none_or(|v| is_safe_int(v, 0));
                 if !ok {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::CorruptRecord,
-                        format!("{label}.question 字段损坏"),
-                    ));
+                    return Err(MangosteenError::corrupt_record(format!(
+                        "{label}.question 字段损坏"
+                    )));
                 }
             }
             _ => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
-                    format!("{label}.kind 非法"),
-                ));
+                return Err(MangosteenError::corrupt_record(format!(
+                    "{label}.kind 非法"
+                )));
             }
         }
     }
@@ -571,23 +507,20 @@ pub fn validate_message_blocks(raw: &Value, label: &str) -> MangosteenResult<()>
 
 fn validate_message_questions(raw: &Value, label: &str) -> MangosteenResult<()> {
     let Some(arr) = raw.as_array() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label} 必须是长度不超过 24 的数组"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label} 必须是长度不超过 24 的数组"
+        )));
     };
     if arr.len() > 24 {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("{label} 必须是长度不超过 24 的数组"),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "{label} 必须是长度不超过 24 的数组"
+        )));
     }
     for field in arr {
         let Some(fobj) = field.as_object() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("{label} 项必须是对象"),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "{label} 项必须是对象"
+            )));
         };
         assert_safe_extension_keys(fobj, label, MangosteenErrorCode::CorruptRecord, 128)?;
         let ok = fobj.get("key").is_some_and(|v| is_safe_text(v, 128, false))
@@ -630,30 +563,24 @@ fn validate_message_questions(raw: &Value, label: &str) -> MangosteenResult<()> 
                 .is_none_or(|v| v.as_f64().is_some_and(f64::is_finite))
             && fobj.get("integer").is_none_or(Value::is_boolean);
         if !ok {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("{label} 字段损坏"),
-            ));
+            return Err(MangosteenError::corrupt_record(format!("{label} 字段损坏")));
         }
         if let Some(opts) = fobj.get("options") {
             let Some(oarr) = opts.as_array() else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
-                    format!("{label}.options 损坏"),
-                ));
+                return Err(MangosteenError::corrupt_record(format!(
+                    "{label}.options 损坏"
+                )));
             };
             if oarr.len() > 64 {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
-                    format!("{label}.options 损坏"),
-                ));
+                return Err(MangosteenError::corrupt_record(format!(
+                    "{label}.options 损坏"
+                )));
             }
             for opt in oarr {
                 let Some(oobj) = opt.as_object() else {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::CorruptRecord,
-                        format!("{label}.options 项必须是对象"),
-                    ));
+                    return Err(MangosteenError::corrupt_record(format!(
+                        "{label}.options 项必须是对象"
+                    )));
                 };
                 assert_safe_extension_keys(
                     oobj,
@@ -672,10 +599,9 @@ fn validate_message_questions(raw: &Value, label: &str) -> MangosteenResult<()> 
                         .is_none_or(|v| is_safe_text(v, 4096, true))
                     && oobj.get("recommended").is_none_or(Value::is_boolean);
                 if !opt_ok {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::CorruptRecord,
-                        format!("{label}.options 项字段损坏"),
-                    ));
+                    return Err(MangosteenError::corrupt_record(format!(
+                        "{label}.options 项字段损坏"
+                    )));
                 }
             }
         }
@@ -685,10 +611,7 @@ fn validate_message_questions(raw: &Value, label: &str) -> MangosteenResult<()> 
 
 pub fn validate_task_message(raw: &Value) -> MangosteenResult<TaskMessage> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "taskMessage 必须是对象",
-        ));
+        return Err(MangosteenError::corrupt_record("taskMessage 必须是对象"));
     };
     assert_safe_extension_keys(obj, "taskMessage", MangosteenErrorCode::CorruptRecord, 128)?;
 
@@ -702,23 +625,18 @@ pub fn validate_task_message(raw: &Value) -> MangosteenResult<TaskMessage> {
         && obj.get("at").is_some_and(|v| is_safe_int(v, 0))
         && text_str.is_some_and(|s| is_safe_text_str(s, 512 * 1024, true));
     if !ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "taskMessage 字段损坏",
-        ));
+        return Err(MangosteenError::corrupt_record("taskMessage 字段损坏"));
     }
     let text_utf16_len = text_str.unwrap().encode_utf16().count();
 
     if let Some(atts) = obj.get("attachments") {
         let Some(arr) = atts.as_array() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "taskMessage.attachments 损坏",
             ));
         };
         if arr.len() > MAX_ATTACHMENTS_PER_ITEM {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "taskMessage.attachments 损坏",
             ));
         }
@@ -733,8 +651,7 @@ pub fn validate_task_message(raw: &Value) -> MangosteenResult<TaskMessage> {
 
     if let Some(cp) = obj.get("checkpoint") {
         let Some(cpobj) = cp.as_object() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "taskMessage.checkpoint 必须是对象",
             ));
         };
@@ -771,8 +688,7 @@ pub fn validate_task_message(raw: &Value) -> MangosteenResult<TaskMessage> {
             && opt_text("codeTreeHash", 128)
             && opt_sha("planHash");
         if !cp_ok {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "taskMessage.checkpoint 字段损坏",
             ));
         }
@@ -840,10 +756,7 @@ pub fn validate_task_message(raw: &Value) -> MangosteenResult<TaskMessage> {
             }
         });
         if !valid_del {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "只读委派记录损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("只读委派记录损坏"));
         }
     }
 
@@ -863,17 +776,13 @@ pub fn validate_task_message(raw: &Value) -> MangosteenResult<TaskMessage> {
         validate_message_blocks(b, "taskMessage.blocks")?;
     }
 
-    serde_json::from_value(raw.clone()).map_err(|_| {
-        MangosteenError::new(MangosteenErrorCode::CorruptRecord, "taskMessage 字段损坏")
-    })
+    serde_json::from_value(raw.clone())
+        .map_err(|_| MangosteenError::corrupt_record("taskMessage 字段损坏"))
 }
 
 pub fn validate_queued_turn(raw: &Value) -> MangosteenResult<QueuedTurn> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "queuedTurn 必须是对象",
-        ));
+        return Err(MangosteenError::corrupt_record("queuedTurn 必须是对象"));
     };
     assert_safe_extension_keys(obj, "queuedTurn", MangosteenErrorCode::CorruptRecord, 128)?;
 
@@ -889,10 +798,7 @@ pub fn validate_queued_turn(raw: &Value) -> MangosteenResult<QueuedTurn> {
             .and_then(Value::as_str)
             .is_some_and(|s| TASK_INTERACTION_MODE_STRS.contains(&s));
     if !ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "queuedTurn 字段损坏",
-        ));
+        return Err(MangosteenError::corrupt_record("queuedTurn 字段损坏"));
     }
 
     let mut normalized_runner_override = None;
@@ -924,8 +830,7 @@ pub fn validate_queued_turn(raw: &Value) -> MangosteenResult<QueuedTurn> {
     if let Some(sc) = obj.get("slashCommand")
         && !sc.as_str().is_some_and(|s| SLASH_COMMAND_STRS.contains(&s))
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "queuedTurn.slashCommand 无效",
         ));
     }
@@ -940,17 +845,13 @@ pub fn validate_queued_turn(raw: &Value) -> MangosteenResult<QueuedTurn> {
         );
     }
 
-    serde_json::from_value(Value::Object(cloned)).map_err(|_| {
-        MangosteenError::new(MangosteenErrorCode::CorruptRecord, "queuedTurn 字段损坏")
-    })
+    serde_json::from_value(Value::Object(cloned))
+        .map_err(|_| MangosteenError::corrupt_record("queuedTurn 字段损坏"))
 }
 
 pub fn validate_task_promotion_record(raw: &Value) -> MangosteenResult<TaskPromotionRecord> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "promotedTo 条目必须是对象",
-        ));
+        return Err(MangosteenError::corrupt_record("promotedTo 条目必须是对象"));
     };
     assert_safe_extension_keys(obj, "promotedTo", MangosteenErrorCode::CorruptRecord, 128)?;
     let ok = obj
@@ -971,25 +872,17 @@ pub fn validate_task_promotion_record(raw: &Value) -> MangosteenResult<TaskPromo
             .is_some_and(|v| is_safe_text(v, 256, false))
         && obj.get("promotedAt").is_some_and(|v| is_safe_int(v, 0));
     if !ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "task.json promotedTo 条目损坏",
         ));
     }
-    serde_json::from_value(raw.clone()).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "task.json promotedTo 条目损坏",
-        )
-    })
+    serde_json::from_value(raw.clone())
+        .map_err(|_| MangosteenError::corrupt_record("task.json promotedTo 条目损坏"))
 }
 
 pub fn validate_task_handoff_origin(raw: &Value) -> MangosteenResult<TaskHandoffOrigin> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "handedOffFrom 必须是对象",
-        ));
+        return Err(MangosteenError::corrupt_record("handedOffFrom 必须是对象"));
     };
     assert_safe_extension_keys(
         obj,
@@ -1015,23 +908,17 @@ pub fn validate_task_handoff_origin(raw: &Value) -> MangosteenResult<TaskHandoff
             .and_then(Value::as_str)
             .is_some_and(|s| TASK_HANDOFF_ORIGIN_MODE_STRS.contains(&s));
     if !ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "task.json handedOffFrom 字段损坏",
         ));
     }
-    serde_json::from_value(raw.clone()).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "task.json handedOffFrom 字段损坏",
-        )
-    })
+    serde_json::from_value(raw.clone())
+        .map_err(|_| MangosteenError::corrupt_record("task.json handedOffFrom 字段损坏"))
 }
 
 pub fn validate_task_handoff_target(raw: &Value) -> MangosteenResult<TaskHandoffTarget> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "handedOffTo 条目必须是对象",
         ));
     };
@@ -1045,66 +932,40 @@ pub fn validate_task_handoff_target(raw: &Value) -> MangosteenResult<TaskHandoff
             .is_some_and(|v| is_safe_text(v, 256, false))
         && obj.get("handedOffAt").is_some_and(|v| is_safe_int(v, 0));
     if !ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "task.json handedOffTo 条目损坏",
         ));
     }
-    serde_json::from_value(raw.clone()).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "task.json handedOffTo 条目损坏",
-        )
-    })
+    serde_json::from_value(raw.clone())
+        .map_err(|_| MangosteenError::corrupt_record("task.json handedOffTo 条目损坏"))
 }
 
 pub fn validate_task_state(raw: &Value) -> MangosteenResult<TaskState> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "task.json 必须是对象",
-        ));
+        return Err(MangosteenError::corrupt_record("task.json 必须是对象"));
     };
     assert_safe_extension_keys(obj, "task.json", MangosteenErrorCode::CorruptRecord, 128)?;
     if obj.get("schemaVersion").and_then(Value::as_u64) != Some(SCHEMA_VERSION as u64) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::SchemaMismatch,
-            format!(
-                "不支持的 task.json schemaVersion: {:?}（当前需要 v{SCHEMA_VERSION}）",
-                obj.get("schemaVersion")
-            ),
-        ));
+        return Err(MangosteenError::schema_mismatch(format!(
+            "不支持的 task.json schemaVersion: {:?}（当前需要 v{SCHEMA_VERSION}）",
+            obj.get("schemaVersion")
+        )));
     }
 
     let Some(worktree) = obj.get("worktree").and_then(Value::as_object) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "task.json 字段损坏或缺失",
-        ));
+        return Err(MangosteenError::corrupt_record("task.json 字段损坏或缺失"));
     };
     let Some(messages) = obj.get("messages").and_then(Value::as_array) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "task.json 字段损坏或缺失",
-        ));
+        return Err(MangosteenError::corrupt_record("task.json 字段损坏或缺失"));
     };
     let Some(queued_turns_raw) = obj.get("queuedTurns").and_then(Value::as_array) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "task.json 字段损坏或缺失",
-        ));
+        return Err(MangosteenError::corrupt_record("task.json 字段损坏或缺失"));
     };
     let Some(runs) = obj.get("runs").and_then(Value::as_array) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "task.json 字段损坏或缺失",
-        ));
+        return Err(MangosteenError::corrupt_record("task.json 字段损坏或缺失"));
     };
     let Some(attachments) = obj.get("attachments").and_then(Value::as_array) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "task.json 字段损坏或缺失",
-        ));
+        return Err(MangosteenError::corrupt_record("task.json 字段损坏或缺失"));
     };
 
     let core_ok = obj
@@ -1135,10 +996,7 @@ pub fn validate_task_state(raw: &Value) -> MangosteenResult<TaskState> {
         && obj.get("updatedAt").is_some_and(|v| is_safe_int(v, 0));
 
     if !core_ok {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "task.json 字段损坏或缺失",
-        ));
+        return Err(MangosteenError::corrupt_record("task.json 字段损坏或缺失"));
     }
 
     if let Some(ts) = obj.get("titleSource")
@@ -1146,8 +1004,7 @@ pub fn validate_task_state(raw: &Value) -> MangosteenResult<TaskState> {
             .as_str()
             .is_some_and(|s| TASK_TITLE_SOURCE_STRS.contains(&s))
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "task.json titleSource 字段损坏",
         ));
     }
@@ -1156,16 +1013,14 @@ pub fn validate_task_state(raw: &Value) -> MangosteenResult<TaskState> {
             .as_str()
             .is_some_and(|s| TASK_BRANCH_MODE_STRS.contains(&s))
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "task.json worktree.branchMode 字段损坏",
         ));
     }
     if let Some(bo) = worktree.get("branchOwned")
         && !bo.is_boolean()
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "task.json worktree.branchOwned 字段损坏",
         ));
     }
@@ -1173,8 +1028,7 @@ pub fn validate_task_state(raw: &Value) -> MangosteenResult<TaskState> {
         && !br.is_null()
         && !is_safe_text(br, MAX_GIT_REF_BYTES, false)
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "task.json worktree.baseRef 字段损坏",
         ));
     }
@@ -1183,8 +1037,7 @@ pub fn validate_task_state(raw: &Value) -> MangosteenResult<TaskState> {
             .as_str()
             .is_some_and(|s| TASK_WORKTREE_SETUP_STATUS_STRS.contains(&s))
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "task.json worktree.setupStatus 字段损坏",
         ));
     }
@@ -1209,16 +1062,12 @@ pub fn validate_task_state(raw: &Value) -> MangosteenResult<TaskState> {
     if let Some(pinned) = obj.get("pinned")
         && !pinned.is_boolean()
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "task.json pinned 字段损坏",
-        ));
+        return Err(MangosteenError::corrupt_record("task.json pinned 字段损坏"));
     }
     if let Some(seq) = obj.get("nextDispatchSeq")
         && !is_safe_int(seq, 0)
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "task.json nextDispatchSeq 字段损坏",
         ));
     }
@@ -1226,8 +1075,7 @@ pub fn validate_task_state(raw: &Value) -> MangosteenResult<TaskState> {
         && !cm.is_null()
         && !is_safe_text(cm, 128, false)
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "task.json compactedUpToMessageId 字段损坏",
         ));
     }
@@ -1249,22 +1097,19 @@ pub fn validate_task_state(raw: &Value) -> MangosteenResult<TaskState> {
                     })
         });
         if !valid {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "task.json compactedFiles 字段损坏",
             ));
         }
     }
     if let Some(promoted) = obj.get("promotedTo") {
         let Some(arr) = promoted.as_array() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "task.json promotedTo 字段损坏",
             ));
         };
         if arr.len() > 100 {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "task.json promotedTo 字段损坏",
             ));
         }
@@ -1277,14 +1122,12 @@ pub fn validate_task_state(raw: &Value) -> MangosteenResult<TaskState> {
     }
     if let Some(hot) = obj.get("handedOffTo") {
         let Some(arr) = hot.as_array() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "task.json handedOffTo 字段损坏",
             ));
         };
         if arr.len() > 50 {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "task.json handedOffTo 字段损坏",
             ));
         }
@@ -1314,12 +1157,8 @@ pub fn validate_task_state(raw: &Value) -> MangosteenResult<TaskState> {
         serde_json::to_value(&provider_sessions).unwrap(),
     );
 
-    serde_json::from_value(Value::Object(sanitized)).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "task.json 字段损坏或缺失",
-        )
-    })
+    serde_json::from_value(Value::Object(sanitized))
+        .map_err(|_| MangosteenError::corrupt_record("task.json 字段损坏或缺失"))
 }
 
 fn is_valid_task_pr_summary(raw: Option<&Value>) -> bool {
@@ -1349,8 +1188,7 @@ fn is_valid_task_pr_summary(raw: Option<&Value>) -> bool {
 
 pub fn validate_task_index(raw: &Value) -> MangosteenResult<TaskIndexFile> {
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "tasks/index.json 必须是对象",
         ));
     };
@@ -1361,14 +1199,12 @@ pub fn validate_task_index(raw: &Value) -> MangosteenResult<TaskIndexFile> {
         128,
     )?;
     if obj.get("schemaVersion").and_then(Value::as_u64) != Some(SCHEMA_VERSION as u64) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "tasks/index.json 版本或结构不合法",
         ));
     }
     let Some(raw_tasks) = obj.get("tasks").and_then(Value::as_array) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "tasks/index.json 版本或结构不合法",
         ));
     };
@@ -1376,10 +1212,7 @@ pub fn validate_task_index(raw: &Value) -> MangosteenResult<TaskIndexFile> {
     let mut tasks = Vec::with_capacity(raw_tasks.len());
     for item in raw_tasks {
         let Some(iobj) = item.as_object() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "tasks/index.json 条目损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("tasks/index.json 条目损坏"));
         };
         let opt_nullable_text = |field: &str, max_bytes: usize| -> bool {
             match iobj.get(field) {
@@ -1414,17 +1247,10 @@ pub fn validate_task_index(raw: &Value) -> MangosteenResult<TaskIndexFile> {
             && opt_nullable_text("observedBaseBranchHead", 128)
             && is_valid_task_pr_summary(iobj.get("pr"));
         if !valid {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "tasks/index.json 条目损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("tasks/index.json 条目损坏"));
         }
-        let parsed: TaskIndexEntry = serde_json::from_value(item.clone()).map_err(|_| {
-            MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "tasks/index.json 条目损坏",
-            )
-        })?;
+        let parsed: TaskIndexEntry = serde_json::from_value(item.clone())
+            .map_err(|_| MangosteenError::corrupt_record("tasks/index.json 条目损坏"))?;
         tasks.push(parsed);
     }
 

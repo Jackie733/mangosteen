@@ -10,7 +10,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_git::commands::delete_git_refs_with_prefix_sync;
 use mgs_protocol::{
@@ -246,12 +245,7 @@ pub fn build_sanitized_child_env(options: &SanitizeEnvOptions) -> BTreeMap<Strin
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn now_millis_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis_i64;
 
 fn random_hex(num_bytes: usize) -> String {
     let mut bytes = Vec::with_capacity(num_bytes);
@@ -1660,9 +1654,7 @@ pub async fn append_task_message(
         .lock()
         .ok()
         .and_then(|mut g| g.take())
-        .ok_or_else(|| {
-            MangosteenError::new(MangosteenErrorCode::ExecutionFailed, "未能创建任务消息")
-        })?;
+        .ok_or_else(|| MangosteenError::execution_failed("未能创建任务消息"))?;
     Ok(AppendTaskMessageResult { state, message })
 }
 
@@ -1736,10 +1728,9 @@ pub async fn enqueue_turn(
 
     let state = mutate_task(root, task_id, None, move |mut current, now| async move {
         if current.queued_turns.len() >= MAX_QUEUED_TURNS {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("排队消息已达上限（{MAX_QUEUED_TURNS} 条）"),
-            ));
+            return Err(MangosteenError::invalid_input(format!(
+                "排队消息已达上限（{MAX_QUEUED_TURNS} 条）"
+            )));
         }
         let queued = QueuedTurn {
             id: format!("q-{}", random_hex(4)),
@@ -1765,9 +1756,7 @@ pub async fn enqueue_turn(
         .lock()
         .ok()
         .and_then(|mut g| g.take())
-        .ok_or_else(|| {
-            MangosteenError::new(MangosteenErrorCode::ExecutionFailed, "未能入队任务消息")
-        })?;
+        .ok_or_else(|| MangosteenError::execution_failed("未能入队任务消息"))?;
     Ok(EnqueueTurnResult { state, queued })
 }
 
@@ -2207,10 +2196,7 @@ pub async fn update_review_finding_disposition(
 ) -> MangosteenResult<TaskState> {
     let finding_id = input.finding_id.trim().to_string();
     if finding_id.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "缺少审查问题 ID",
-        ));
+        return Err(MangosteenError::invalid_input("缺少审查问题 ID"));
     }
 
     mutate_task(root, task_id, None, move |mut current, now| async move {
@@ -2232,17 +2218,15 @@ pub async fn update_review_finding_disposition(
             let Some(msg) = matched
                 .filter(|m| m.role == TaskMessageRole::Reviewer && m.review_report.is_some())
             else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NotFound,
-                    format!("未找到对应的审查消息：{msg_id}"),
-                ));
+                return Err(MangosteenError::not_found(format!(
+                    "未找到对应的审查消息：{msg_id}"
+                )));
             };
             let report = msg.review_report.as_ref().expect("checked is_some");
             if let Some(ref req_rev) = requested_review_id
                 && &report.id != req_rev
             {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
+                return Err(MangosteenError::invalid_input(
                     "messageId 与 reviewId 指向不同的审查报告",
                 ));
             }
@@ -2252,10 +2236,7 @@ pub async fn update_review_finding_disposition(
         } else if let Some(ref latest) = current.latest_review {
             latest.id.clone()
         } else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                "任务尚无审查报告",
-            ));
+            return Err(MangosteenError::not_found("任务尚无审查报告"));
         };
 
         let mut matched_any = false;
@@ -2299,10 +2280,9 @@ pub async fn update_review_finding_disposition(
         }
 
         if !matched_any {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                format!("未找到审查问题：{finding_id}"),
-            ));
+            return Err(MangosteenError::not_found(format!(
+                "未找到审查问题：{finding_id}"
+            )));
         }
 
         Ok(TaskMutationOutput::state_only(current))

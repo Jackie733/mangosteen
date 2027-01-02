@@ -3,10 +3,10 @@
 //!
 //! Mirrors `src/hub/elicitation_broker.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_core::elicitation::{
     parse_recommended_label, parse_safe_http_url, validate_elicitation_response_content,
@@ -15,7 +15,7 @@ use mgs_core::fs::canonical_root;
 use mgs_protocol::{
     AgentAction, ElicitationAction, ElicitationField, ElicitationFieldKind, ElicitationMode,
     ElicitationOption, ElicitationResponsePayload, ElicitationSource, ElicitationValue,
-    MangosteenError, MangosteenErrorCode, MangosteenResult, PendingElicitationItem,
+    MangosteenError, MangosteenResult, PendingElicitationItem,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -25,12 +25,7 @@ use uuid::Uuid;
 const MAX_RECENTLY_RESOLVED: usize = 200;
 const RECENTLY_RESOLVED_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 #[derive(Debug, Clone)]
 pub struct ElicitationRunContext {
@@ -658,16 +653,14 @@ impl ElicitationBroker {
     pub fn register_run(&self, mut ctx: ElicitationRunContext) {
         ctx.root = canonicalize_or_raw(&ctx.root);
         self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .run_contexts
             .insert(ctx.run_id.clone(), ctx);
     }
 
     pub fn get_waiting_count(&self, run_id: &str) -> usize {
         self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .pending_count_by_run
             .get(run_id)
             .copied()
@@ -675,7 +668,7 @@ impl ElicitationBroker {
     }
 
     pub fn get_status(&self, elicitation_id: &str) -> ElicitationLookupResult {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock_or_recover();
         if let Some(entry) = guard.pending_by_id.get(elicitation_id) {
             return ElicitationLookupResult::Pending(entry.item.clone());
         }
@@ -698,7 +691,7 @@ impl ElicitationBroker {
         run_id_filter: Option<&str>,
     ) -> Vec<PendingElicitationItem> {
         let normalized_root = root_filter.map(canonicalize_or_raw);
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.state.lock_or_recover();
         let mut entries: Vec<(u64, PendingElicitationItem)> = guard
             .pending_by_id
             .values()
@@ -740,7 +733,7 @@ impl ElicitationBroker {
         };
 
         let ctx = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.state.lock_or_recover();
             guard.run_contexts.get(run_id).cloned()
         };
         let Some(ctx) = ctx else {
@@ -818,7 +811,7 @@ impl ElicitationBroker {
 
         let (tx, rx) = oneshot::channel();
         let (prev_count, next_count) = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock_or_recover();
             let prev = guard.pending_count_by_run.get(run_id).copied().unwrap_or(0);
             let next = prev + 1;
             guard.pending_count_by_run.insert(run_id.to_string(), next);
@@ -850,7 +843,7 @@ impl ElicitationBroker {
 
     pub fn cancel(&self, elicitation_id: &str, source: ElicitationResolveSource) -> bool {
         let (entry, prev_count, next_count, resolved_at) = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock_or_recover();
             let Some(entry) = guard.pending_by_id.remove(elicitation_id) else {
                 return false;
             };
@@ -906,24 +899,21 @@ impl ElicitationBroker {
         input: ResolveElicitationInput,
     ) -> MangosteenResult<ElicitationResolvedPayload> {
         let (entry, sanitized_response, prev_count, next_count, resolved_at, resolved_by) = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock_or_recover();
             let Some(existing) = guard.pending_by_id.get(&input.elicitation_id) else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::RevisionConflict,
+                return Err(MangosteenError::revision_conflict(
                     "该交互提问已处理或已失效，请刷新当前状态",
                 ));
             };
             if existing.item.run_id != input.run_id {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::RevisionConflict,
+                return Err(MangosteenError::revision_conflict(
                     "该交互提问已处理或已失效，请刷新当前状态",
                 ));
             }
             if let Some(ref raw_root) = input.root {
                 let canon = canonical_root(Path::new(raw_root))?;
                 if canon.to_string_lossy() != existing.item.root {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
+                    return Err(MangosteenError::invalid_input(
                         "项目路径不匹配，无法提交该交互提问",
                     ));
                 }
@@ -956,8 +946,7 @@ impl ElicitationBroker {
                 let validation =
                     validate_elicitation_response_content(&existing.item.fields, Some(content_ref));
                 if !validation.ok {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
+                    return Err(MangosteenError::invalid_input(
                         validation
                             .error
                             .unwrap_or_else(|| "表单回答不符合要求".to_string()),
@@ -1025,7 +1014,7 @@ impl ElicitationBroker {
         source: ElicitationResolveSource,
     ) -> Vec<PendingElicitationItem> {
         let (matching, prev_count, resolved_at) = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock_or_recover();
             let ids: Vec<String> = guard
                 .pending_by_id
                 .iter()
@@ -1087,17 +1076,13 @@ impl ElicitationBroker {
     }
 
     pub fn clear_run(&self, run_id: &str) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .run_contexts
-            .remove(run_id);
+        self.state.lock_or_recover().run_contexts.remove(run_id);
         self.cancel_run_pending(run_id, ElicitationResolveSource::RunCleanup);
     }
 
     pub fn clear_all(&self) {
         let run_ids: Vec<String> = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.state.lock_or_recover();
             let mut set: HashSet<String> = guard.run_contexts.keys().cloned().collect();
             for entry in guard.pending_by_id.values() {
                 set.insert(entry.item.run_id.clone());

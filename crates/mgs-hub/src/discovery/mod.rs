@@ -6,6 +6,7 @@
 pub mod capabilities;
 pub mod catalog;
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
@@ -13,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use std::time::UNIX_EPOCH;
 
 use mgs_core::fs::{
     AtomicWriteOptions, NamedAdvisoryLockOptions, atomic_write_json, read_json_strict,
@@ -331,12 +333,7 @@ const STALE_NOTE: &str = "本次 CLI 枚举未成功，已保留上次探测快�
 const FAILED_NOTE: &str = "模型目录来自内置名单（CLI 枚举失败），未验证当前账号可用性";
 const RETRY_COOLDOWN_MS: i64 = 30_000;
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -939,7 +936,7 @@ impl HarnessDiscoveryInner {
             }
         } else {
             let prev_harness = {
-                let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = self.cached.lock_or_recover();
                 guard
                     .get(&id)
                     .filter(|p| p.identity == identity)
@@ -963,10 +960,7 @@ impl HarnessDiscoveryInner {
             return None;
         }
         let harness = saved.harness.clone();
-        self.cached
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, saved);
+        self.cached.lock_or_recover().insert(id, saved);
         Some(harness)
     }
 }
@@ -1025,8 +1019,7 @@ impl HarnessDiscovery {
         let cap_index = self
             .inner
             .local
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .as_ref()
             .map(|l| l.cap_index.clone());
         AcpEnrichmentContext {
@@ -1050,7 +1043,7 @@ impl HarnessDiscovery {
         .to_string();
 
         let (harnesses, cap_index) = {
-            let mut local_guard = self.inner.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local_guard = self.inner.local.lock_or_recover();
             if let Some(existing) = local_guard.as_ref()
                 && existing.key == key
             {
@@ -1072,7 +1065,7 @@ impl HarnessDiscovery {
             }
         };
 
-        let cached_guard = self.inner.cached.lock().unwrap_or_else(|e| e.into_inner());
+        let cached_guard = self.inner.cached.lock_or_recover();
         let mut probes = Vec::new();
         let mut current = Vec::with_capacity(harnesses.len());
 

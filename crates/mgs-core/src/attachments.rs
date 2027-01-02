@@ -7,12 +7,12 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use mgs_protocol::{
     AttachmentMeta, AttachmentSource, MANGOSTEEN_DIR, MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENT_CAPTION_CHARS, MAX_ATTACHMENT_NAME_CHARS, MAX_ATTACHMENT_TOTAL_BYTES,
-    MAX_ATTACHMENTS_PER_ITEM, MangosteenError, MangosteenErrorCode, MangosteenResult,
+    MAX_ATTACHMENTS_PER_ITEM, MangosteenError, MangosteenResult,
 };
 use regex::Regex;
 use serde_json::Value;
@@ -244,29 +244,26 @@ pub fn attachment_mime_type(name: &str) -> MangosteenResult<&'static str> {
     } else {
         ext.as_str()
     };
-    Err(MangosteenError::new(
-        MangosteenErrorCode::InvalidInput,
-        format!(
-            "不支持的附件类型: .{ext_label}；仅允许图片 {} 与文件 {}",
-            images.join("/"),
-            files.join("/")
-        ),
-    ))
+    Err(MangosteenError::invalid_input(format!(
+        "不支持的附件类型: .{ext_label}；仅允许图片 {} 与文件 {}",
+        images.join("/"),
+        files.join("/")
+    )))
 }
 
 pub fn attachment_file_name(meta: &AttachmentMeta) -> MangosteenResult<String> {
     let ext = attachment_extension(&meta.name);
     let Some(mime) = lookup_attachment_mime(&ext) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("附件 {} 的类型元数据损坏", meta.id),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "附件 {} 的类型元数据损坏",
+            meta.id
+        )));
     };
     if mime != meta.mime_type {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("附件 {} 的类型元数据损坏", meta.id),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "附件 {} 的类型元数据损坏",
+            meta.id
+        )));
     }
     Ok(format!("{}.{ext}", meta.id))
 }
@@ -299,23 +296,17 @@ fn assert_attachment_set_within_limits(
     label: &str,
 ) -> MangosteenResult<()> {
     if metas.len() > MAX_ATTACHMENTS_PER_ITEM {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!(
-                "{label}最多 {MAX_ATTACHMENTS_PER_ITEM} 个，当前 {} 个",
-                metas.len()
-            ),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "{label}最多 {MAX_ATTACHMENTS_PER_ITEM} 个，当前 {} 个",
+            metas.len()
+        )));
     }
     let total: u64 = metas.iter().map(|m| m.size).sum();
     if total > MAX_ATTACHMENT_TOTAL_BYTES as u64 {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::PayloadTooLarge,
-            format!(
-                "{label}合计大小超过 {} 上限",
-                format_attachment_size(MAX_ATTACHMENT_TOTAL_BYTES as u64)
-            ),
-        ));
+        return Err(MangosteenError::payload_too_large(format!(
+            "{label}合计大小超过 {} 上限",
+            format_attachment_size(MAX_ATTACHMENT_TOTAL_BYTES as u64)
+        )));
     }
     Ok(())
 }
@@ -332,8 +323,7 @@ pub fn normalize_attachments(raw: Option<&Value>) -> MangosteenResult<Option<Vec
         return Ok(None);
     };
     let Some(arr) = raw.as_array() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
+        return Err(MangosteenError::corrupt_record(
             "attachments 字段必须是数组",
         ));
     };
@@ -341,8 +331,7 @@ pub fn normalize_attachments(raw: Option<&Value>) -> MangosteenResult<Option<Vec
     let mut out = Vec::with_capacity(arr.len());
     for entry in arr {
         let Some(obj) = entry.as_object() else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "attachments 中的记录必须是对象",
             ));
         };
@@ -352,47 +341,28 @@ pub fn normalize_attachments(raw: Option<&Value>) -> MangosteenResult<Option<Vec
                 "id" | "name" | "mimeType" | "size" | "sha256" | "addedAt" | "source" | "caption"
             )
         }) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
+            return Err(MangosteenError::corrupt_record(
                 "attachments 记录包含未知字段",
             ));
         }
 
         let Some(id) = obj.get("id").and_then(Value::as_str) else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "attachments 记录字段损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("attachments 记录字段损坏"));
         };
         let Some(name) = obj.get("name").and_then(Value::as_str) else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "attachments 记录字段损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("attachments 记录字段损坏"));
         };
         let Some(mime_type) = obj.get("mimeType").and_then(Value::as_str) else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "attachments 记录字段损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("attachments 记录字段损坏"));
         };
         let Some(size) = obj.get("size").and_then(as_safe_int) else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "attachments 记录字段损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("attachments 记录字段损坏"));
         };
         let Some(sha256) = obj.get("sha256").and_then(Value::as_str) else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "attachments 记录字段损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("attachments 记录字段损坏"));
         };
         let Some(added_at) = obj.get("addedAt").and_then(as_safe_int) else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "attachments 记录字段损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("attachments 记录字段损坏"));
         };
         let source = match obj.get("source") {
             None => None,
@@ -400,10 +370,7 @@ pub fn normalize_attachments(raw: Option<&Value>) -> MangosteenResult<Option<Vec
                 Some("user") => Some(AttachmentSource::User),
                 Some("assistant") => Some(AttachmentSource::Assistant),
                 _ => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::CorruptRecord,
-                        "attachments 记录字段损坏",
-                    ));
+                    return Err(MangosteenError::corrupt_record("attachments 记录字段损坏"));
                 }
             },
         };
@@ -421,10 +388,7 @@ pub fn normalize_attachments(raw: Option<&Value>) -> MangosteenResult<Option<Vec
                     }
                 }
                 _ => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::CorruptRecord,
-                        "attachments 记录字段损坏",
-                    ));
+                    return Err(MangosteenError::corrupt_record("attachments 记录字段损坏"));
                 }
             },
         };
@@ -436,24 +400,19 @@ pub fn normalize_attachments(raw: Option<&Value>) -> MangosteenResult<Option<Vec
             || !SHA256_RE.is_match(sha256)
             || added_at < 0
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                "attachments 记录字段损坏",
-            ));
+            return Err(MangosteenError::corrupt_record("attachments 记录字段损坏"));
         }
         let ext = attachment_extension(name);
         let expected_mime = lookup_attachment_mime(&ext);
         if expected_mime != Some(mime_type) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("附件 {id} 的文件名或 MIME 不在白名单内"),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "附件 {id} 的文件名或 MIME 不在白名单内"
+            )));
         }
         if !ids.insert(id.to_string()) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("附件 ID 重复: {id}"),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "附件 ID 重复: {id}"
+            )));
         }
         out.push(AttachmentMeta {
             id: id.to_string(),
@@ -470,12 +429,7 @@ pub fn normalize_attachments(raw: Option<&Value>) -> MangosteenResult<Option<Vec
     Ok(Some(out))
 }
 
-fn now_millis_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis_i64;
 
 fn encode_base36(mut value: u64) -> String {
     if value == 0 {
@@ -562,19 +516,13 @@ pub fn stage_upload_in_hub(
     files: &[StageUploadInput],
 ) -> MangosteenResult<Vec<AttachmentMeta>> {
     if files.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "请选择至少一个附件文件",
-        ));
+        return Err(MangosteenError::invalid_input("请选择至少一个附件文件"));
     }
     if files.len() > MAX_ATTACHMENTS_PER_ITEM {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!(
-                "单次最多上传 {MAX_ATTACHMENTS_PER_ITEM} 个附件，当前 {} 个",
-                files.len()
-            ),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "单次最多上传 {MAX_ATTACHMENTS_PER_ITEM} 个附件，当前 {} 个",
+            files.len()
+        )));
     }
 
     let now = now_millis_i64();
@@ -584,35 +532,25 @@ pub fn stage_upload_in_hub(
         let name = normalize_attachment_name(&file.name);
         let mime_type = attachment_mime_type(&name)?;
         if file.bytes.len() > MAX_ATTACHMENT_BYTES {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::PayloadTooLarge,
-                format!(
-                    "文件 {name} 超过单文件 {} 上限",
-                    format_attachment_size(MAX_ATTACHMENT_BYTES as u64)
-                ),
-            ));
+            return Err(MangosteenError::payload_too_large(format!(
+                "文件 {name} 超过单文件 {} 上限",
+                format_attachment_size(MAX_ATTACHMENT_BYTES as u64)
+            )));
         }
         total = total.saturating_add(file.bytes.len());
         prepared.push((name, mime_type, &file.bytes));
     }
     if total > MAX_ATTACHMENT_TOTAL_BYTES {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::PayloadTooLarge,
-            format!(
-                "附件合计大小超过 {} 上限",
-                format_attachment_size(MAX_ATTACHMENT_TOTAL_BYTES as u64)
-            ),
-        ));
+        return Err(MangosteenError::payload_too_large(format!(
+            "附件合计大小超过 {} 上限",
+            format_attachment_size(MAX_ATTACHMENT_TOTAL_BYTES as u64)
+        )));
     }
 
     sweep_staged_uploads_in_hub(hub_dir, Some(now));
     let root = attachments_staging_root_in_hub(hub_dir);
-    create_dir_all_with_mode(&root, 0o700).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建附件暂存目录失败: {err}"),
-        )
-    })?;
+    create_dir_all_with_mode(&root, 0o700)
+        .map_err(|err| MangosteenError::execution_failed(format!("创建附件暂存目录失败: {err}")))?;
     let staging_root = canonical_root(&root)?;
     let mut created: Vec<PathBuf> = Vec::new();
     let mut metas: Vec<AttachmentMeta> = Vec::with_capacity(prepared.len());
@@ -628,17 +566,13 @@ pub fn stage_upload_in_hub(
                 }
             }
             if id.is_empty() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
+                return Err(MangosteenError::execution_failed(
                     "无法生成唯一附件 ID，请重试",
                 ));
             }
             let dir = resolve_safe_path(&staging_root, &[&id])?;
             fs::create_dir(&dir).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("创建暂存子目录失败: {err}"),
-                )
+                MangosteenError::execution_failed(format!("创建暂存子目录失败: {err}"))
             })?;
             let _ = crate::fs::chmod_best_effort(&dir, 0o700);
             created.push(dir.clone());
@@ -661,10 +595,7 @@ pub fn stage_upload_in_hub(
                 AtomicWriteOptions::with_mode(0o600),
             )?;
             let mut meta_json = serde_json::to_string_pretty(&meta).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("附件元数据序列化失败: {err}"),
-                )
+                MangosteenError::execution_failed(format!("附件元数据序列化失败: {err}"))
             })?;
             meta_json.push('\n');
             atomic_write_buffer(
@@ -694,53 +625,36 @@ struct StagedEntry {
 
 fn read_staged_meta_in_hub(hub_dir: &Path, id: &str) -> MangosteenResult<StagedEntry> {
     if !is_attachment_id(id) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效的附件 ID: {id}"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "无效的附件 ID: {id}"
+        )));
     }
     let root = attachments_staging_root_in_hub(hub_dir);
     if !root.exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "附件暂存区不存在或附件已过期",
-        ));
+        return Err(MangosteenError::not_found("附件暂存区不存在或附件已过期"));
     }
     let staging_root = canonical_root(&root)?;
     let dir = staging_root.join(id);
     let Ok(dir_stat) = fs::symlink_metadata(&dir) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "附件不存在或已过期，请重新上传",
-        ));
+        return Err(MangosteenError::not_found("附件不存在或已过期，请重新上传"));
     };
     if dir_stat.file_type().is_symlink() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "附件不存在或已过期，请重新上传",
-        ));
+        return Err(MangosteenError::not_found("附件不存在或已过期，请重新上传"));
     }
     let meta_path = resolve_safe_path(&staging_root, &[id, "meta.json"])?;
     if !meta_path.exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "附件元数据已过期，请重新上传",
-        ));
+        return Err(MangosteenError::not_found("附件元数据已过期，请重新上传"));
     }
     let parsed: Value = read_json_strict(&meta_path, 16 * 1024)?;
     let metas = normalize_attachments(Some(&Value::Array(vec![parsed])))?;
     let meta = metas.and_then(|mut v| v.pop()).filter(|m| m.id == id);
     let Some(meta) = meta else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "附件暂存元数据损坏",
-        ));
+        return Err(MangosteenError::corrupt_record("附件暂存元数据损坏"));
     };
     let file_name = attachment_file_name(&meta)?;
     let file_path = resolve_safe_path(&staging_root, &[id, &file_name])?;
     if !file_path.exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
+        return Err(MangosteenError::not_found(
             "附件文件不存在或已过期，请重新上传",
         ));
     }
@@ -793,10 +707,7 @@ pub fn discard_staged_attachments_in_hub(hub_dir: &Path, ids: &[String]) {
 
 fn ensure_dir(dir: &Path) -> MangosteenResult<PathBuf> {
     create_dir_all_with_mode(dir, 0o700).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建附件目录失败 {}: {err}", dir.display()),
-        )
+        MangosteenError::execution_failed(format!("创建附件目录失败 {}: {err}", dir.display()))
     })?;
     canonical_root(dir)
 }
@@ -806,23 +717,15 @@ fn move_file(source: &Path, target: &Path) -> MangosteenResult<()> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::CrossesDevices || is_exdev(&err) => {
             fs::copy(source, target).map_err(|e| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("跨设备复制附件失败: {e}"),
-                )
+                MangosteenError::execution_failed(format!("跨设备复制附件失败: {e}"))
             })?;
-            fs::remove_file(source).map_err(|e| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("清理暂存附件失败: {e}"),
-                )
-            })?;
+            fs::remove_file(source)
+                .map_err(|e| MangosteenError::execution_failed(format!("清理暂存附件失败: {e}")))?;
             Ok(())
         }
-        Err(err) => Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("移动附件失败: {err}"),
-        )),
+        Err(err) => Err(MangosteenError::execution_failed(format!(
+            "移动附件失败: {err}"
+        ))),
     }
 }
 
@@ -861,19 +764,13 @@ pub fn store_direct_attachment(
     input: StoreDirectAttachmentInput<'_>,
 ) -> MangosteenResult<StoreDirectAttachmentResult> {
     if input.bytes.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "附件内容为空",
-        ));
+        return Err(MangosteenError::invalid_input("附件内容为空"));
     }
     if input.bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::PayloadTooLarge,
-            format!(
-                "文件超过单文件 {} 上限",
-                format_attachment_size(MAX_ATTACHMENT_BYTES as u64)
-            ),
-        ));
+        return Err(MangosteenError::payload_too_large(format!(
+            "文件超过单文件 {} 上限",
+            format_attachment_size(MAX_ATTACHMENT_BYTES as u64)
+        )));
     }
 
     let detected = detect_raster_image_format(input.bytes);
@@ -883,10 +780,9 @@ pub fn store_direct_attachment(
 
     if input.require_raster_image || mime_type.is_some_and(|m| m.starts_with("image/")) {
         let Some(det) = detected else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("文件 {name} 不是有效的 PNG/JPEG/GIF/WebP 图片"),
-            ));
+            return Err(MangosteenError::invalid_input(format!(
+                "文件 {name} 不是有效的 PNG/JPEG/GIF/WebP 图片"
+            )));
         };
         if mime_type != Some(det.mime_type) {
             let base = if !ext.is_empty() && name.len() > ext.len() + 1 {
@@ -905,10 +801,9 @@ pub fn store_direct_attachment(
         } else {
             ext.as_str()
         };
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("不支持的附件类型: .{ext_label}"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "不支持的附件类型: .{ext_label}"
+        )));
     }
 
     let mime_type = mime_type.unwrap();
@@ -932,10 +827,7 @@ pub fn store_direct_attachment(
     }
 
     if !input.allow_create {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "已达单任务附件数量上限",
-        ));
+        return Err(MangosteenError::invalid_input("已达单任务附件数量上限"));
     }
 
     let now = now_millis_i64();
@@ -949,8 +841,7 @@ pub fn store_direct_attachment(
         }
     }
     if id.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
+        return Err(MangosteenError::execution_failed(
             "无法生成唯一附件 ID，请重试",
         ));
     }
@@ -999,10 +890,9 @@ pub fn claim_attachments_in_hub(
     let mut unique_ids: Vec<&str> = Vec::new();
     for raw in attachment_ids {
         if !is_attachment_id(raw) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                format!("附件不存在或已过期: {raw}"),
-            ));
+            return Err(MangosteenError::not_found(format!(
+                "附件不存在或已过期: {raw}"
+            )));
         }
         if !unique_ids.contains(&raw.as_str()) {
             unique_ids.push(raw.as_str());
@@ -1012,14 +902,11 @@ pub fn claim_attachments_in_hub(
         return Ok(Vec::new());
     }
     if existing.len() + unique_ids.len() > MAX_ATTACHMENTS_PER_ITEM {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!(
-                "单条记录最多 {MAX_ATTACHMENTS_PER_ITEM} 个附件，已有 {} 个，无法再添加 {} 个",
-                existing.len(),
-                unique_ids.len()
-            ),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "单条记录最多 {MAX_ATTACHMENTS_PER_ITEM} 个附件，已有 {} 个，无法再添加 {} 个",
+            existing.len(),
+            unique_ids.len()
+        )));
     }
 
     let mut staged = Vec::with_capacity(unique_ids.len());
@@ -1030,19 +917,13 @@ pub fn claim_attachments_in_hub(
     let merged_bytes: u64 = existing.iter().map(|m| m.size).sum::<u64>()
         + staged.iter().map(|s| s.meta.size).sum::<u64>();
     if merged_bytes > MAX_ATTACHMENT_TOTAL_BYTES as u64 {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::PayloadTooLarge,
-            format!(
-                "附件合计大小超过 {} 上限",
-                format_attachment_size(MAX_ATTACHMENT_TOTAL_BYTES as u64)
-            ),
-        ));
+        return Err(MangosteenError::payload_too_large(format!(
+            "附件合计大小超过 {} 上限",
+            format_attachment_size(MAX_ATTACHMENT_TOTAL_BYTES as u64)
+        )));
     }
     if existing.iter().any(|m| unique_ids.contains(&m.id.as_str())) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "附件 ID 已存在于目标记录",
-        ));
+        return Err(MangosteenError::invalid_input("附件 ID 已存在于目标记录"));
     }
 
     let target = ensure_dir(target_dir)?;
@@ -1052,10 +933,10 @@ pub fn claim_attachments_in_hub(
         for item in &staged {
             let dest = resolve_safe_path(&target, &[&attachment_file_name(&item.meta)?])?;
             if dest.exists() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("目标位置已存在同名附件: {}", item.meta.id),
-                ));
+                return Err(MangosteenError::invalid_input(format!(
+                    "目标位置已存在同名附件: {}",
+                    item.meta.id
+                )));
             }
             move_file(&item.file_path, &dest)?;
             moved.push(dest);
@@ -1087,10 +968,7 @@ pub fn copy_attachments(
     }
     assert_attachment_set_within_limits(metas, "附件")?;
     if !source_dir.exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "源附件目录不存在",
-        ));
+        return Err(MangosteenError::not_found("源附件目录不存在"));
     }
     let source = canonical_root(source_dir)?;
     let target = ensure_dir(target_dir)?;
@@ -1100,29 +978,23 @@ pub fn copy_attachments(
             let file_name = attachment_file_name(meta)?;
             let src = resolve_safe_path(&source, &[&file_name])?;
             let stat = fs::symlink_metadata(&src).map_err(|_| {
-                MangosteenError::new(
-                    MangosteenErrorCode::NotFound,
-                    format!("源附件文件不存在: {}", meta.name),
-                )
+                MangosteenError::not_found(format!("源附件文件不存在: {}", meta.name))
             })?;
             if stat.file_type().is_symlink() || !stat.is_file() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::SymlinkNotAllowed,
-                    format!("附件不是普通文件: {}", meta.name),
-                ));
+                return Err(MangosteenError::symlink_not_allowed(format!(
+                    "附件不是普通文件: {}",
+                    meta.name
+                )));
             }
             let bytes = fs::read(&src).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("读取源附件失败 {}: {err}", meta.name),
-                )
+                MangosteenError::execution_failed(format!("读取源附件失败 {}: {err}", meta.name))
             })?;
             let digest = sha256_hex(&bytes);
             if digest != meta.sha256 {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
-                    format!("附件 {} 内容摘要校验失败", meta.name),
-                ));
+                return Err(MangosteenError::corrupt_record(format!(
+                    "附件 {} 内容摘要校验失败",
+                    meta.name
+                )));
             }
             let dest = resolve_safe_path(&target, &[&file_name])?;
             atomic_write_buffer(&dest, &bytes, AtomicWriteOptions::with_mode(0o600))?;
@@ -1208,37 +1080,21 @@ pub fn read_attachment_for_serve(
     metas: &[AttachmentMeta],
 ) -> MangosteenResult<ServedAttachment> {
     let Some(meta) = metas.iter().find(|m| m.id == att_id) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "附件不存在",
-        ));
+        return Err(MangosteenError::not_found("附件不存在"));
     };
     if !is_attachment_id(att_id) || !base_dir.exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "附件不存在",
-        ));
+        return Err(MangosteenError::not_found("附件不存在"));
     }
     let base = canonical_root(base_dir)?;
     let file_path = resolve_safe_path(&base, &[&attachment_file_name(meta)?])?;
     let Ok(stat) = fs::symlink_metadata(&file_path) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "附件文件不存在",
-        ));
+        return Err(MangosteenError::not_found("附件文件不存在"));
     };
     if stat.file_type().is_symlink() || !stat.is_file() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "附件文件不存在",
-        ));
+        return Err(MangosteenError::not_found("附件文件不存在"));
     }
-    let bytes = fs::read(&file_path).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("读取附件失败: {err}"),
-        )
-    })?;
+    let bytes = fs::read(&file_path)
+        .map_err(|err| MangosteenError::execution_failed(format!("读取附件失败: {err}")))?;
     Ok(served_attachment(meta, bytes))
 }
 
@@ -1252,12 +1108,8 @@ pub fn read_staged_attachment_for_serve_in_hub(
     att_id: &str,
 ) -> MangosteenResult<ServedAttachment> {
     let staged = read_staged_meta_in_hub(hub_dir, att_id)?;
-    let bytes = fs::read(&staged.file_path).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("读取暂存附件失败: {err}"),
-        )
-    })?;
+    let bytes = fs::read(&staged.file_path)
+        .map_err(|err| MangosteenError::execution_failed(format!("读取暂存附件失败: {err}")))?;
     Ok(served_attachment(&staged.meta, bytes))
 }
 
@@ -1269,31 +1121,19 @@ pub fn remove_attachment(
     keep_file: bool,
 ) -> MangosteenResult<Vec<AttachmentMeta>> {
     let Some(meta) = metas.iter().find(|m| m.id == att_id) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "附件不存在",
-        ));
+        return Err(MangosteenError::not_found("附件不存在"));
     };
     if !is_attachment_id(att_id) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "附件不存在",
-        ));
+        return Err(MangosteenError::not_found("附件不存在"));
     }
     if !keep_file {
         let base = canonical_root(base_dir)?;
         let file_path = resolve_safe_path(&base, &[&attachment_file_name(meta)?])?;
         let Ok(stat) = fs::symlink_metadata(&file_path) else {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                "附件文件不存在",
-            ));
+            return Err(MangosteenError::not_found("附件文件不存在"));
         };
         if stat.file_type().is_symlink() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::SymlinkNotAllowed,
-                "拒绝删除符号链接附件",
-            ));
+            return Err(MangosteenError::symlink_not_allowed("拒绝删除符号链接附件"));
         }
         let _ = fs::remove_file(&file_path);
     }
@@ -1318,18 +1158,12 @@ pub fn validate_exact_relative_image_path(
         || rel_path.starts_with('/')
         || rel_path.ends_with('/')
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "无效的图片路径",
-        ));
+        return Err(MangosteenError::invalid_input("无效的图片路径"));
     }
     let segments: Vec<String> = rel_path.split('/').map(ToString::to_string).collect();
     for seg in &segments {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "无效的图片路径",
-            ));
+            return Err(MangosteenError::invalid_input("无效的图片路径"));
         }
     }
     let name = segments.last().cloned().unwrap_or_default();
@@ -1340,10 +1174,9 @@ pub fn validate_exact_relative_image_path(
         } else {
             ext.as_str()
         };
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("不支持的图片预览格式: .{ext_label}"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "不支持的图片预览格式: .{ext_label}"
+        )));
     };
     Ok(ValidatedRelativeImagePath {
         rel_path: rel_path.to_string(),
@@ -1360,19 +1193,16 @@ pub fn build_served_image_response(
     download: bool,
 ) -> MangosteenResult<ServedAttachment> {
     if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::PayloadTooLarge,
-            format!(
-                "图片超过 {} 预览上限",
-                format_attachment_size(MAX_ATTACHMENT_BYTES as u64)
-            ),
-        ));
+        return Err(MangosteenError::payload_too_large(format!(
+            "图片超过 {} 预览上限",
+            format_attachment_size(MAX_ATTACHMENT_BYTES as u64)
+        )));
     }
     if validated.ext != "svg" && detect_raster_image_format(&bytes).is_none() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("文件 {} 不是有效的图片内容", validated.name),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "文件 {} 不是有效的图片内容",
+            validated.name
+        )));
     }
     let disposition = if download { "attachment" } else { "inline" };
     let mut headers = BTreeMap::new();
@@ -1405,78 +1235,46 @@ pub fn serve_worktree_image(
 ) -> MangosteenResult<ServedAttachment> {
     let validated = validate_exact_relative_image_path(rel_path)?;
     if !code_root.exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "任务工作区不存在",
-        ));
+        return Err(MangosteenError::not_found("任务工作区不存在"));
     }
     let root = canonical_root(code_root)?;
     let mut cursor = root.clone();
     for seg in &validated.segments {
         if cfg!(windows) && seg.contains('\\') {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "无效的图片路径",
-            ));
+            return Err(MangosteenError::invalid_input("无效的图片路径"));
         }
         cursor.push(seg);
         let seg_stat = fs::symlink_metadata(&cursor).map_err(|_| {
-            MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                format!("未找到图片: {}", validated.rel_path),
-            )
+            MangosteenError::not_found(format!("未找到图片: {}", validated.rel_path))
         })?;
         if seg_stat.file_type().is_symlink() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::SymlinkNotAllowed,
-                "禁止读取符号链接图片",
-            ));
+            return Err(MangosteenError::symlink_not_allowed("禁止读取符号链接图片"));
         }
     }
     if !cursor.starts_with(&root) || cursor == root {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::SymlinkNotAllowed,
+        return Err(MangosteenError::symlink_not_allowed(
             "目标图片越出任务工作区根目录",
         ));
     }
-    let stat = fs::symlink_metadata(&cursor).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未找到图片: {}", validated.rel_path),
-        )
-    })?;
+    let stat = fs::symlink_metadata(&cursor)
+        .map_err(|_| MangosteenError::not_found(format!("未找到图片: {}", validated.rel_path)))?;
     if !stat.is_file() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "目标路径不是普通文件",
-        ));
+        return Err(MangosteenError::invalid_input("目标路径不是普通文件"));
     }
-    let real_file = canonicalize_clean(&cursor).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未找到图片: {}", validated.rel_path),
-        )
-    })?;
+    let real_file = canonicalize_clean(&cursor)
+        .map_err(|_| MangosteenError::not_found(format!("未找到图片: {}", validated.rel_path)))?;
     if !real_file.starts_with(&root) || real_file == root {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::SymlinkNotAllowed,
+        return Err(MangosteenError::symlink_not_allowed(
             "目标图片越出任务工作区根目录",
         ));
     }
     if stat.len() > MAX_ATTACHMENT_BYTES as u64 {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::PayloadTooLarge,
-            format!(
-                "图片超过 {} 预览上限",
-                format_attachment_size(MAX_ATTACHMENT_BYTES as u64)
-            ),
-        ));
+        return Err(MangosteenError::payload_too_large(format!(
+            "图片超过 {} 预览上限",
+            format_attachment_size(MAX_ATTACHMENT_BYTES as u64)
+        )));
     }
-    let bytes = fs::read(&cursor).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("读取图片失败: {err}"),
-        )
-    })?;
+    let bytes = fs::read(&cursor)
+        .map_err(|err| MangosteenError::execution_failed(format!("读取图片失败: {err}")))?;
     build_served_image_response(&validated, bytes, download)
 }

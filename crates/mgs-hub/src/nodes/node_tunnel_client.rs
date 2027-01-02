@@ -3,18 +3,19 @@
 //! Mirrors `src/hub/nodes/node_tunnel_client.ts` with 100% wire, security,
 //! body-limit, streaming, stream-multiplexing, and reconnect-backoff parity.
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_util::{SinkExt, StreamExt};
 use mgs_core::runtime_lease::RUNTIME_PROTOCOL_VERSION;
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,12 +39,7 @@ pub const MAX_TUNNEL_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_BASE_RECONNECT_MS: u64 = 1_000;
 pub const DEFAULT_MAX_RECONNECT_MS: u64 = 30_000;
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 fn node_platform_name() -> &'static str {
     match std::env::consts::OS {
@@ -186,22 +182,15 @@ pub struct NodeTunnelClientOptions {
 
 /// Converts an HTTP(S) Hub base URL into its `/ws/node` WebSocket endpoint URL.
 pub fn hub_ws_url(hub_url: &str) -> MangosteenResult<String> {
-    let mut parsed = Url::parse(hub_url.trim()).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效的 Hub 地址: {hub_url}"),
-        )
-    })?;
+    let mut parsed = Url::parse(hub_url.trim())
+        .map_err(|_| MangosteenError::invalid_input(format!("无效的 Hub 地址: {hub_url}")))?;
     let ws_scheme = if parsed.scheme() == "https" {
         "wss"
     } else {
         "ws"
     };
     parsed.set_scheme(ws_scheme).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无法构建 WebSocket 地址: {hub_url}"),
-        )
+        MangosteenError::invalid_input(format!("无法构建 WebSocket 地址: {hub_url}"))
     })?;
     parsed.set_path("/ws/node");
     parsed.set_query(None);
@@ -290,7 +279,7 @@ impl NodeTunnelClient {
 
     pub fn start(self: &Arc<Self>) {
         let should_spawn = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if st.stopped || st.started {
                 false
             } else {
@@ -305,7 +294,7 @@ impl NodeTunnelClient {
         let task = tokio::spawn(async move {
             client.run_loop().await;
         });
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock_or_recover();
         if st.stopped {
             task.abort();
         } else {
@@ -314,24 +303,17 @@ impl NodeTunnelClient {
     }
 
     pub fn get_status(&self) -> NodeClientStatus {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .status
+        self.inner.state.lock_or_recover().status
     }
 
     pub async fn wait_until_connected(&self, timeout: Duration) -> MangosteenResult<()> {
         let rx = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if st.status == NodeClientStatus::Connected {
                 return Ok(());
             }
             if st.stopped {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NodeOffline,
-                    "Node client stopped",
-                ));
+                return Err(MangosteenError::node_offline("Node client stopped"));
             }
             let (tx, rx) = oneshot::channel();
             st.connected_waiters.push(tx);
@@ -340,12 +322,8 @@ impl NodeTunnelClient {
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(MangosteenError::new(
-                MangosteenErrorCode::NodeOffline,
-                "Node client stopped",
-            )),
-            Err(_) => Err(MangosteenError::new(
-                MangosteenErrorCode::NodeUnreachable,
+            Ok(Err(_)) => Err(MangosteenError::node_offline("Node client stopped")),
+            Err(_) => Err(MangosteenError::node_unreachable(
                 "Timed out waiting for node tunnel connection",
             )),
         }
@@ -353,7 +331,7 @@ impl NodeTunnelClient {
 
     pub fn send_event(&self, event: Value) {
         let out_tx = {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.inner.state.lock_or_recover();
             if st.status != NodeClientStatus::Connected {
                 return;
             }
@@ -368,7 +346,7 @@ impl NodeTunnelClient {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock_or_recover();
         if st.status != NodeClientStatus::Connected || st.stopped {
             return;
         }
@@ -381,7 +359,7 @@ impl NodeTunnelClient {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             let out_tx = {
-                let mut st = client.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = client.inner.state.lock_or_recover();
                 st.snapshot_timer_abort = None;
                 if st.status != NodeClientStatus::Connected || st.stopped {
                     return;
@@ -398,7 +376,7 @@ impl NodeTunnelClient {
 
     pub fn close_streams_by_kind(&self, kind: ClientStreamKind, code: u16, reason: &str) {
         let (closed_handles, out_tx) = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             let mut matched_ids = Vec::new();
             for (sid, entry) in &st.active_streams {
                 if entry.kind == kind {
@@ -431,7 +409,7 @@ impl NodeTunnelClient {
 
     pub fn stop(&self) {
         let (waiters, handles, out_tx, notify_status) = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if st.stopped {
                 return;
             }
@@ -467,10 +445,7 @@ impl NodeTunnelClient {
             handle.close();
         }
         for waiter in waiters {
-            let _ = waiter.send(Err(MangosteenError::new(
-                MangosteenErrorCode::NodeOffline,
-                "Node client stopped",
-            )));
+            let _ = waiter.send(Err(MangosteenError::node_offline("Node client stopped")));
         }
         if notify_status && let Some(cb) = &self.inner.options.on_status_change {
             cb(NodeClientStatus::Stopped, None);
@@ -479,7 +454,7 @@ impl NodeTunnelClient {
 
     fn set_status(&self, next: NodeClientStatus, detail: Option<String>) {
         {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if st.stopped && next != NodeClientStatus::Stopped {
                 return;
             }
@@ -513,7 +488,7 @@ impl NodeTunnelClient {
 
     fn send_frame(&self, frame: &NodeToHubFrame) {
         let tx = {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.inner.state.lock_or_recover();
             st.out_tx.clone()
         };
         if let Some(tx) = tx {
@@ -523,7 +498,7 @@ impl NodeTunnelClient {
 
     fn close_active_resources(&self) {
         let handles: Vec<NodeTerminalStreamHandle> = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             st.out_tx = None;
             st.incoming_http.clear();
             st.aborted_requests.clear();
@@ -543,7 +518,7 @@ impl NodeTunnelClient {
     async fn run_loop(self: &Arc<Self>) {
         loop {
             let (stopped, attempts) = {
-                let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.inner.state.lock_or_recover();
                 (st.stopped, st.reconnect_attempts)
             };
             if stopped {
@@ -615,20 +590,14 @@ impl NodeTunnelClient {
                 }
             };
 
-            if self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .stopped
-            {
+            if self.inner.state.lock_or_recover().stopped {
                 return;
             }
 
             let (mut ws_sink, mut ws_rx) = ws_stream.split();
             let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientOutgoing>();
             {
-                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.inner.state.lock_or_recover();
                 if st.stopped {
                     return;
                 }
@@ -735,13 +704,7 @@ impl NodeTunnelClient {
             writer.abort();
             self.close_active_resources();
 
-            if self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .stopped
-            {
+            if self.inner.state.lock_or_recover().stopped {
                 return;
             }
 
@@ -773,7 +736,7 @@ impl NodeTunnelClient {
 
     async fn sleep_reconnect(&self, slow: bool) -> bool {
         let delay_ms = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if st.stopped {
                 return true;
             }
@@ -805,7 +768,7 @@ impl NodeTunnelClient {
 
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {
-                self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).stopped
+                self.inner.state.lock_or_recover().stopped
             }
             _ = self.inner.stop_notify.notified() => true,
         }
@@ -815,7 +778,7 @@ impl NodeTunnelClient {
         match frame {
             HubToNodeFrame::HelloAck { node_name, .. } => {
                 let waiters = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.inner.state.lock_or_recover();
                     st.reconnect_attempts = 0;
                     st.status = NodeClientStatus::Connected;
                     std::mem::take(&mut st.connected_waiters)
@@ -859,7 +822,7 @@ impl NodeTunnelClient {
                         None,
                     );
                 } else {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.inner.state.lock_or_recover();
                     st.incoming_http.insert(
                         req_id.clone(),
                         IncomingHttpRequest {
@@ -899,7 +862,7 @@ impl NodeTunnelClient {
                         task_id,
                     );
                 } else {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.inner.state.lock_or_recover();
                     st.incoming_http.insert(
                         req_id.clone(),
                         IncomingHttpRequest {
@@ -926,7 +889,7 @@ impl NodeTunnelClient {
                     return;
                 };
                 let overflow = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.inner.state.lock_or_recover();
                     let Some(entry) = st.incoming_http.get_mut(&req_id) else {
                         return;
                     };
@@ -972,7 +935,7 @@ impl NodeTunnelClient {
 
             HubToNodeFrame::HttpReqEnd { req_id } => {
                 let entry = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.inner.state.lock_or_recover();
                     st.incoming_http.remove(&req_id)
                 };
                 let Some(entry) = entry else {
@@ -998,7 +961,7 @@ impl NodeTunnelClient {
             }
 
             HubToNodeFrame::HttpReqAbort { req_id } => {
-                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.inner.state.lock_or_recover();
                 st.incoming_http.remove(&req_id);
                 st.aborted_requests.insert(req_id);
             }
@@ -1067,8 +1030,7 @@ impl NodeTunnelClient {
                         let sid = stream_id.clone();
                         Arc::new(move |code: Option<u16>, reason: Option<String>| {
                             {
-                                let mut st =
-                                    client.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut st = client.inner.state.lock_or_recover();
                                 st.active_streams.remove(&sid);
                             }
                             client.send_frame(&NodeToHubFrame::StreamClose {
@@ -1094,7 +1056,7 @@ impl NodeTunnelClient {
 
                     match handle {
                         Some(h) => {
-                            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut st = self.inner.state.lock_or_recover();
                             st.active_streams.insert(
                                 stream_id,
                                 ActiveStreamEntry {
@@ -1142,8 +1104,7 @@ impl NodeTunnelClient {
                         Arc::new(move |code: Option<u16>, reason: Option<String>| {
                             flag.store(true, Ordering::SeqCst);
                             {
-                                let mut st =
-                                    client.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut st = client.inner.state.lock_or_recover();
                                 st.active_streams.remove(&sid);
                             }
                             client.send_frame(&NodeToHubFrame::StreamClose {
@@ -1175,7 +1136,7 @@ impl NodeTunnelClient {
                         return;
                     };
                     {
-                        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = self.inner.state.lock_or_recover();
                         st.active_streams.insert(
                             stream_id.clone(),
                             ActiveStreamEntry {
@@ -1197,7 +1158,7 @@ impl NodeTunnelClient {
                 data_base64,
             } => {
                 let (write_fn, write_bin_fn) = {
-                    let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let st = self.inner.state.lock_or_recover();
                     let Some(entry) = st.active_streams.get(&stream_id) else {
                         return;
                     };
@@ -1229,7 +1190,7 @@ impl NodeTunnelClient {
 
             HubToNodeFrame::StreamClose { stream_id, .. } => {
                 let entry = {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.inner.state.lock_or_recover();
                     st.active_streams.remove(&stream_id)
                 };
                 if let Some(entry) = entry {
@@ -1348,7 +1309,7 @@ impl NodeTunnelClient {
     }
 
     fn take_aborted(&self, req_id: &str) -> bool {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock_or_recover();
         st.aborted_requests.remove(req_id)
     }
 }

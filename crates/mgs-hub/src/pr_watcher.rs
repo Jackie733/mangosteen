@@ -3,6 +3,7 @@
 //!
 //! Mirrors `src/hub/pr_watcher.ts`.
 
+use mgs_protocol::MutexExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -99,11 +100,7 @@ impl PrWatcher {
     }
 
     pub fn start(&self) {
-        let mut guard = self
-            .inner
-            .timer_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.timer_handle.lock_or_recover();
         if guard.is_some() {
             return;
         }
@@ -126,11 +123,7 @@ impl PrWatcher {
     }
 
     pub fn stop(&self) {
-        let mut guard = self
-            .inner
-            .timer_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.timer_handle.lock_or_recover();
         if let Some(handle) = guard.take() {
             handle.abort();
         }

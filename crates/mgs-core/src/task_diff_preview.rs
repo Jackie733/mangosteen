@@ -17,8 +17,8 @@ use mgs_git::{
 };
 use mgs_protocol::{
     CommitInfo, DiffEvidenceStatus, GitObservation, GitRemoteProvider, MAX_ATTACHMENT_BYTES,
-    MangosteenError, MangosteenErrorCode, MangosteenResult, ProjectMetadata, TaskBranchMode,
-    TaskDeliveryState, TaskDiffStats, TaskState, TaskStatus,
+    MangosteenError, MangosteenResult, ProjectMetadata, TaskBranchMode, TaskDeliveryState,
+    TaskDiffStats, TaskState, TaskStatus,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -697,16 +697,10 @@ pub async fn read_task_repo_file_preview(
 ) -> MangosteenResult<TaskRepoFilePreview> {
     let base = canonical_root(project_root)?;
     if is_general_workspace(&base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "通用会话不支持仓库源码预览",
-        ));
+        return Err(MangosteenError::invalid_input("通用会话不支持仓库源码预览"));
     }
     let Some(rel_path) = normalize_safe_repo_rel_path(raw_rel_path) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "无效的仓库文件路径",
-        ));
+        return Err(MangosteenError::invalid_input("无效的仓库文件路径"));
     };
 
     let rev_source = resolve_task_revision_source(
@@ -717,16 +711,14 @@ pub async fn read_task_repo_file_preview(
     .await?;
 
     if matches!(rev_source, TaskRevisionSource::SnapshotUnavailable { .. }) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
+        return Err(MangosteenError::not_found(
             "该任务的交付提交快照在本地不可用，无法预览历史源码",
         ));
     }
     if matches!(rev_source, TaskRevisionSource::NoDeliveryClosed { .. })
         && rev_source.state().worktree.enabled
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
+        return Err(MangosteenError::not_found(
             "该任务的 Worktree 与分支快照均不可用，无法预览对应分支源码",
         ));
     }
@@ -810,18 +802,16 @@ pub async fn read_task_repo_file_preview(
                 .cloned()
                 .collect::<Vec<_>>()
                 .join("、");
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Conflict,
-                format!("找到多个同名文件（{sample}），请提供更完整路径"),
-            ));
+            return Err(MangosteenError::conflict(format!(
+                "找到多个同名文件（{sample}），请提供更完整路径"
+            )));
         }
     }
 
     let Some(found) = found else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("仓库中未找到文件：{rel_path}"),
-        ));
+        return Err(MangosteenError::not_found(format!(
+            "仓库中未找到文件：{rel_path}"
+        )));
     };
 
     let binary = is_binary_preview_buffer(&found.file.bytes);
@@ -1184,8 +1174,7 @@ pub async fn serve_task_diff_image(
     let base = canonical_root(project_root)?;
     let project_meta = read_project_meta(&base)?;
     if is_general_workspace_meta(Some(&project_meta)) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话请通过临时文件接口访问产物",
         ));
     }
@@ -1235,38 +1224,26 @@ pub async fn serve_task_diff_image(
                 return build_served_image_response(&validated, bytes, opts.download);
             }
             ReadGitCommitFileResult::Symlink => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::SymlinkNotAllowed,
-                    "禁止读取符号链接图片",
-                ));
+                return Err(MangosteenError::symlink_not_allowed("禁止读取符号链接图片"));
             }
             ReadGitCommitFileResult::NotFile => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    "目标路径不是普通文件",
-                ));
+                return Err(MangosteenError::invalid_input("目标路径不是普通文件"));
             }
             ReadGitCommitFileResult::TooLarge { .. } => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::PayloadTooLarge,
-                    format!(
-                        "图片超过 {} 预览上限",
-                        format_attachment_size(MAX_ATTACHMENT_BYTES as u64)
-                    ),
-                ));
+                return Err(MangosteenError::payload_too_large(format!(
+                    "图片超过 {} 预览上限",
+                    format_attachment_size(MAX_ATTACHMENT_BYTES as u64)
+                )));
             }
             ReadGitCommitFileResult::NotFound => {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NotFound,
-                    format!("已交付提交中未找到图片: {}", validated.rel_path),
-                ));
+                return Err(MangosteenError::not_found(format!(
+                    "已交付提交中未找到图片: {}",
+                    validated.rel_path
+                )));
             }
             ReadGitCommitFileResult::CommitMissing => {}
         }
     }
 
-    Err(MangosteenError::new(
-        MangosteenErrorCode::NotFound,
-        "该任务缺少可还原的交付提交记录",
-    ))
+    Err(MangosteenError::not_found("该任务缺少可还原的交付提交记录"))
 }

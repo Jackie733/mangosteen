@@ -3,6 +3,7 @@
 //!
 //! Mirrors `src/hub/drivers/acp_driver.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
@@ -15,17 +16,14 @@ use mgs_core::elicitation::{
     format_elicitation_answer_prompt, format_elicitation_answer_summary, parse_recommended_label,
     parse_safe_http_url,
 };
-use mgs_core::fs::is_process_alive;
-use mgs_core::process_tree::is_process_group_alive;
 use mgs_core::shell::which_in_path;
 use mgs_core::validate::{sanitize_harness_session_title, sanitize_output};
 use mgs_protocol::{
     AgentAction, ApprovalKind, CompactionMode, DriverCapabilities, DriverOsSandboxMode,
     ElicitationAction, ElicitationField, ElicitationFieldKind, ElicitationMode, ElicitationOption,
-    ElicitationSource, HarnessId, MAX_ATTACHMENT_BYTES, MangosteenError, MangosteenErrorCode,
-    MangosteenResult, McpTransportType, ModelTarget, REASONING_EFFORTS, ReasoningEffort,
-    ReplySegmentTracker, ResolvedMcpServer, RunTokenUsage, RunToolCategory, RunTraceEventPayload,
-    SteerMode,
+    ElicitationSource, HarnessId, MAX_ATTACHMENT_BYTES, MangosteenError, MangosteenResult,
+    McpTransportType, ModelTarget, REASONING_EFFORTS, ReasoningEffort, ReplySegmentTracker,
+    ResolvedMcpServer, RunTokenUsage, RunToolCategory, RunTraceEventPayload, SteerMode,
 };
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -36,7 +34,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::drivers::acp_profiles::{
     AcpConfigSelection, AcpHarnessProfile, reasoning_effort_as_str,
 };
-use crate::drivers::jsonrpc_process::LineFramer;
+#[cfg(unix)]
+use crate::drivers::jsonrpc_process::signal_child_process_group as send_process_group_signal;
+use crate::drivers::jsonrpc_process::{
+    LineFramer, PendingRpc, RpcError, await_rpc_response, is_process_group_gone as is_group_gone,
+    json_rpc_id_to_i64, resolve_pending_rpc,
+};
 use crate::drivers::types::{
     BoxGracefulInterruptFn, BoxSteerFn, CancelElicitationHandler, CapturedGeneratedMedia,
     ContextUsageUpdate, CustomAcpAgentConfig, CustomAcpAgentLookup, DeltaChannel,
@@ -929,21 +932,6 @@ fn add_acp_usage(acc: Option<RunTokenUsage>, next: Option<RunTokenUsage>) -> Opt
     })
 }
 
-#[derive(Debug, Clone)]
-struct RpcError {
-    message: String,
-    rpc_code: Option<i64>,
-}
-
-impl RpcError {
-    fn new(message: impl Into<String>, rpc_code: Option<i64>) -> Self {
-        Self {
-            message: message.into(),
-            rpc_code,
-        }
-    }
-}
-
 fn is_steer_cancel_error(err: &RpcError) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     if err.rpc_code == Some(-32800) {
@@ -1066,48 +1054,14 @@ enum WriterCommand {
     Close,
 }
 
-#[cfg(unix)]
-fn send_process_group_signal(pid: u32, child_exited: bool, sig: libc::c_int) -> bool {
-    if pid <= 1 || pid == std::process::id() {
-        return false;
-    }
-    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    // SAFETY: `killpg` targets the child's dedicated process group (never our own PID/group).
-    let rc = unsafe { libc::killpg(raw_pid, sig) };
-    if rc == 0 {
-        return true;
-    }
-    let err = std::io::Error::last_os_error().raw_os_error();
-    if err == Some(libc::ESRCH) {
-        if !child_exited {
-            // SAFETY: fallback signal to the child PID when it is not a process group leader.
-            return unsafe { libc::kill(raw_pid, sig) } == 0;
-        }
-        return false;
-    }
-    // SAFETY: fallback signal to the child PID.
-    unsafe { libc::kill(raw_pid, sig) == 0 }
-}
-
 #[cfg(windows)]
 fn send_windows_terminate(pid: u32, force: bool) {
     mgs_core::process_tree::terminate_windows_process_tree(pid, force, None);
 }
 
-fn is_group_gone(pid: u32, child_exited: bool) -> bool {
-    !is_process_group_alive(pid) && (child_exited || !is_process_alive(pid))
-}
-
 // ============================================================================
 // L1 AcpClientConnection & L2 AcpTurnBinding
 // ============================================================================
-
-struct PendingRpc {
-    method: String,
-    tx: oneshot::Sender<Result<Value, RpcError>>,
-}
 
 struct ActiveToolState {
     call_id: String,
@@ -1402,7 +1356,7 @@ fn invalidate_synthetic_question(
         return;
     };
     let eid = {
-        let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = state_arc.lock_or_recover();
         st.invalidated = true;
         st.invalidate_reason = Some(reason);
         st.elicitation_id.clone()
@@ -1563,7 +1517,7 @@ struct AcpConnectionInner {
 impl AcpConnectionInner {
     fn write_json_line(&self, payload: &Value) {
         let closed = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock_or_recover();
             st.closed
         };
         if closed {
@@ -1582,12 +1536,12 @@ impl AcpConnectionInner {
         timeout_ms: Option<u64>,
     ) -> Result<Value, RpcError> {
         let (id, rx) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             if st.closed {
-                return Err(RpcError::new(
-                    format!("{} 传输已关闭", self.profile.log_name),
-                    None,
-                ));
+                return Err(RpcError::new(format!(
+                    "{} 传输已关闭",
+                    self.profile.log_name
+                )));
             }
             let id = st.next_id;
             st.next_id += 1;
@@ -1615,40 +1569,25 @@ impl AcpConnectionInner {
                 .send(WriterCommand::Line(serialized))
                 .is_err()
             {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.state.lock_or_recover();
                 st.pending.remove(&id);
-                return Err(RpcError::new(
-                    format!("{} 传输已关闭", self.profile.log_name),
-                    None,
-                ));
+                return Err(RpcError::new(format!(
+                    "{} 传输已关闭",
+                    self.profile.log_name
+                )));
             }
         }
 
-        if let Some(ms) = timeout_ms.filter(|&m| m > 0) {
-            match tokio::time::timeout(Duration::from_millis(ms), rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(RpcError::new(
-                    format!("{} 传输已关闭", self.profile.log_name),
-                    None,
-                )),
-                Err(_) => {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.pending.remove(&id);
-                    Err(RpcError::new(
-                        format!("{} {} 超时", self.profile.log_name, method),
-                        None,
-                    ))
-                }
-            }
-        } else {
-            match rx.await {
-                Ok(res) => res,
-                Err(_) => Err(RpcError::new(
-                    format!("{} 传输已关闭", self.profile.log_name),
-                    None,
-                )),
-            }
-        }
+        await_rpc_response(
+            rx,
+            timeout_ms.filter(|&m| m > 0),
+            format!("{} 传输已关闭", self.profile.log_name),
+            format!("{} {} 超时", self.profile.log_name, method),
+            || {
+                self.state.lock_or_recover().pending.remove(&id);
+            },
+        )
+        .await
     }
 
     async fn query_session_list_title(
@@ -1658,7 +1597,7 @@ impl AcpConnectionInner {
         timeout_ms: u64,
     ) -> bool {
         let can_query = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock_or_recover();
             !st.closed
                 && !st.child_exited
                 && !st.tainted
@@ -1691,7 +1630,7 @@ impl AcpConnectionInner {
             }
             let mut actions = Vec::new();
             let emitted = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.state.lock_or_recover();
                 st.emit_session_title(
                     self.profile.auto_generates_session_title,
                     rec.get("title"),
@@ -1725,7 +1664,7 @@ impl AcpConnectionInner {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock_or_recover();
         if st.closed {
             return;
         }
@@ -1753,7 +1692,7 @@ impl AcpConnectionInner {
             tokio::time::sleep(Duration::from_millis(AGY_ASK_QUESTION_DEBOUNCE_MS)).await;
 
             let (on_elicit, on_cancel, state_arc, flush_actions) = {
-                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = inner.state.lock_or_recover();
                 if st.closed {
                     return;
                 }
@@ -1802,7 +1741,7 @@ impl AcpConnectionInner {
             let state_for_created = Arc::clone(&state_arc);
             let on_created: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |eid: &str| {
                 let maybe_cancel = {
-                    let mut s = state_for_created.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut s = state_for_created.lock_or_recover();
                     s.elicitation_id = Some(eid.to_string());
                     if s.invalidated {
                         Some(
@@ -1834,7 +1773,7 @@ impl AcpConnectionInner {
             .await;
 
             let cancel_payload = {
-                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = inner.state.lock_or_recover();
                 let active_sid = st.active_session.as_ref().map(|a| a.session_id.clone());
                 let closed = st.closed;
                 let Some(turn) = st.current_turn.as_mut() else {
@@ -1845,10 +1784,7 @@ impl AcpConnectionInner {
                 {
                     turn.active_synthetic_questions.remove(&cid_for_task);
                 }
-                let invalidated = state_arc
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .invalidated;
+                let invalidated = state_arc.lock_or_recover().invalidated;
                 let tool_ended = turn
                     .active_tools
                     .get(&cid_for_task)
@@ -1909,7 +1845,7 @@ impl AcpConnectionInner {
         let inner = Arc::clone(self);
         tokio::spawn(async move {
             let prep = {
-                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = inner.state.lock_or_recover();
                 if st.closed {
                     None
                 } else {
@@ -1984,7 +1920,7 @@ impl AcpConnectionInner {
 
             let allowed = approval_handler(&req);
             let still_active = {
-                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = inner.state.lock_or_recover();
                 !st.closed
                     && st
                         .current_turn
@@ -2060,7 +1996,7 @@ impl AcpConnectionInner {
             let prep = if !valid_mode {
                 None
             } else {
-                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = inner.state.lock_or_recover();
                 let mut actions = Vec::new();
                 let res = st.current_turn.as_mut().and_then(|turn| {
                     let on_elicit = turn.options.on_elicitation_request.clone()?;
@@ -2114,7 +2050,7 @@ impl AcpConnectionInner {
                             }
                         }
                         for (cid, state_arc) in &turn.active_synthetic_questions {
-                            let st_q = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            let st_q = state_arc.lock_or_recover();
                             if matches_meta(&st_q.message, &st_q.field_titles) {
                                 matched_ids.insert(cid.clone());
                             }
@@ -2192,7 +2128,7 @@ impl AcpConnectionInner {
             let response = on_elicit(req).await;
 
             let still_active = {
-                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = inner.state.lock_or_recover();
                 !st.closed
                     && st
                         .current_turn
@@ -2234,7 +2170,7 @@ impl AcpConnectionInner {
 
         let mut actions = Vec::new();
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
 
             match kind {
                 "config_option_update" => {
@@ -2904,7 +2840,7 @@ impl AcpConnectionInner {
         };
 
         let activity_cb = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.state.lock_or_recover();
             st.current_turn
                 .as_ref()
                 .and_then(|t| t.options.on_activity.clone())
@@ -2942,35 +2878,12 @@ impl AcpConnectionInner {
 
         // Response to one of our requests
         if let (Some(id), None) = (id_val, method) {
-            let id_num = id
-                .as_i64()
-                .or_else(|| id.as_u64().and_then(|u| i64::try_from(u).ok()))
-                .or_else(|| id.as_str().and_then(|s| s.parse::<i64>().ok()));
-            let Some(id_num) = id_num else {
+            let Some(id_num) = json_rpc_id_to_i64(&id) else {
                 return;
             };
-            let req = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.pending.remove(&id_num)
-            };
-            let Some(req) = req else {
-                return;
-            };
-            if let Some(err_val) = msg.get("error").filter(|v| v.is_object()) {
-                let err_rec = err_val.as_object().unwrap();
-                let err_msg = err_rec
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| err_val.to_string());
-                let rpc_code = err_rec.get("code").and_then(Value::as_i64);
-                let _ = req.tx.send(Err(RpcError::new(
-                    format!("{}: {err_msg}", req.method),
-                    rpc_code,
-                )));
-            } else {
-                let result = msg.get("result").cloned().unwrap_or(Value::Null);
-                let _ = req.tx.send(Ok(result));
+            let req = self.state.lock_or_recover().pending.remove(&id_num);
+            if let Some(req) = req {
+                resolve_pending_rpc(req, &msg);
             }
             return;
         }
@@ -2987,7 +2900,7 @@ impl AcpConnectionInner {
     }
 
     fn on_process_exit(&self, code: Option<i32>, error_detail: Option<String>) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock_or_recover();
         st.child_exited = true;
         st.closed = true;
         st.tainted = true;
@@ -3019,14 +2932,14 @@ impl AcpConnectionInner {
                     }
                 }
             };
-            st.reject_all_pending(RpcError::new(msg, None));
+            st.reject_all_pending(RpcError::new(msg));
         }
     }
 
     fn dispose_async(&self, grace_ms: u64, on_settled: Option<Box<dyn FnOnce() + Send>>) {
         let mut actions = Vec::new();
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             st.clear_title_watch();
             if let Some(turn) = st.current_turn.as_mut() {
                 clear_synthetic_timers(turn, None);
@@ -3041,10 +2954,7 @@ impl AcpConnectionInner {
             st.closed = true;
             st.tainted = true;
             st.current_turn = None;
-            st.reject_all_pending(RpcError::new(
-                format!("{} disposed", self.profile.log_name),
-                None,
-            ));
+            st.reject_all_pending(RpcError::new(format!("{} disposed", self.profile.log_name)));
         }
         run_deferred_actions(actions, None);
         let _ = self.writer_tx.send(WriterCommand::Close);
@@ -3125,7 +3035,7 @@ impl AcpClientConnection {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let chunk = String::from_utf8_lossy(&buf[..n]);
-                            let mut st = inner_err.state.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut st = inner_err.state.lock_or_recover();
                             st.stderr_tail.push_str(&chunk);
                             if st.stderr_tail.len() > 4096 {
                                 let keep_from = st.stderr_tail.len() - 4096;
@@ -3152,10 +3062,7 @@ impl AcpClientConnection {
                 let inner_for_act = Arc::clone(&inner_out);
                 let on_activity: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     let cb = {
-                        let st = inner_for_act
-                            .state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let st = inner_for_act.state.lock_or_recover();
                         st.current_turn
                             .as_ref()
                             .and_then(|t| t.options.on_activity.clone())
@@ -3397,18 +3304,13 @@ impl AcpClientConnection {
     }
 
     pub fn initialized(&self) -> bool {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .initialized
+        self.inner.state.lock_or_recover().initialized
     }
 
     pub fn supports_plan_switch(&self) -> bool {
         self.inner
             .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .active_session
             .as_ref()
             .is_some_and(|s| s.available_mode_ids.iter().any(|m| m == "plan"))
@@ -3417,27 +3319,18 @@ impl AcpClientConnection {
     pub fn active_session_id(&self) -> Option<String> {
         self.inner
             .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .active_session
             .as_ref()
             .map(|s| s.session_id.clone())
     }
 
     pub fn is_reusable(&self) -> bool {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_reusable()
+        self.inner.state.lock_or_recover().is_reusable()
     }
 
     pub fn mark_tainted(&self) {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .tainted = true;
+        self.inner.state.lock_or_recover().tainted = true;
     }
 
     /// Returns a future that resolves once the in-flight initial `session/list` title lookup settles
@@ -3446,8 +3339,7 @@ impl AcpClientConnection {
         let mut rx = self
             .inner
             .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .pending_title_lookup_rx
             .clone()?;
         Some(Box::pin(async move {
@@ -3467,7 +3359,7 @@ impl AcpClientConnection {
     pub fn execute_turn(&self, options: AcpSessionOptions) -> AcpHandle {
         let options = Arc::new(options);
         let turn_id = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock_or_recover();
             if st.current_turn.is_some() {
                 panic!(
                     "{} connection already has an active turn",
@@ -3495,7 +3387,7 @@ impl AcpClientConnection {
         let hard_cancel: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let mut actions = Vec::new();
             let cancel_payload = {
-                let mut st = inner_cancel.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = inner_cancel.state.lock_or_recover();
                 st.tainted = true;
                 let active_sid = st.active_session.as_ref().map(|a| a.session_id.clone());
                 if let Some(turn) = st.current_turn.as_mut()
@@ -3513,7 +3405,7 @@ impl AcpClientConnection {
                     turn.steer_cancel_in_flight = false;
                     turn.pending_steers.clear();
                 }
-                st.reject_all_pending(RpcError::new("cancelled", None));
+                st.reject_all_pending(RpcError::new("cancelled"));
                 active_sid.map(|sid| {
                     json!({
                         "jsonrpc": "2.0",
@@ -3534,7 +3426,7 @@ impl AcpClientConnection {
             Box::pin(async move {
                 let mut actions = Vec::new();
                 let (result, cancel_payload) = {
-                    let mut st = inner_s.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = inner_s.state.lock_or_recover();
                     let closed = st.closed;
                     let active_sid = st.active_session.as_ref().map(|a| a.session_id.clone());
                     let Some(turn) = st.current_turn.as_mut() else {
@@ -3646,7 +3538,7 @@ impl AcpClientConnection {
                 let mut watch_rx = done_watch_rx.clone();
                 Box::pin(async move {
                     let already_finished = {
-                        let mut st = inner_i.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = inner_i.state.lock_or_recover();
                         st.tainted = true;
                         match st.current_turn.as_mut() {
                             Some(turn) if turn.turn_id == turn_id => {
@@ -3673,7 +3565,7 @@ impl AcpClientConnection {
                     tokio::task::yield_now().await;
 
                     let cancel_payload = {
-                        let st = inner_i.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let st = inner_i.state.lock_or_recover();
                         let finished = st
                             .current_turn
                             .as_ref()
@@ -3949,7 +3841,7 @@ async fn run_acp_turn_protocol(
         Err(err) => {
             let mut actions = Vec::new();
             let (cancelled, prompt_dispatched, active_sid) = {
-                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = inner.state.lock_or_recover();
                 st.tainted = true;
                 let active_sid = st.active_session.as_ref().map(|a| a.session_id.clone());
                 let mut cancelled = false;
@@ -4014,7 +3906,7 @@ async fn apply_target_model_on_active_session(
     model_fallback: &mut bool,
 ) -> Result<bool, RpcError> {
     let (cur_cfg_opts, avail_models, m_cur_id, active_eff_model) = {
-        let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = inner.state.lock_or_recover();
         let a = st.active_session.as_ref().unwrap();
         (
             a.current_config_options.clone(),
@@ -4078,13 +3970,13 @@ async fn apply_target_model_on_active_session(
                     .await
                 {
                     Ok(_) => {
-                        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = inner.state.lock_or_recover();
                         if let Some(a) = st.active_session.as_mut() {
                             a.models_current_id = Some(rtm);
                         }
                     }
                     Err(err) => {
-                        let closed = inner.state.lock().unwrap_or_else(|e| e.into_inner()).closed;
+                        let closed = inner.state.lock_or_recover().closed;
                         if closed {
                             return Err(err);
                         }
@@ -4145,7 +4037,7 @@ async fn apply_target_model_on_active_session(
                 Ok(set_res) => {
                     let mut actions = Vec::new();
                     {
-                        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = inner.state.lock_or_recover();
                         update_config_options(
                             &mut st,
                             inner.profile.harness,
@@ -4156,7 +4048,7 @@ async fn apply_target_model_on_active_session(
                     run_deferred_actions(actions, Some(inner));
                 }
                 Err(err) => {
-                    let closed = inner.state.lock().unwrap_or_else(|e| e.into_inner()).closed;
+                    let closed = inner.state.lock_or_recover().closed;
                     if closed {
                         return Err(err);
                     }
@@ -4193,7 +4085,7 @@ async fn run_acp_turn_protocol_inner(
     actually_resumed: &mut Option<bool>,
 ) -> Result<DriverRunResult, RpcError> {
     let need_init = {
-        let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = inner.state.lock_or_recover();
         !st.initialized
     };
 
@@ -4245,7 +4137,7 @@ async fn run_acp_turn_protocol_inner(
             .and_then(|a| a.get("mcpCapabilities"))
             .and_then(Value::as_object);
 
-        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = inner.state.lock_or_recover();
         st.supports_additional_dirs =
             session_caps.is_some_and(|s| s.contains_key("additionalDirectories"));
         st.supports_prompt_image =
@@ -4270,7 +4162,7 @@ async fn run_acp_turn_protocol_inner(
         supports_system_prompt_append,
         supports_http_mcp,
     ) = {
-        let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = inner.state.lock_or_recover();
         (
             st.supports_additional_dirs,
             st.supports_prompt_image,
@@ -4330,7 +4222,7 @@ async fn run_acp_turn_protocol_inner(
         .unwrap_or_else(|| compute_mcp_servers_signature(&options.mcp_servers));
 
     let hot_session_id = {
-        let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = inner.state.lock_or_recover();
         match (&options.resumed_session_id, &st.active_session) {
             (Some(resumed_sid), Some(active))
                 if active.session_id == *resumed_sid
@@ -4353,7 +4245,7 @@ async fn run_acp_turn_protocol_inner(
         }
     } else {
         {
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = inner.state.lock_or_recover();
             st.active_session = None;
         }
 
@@ -4382,7 +4274,7 @@ async fn run_acp_turn_protocol_inner(
 
             let try_load_session = || async {
                 {
-                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = inner.state.lock_or_recover();
                     if let Some(turn) = st.current_turn.as_mut()
                         && turn.turn_id == turn_id
                     {
@@ -4393,7 +4285,7 @@ async fn run_acp_turn_protocol_inner(
                     .send_request("session/load", build_resume_params(), None)
                     .await;
                 {
-                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = inner.state.lock_or_recover();
                     if let Some(turn) = st.current_turn.as_mut()
                         && turn.turn_id == turn_id
                     {
@@ -4435,8 +4327,7 @@ async fn run_acp_turn_protocol_inner(
                 match try_resume_session().await {
                     Ok(obj) => Ok(obj),
                     Err(resume_err) => {
-                        let is_closed =
-                            inner.state.lock().unwrap_or_else(|e| e.into_inner()).closed;
+                        let is_closed = inner.state.lock_or_recover().closed;
                         if !is_closed
                             && supports_session_load
                             && resume_err.rpc_code == Some(-32601)
@@ -4455,7 +4346,7 @@ async fn run_acp_turn_protocol_inner(
                     *actually_resumed = Some(true);
                 }
                 Err(err) => {
-                    let is_closed = inner.state.lock().unwrap_or_else(|e| e.into_inner()).closed;
+                    let is_closed = inner.state.lock_or_recover().closed;
                     if is_closed || !is_session_expired_rpc_error(&err.message, err.rpc_code) {
                         return Err(err);
                     }
@@ -4472,7 +4363,6 @@ async fn run_acp_turn_protocol_inner(
             {
                 return Err(RpcError::new(
                     "native_compact_session_expired: 原生会话已失效，无法执行原生 /compact",
-                    None,
                 ));
             }
             if options.resumed_session_id.is_some() {
@@ -4535,13 +4425,10 @@ async fn run_acp_turn_protocol_inner(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .ok_or_else(|| {
-                RpcError::new(
-                    format!(
-                        "{} session/new did not return a sessionId",
-                        inner.profile.log_name
-                    ),
-                    None,
-                )
+                RpcError::new(format!(
+                    "{} session/new did not return a sessionId",
+                    inner.profile.log_name
+                ))
             })?;
         session_id = resolved_session_id.clone();
         if let Some(cb) = &options.on_session_id {
@@ -4559,7 +4446,7 @@ async fn run_acp_turn_protocol_inner(
         let available_model_ids_empty = active_state.available_model_ids.is_empty();
         let mut actions = Vec::new();
         let has_model_config = {
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = inner.state.lock_or_recover();
             st.active_session = Some(active_state);
             update_config_options(
                 &mut st,
@@ -4584,19 +4471,16 @@ async fn run_acp_turn_protocol_inner(
             && !has_available_models
             && !resumed_returned_minimal_empty
         {
-            return Err(RpcError::new(
-                format!(
-                    "{} 无法加载可用模型目录，请检查登录状态或网络代理连接",
-                    inner.profile.log_name
-                ),
-                None,
-            ));
+            return Err(RpcError::new(format!(
+                "{} 无法加载可用模型目录，请检查登录状态或网络代理连接",
+                inner.profile.log_name
+            )));
         }
     }
 
     // Configure session title watch
     {
-        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = inner.state.lock_or_recover();
         if inner.profile.auto_generates_session_title
             && options.collect_session_title
             && let Some(cb) = &options.on_session_title
@@ -4654,13 +4538,10 @@ async fn run_acp_turn_protocol_inner(
         if let Some(ns) = &options.native_slash_prompt
             && ns.require_existing_session == Some(true)
         {
-            return Err(RpcError::new(
-                format!(
-                    "{} 续聊会话无法切换至目标模型 {}，无法在空会话上执行 /{}",
-                    inner.profile.log_name, tm, ns.command
-                ),
-                None,
-            ));
+            return Err(RpcError::new(format!(
+                "{} 续聊会话无法切换至目标模型 {}，无法在空会话上执行 /{}",
+                inner.profile.log_name, tm, ns.command
+            )));
         }
         *actually_resumed = Some(false);
         model_fallback = false;
@@ -4718,13 +4599,10 @@ async fn run_acp_turn_protocol_inner(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .ok_or_else(|| {
-                RpcError::new(
-                    format!(
-                        "{} session/new fallback did not return a sessionId",
-                        inner.profile.log_name
-                    ),
-                    None,
-                )
+                RpcError::new(format!(
+                    "{} session/new fallback did not return a sessionId",
+                    inner.profile.log_name
+                ))
             })?;
         session_id = fresh_id;
         if let Some(cb) = &options.on_session_id {
@@ -4740,7 +4618,7 @@ async fn run_acp_turn_protocol_inner(
         );
         let mut actions = Vec::new();
         {
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = inner.state.lock_or_recover();
             st.active_session = Some(fresh_state);
             update_config_options(
                 &mut st,
@@ -4768,7 +4646,7 @@ async fn run_acp_turn_protocol_inner(
             .filter(|m| !m.is_empty() && *m != "default")
     {
         {
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = inner.state.lock_or_recover();
             st.tainted = true;
         }
         if let Some(cb) = &options.on_effective_model {
@@ -4777,17 +4655,14 @@ async fn run_acp_turn_protocol_inner(
                 fallback: Some(true),
             });
         }
-        return Err(RpcError::new(
-            format!(
-                "{} 无法使用指定模型 {}，已暂停，请确认后重新选择模型",
-                inner.profile.log_name, tm
-            ),
-            None,
-        ));
+        return Err(RpcError::new(format!(
+            "{} 无法使用指定模型 {}，已暂停，请确认后重新选择模型",
+            inner.profile.log_name, tm
+        )));
     }
 
     {
-        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = inner.state.lock_or_recover();
         if let Some(a) = st.active_session.as_mut() {
             a.effective_model = effective_model.clone();
         }
@@ -4797,7 +4672,7 @@ async fn run_acp_turn_protocol_inner(
     let mode_candidates =
         resolve_acp_native_mode_candidates(options.permission_policy, options.os_sandbox_active);
     let (mode_config_opt, avail_mode_ids, cur_mode_id) = {
-        let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = inner.state.lock_or_recover();
         let a = st.active_session.as_ref().unwrap();
         let mc = a
             .current_config_options
@@ -4837,7 +4712,7 @@ async fn run_acp_turn_protocol_inner(
                 Ok(set_res) => {
                     let mut actions = Vec::new();
                     {
-                        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = inner.state.lock_or_recover();
                         update_config_options(
                             &mut st,
                             inner.profile.harness,
@@ -4851,7 +4726,7 @@ async fn run_acp_turn_protocol_inner(
                     run_deferred_actions(actions, Some(inner));
                 }
                 Err(err) => {
-                    let closed = inner.state.lock().unwrap_or_else(|e| e.into_inner()).closed;
+                    let closed = inner.state.lock_or_recover().closed;
                     if closed {
                         return Err(err);
                     }
@@ -4884,13 +4759,13 @@ async fn run_acp_turn_protocol_inner(
                 .await
             {
                 Ok(_) => {
-                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = inner.state.lock_or_recover();
                     if let Some(a) = st.active_session.as_mut() {
                         a.current_mode_id = Some(desired.to_string());
                     }
                 }
                 Err(err) => {
-                    let closed = inner.state.lock().unwrap_or_else(|e| e.into_inner()).closed;
+                    let closed = inner.state.lock_or_recover().closed;
                     if closed {
                         return Err(err);
                     }
@@ -4908,7 +4783,7 @@ async fn run_acp_turn_protocol_inner(
     // Guard restricted turns (Plan / ActiveReview) against remaining stuck in an auto-write mode.
     if is_restricted_acp_policy(options.permission_policy) {
         let (effective_mode, has_plan_mode) = {
-            let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = inner.state.lock_or_recover();
             let a = st.active_session.as_ref().unwrap();
             let latest_mc = a.current_config_options.iter().find(|c| {
                 c.get("id").and_then(Value::as_str) == Some("mode")
@@ -4932,24 +4807,21 @@ async fn run_acp_turn_protocol_inner(
             && effective_mode.as_deref() != Some("plan");
         if stuck_in_write || failed_plan_switch {
             {
-                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = inner.state.lock_or_recover();
                 st.tainted = true;
             }
             let mode_label = effective_mode.as_deref().unwrap_or("undefined");
-            return Err(RpcError::new(
-                format!(
-                    "{} 无法从自动写入模式 ({mode_label}) 切换到只读/方案模式，已中止本次只读执行以防意外改动代码",
-                    inner.profile.log_name
-                ),
-                None,
-            ));
+            return Err(RpcError::new(format!(
+                "{} 无法从自动写入模式 ({mode_label}) 切换到只读/方案模式，已中止本次只读执行以防意外改动代码",
+                inner.profile.log_name
+            )));
         }
     }
 
     // Apply reasoning effort / thought level
     if let Some(ref target_eff) = target_effort {
         let effort_cfg = {
-            let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = inner.state.lock_or_recover();
             let a = st.active_session.as_ref().unwrap();
             a.current_config_options
                 .iter()
@@ -5005,7 +4877,7 @@ async fn run_acp_turn_protocol_inner(
                     Ok(set_res) => {
                         let mut actions = Vec::new();
                         {
-                            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut st = inner.state.lock_or_recover();
                             update_config_options(
                                 &mut st,
                                 inner.profile.harness,
@@ -5016,7 +4888,7 @@ async fn run_acp_turn_protocol_inner(
                         run_deferred_actions(actions, Some(inner));
                     }
                     Err(err) => {
-                        let closed = inner.state.lock().unwrap_or_else(|e| e.into_inner()).closed;
+                        let closed = inner.state.lock_or_recover().closed;
                         if closed {
                             return Err(err);
                         }
@@ -5059,7 +4931,7 @@ async fn run_acp_turn_protocol_inner(
     }
 
     {
-        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = inner.state.lock_or_recover();
         if let Some(turn) = st.current_turn.as_mut()
             && turn.turn_id == turn_id
         {
@@ -5109,7 +4981,7 @@ async fn run_acp_turn_protocol_inner(
 
     loop {
         {
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = inner.state.lock_or_recover();
             if let Some(turn) = st.current_turn.as_mut()
                 && turn.turn_id == turn_id
             {
@@ -5143,7 +5015,7 @@ async fn run_acp_turn_protocol_inner(
 
         let mut actions = Vec::new();
         let loop_decision: Result<Option<String>, RpcError> = {
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = inner.state.lock_or_recover();
             let closed = st.closed;
             let latest_ctx_tokens = st
                 .active_session
@@ -5151,7 +5023,7 @@ async fn run_acp_turn_protocol_inner(
                 .and_then(|a| a.latest_context_tokens);
 
             let Some(turn) = st.current_turn.as_mut() else {
-                return Err(prompt_err.unwrap_or_else(|| RpcError::new("turn unbound", None)));
+                return Err(prompt_err.unwrap_or_else(|| RpcError::new("turn unbound")));
             };
             turn.prompt_active = false;
             flush_buffers(turn, &mut actions);
@@ -5290,7 +5162,7 @@ async fn run_acp_turn_protocol_inner(
 
     // Extract final reply & usage and unbind turn immediately (0ms settlement).
     let (final_reply, accumulated_usage, turns_count, reusable, title_lookup_args) = {
-        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = inner.state.lock_or_recover();
         let (final_reply, accumulated_usage, turns_count) =
             if let Some(turn) = st.current_turn.take() {
                 let joined = turn.completed_round_replies.join("\n\n");
@@ -5350,7 +5222,7 @@ async fn run_acp_turn_protocol_inner(
                 .query_session_list_title(&watch_sid, &watch_cwd, 2000)
                 .await;
             if !found {
-                let mut st = inner_title.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = inner_title.state.lock_or_recover();
                 let should_retry = !st.closed
                     && !st.child_exited
                     && !st.tainted
@@ -5374,7 +5246,7 @@ async fn run_acp_turn_protocol_inner(
                 }
             }
             let _ = done_tx.send(true);
-            let mut st = inner_title.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = inner_title.state.lock_or_recover();
             if st.pending_title_lookup_seq == lookup_seq {
                 st.pending_title_lookup_rx = None;
             }
@@ -5600,22 +5472,16 @@ pub fn resolve_custom_acp_runtime_target(
     custom_acp_lookup: Option<&CustomAcpAgentLookup>,
 ) -> MangosteenResult<CustomAcpRuntimeTarget> {
     let parsed = parse_custom_acp_model_id(model_id).ok_or_else(|| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效的自定义 ACP 模型标识：{model_id}"),
-        )
+        MangosteenError::invalid_input(format!("无效的自定义 ACP 模型标识：{model_id}"))
     })?;
     let agent = custom_acp_lookup
         .and_then(|lookup| lookup(&parsed.agent_id))
         .filter(|a| a.enabled != Some(false))
         .ok_or_else(|| {
-            MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                format!(
-                    "未找到已启用的自定义 ACP Agent：{}（请检查 ~/.mangosteen-hub/acp.json）",
-                    parsed.agent_id
-                ),
-            )
+            MangosteenError::not_found(format!(
+                "未找到已启用的自定义 ACP Agent：{}（请检查 ~/.mangosteen-hub/acp.json）",
+                parsed.agent_id
+            ))
         })?;
     let bare_model = parsed.model.or_else(|| agent.default_model.clone());
     let profile = AcpHarnessProfile {

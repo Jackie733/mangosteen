@@ -2,9 +2,9 @@
 //!
 //! Mirrors `src/hub/telemetry.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_protocol::{AgentAction, RunStatus};
 use serde::{Deserialize, Serialize};
@@ -66,12 +66,7 @@ struct TelemetryState {
     last_updated_at: i64,
 }
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis;
 
 static STATE: LazyLock<Mutex<TelemetryState>> = LazyLock::new(|| {
     Mutex::new(TelemetryState {
@@ -102,7 +97,7 @@ pub fn record_model_run_outcome(input: &ModelRunOutcomeInput) -> ModelTelemetryS
         .quota_pool
     });
 
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = STATE.lock_or_recover();
     let cooldown_ms = input.cooldown_ms.unwrap_or(DEFAULT_COOLDOWN_MS);
     if input.rate_limited {
         let until = now + cooldown_ms;
@@ -119,7 +114,7 @@ pub fn record_model_run_outcome(input: &ModelRunOutcomeInput) -> ModelTelemetryS
 }
 
 pub fn clear_model_cooldown(harness: Option<&str>, model: Option<&str>) -> ModelTelemetrySnapshot {
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = STATE.lock_or_recover();
     match (harness, model) {
         (Some(h), Some(m)) => {
             state.model_cooldowns.remove(&format!("{h}::{m}"));
@@ -137,7 +132,7 @@ pub fn clear_model_cooldown(harness: Option<&str>, model: Option<&str>) -> Model
 
 pub fn summarize_telemetry(now: Option<i64>) -> TelemetrySummary {
     let now = now.unwrap_or_else(now_millis);
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = STATE.lock_or_recover();
 
     let mut active_cooldowns = Vec::new();
     let mut expired_models = Vec::new();

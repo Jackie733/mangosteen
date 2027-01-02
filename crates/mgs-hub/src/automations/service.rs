@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mgs_core::fs::{AtomicWriteOptions, atomic_write_json};
 use mgs_core::validate::MAX_SAFE_INT;
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -580,14 +580,14 @@ impl AutomationService {
         let rule = st
             .rules
             .get(id)
-            .ok_or_else(|| MangosteenError::new(MangosteenErrorCode::NotFound, "自动化不存在"))?;
+            .ok_or_else(|| MangosteenError::not_found("自动化不存在"))?;
         Ok(rule.history.clone())
     }
 
     pub fn save(&self, body: &Value, id: Option<&str>) -> MangosteenResult<AutomationRule> {
-        let obj = body.as_object().ok_or_else(|| {
-            MangosteenError::new(MangosteenErrorCode::InvalidInput, "自动化配置格式不正确")
-        })?;
+        let obj = body
+            .as_object()
+            .ok_or_else(|| MangosteenError::invalid_input("自动化配置格式不正确"))?;
         let (rule_view, update) = {
             let mut st = self
                 .inner
@@ -602,9 +602,8 @@ impl AutomationService {
             let toggle = old.is_some() && obj.len() == 1 && obj.contains_key("enabled");
             let input = if toggle {
                 let old_ref = old.as_ref().expect("toggle implies old");
-                let mut merged = serde_json::to_value(&old_ref.input).map_err(|_| {
-                    MangosteenError::new(MangosteenErrorCode::InvalidInput, "自动化配置格式不正确")
-                })?;
+                let mut merged = serde_json::to_value(&old_ref.input)
+                    .map_err(|_| MangosteenError::invalid_input("自动化配置格式不正确"))?;
                 if let Some(m) = merged.as_object_mut() {
                     m.insert("enabled".to_string(), obj["enabled"].clone());
                 }
@@ -670,10 +669,7 @@ impl AutomationService {
             require_idle(&st, id)?;
             let file_path = self.inner.directory.join(format!("{id}.json"));
             std::fs::remove_file(&file_path).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("删除自动化失败: {err}"),
-                )
+                MangosteenError::execution_failed(format!("删除自动化失败: {err}"))
             })?;
             st.rules.remove(id);
             st.rule_order.retain(|item| item != id);
@@ -692,9 +688,9 @@ impl AutomationService {
         body: &Value,
         signal: CancellationToken,
     ) -> MangosteenResult<AutomationReport> {
-        let obj = body.as_object().ok_or_else(|| {
-            MangosteenError::new(MangosteenErrorCode::InvalidInput, "自动化配置格式不正确")
-        })?;
+        let obj = body
+            .as_object()
+            .ok_or_else(|| MangosteenError::invalid_input("自动化配置格式不正确"))?;
         let preview_id = obj
             .get("id")
             .and_then(Value::as_str)
@@ -761,12 +757,8 @@ impl AutomationService {
 
         match timed {
             Ok(Ok(res)) => Ok(res.report),
-            Ok(Err(err)) => Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                failure_message(&err),
-            )),
-            Err(_) => Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
+            Ok(Err(err)) => Err(MangosteenError::execution_failed(failure_message(&err))),
+            Err(_) => Err(MangosteenError::execution_failed(
                 "查询超时，请检查网络或模型状态",
             )),
         }
@@ -809,10 +801,9 @@ fn require_idle<'a>(st: &'a ServiceState, id: &str) -> MangosteenResult<&'a Stor
     let rule = st
         .rules
         .get(id)
-        .ok_or_else(|| MangosteenError::new(MangosteenErrorCode::NotFound, "自动化不存在"))?;
+        .ok_or_else(|| MangosteenError::not_found("自动化不存在"))?;
     if rule.active.is_some() || st.previews.contains(id) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::AlreadyRunning,
+        return Err(MangosteenError::already_running(
             "该自动化正在运行，请等待完成",
         ));
     }
@@ -820,29 +811,23 @@ fn require_idle<'a>(st: &'a ServiceState, id: &str) -> MangosteenResult<&'a Stor
 }
 
 fn load_and_validate_rule(file_path: &PathBuf, file_name: &str) -> MangosteenResult<StoredRule> {
-    let raw_str = std::fs::read_to_string(file_path).map_err(|_| {
-        MangosteenError::new(MangosteenErrorCode::CorruptRecord, "Invalid automation")
-    })?;
-    let raw_val: Value = serde_json::from_str(&raw_str).map_err(|_| {
-        MangosteenError::new(MangosteenErrorCode::CorruptRecord, "Invalid automation")
-    })?;
-    let mut rule: StoredRule = serde_json::from_value(raw_val.clone()).map_err(|_| {
-        MangosteenError::new(MangosteenErrorCode::CorruptRecord, "Invalid automation")
-    })?;
+    let raw_str = std::fs::read_to_string(file_path)
+        .map_err(|_| MangosteenError::corrupt_record("Invalid automation"))?;
+    let raw_val: Value = serde_json::from_str(&raw_str)
+        .map_err(|_| MangosteenError::corrupt_record("Invalid automation"))?;
+    let mut rule: StoredRule = serde_json::from_value(raw_val.clone())
+        .map_err(|_| MangosteenError::corrupt_record("Invalid automation"))?;
     if rule.schema_version != 1
         || format!("{}.json", rule.id) != file_name
         || rule
             .next_at
             .is_some_and(|n| !(-MAX_SAFE_INT..=MAX_SAFE_INT).contains(&n))
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            "Invalid automation",
-        ));
+        return Err(MangosteenError::corrupt_record("Invalid automation"));
     }
-    let input_val = raw_val.get("input").ok_or_else(|| {
-        MangosteenError::new(MangosteenErrorCode::CorruptRecord, "Invalid automation")
-    })?;
+    let input_val = raw_val
+        .get("input")
+        .ok_or_else(|| MangosteenError::corrupt_record("Invalid automation"))?;
     rule.input = parse_automation(input_val, None)?;
     Ok(rule)
 }

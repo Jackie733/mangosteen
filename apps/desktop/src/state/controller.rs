@@ -9,11 +9,11 @@
 //! - Full navigation, inline diff comments, last-model/last-branch memory, global search index,
 //!   and reactive `subscribe_ui_changes()` notifications for GPUI views.
 
+use mgs_protocol::{MutexExt, RwLockExt};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_client::app_settings::{
     AppSyncReport, DesktopAppPreferencesView, DesktopMcpListResponse, UpdateAppPreferencesInput,
@@ -101,16 +101,9 @@ fn resolve_bundled_resource_dir() -> Option<PathBuf> {
         .find(|dir| bundled_seed_binary_path(dir).is_some())
 }
 
-fn now_ms_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_ms_i64;
 
-fn now_ms_u64() -> u64 {
-    now_ms_i64().max(0) as u64
-}
+use mgs_protocol::now_ms_u64;
 
 fn encode_query(raw: &str) -> String {
     url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
@@ -131,6 +124,13 @@ fn encode_segment(raw: &str) -> String {
 fn with_project_query(base_path: &str, project_id: &str) -> String {
     let sep = if base_path.contains('?') { '&' } else { '?' };
     format!("{base_path}{sep}project={}", encode_query(project_id))
+}
+
+fn task_path(project_id: &str, task_id: &str, suffix: &str) -> String {
+    with_project_query(
+        &format!("/api/tasks/{}{suffix}", encode_segment(task_id)),
+        project_id,
+    )
 }
 
 /// Startup configuration for [`DesktopAppController`].
@@ -444,11 +444,7 @@ impl DesktopAppController {
             message: message.map(ToString::to_string),
         };
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.oob_state = snap.clone();
         }
         self.inner
@@ -570,22 +566,13 @@ impl DesktopAppController {
     /// Lightweight O(1) projection of navigation state (zero workspace registry cloning).
     #[must_use]
     pub fn navigation_snapshot(&self) -> NavigationState {
-        self.inner
-            .ui_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .navigation
-            .clone()
+        self.inner.ui_state.read_or_recover().navigation.clone()
     }
 
     /// Lightweight O(1) projection of active theme mode and motion preference.
     #[must_use]
     pub fn theme_and_motion(&self) -> (MangosteenThemeMode, MotionPreference) {
-        let ui = self
-            .inner
-            .ui_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let ui = self.inner.ui_state.read_or_recover();
         (ui.theme_mode, ui.motion_preference)
     }
 
@@ -613,19 +600,10 @@ impl DesktopAppController {
     /// Returns a complete immutable snapshot for rendering Wave 5B GPUI views.
     #[must_use]
     pub fn ui_snapshot(&self) -> DesktopUiSnapshot {
-        let cfg = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let cfg = self.inner.config.lock_or_recover().clone();
         let workspace = self.inner.registry.build_workspace_snapshot(&cfg);
         let profiles = self.build_profile_views(&cfg);
-        let ui = self
-            .inner
-            .ui_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let ui = self.inner.ui_state.read_or_recover();
         DesktopUiSnapshot {
             revision: self.inner.revision.load(Ordering::SeqCst),
             navigation: ui.navigation.clone(),
@@ -646,24 +624,14 @@ impl DesktopAppController {
 
     #[must_use]
     pub fn badge_count(&self) -> u32 {
-        let cfg = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let cfg = self.inner.config.lock_or_recover().clone();
         let sources = self.inner.registry.build_joined_source_snapshots(&cfg);
         compute_deduplicated_badge_count(&sources)
     }
 
     #[must_use]
     pub fn tray_menu_model(&self) -> TrayMenuModel {
-        let cfg = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let cfg = self.inner.config.lock_or_recover().clone();
         let badge_count = self.badge_count();
         let profiles = cfg
             .profiles
@@ -859,8 +827,7 @@ impl DesktopAppController {
                                     let mut ui = controller
                                         .inner
                                         .ui_state
-                                        .write()
-                                        .unwrap_or_else(|e| e.into_inner());
+                                        .write_or_recover();
                                     ui.last_stream_flush_ms = flushed_at_ms;
                                 }
                                 let rev = controller.inner.revision.fetch_add(1, Ordering::SeqCst) + 1;
@@ -983,12 +950,7 @@ impl DesktopAppController {
     }
 
     fn start_remote_joined_watchers(&self) {
-        let cfg = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let cfg = self.inner.config.lock_or_recover().clone();
         for profile in &cfg.profiles {
             if profile.include_in_workspace && profile.id != self.inner.local_profile_id {
                 self.spawn_remote_watcher(profile.id.clone());
@@ -1019,7 +981,7 @@ impl DesktopAppController {
         let state_json = state_res.map_err(|e| format!("拉取本机 Hub 状态失败: {e}"))?;
 
         let (profile_id, profile_name, profile_url) = {
-            let cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let cfg = self.inner.config.lock_or_recover();
             let found = cfg
                 .profiles
                 .iter()
@@ -1143,23 +1105,14 @@ impl DesktopAppController {
             },
         );
 
-        let cfg = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let cfg = self.inner.config.lock_or_recover().clone();
         let sources = self.inner.registry.build_joined_source_snapshots(&cfg);
         let next_badge = (
             compute_deduplicated_badge_count(&sources) as usize,
             compute_deduplicated_running_count(&sources),
         );
         let badge_changed = {
-            let mut prev = self
-                .inner
-                .last_badge_pair
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut prev = self.inner.last_badge_pair.lock_or_recover();
             if *prev != next_badge {
                 *prev = next_badge;
                 true
@@ -1187,8 +1140,7 @@ impl DesktopAppController {
         if let Some(selected) = self
             .inner
             .ui_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_or_recover()
             .navigation
             .selected_profile_id
             .clone()
@@ -1197,8 +1149,7 @@ impl DesktopAppController {
         }
         self.inner
             .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .active_profile_id
             .clone()
             .unwrap_or_else(|| self.inner.local_profile_id.clone())
@@ -1215,8 +1166,7 @@ impl DesktopAppController {
         }
         self.inner
             .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .profiles
             .iter()
             .find(|p| p.id == profile_id)
@@ -1261,10 +1211,7 @@ impl DesktopAppController {
         rows: usize,
         reuse_existing: bool,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/terminals", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/terminals");
         self.request_json(
             Some(profile_id),
             "POST",
@@ -1305,7 +1252,7 @@ impl DesktopAppController {
         profile_id: &str,
     ) -> TransportResult<Arc<RemoteHttpWsTransport>> {
         let profile = {
-            let cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let cfg = self.inner.config.lock_or_recover();
             cfg.profiles
                 .iter()
                 .find(|p| p.id == profile_id)
@@ -1326,11 +1273,7 @@ impl DesktopAppController {
             .secrets
             .load_hub_password(&self.inner.config_dir, profile_id);
 
-        let mut cache = self
-            .inner
-            .remote_transports
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.inner.remote_transports.lock_or_recover();
         if let Some((cached_url, cached_bearer, cached_transport)) = cache.get(profile_id)
             && *cached_url == effective_url
             && *cached_bearer == bearer
@@ -1359,6 +1302,30 @@ impl DesktopAppController {
         }
     }
 
+    async fn run_transport<F, Fut, T>(&self, profile_id: Option<&str>, f: F) -> Result<T, String>
+    where
+        F: FnOnce(Arc<dyn HubTransport>) -> Fut,
+        Fut: std::future::Future<Output = mgs_client::transport::TransportResult<T>>
+            + Send
+            + 'static,
+        T: Send + 'static,
+    {
+        let pid = self.effective_profile_id(profile_id);
+        let transport = self.resolve_transport(&pid)?;
+        self.inner
+            .local_hub
+            .run_on_hub(f(transport))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
+    async fn refresh_if_local(&self, profile_id: Option<&str>) {
+        let pid = self.effective_profile_id(profile_id);
+        if self.is_local_profile(&pid) {
+            let _ = self.refresh_local_snapshot().await;
+        }
+    }
+
     async fn request_json(
         &self,
         profile_id: Option<&str>,
@@ -1366,20 +1333,26 @@ impl DesktopAppController {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, String> {
-        let pid = self.effective_profile_id(profile_id);
-        let transport = self.resolve_transport(&pid)?;
         let method_owned = method.to_string();
         let path_owned = path.to_string();
-        let res = self
-            .inner
-            .local_hub
-            .run_on_hub(async move {
-                transport
-                    .http_json_request(&method_owned, &path_owned, body)
-                    .await
-            })
-            .await?;
-        res.map_err(|e| e.to_string())
+        self.run_transport(profile_id, |transport| async move {
+            transport
+                .http_json_request(&method_owned, &path_owned, body)
+                .await
+        })
+        .await
+    }
+
+    async fn request_json_and_refresh(
+        &self,
+        profile_id: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, String> {
+        let res = self.request_json(profile_id, method, path, body).await?;
+        self.refresh_if_local(profile_id).await;
+        Ok(res)
     }
 
     // -------------------------------------------------------------------------
@@ -1388,11 +1361,7 @@ impl DesktopAppController {
 
     pub fn set_active_view(&self, view: ActiveView) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.navigation.active_view = view;
         }
         self.notify_ui_changed("active_view");
@@ -1400,11 +1369,7 @@ impl DesktopAppController {
 
     pub fn open_workspace_home(&self) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.navigation.active_view = ActiveView::WorkspaceHome;
             ui.navigation.quickbar_open = false;
         }
@@ -1460,11 +1425,7 @@ impl DesktopAppController {
     /// previously selected task if present, or opening the New Task canvas on the default project.
     pub fn return_to_workspace(&self) {
         let has_project = {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.navigation.quickbar_open = false;
             if ui.navigation.selected_project_id.is_some() {
                 ui.navigation.active_view = ActiveView::TaskWorkspace;
@@ -1488,11 +1449,7 @@ impl DesktopAppController {
 
     pub fn open_settings(&self, section: SettingsSection) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.navigation.active_view = ActiveView::Settings;
             ui.navigation.settings_section = section;
             ui.navigation.quickbar_open = false;
@@ -1502,11 +1459,7 @@ impl DesktopAppController {
 
     pub fn open_automations(&self) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.navigation.active_view = ActiveView::Automations;
             ui.navigation.quickbar_open = false;
         }
@@ -1515,11 +1468,7 @@ impl DesktopAppController {
 
     pub fn set_settings_section(&self, section: SettingsSection) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             if ui.navigation.settings_section == section {
                 return;
             }
@@ -1530,11 +1479,7 @@ impl DesktopAppController {
 
     pub fn request_code_dialog(&self, kind: &str) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.pending_code_dialog = Some(kind.to_string());
         }
         self.notify_ui_changed("request_code_dialog");
@@ -1544,8 +1489,7 @@ impl DesktopAppController {
     pub fn take_pending_code_dialog(&self) -> Option<String> {
         self.inner
             .ui_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .write_or_recover()
             .pending_code_dialog
             .take()
     }
@@ -1553,11 +1497,7 @@ impl DesktopAppController {
     pub fn select_profile(&self, profile_id: impl Into<String>) {
         let pid = profile_id.into();
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.navigation.selected_profile_id = Some(pid);
             ui.navigation.selection_version += 1;
         }
@@ -1566,11 +1506,7 @@ impl DesktopAppController {
 
     pub fn select_project(&self, profile_id: Option<String>, project_id: Option<String>) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             if let Some(pid) = profile_id {
                 ui.navigation.selected_profile_id = Some(pid);
             }
@@ -1588,11 +1524,7 @@ impl DesktopAppController {
         task_id: Option<String>,
     ) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             if let Some(pid) = profile_id {
                 ui.navigation.selected_profile_id = Some(pid);
             }
@@ -1612,11 +1544,7 @@ impl DesktopAppController {
 
     pub fn set_right_panel_open(&self, open: bool) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.navigation.right_panel_open = open;
         }
         self.notify_ui_changed("right_panel_open");
@@ -1624,11 +1552,7 @@ impl DesktopAppController {
 
     pub fn set_right_panel_tab(&self, tab: RightPanelTab) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.navigation.right_panel_open = true;
             ui.navigation.right_panel_tab = tab;
         }
@@ -1637,11 +1561,7 @@ impl DesktopAppController {
 
     pub fn toggle_right_panel_tab(&self, tab: RightPanelTab) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             if ui.navigation.right_panel_open && ui.navigation.right_panel_tab == tab {
                 ui.navigation.right_panel_open = false;
             } else {
@@ -1654,11 +1574,7 @@ impl DesktopAppController {
 
     pub fn set_sidebar_open(&self, open: bool) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.navigation.sidebar_open = open;
         }
         self.notify_ui_changed("sidebar_open");
@@ -1668,18 +1584,14 @@ impl DesktopAppController {
         let clamped = LayoutMetrics::MANGOSTEEN.clamp_sidebar_width(width);
         let rounded = clamped.round() as u32;
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             if (ui.navigation.sidebar_width - clamped).abs() < 0.5 {
                 return;
             }
             ui.navigation.sidebar_width = clamped;
         }
         {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             if cfg.sidebar_width != Some(rounded) {
                 cfg.sidebar_width = Some(rounded);
                 let _ = save_config(&self.inner.config_dir, &cfg);
@@ -1692,18 +1604,14 @@ impl DesktopAppController {
         let clamped = width.clamp(LayoutMetrics::MANGOSTEEN.right_panel_min_width, 880.0);
         let rounded = clamped.round() as u32;
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             if (ui.navigation.right_panel_width - clamped).abs() < 0.5 {
                 return;
             }
             ui.navigation.right_panel_width = clamped;
         }
         {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             if cfg.right_panel_width != Some(rounded) {
                 cfg.right_panel_width = Some(rounded);
                 let _ = save_config(&self.inner.config_dir, &cfg);
@@ -1714,11 +1622,7 @@ impl DesktopAppController {
 
     pub fn set_task_filter(&self, filter: TaskFilter) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.navigation.task_filter = filter;
         }
         self.notify_ui_changed("task_filter");
@@ -1726,11 +1630,7 @@ impl DesktopAppController {
 
     pub fn set_theme_mode(&self, mode: MangosteenThemeMode) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.theme_mode = mode;
         }
         let persisted = match mode {
@@ -1739,7 +1639,7 @@ impl DesktopAppController {
             MangosteenThemeMode::Dark => "dark",
         };
         {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             if cfg.theme_mode.as_deref() != Some(persisted) {
                 cfg.theme_mode = Some(persisted.to_string());
                 let _ = save_config(&self.inner.config_dir, &cfg);
@@ -1750,11 +1650,7 @@ impl DesktopAppController {
 
     pub fn set_motion_preference(&self, pref: MotionPreference) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.motion_preference = pref;
         }
         let persisted = match pref {
@@ -1762,7 +1658,7 @@ impl DesktopAppController {
             MotionPreference::Reduced => "reduced",
         };
         {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             if cfg.motion_preference.as_deref() != Some(persisted) {
                 cfg.motion_preference = Some(persisted.to_string());
                 let _ = save_config(&self.inner.config_dir, &cfg);
@@ -1777,7 +1673,7 @@ impl DesktopAppController {
             return Err("全局快捷键不能为空".to_string());
         }
         {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             cfg.quick_bar_shortcut = trimmed.to_string();
             save_config(&self.inner.config_dir, &cfg)?;
         }
@@ -1787,16 +1683,12 @@ impl DesktopAppController {
 
     #[must_use]
     pub fn get_close_to_tray(&self) -> bool {
-        self.inner
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .close_to_tray
+        self.inner.config.lock_or_recover().close_to_tray
     }
 
     pub fn set_close_to_tray(&self, enabled: bool) -> Result<(), String> {
         {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             cfg.close_to_tray = enabled;
             save_config(&self.inner.config_dir, &cfg)?;
         }
@@ -1806,7 +1698,7 @@ impl DesktopAppController {
 
     #[must_use]
     pub fn get_default_model_target(&self) -> Option<(String, String)> {
-        let cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.inner.config.lock_or_recover();
         match (&cfg.default_model_harness, &cfg.default_model_id) {
             (Some(h), Some(m)) if !h.trim().is_empty() && !m.trim().is_empty() => {
                 Some((h.clone(), m.clone()))
@@ -1817,7 +1709,7 @@ impl DesktopAppController {
 
     pub fn set_default_model_target(&self, target: Option<(String, String)>) -> Result<(), String> {
         {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             match target {
                 Some((h, m)) if !h.trim().is_empty() && !m.trim().is_empty() => {
                     cfg.default_model_harness = Some(h.trim().to_string());
@@ -1836,11 +1728,7 @@ impl DesktopAppController {
 
     pub fn set_search_dialog_open(&self, open: bool) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.navigation.search_dialog_open = open;
         }
         self.notify_ui_changed("search_dialog");
@@ -1848,11 +1736,7 @@ impl DesktopAppController {
 
     pub fn set_quickbar_open(&self, open: bool) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.navigation.quickbar_open = open;
         }
         self.notify_ui_changed("quickbar");
@@ -1949,11 +1833,7 @@ impl DesktopAppController {
         let pid = self.effective_profile_id(profile_id);
         let rid = self.runtime_id_for_profile(&pid);
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.last_model_by_project
                 .insert((rid, project_id.to_string()), choice);
         }
@@ -1970,8 +1850,7 @@ impl DesktopAppController {
         let rid = self.runtime_id_for_profile(&pid);
         self.inner
             .ui_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_or_recover()
             .last_model_by_project
             .get(&(rid, project_id.to_string()))
             .cloned()
@@ -1986,11 +1865,7 @@ impl DesktopAppController {
         let pid = self.effective_profile_id(profile_id);
         let rid = self.runtime_id_for_profile(&pid);
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.last_branch_by_project
                 .insert((rid, project_id.to_string()), choice);
         }
@@ -2007,8 +1882,7 @@ impl DesktopAppController {
         let rid = self.runtime_id_for_profile(&pid);
         self.inner
             .ui_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_or_recover()
             .last_branch_by_project
             .get(&(rid, project_id.to_string()))
             .cloned()
@@ -2036,11 +1910,7 @@ impl DesktopAppController {
             created_at: now_ms_i64(),
         };
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.diff_comments_by_task
                 .entry((rid, project_id.to_string(), task_id.to_string()))
                 .or_default()
@@ -2060,11 +1930,7 @@ impl DesktopAppController {
         let pid = self.effective_profile_id(profile_id);
         let rid = self.runtime_id_for_profile(&pid);
         let removed = {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             if let Some(list) = ui.diff_comments_by_task.get_mut(&(
                 rid,
                 project_id.to_string(),
@@ -2094,8 +1960,7 @@ impl DesktopAppController {
         let rid = self.runtime_id_for_profile(&pid);
         self.inner
             .ui_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_or_recover()
             .diff_comments_by_task
             .get(&(rid, project_id.to_string(), task_id.to_string()))
             .cloned()
@@ -2106,11 +1971,7 @@ impl DesktopAppController {
         let pid = self.effective_profile_id(profile_id);
         let rid = self.runtime_id_for_profile(&pid);
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.diff_comments_by_task
                 .remove(&(rid, project_id.to_string(), task_id.to_string()));
         }
@@ -2123,20 +1984,12 @@ impl DesktopAppController {
 
     #[must_use]
     pub fn preview_sub_mode(&self) -> PreviewSubMode {
-        self.inner
-            .ui_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .preview_sub_mode
+        self.inner.ui_state.read_or_recover().preview_sub_mode
     }
 
     pub fn set_preview_sub_mode(&self, mode: PreviewSubMode) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             if ui.preview_sub_mode == mode {
                 return;
             }
@@ -2148,11 +2001,7 @@ impl DesktopAppController {
     /// Opens the right inspector directly to the Live Dev Server preview tab.
     pub fn open_live_preview_tab(&self) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.preview_sub_mode = PreviewSubMode::LiveApp;
             ui.navigation.right_panel_tab = RightPanelTab::SandboxPreview;
             ui.navigation.right_panel_open = true;
@@ -2163,11 +2012,7 @@ impl DesktopAppController {
     /// Opens the right inspector directly to the static HTML/Mermaid artifact preview sub-mode.
     pub fn open_artifact_preview_tab(&self) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.preview_sub_mode = PreviewSubMode::Artifact;
             ui.navigation.right_panel_tab = RightPanelTab::SandboxPreview;
             ui.navigation.right_panel_open = true;
@@ -2197,11 +2042,7 @@ impl DesktopAppController {
             created_at: now_ms_i64(),
         };
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             let entry = ui
                 .preview_contexts_by_task
                 .entry((rid, project_id.to_string(), task_id.to_string()))
@@ -2226,11 +2067,7 @@ impl DesktopAppController {
         let pid = self.effective_profile_id(profile_id);
         let rid = self.runtime_id_for_profile(&pid);
         let removed = {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             if let Some(list) = ui.preview_contexts_by_task.get_mut(&(
                 rid,
                 project_id.to_string(),
@@ -2260,8 +2097,7 @@ impl DesktopAppController {
         let rid = self.runtime_id_for_profile(&pid);
         self.inner
             .ui_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_or_recover()
             .preview_contexts_by_task
             .get(&(rid, project_id.to_string(), task_id.to_string()))
             .cloned()
@@ -2277,11 +2113,7 @@ impl DesktopAppController {
         let pid = self.effective_profile_id(profile_id);
         let rid = self.runtime_id_for_profile(&pid);
         let existed = {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             ui.preview_contexts_by_task
                 .remove(&(rid, project_id.to_string(), task_id.to_string()))
                 .is_some()
@@ -2302,8 +2134,7 @@ impl DesktopAppController {
         let rid = self.runtime_id_for_profile(&pid);
         self.inner
             .ui_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_or_recover()
             .preview_status_by_task
             .get(&(rid, project_id.to_string(), task_id.to_string()))
             .cloned()
@@ -2319,11 +2150,7 @@ impl DesktopAppController {
         let pid = self.effective_profile_id(profile_id);
         let rid = self.runtime_id_for_profile(&pid);
         let changed = {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             let key = (rid, project_id.to_string(), task_id.to_string());
             let prev = ui.preview_status_by_task.get(&key);
             if prev == Some(&summary) {
@@ -2463,10 +2290,7 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<TaskPreviewStatusSummary, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/preview", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/preview");
         let res = self.request_json(profile_id, "GET", &path, None).await?;
         let summary = self.parse_preview_summary(profile_id, &res);
         self.store_cached_task_preview(profile_id, project_id, task_id, summary.clone());
@@ -2494,10 +2318,7 @@ impl DesktopAppController {
         }
         self.store_cached_task_preview(profile_id, project_id, task_id, optimistic);
 
-        let path = with_project_query(
-            &format!("/api/tasks/{}/preview", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/preview");
         let mut body = serde_json::Map::new();
         if let Some(cmd) = command_override
             && !cmd.trim().is_empty()
@@ -2544,10 +2365,7 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<TaskPreviewStatusSummary, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/preview", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/preview");
         let res = self.request_json(profile_id, "DELETE", &path, None).await?;
         let summary = self.parse_preview_summary(profile_id, &res);
         self.store_cached_task_preview(profile_id, project_id, task_id, summary.clone());
@@ -2605,12 +2423,7 @@ impl DesktopAppController {
     #[must_use]
     pub fn search_global(&self, query: &str) -> Vec<SearchResultItem> {
         let q = query.trim().to_ascii_lowercase();
-        let cfg = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let cfg = self.inner.config.lock_or_recover().clone();
         let workspace = self.inner.registry.build_workspace_snapshot(&cfg);
         let mut hits = Vec::new();
 
@@ -2749,23 +2562,13 @@ impl DesktopAppController {
 
     #[must_use]
     pub fn list_profiles(&self) -> Vec<HubProfileView> {
-        let cfg = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let cfg = self.inner.config.lock_or_recover().clone();
         self.build_profile_views(&cfg)
     }
 
     #[must_use]
     pub fn workspace_snapshot(&self) -> WorkspaceSnapshot {
-        let cfg = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let cfg = self.inner.config.lock_or_recover().clone();
         self.inner.registry.build_workspace_snapshot(&cfg)
     }
 
@@ -2777,7 +2580,7 @@ impl DesktopAppController {
 
     pub async fn save_profile(&self, input: SaveProfileInput) -> Result<HubProfileView, String> {
         let saved = {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             let patch = ProfileMetadataPatch {
                 kind: input.kind,
                 wsl_distro: input.wsl_distro.map(Some),
@@ -2831,7 +2634,7 @@ impl DesktopAppController {
         }
         let runtime_id = self.runtime_id_for_profile(profile_id);
         {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             delete_profile(&mut cfg, profile_id)?;
             save_config(&self.inner.config_dir, &cfg)?;
         }
@@ -2839,8 +2642,7 @@ impl DesktopAppController {
         self.inner.ssh_tunnel.stop_profile(profile_id);
         self.inner
             .remote_transports
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .remove(profile_id);
         let _ = self
             .inner
@@ -2848,11 +2650,7 @@ impl DesktopAppController {
             .delete_hub_password(&self.inner.config_dir, profile_id);
         let _ = self.inner.cache_store.wipe_runtime(&runtime_id);
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             if ui.navigation.selected_profile_id.as_deref() == Some(profile_id) {
                 ui.navigation.selected_profile_id = Some(self.inner.local_profile_id.clone());
                 ui.navigation.selected_project_id = None;
@@ -2867,7 +2665,7 @@ impl DesktopAppController {
 
     pub async fn switch_profile(&self, profile_id: &str) -> Result<HubProfileView, String> {
         {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             if !cfg.profiles.iter().any(|p| p.id == profile_id) {
                 return Err(format!("未找到设备配置: {profile_id}"));
             }
@@ -2883,7 +2681,7 @@ impl DesktopAppController {
 
     pub async fn join_workspace(&self, profile_id: &str) -> Result<WorkspaceSnapshot, String> {
         {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             let target = cfg
                 .profiles
                 .iter_mut()
@@ -2903,7 +2701,7 @@ impl DesktopAppController {
 
     pub async fn leave_workspace(&self, profile_id: &str) -> Result<WorkspaceSnapshot, String> {
         {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             let target = cfg
                 .profiles
                 .iter_mut()
@@ -2917,11 +2715,7 @@ impl DesktopAppController {
             self.inner.ssh_tunnel.stop_profile(profile_id);
         }
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             if ui.navigation.selected_profile_id.as_deref() == Some(profile_id) {
                 ui.navigation.selected_profile_id = Some(self.inner.local_profile_id.clone());
                 ui.navigation.selected_project_id = None;
@@ -3026,14 +2820,8 @@ impl DesktopAppController {
         {
             obj.insert("name".into(), Value::String(n.to_string()));
         }
-        let res = self
-            .request_json(profile_id, "POST", "/api/hub/projects", Some(body))
-            .await?;
-        let pid = self.effective_profile_id(profile_id);
-        if self.is_local_profile(&pid) {
-            let _ = self.refresh_local_snapshot().await;
-        }
-        Ok(res)
+        self.request_json_and_refresh(profile_id, "POST", "/api/hub/projects", Some(body))
+            .await
     }
 
     pub async fn init_project(
@@ -3043,19 +2831,13 @@ impl DesktopAppController {
         body: Option<Value>,
     ) -> Result<Value, String> {
         let path = with_project_query("/api/project/init", project_id);
-        let res = self
-            .request_json(
-                profile_id,
-                "POST",
-                &path,
-                Some(body.unwrap_or_else(|| json!({}))),
-            )
-            .await?;
-        let pid = self.effective_profile_id(profile_id);
-        if self.is_local_profile(&pid) {
-            let _ = self.refresh_local_snapshot().await;
-        }
-        Ok(res)
+        self.request_json_and_refresh(
+            profile_id,
+            "POST",
+            &path,
+            Some(body.unwrap_or_else(|| json!({}))),
+        )
+        .await
     }
 
     pub async fn remove_project(
@@ -3064,12 +2846,8 @@ impl DesktopAppController {
         project_id: &str,
     ) -> Result<Value, String> {
         let path = format!("/api/hub/projects/{}", encode_segment(project_id));
-        let res = self.request_json(profile_id, "DELETE", &path, None).await?;
-        let pid = self.effective_profile_id(profile_id);
-        if self.is_local_profile(&pid) {
-            let _ = self.refresh_local_snapshot().await;
-        }
-        Ok(res)
+        self.request_json_and_refresh(profile_id, "DELETE", &path, None)
+            .await
     }
 
     pub async fn activate_project(
@@ -3174,15 +2952,11 @@ impl DesktopAppController {
         profile_id: Option<&str>,
         project_id: &str,
     ) -> Result<Value, String> {
-        let pid = self.effective_profile_id(profile_id);
-        let transport = self.resolve_transport(&pid)?;
         let proj = project_id.to_string();
-        let res = self
-            .inner
-            .local_hub
-            .run_on_hub(async move { transport.list_tasks(&proj).await })
-            .await?;
-        res.map_err(|e| e.to_string())
+        self.run_transport(profile_id, |transport| async move {
+            transport.list_tasks(&proj).await
+        })
+        .await
     }
 
     pub async fn get_task_detail(
@@ -3191,16 +2965,12 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let pid = self.effective_profile_id(profile_id);
-        let transport = self.resolve_transport(&pid)?;
         let proj = project_id.to_string();
         let tid = task_id.to_string();
-        let res = self
-            .inner
-            .local_hub
-            .run_on_hub(async move { transport.get_task_detail(&proj, &tid).await })
-            .await?;
-        res.map_err(|e| e.to_string())
+        self.run_transport(profile_id, |transport| async move {
+            transport.get_task_detail(&proj, &tid).await
+        })
+        .await
     }
 
     pub async fn create_task(
@@ -3237,15 +3007,7 @@ impl DesktopAppController {
         if let Some(sk) = req.skill_name {
             body.insert("skillName".into(), Value::String(sk));
         }
-        if let Some(att) = req.attachments {
-            let staged_ids = extract_staged_attachment_ids(&att);
-            if !staged_ids.is_empty() {
-                body.insert("stagedAttachmentIds".into(), json!(staged_ids));
-            }
-        }
-        if let Some(mns) = req.mentions {
-            body.insert("mentions".into(), Value::Array(mns));
-        }
+        insert_attachments_and_mentions(&mut body, req.attachments, req.mentions);
         if let Some(hints) = req.paste_block_hints
             && !hints.is_empty()
         {
@@ -3303,18 +3065,9 @@ impl DesktopAppController {
         if let Some(tgt) = patch.target {
             body.insert("target".into(), tgt);
         }
-        let path = with_project_query(
-            &format!("/api/tasks/{}", encode_segment(task_id)),
-            project_id,
-        );
-        let res = self
-            .request_json(profile_id, "PATCH", &path, Some(Value::Object(body)))
-            .await?;
-        let pid = self.effective_profile_id(profile_id);
-        if self.is_local_profile(&pid) {
-            let _ = self.refresh_local_snapshot().await;
-        }
-        Ok(res)
+        let path = task_path(project_id, task_id, "");
+        self.request_json_and_refresh(profile_id, "PATCH", &path, Some(Value::Object(body)))
+            .await
     }
 
     pub async fn pin_task(
@@ -3343,23 +3096,14 @@ impl DesktopAppController {
         task_id: &str,
         discard_worktree: bool,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/close", encode_segment(task_id)),
-            project_id,
-        );
-        let res = self
-            .request_json(
-                profile_id,
-                "POST",
-                &path,
-                Some(json!({ "discardWorktree": discard_worktree })),
-            )
-            .await?;
-        let pid = self.effective_profile_id(profile_id);
-        if self.is_local_profile(&pid) {
-            let _ = self.refresh_local_snapshot().await;
-        }
-        Ok(res)
+        let path = task_path(project_id, task_id, "/close");
+        self.request_json_and_refresh(
+            profile_id,
+            "POST",
+            &path,
+            Some(json!({ "discardWorktree": discard_worktree })),
+        )
+        .await
     }
 
     pub async fn reopen_task(
@@ -3368,18 +3112,9 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/reopen", encode_segment(task_id)),
-            project_id,
-        );
-        let res = self
-            .request_json(profile_id, "POST", &path, Some(json!({})))
-            .await?;
-        let pid = self.effective_profile_id(profile_id);
-        if self.is_local_profile(&pid) {
-            let _ = self.refresh_local_snapshot().await;
-        }
-        Ok(res)
+        let path = task_path(project_id, task_id, "/reopen");
+        self.request_json_and_refresh(profile_id, "POST", &path, Some(json!({})))
+            .await
     }
 
     pub async fn delete_task(
@@ -3388,20 +3123,13 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "");
         let res = self.request_json(profile_id, "DELETE", &path, None).await?;
         let _ = self.clear_draft(profile_id, project_id, task_id);
         self.clear_diff_comments(profile_id, project_id, task_id);
         self.clear_preview_contexts(profile_id, project_id, task_id);
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             let pid = self.effective_profile_id(profile_id);
             let rid = self.runtime_id_for_profile(&pid);
             ui.preview_status_by_task
@@ -3412,10 +3140,7 @@ impl DesktopAppController {
                 ui.navigation.selection_version += 1;
             }
         }
-        let pid = self.effective_profile_id(profile_id);
-        if self.is_local_profile(&pid) {
-            let _ = self.refresh_local_snapshot().await;
-        }
+        self.refresh_if_local(profile_id).await;
         Ok(res)
     }
 
@@ -3425,10 +3150,7 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/attention/dismiss", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/attention/dismiss");
         self.request_json(profile_id, "POST", &path, Some(json!({})))
             .await
     }
@@ -3465,15 +3187,7 @@ impl DesktopAppController {
         if let Some(skill) = req.skill_name {
             body.insert("skillName".into(), Value::String(skill));
         }
-        if let Some(att) = req.attachments {
-            let staged_ids = extract_staged_attachment_ids(&att);
-            if !staged_ids.is_empty() {
-                body.insert("stagedAttachmentIds".into(), json!(staged_ids));
-            }
-        }
-        if let Some(mns) = req.mentions {
-            body.insert("mentions".into(), Value::Array(mns));
-        }
+        insert_attachments_and_mentions(&mut body, req.attachments, req.mentions);
         if let Some(hints) = req.paste_block_hints
             && !hints.is_empty()
         {
@@ -3509,19 +3223,8 @@ impl DesktopAppController {
         if let Some(target) = req.target {
             body.insert("target".into(), target);
         }
-        if let Some(att) = req.attachments {
-            let staged_ids = extract_staged_attachment_ids(&att);
-            if !staged_ids.is_empty() {
-                body.insert("stagedAttachmentIds".into(), json!(staged_ids));
-            }
-        }
-        if let Some(mns) = req.mentions {
-            body.insert("mentions".into(), Value::Array(mns));
-        }
-        let path = with_project_query(
-            &format!("/api/tasks/{}/consult", encode_segment(task_id)),
-            project_id,
-        );
+        insert_attachments_and_mentions(&mut body, req.attachments, req.mentions);
+        let path = task_path(project_id, task_id, "/consult");
         self.request_json(profile_id, "POST", &path, Some(Value::Object(body)))
             .await
     }
@@ -3660,10 +3363,7 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/queue/drain", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/queue/drain");
         self.request_json(profile_id, "POST", &path, Some(json!({})))
             .await
     }
@@ -3674,10 +3374,7 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/queue", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/queue");
         self.request_json(profile_id, "DELETE", &path, None).await
     }
 
@@ -3687,16 +3384,12 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let pid = self.effective_profile_id(profile_id);
-        let transport = self.resolve_transport(&pid)?;
         let proj = project_id.to_string();
         let tid = task_id.to_string();
-        let res = self
-            .inner
-            .local_hub
-            .run_on_hub(async move { transport.cancel_run(&proj, &tid).await })
-            .await?;
-        res.map_err(|e| e.to_string())
+        self.run_transport(profile_id, |transport| async move {
+            transport.cancel_run(&proj, &tid).await
+        })
+        .await
     }
 
     pub async fn retry_task(
@@ -3705,10 +3398,7 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/retry", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/retry");
         self.request_json(profile_id, "POST", &path, Some(json!({})))
             .await
     }
@@ -3759,16 +3449,12 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let pid = self.effective_profile_id(profile_id);
-        let transport = self.resolve_transport(&pid)?;
         let proj = project_id.to_string();
         let tid = task_id.to_string();
-        let res = self
-            .inner
-            .local_hub
-            .run_on_hub(async move { transport.get_task_diff(&proj, &tid).await })
-            .await?;
-        res.map_err(|e| e.to_string())
+        self.run_transport(profile_id, |transport| async move {
+            transport.get_task_diff(&proj, &tid).await
+        })
+        .await
     }
 
     pub async fn get_task_diff_scoped(
@@ -3864,17 +3550,13 @@ impl DesktopAppController {
         task_id: &str,
         body: Option<Value>,
     ) -> Result<Value, String> {
-        let pid = self.effective_profile_id(profile_id);
-        let transport = self.resolve_transport(&pid)?;
         let proj = project_id.to_string();
         let tid = task_id.to_string();
         let payload = body.unwrap_or_else(|| json!({}));
-        let res = self
-            .inner
-            .local_hub
-            .run_on_hub(async move { transport.run_checks(&proj, &tid, payload).await })
-            .await?;
-        res.map_err(|e| e.to_string())
+        self.run_transport(profile_id, |transport| async move {
+            transport.run_checks(&proj, &tid, payload).await
+        })
+        .await
     }
 
     pub async fn deliver_task(
@@ -3885,20 +3567,16 @@ impl DesktopAppController {
         action: &str,
         body: Value,
     ) -> Result<Value, String> {
-        let pid = self.effective_profile_id(profile_id);
-        let transport = self.resolve_transport(&pid)?;
         let proj = project_id.to_string();
         let tid = task_id.to_string();
         let act = action.to_string();
         let res = self
-            .inner
-            .local_hub
-            .run_on_hub(async move { transport.deliver_task(&proj, &tid, &act, body).await })
-            .await?;
-        if self.is_local_profile(&pid) {
-            let _ = self.refresh_local_snapshot().await;
-        }
-        res.map_err(|e| e.to_string())
+            .run_transport(profile_id, |transport| async move {
+                transport.deliver_task(&proj, &tid, &act, body).await
+            })
+            .await;
+        self.refresh_if_local(profile_id).await;
+        res
     }
 
     pub async fn deliver_suggest(
@@ -3993,10 +3671,7 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/worktree/sync", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/worktree/sync");
         self.request_json(profile_id, "POST", &path, Some(json!({})))
             .await
     }
@@ -4008,10 +3683,7 @@ impl DesktopAppController {
         task_id: &str,
         commit_hash: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/worktree/rollback", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/worktree/rollback");
         self.request_json(
             profile_id,
             "POST",
@@ -4027,10 +3699,7 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/worktree/cleanup", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/worktree/cleanup");
         self.request_json(profile_id, "POST", &path, Some(json!({})))
             .await
     }
@@ -4058,23 +3727,14 @@ impl DesktopAppController {
         task_id: &str,
         req: RewindExecuteRequest,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/rewind", encode_segment(task_id)),
-            project_id,
-        );
-        let res = self
-            .request_json(
-                profile_id,
-                "POST",
-                &path,
-                Some(json!({ "messageId": req.message_id, "mode": req.mode })),
-            )
-            .await?;
-        let pid = self.effective_profile_id(profile_id);
-        if self.is_local_profile(&pid) {
-            let _ = self.refresh_local_snapshot().await;
-        }
-        Ok(res)
+        let path = task_path(project_id, task_id, "/rewind");
+        self.request_json_and_refresh(
+            profile_id,
+            "POST",
+            &path,
+            Some(json!({ "messageId": req.message_id, "mode": req.mode })),
+        )
+        .await
     }
 
     pub async fn undo_rewind(
@@ -4084,23 +3744,14 @@ impl DesktopAppController {
         task_id: &str,
         backup_id: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/rewind/undo", encode_segment(task_id)),
-            project_id,
-        );
-        let res = self
-            .request_json(
-                profile_id,
-                "POST",
-                &path,
-                Some(json!({ "backupId": backup_id })),
-            )
-            .await?;
-        let pid = self.effective_profile_id(profile_id);
-        if self.is_local_profile(&pid) {
-            let _ = self.refresh_local_snapshot().await;
-        }
-        Ok(res)
+        let path = task_path(project_id, task_id, "/rewind/undo");
+        self.request_json_and_refresh(
+            profile_id,
+            "POST",
+            &path,
+            Some(json!({ "backupId": backup_id })),
+        )
+        .await
     }
 
     pub async fn preview_handoff(
@@ -4109,10 +3760,7 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/handoff/preview", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/handoff/preview");
         self.request_json(profile_id, "GET", &path, None).await
     }
 
@@ -4123,10 +3771,7 @@ impl DesktopAppController {
         task_id: &str,
         body: Value,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/handoff", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/handoff");
         self.request_json(profile_id, "POST", &path, Some(body))
             .await
     }
@@ -4138,14 +3783,8 @@ impl DesktopAppController {
         body: Value,
     ) -> Result<Value, String> {
         let path = format!("/api/tasks/{}/promote", encode_segment(task_id));
-        let res = self
-            .request_json(profile_id, "POST", &path, Some(body))
-            .await?;
-        let pid = self.effective_profile_id(profile_id);
-        if self.is_local_profile(&pid) {
-            let _ = self.refresh_local_snapshot().await;
-        }
-        Ok(res)
+        self.request_json_and_refresh(profile_id, "POST", &path, Some(body))
+            .await
     }
 
     /// Promotes a general conversation to either a same-device or cross-device project:
@@ -4316,10 +3955,7 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/plan", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/plan");
         self.request_json(profile_id, "GET", &path, None).await
     }
 
@@ -4330,10 +3966,7 @@ impl DesktopAppController {
         task_id: &str,
         markdown: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/plan", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/plan");
         self.request_json(
             profile_id,
             "PUT",
@@ -4349,10 +3982,7 @@ impl DesktopAppController {
         project_id: &str,
         task_id: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/context/preview", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/context/preview");
         self.request_json(profile_id, "GET", &path, None).await
     }
 
@@ -4384,10 +4014,7 @@ impl DesktopAppController {
         finding_id: &str,
         disposition: &str,
     ) -> Result<Value, String> {
-        let path = with_project_query(
-            &format!("/api/tasks/{}/review-findings", encode_segment(task_id)),
-            project_id,
-        );
+        let path = task_path(project_id, task_id, "/review-findings");
         self.request_json(
             profile_id,
             "PATCH",
@@ -4406,7 +4033,7 @@ impl DesktopAppController {
 
     #[must_use]
     pub fn get_app_preferences(&self) -> DesktopAppPreferencesView {
-        let cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.inner.config.lock_or_recover();
         build_app_preferences_view(&cfg)
     }
 
@@ -4415,7 +4042,7 @@ impl DesktopAppController {
         input: UpdateAppPreferencesInput,
     ) -> Result<UpdateAppPreferencesResponse, String> {
         let (view, lang_opt, webhook_opt) = {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             apply_preferences_update(&mut cfg, input)?;
             save_config(&self.inner.config_dir, &cfg)?;
             (
@@ -4443,49 +4070,16 @@ impl DesktopAppController {
                 }
                 body.insert("notifications".into(), Value::Object(notif));
             }
-            let transport = self.inner.local_hub.transport().clone();
-            let payload = Value::Object(body);
-            let local_payload = payload.clone();
-            match self
-                .inner
-                .local_hub
-                .run_on_hub(async move {
-                    transport
-                        .http_json_request("PUT", "/api/hub/preferences", Some(local_payload))
-                        .await
-                })
-                .await
-            {
-                Ok(Ok(_)) => sync.synced_count += 1,
-                Ok(Err(err)) => sync.failed_profiles.push(format!("local: {err}")),
-                Err(err) => sync.failed_profiles.push(format!("local: {err}")),
-            }
-
-            // Fan-out to all online joined remote devices.
-            let remote_targets: Vec<(String, String)> = self
-                .list_profiles()
-                .into_iter()
-                .filter(|p| {
-                    !p.is_in_process_local
-                        && p.include_in_workspace
-                        && p.connection_status == ConnectionStatus::Online
-                })
-                .map(|p| (p.id, p.name))
-                .collect();
-            for (pid, pname) in remote_targets {
-                match self
-                    .request_json(
-                        Some(&pid),
-                        "PUT",
-                        "/api/hub/preferences",
-                        Some(payload.clone()),
-                    )
-                    .await
-                {
-                    Ok(_) => sync.synced_count += 1,
-                    Err(err) => sync.failed_profiles.push(format!("{pname}: {err}")),
-                }
-            }
+            sync = self
+                .sync_to_hub_and_remotes(
+                    "PUT",
+                    "/api/hub/preferences",
+                    Some(Value::Object(body)),
+                    true,
+                    |_| true,
+                    false,
+                )
+                .await;
         }
 
         self.notify_ui_changed("app_preferences_updated");
@@ -4493,6 +4087,65 @@ impl DesktopAppController {
             preferences: view,
             sync,
         })
+    }
+
+    async fn sync_to_hub_and_remotes(
+        &self,
+        method: &'static str,
+        path: &str,
+        payload: Option<Value>,
+        sync_local: bool,
+        mut remote_filter: impl FnMut(&str) -> bool,
+        ignore_not_found: bool,
+    ) -> AppSyncReport {
+        let mut sync = AppSyncReport::default();
+        if sync_local {
+            let transport = self.inner.local_hub.transport().clone();
+            let local_path = path.to_string();
+            let local_payload = payload.clone();
+            match self
+                .inner
+                .local_hub
+                .run_on_hub(async move {
+                    transport
+                        .http_json_request(method, &local_path, local_payload)
+                        .await
+                })
+                .await
+            {
+                Ok(Ok(_)) => sync.synced_count += 1,
+                Ok(Err(TransportError::RemoteError { status: 404, .. })) if ignore_not_found => {
+                    sync.synced_count += 1;
+                }
+                Ok(Err(err)) => sync.failed_profiles.push(format!("local: {err}")),
+                Err(err) => sync.failed_profiles.push(format!("local: {err}")),
+            }
+        }
+        let remote_targets: Vec<(String, String)> = self
+            .list_profiles()
+            .into_iter()
+            .filter(|p| {
+                !p.is_in_process_local
+                    && p.include_in_workspace
+                    && p.connection_status == ConnectionStatus::Online
+                    && remote_filter(&p.id)
+            })
+            .map(|p| (p.id, p.name))
+            .collect();
+        for (pid, pname) in remote_targets {
+            match self
+                .request_json(Some(&pid), method, path, payload.clone())
+                .await
+            {
+                Ok(_) => sync.synced_count += 1,
+                Err(err) if ignore_not_found && (err.contains("404") || err.contains("未找到")) =>
+                {
+                    sync.synced_count += 1;
+                }
+                Err(err) => sync.failed_profiles.push(format!("{pname}: {err}")),
+            }
+        }
+        sync
     }
 
     pub async fn test_notification_webhook(
@@ -4535,7 +4188,6 @@ impl DesktopAppController {
         save_desktop_mcp(&self.inner.config_dir, &file)?;
 
         // Also mirror into in-process local Hub MCP registry.
-        let mut sync = AppSyncReport::default();
         let mut body = serde_json::Map::new();
         body.insert("id".into(), Value::String(server.id.clone()));
         body.insert("name".into(), Value::String(server.name.clone()));
@@ -4559,50 +4211,19 @@ impl DesktopAppController {
         if !server.headers.is_empty() {
             body.insert("headers".into(), json!(server.headers));
         }
-        let path = "/api/hub/mcp".to_string();
-        let transport = self.inner.local_hub.transport().clone();
-        let payload = Value::Object(body);
         let should_sync_profile = |pid: &str| -> bool {
             server.scope != "selected" || server.target_profile_ids.iter().any(|t| t == pid)
         };
-        if should_sync_profile(&self.inner.local_profile_id) {
-            let local_payload = payload.clone();
-            let local_path = path.clone();
-            match self
-                .inner
-                .local_hub
-                .run_on_hub(async move {
-                    transport
-                        .http_json_request("PUT", &local_path, Some(local_payload))
-                        .await
-                })
-                .await
-            {
-                Ok(Ok(_)) => sync.synced_count += 1,
-                Ok(Err(err)) => sync.failed_profiles.push(format!("local: {err}")),
-                Err(err) => sync.failed_profiles.push(format!("local: {err}")),
-            }
-        }
-        let remote_targets: Vec<(String, String)> = self
-            .list_profiles()
-            .into_iter()
-            .filter(|p| {
-                !p.is_in_process_local
-                    && p.include_in_workspace
-                    && p.connection_status == ConnectionStatus::Online
-                    && should_sync_profile(&p.id)
-            })
-            .map(|p| (p.id, p.name))
-            .collect();
-        for (pid, pname) in remote_targets {
-            match self
-                .request_json(Some(&pid), "PUT", &path, Some(payload.clone()))
-                .await
-            {
-                Ok(_) => sync.synced_count += 1,
-                Err(err) => sync.failed_profiles.push(format!("{pname}: {err}")),
-            }
-        }
+        let sync = self
+            .sync_to_hub_and_remotes(
+                "PUT",
+                "/api/hub/mcp",
+                Some(Value::Object(body)),
+                should_sync_profile(&self.inner.local_profile_id),
+                should_sync_profile,
+                false,
+            )
+            .await;
 
         self.notify_ui_changed("mcp_upserted");
         Ok(DesktopMcpListResponse {
@@ -4620,44 +4241,10 @@ impl DesktopAppController {
         let _ = delete_desktop_mcp(&mut file, server_id);
         save_desktop_mcp(&self.inner.config_dir, &file)?;
 
-        let mut sync = AppSyncReport::default();
         let path = format!("/api/hub/mcp/{}", encode_segment(server_id));
-        let transport = self.inner.local_hub.transport().clone();
-        let local_path = path.clone();
-        match self
-            .inner
-            .local_hub
-            .run_on_hub(async move {
-                transport
-                    .http_json_request("DELETE", &local_path, None)
-                    .await
-            })
-            .await
-        {
-            Ok(Ok(_)) => sync.synced_count += 1,
-            Ok(Err(TransportError::RemoteError { status: 404, .. })) => sync.synced_count += 1,
-            Ok(Err(err)) => sync.failed_profiles.push(format!("local: {err}")),
-            Err(err) => sync.failed_profiles.push(format!("local: {err}")),
-        }
-        let remote_targets: Vec<(String, String)> = self
-            .list_profiles()
-            .into_iter()
-            .filter(|p| {
-                !p.is_in_process_local
-                    && p.include_in_workspace
-                    && p.connection_status == ConnectionStatus::Online
-            })
-            .map(|p| (p.id, p.name))
-            .collect();
-        for (pid, pname) in remote_targets {
-            match self.request_json(Some(&pid), "DELETE", &path, None).await {
-                Ok(_) => sync.synced_count += 1,
-                Err(err) if err.contains("404") || err.contains("未找到") => {
-                    sync.synced_count += 1
-                }
-                Err(err) => sync.failed_profiles.push(format!("{pname}: {err}")),
-            }
-        }
+        let sync = self
+            .sync_to_hub_and_remotes("DELETE", &path, None, true, |_| true, true)
+            .await;
 
         self.notify_ui_changed("mcp_deleted");
         Ok(DesktopMcpListResponse {
@@ -4799,8 +4386,7 @@ impl DesktopAppController {
     pub fn device_op_state(&self, profile_id: &str) -> DeviceOpState {
         self.inner
             .ui_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_or_recover()
             .device_ops
             .get(profile_id)
             .cloned()
@@ -4809,11 +4395,7 @@ impl DesktopAppController {
 
     pub fn append_device_op_log(&self, profile_id: &str, line: String, stream: &str) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             let entry = ui.device_ops.entry(profile_id.to_string()).or_default();
             let formatted = if stream == "stderr" {
                 format!("[err] {line}")
@@ -4838,11 +4420,7 @@ impl DesktopAppController {
         clear_logs: bool,
     ) {
         {
-            let mut ui = self
-                .inner
-                .ui_state
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ui = self.inner.ui_state.write_or_recover();
             let entry = ui.device_ops.entry(profile_id.to_string()).or_default();
             entry.busy = busy;
             entry.status = status;
@@ -4953,7 +4531,7 @@ impl DesktopAppController {
 
     pub fn set_wsl_keepalive_enabled(&self, profile_id: &str, enabled: bool) -> Result<(), String> {
         {
-            let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.inner.config.lock_or_recover();
             let Some(prof) = cfg.profiles.iter_mut().find(|p| p.id == profile_id) else {
                 return Err(format!("未找到设备配置: {profile_id}"));
             };
@@ -5156,12 +4734,7 @@ impl DesktopAppController {
 
     pub fn route_deeplink(&self, raw_url: &str) -> Option<DeepLinkResolution> {
         let target = parse_mangosteen_deeplink(raw_url)?;
-        let cfg = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let cfg = self.inner.config.lock_or_recover().clone();
         let sources: Vec<DeepLinkSourceSnapshot> = self
             .inner
             .registry
@@ -5180,18 +4753,14 @@ impl DesktopAppController {
                 ..
             } => {
                 {
-                    let mut cfg_mut = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cfg_mut = self.inner.config.lock_or_recover();
                     if cfg_mut.profiles.iter().any(|p| p.id == *profile_id) {
                         cfg_mut.active_profile_id = Some(profile_id.clone());
                         let _ = save_config(&self.inner.config_dir, &cfg_mut);
                     }
                 }
                 {
-                    let mut ui = self
-                        .inner
-                        .ui_state
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut ui = self.inner.ui_state.write_or_recover();
                     ui.navigation.active_view = ActiveView::TaskWorkspace;
                     ui.navigation.selected_profile_id = Some(profile_id.clone());
                     ui.navigation.selected_project_id = project.clone();
@@ -5201,11 +4770,7 @@ impl DesktopAppController {
                 }
             }
             DeepLinkResolution::ReturnToOverview(notice) => {
-                let mut ui = self
-                    .inner
-                    .ui_state
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut ui = self.inner.ui_state.write_or_recover();
                 ui.navigation.active_view = ActiveView::WorkspaceHome;
                 ui.pending_deeplink_notice = Some(notice.clone());
             }
@@ -5225,8 +4790,7 @@ impl DesktopAppController {
         let notice = self
             .inner
             .ui_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .write_or_recover()
             .pending_deeplink_notice
             .take();
         if notice.is_some() {
@@ -5280,7 +4844,7 @@ impl DesktopAppController {
             }
             TrayAction::SwitchProfile { profile_id } => {
                 let changed = {
-                    let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cfg = self.inner.config.lock_or_recover();
                     if cfg.profiles.iter().any(|p| p.id == profile_id) {
                         cfg.active_profile_id = Some(profile_id.clone());
                         let _ = save_config(&self.inner.config_dir, &cfg);
@@ -5291,11 +4855,7 @@ impl DesktopAppController {
                 };
                 if changed {
                     {
-                        let mut ui = self
-                            .inner
-                            .ui_state
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut ui = self.inner.ui_state.write_or_recover();
                         let switched = ui.navigation.selected_profile_id.as_deref()
                             != Some(profile_id.as_str());
                         ui.navigation.selected_profile_id = Some(profile_id);
@@ -5321,8 +4881,7 @@ impl DesktopAppController {
         let was_open = self
             .inner
             .ui_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_or_recover()
             .navigation
             .quickbar_open;
         self.set_quickbar_open(!was_open);
@@ -5330,7 +4889,7 @@ impl DesktopAppController {
 
     #[must_use]
     pub fn list_editors(&self) -> EditorEnvironmentInfo {
-        let cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.inner.config.lock_or_recover();
         EditorEnvironmentInfo {
             editors: detect_installed_editors(),
             preferred_editor: cfg.preferred_editor.clone(),
@@ -5340,7 +4899,7 @@ impl DesktopAppController {
     }
 
     pub fn set_preferred_editor(&self, editor_id: Option<String>) -> Result<(), String> {
-        let mut cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.inner.config.lock_or_recover();
         cfg.preferred_editor = editor_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -5350,7 +4909,7 @@ impl DesktopAppController {
     }
 
     pub fn open_in_editor(&self, req: &OpenInEditorRequest) -> Result<String, String> {
-        let cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.inner.config.lock_or_recover();
         launch_in_editor(req, cfg.preferred_editor.as_deref(), &cfg.node_wsl_map)
     }
 
@@ -5360,7 +4919,7 @@ impl DesktopAppController {
         node_id: Option<&str>,
         wsl_distro: Option<&str>,
     ) -> Result<(), String> {
-        let cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.inner.config.lock_or_recover();
         launch_in_terminal(path, node_id, wsl_distro, &cfg.node_wsl_map)
     }
 
@@ -5370,7 +4929,7 @@ impl DesktopAppController {
         node_id: Option<&str>,
         wsl_distro: Option<&str>,
     ) -> Result<(), String> {
-        let cfg = self.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.inner.config.lock_or_recover();
         launch_in_file_manager(path, node_id, wsl_distro, &cfg.node_wsl_map)
     }
 }
@@ -5622,6 +5181,22 @@ fn translate_hub_event_to_stream(event_type: &str, payload: &Value) -> Option<St
             Some(StreamEvent::ElicitationResolved { elicitation_id, at })
         }
         _ => None,
+    }
+}
+
+fn insert_attachments_and_mentions(
+    body: &mut serde_json::Map<String, Value>,
+    attachments: Option<Vec<Value>>,
+    mentions: Option<Vec<Value>>,
+) {
+    if let Some(att) = attachments {
+        let staged_ids = extract_staged_attachment_ids(&att);
+        if !staged_ids.is_empty() {
+            body.insert("stagedAttachmentIds".into(), json!(staged_ids));
+        }
+    }
+    if let Some(mns) = mentions {
+        body.insert("mentions".into(), Value::Array(mns));
     }
 }
 

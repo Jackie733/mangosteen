@@ -4,9 +4,9 @@
 //! 100% functional port of `apps/desktop/src-tauri/src/registry.rs` with zero Tauri and
 //! zero `bridge.rs` dependencies.
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,12 +18,7 @@ use crate::deeplink::{
 use crate::profiles::{DesktopConfig, HubProfile, HubProfileKind};
 use crate::provisioner::{WslKeepaliveStatus, is_loopback_hub_url, query_wsl_keepalive_status};
 
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+pub use mgs_protocol::now_ms_u64 as now_ms;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1443,7 +1438,7 @@ impl ConnectionRegistry {
         profile_id: &str,
         bound_runtime_id: Option<String>,
     ) -> (u64, watch::Receiver<bool>, mpsc::UnboundedReceiver<()>) {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.entries.lock_or_recover();
         let entry = map
             .entry(profile_id.to_string())
             .or_insert_with(|| ProfileConnectionEntry::new(bound_runtime_id.clone()));
@@ -1465,7 +1460,7 @@ impl ConnectionRegistry {
 
     /// Stops ONLY `profile_id`'s watcher and advances its generation so any in-flight tasks drop their results.
     pub fn stop_profile_watcher(&self, profile_id: &str, reset_to_idle: bool) -> u64 {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.entries.lock_or_recover();
         let entry = map
             .entry(profile_id.to_string())
             .or_insert_with(|| ProfileConnectionEntry::new(None));
@@ -1485,7 +1480,7 @@ impl ConnectionRegistry {
 
     /// Removes a deleted profile completely and signals its watcher to stop.
     pub fn remove_profile(&self, profile_id: &str) -> u64 {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.entries.lock_or_recover();
         if let Some(mut removed) = map.remove(profile_id) {
             if let Some(stop_tx) = removed.watcher_stop_tx.take() {
                 let _ = stop_tx.send(true);
@@ -1498,7 +1493,7 @@ impl ConnectionRegistry {
 
     /// Stops all watchers cleanly on application exit.
     pub fn stop_all_watchers(&self) {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.entries.lock_or_recover();
         for entry in map.values_mut() {
             if let Some(stop_tx) = entry.watcher_stop_tx.take() {
                 let _ = stop_tx.send(true);
@@ -1510,7 +1505,7 @@ impl ConnectionRegistry {
 
     /// Signals a profile's active watcher to immediately run a coalesced refresh / reconnect attempt.
     pub fn trigger_refresh(&self, profile_id: &str) -> bool {
-        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.entries.lock_or_recover();
         if let Some(entry) = map.get(profile_id)
             && let Some(tx) = &entry.refresh_tx
         {
@@ -1521,7 +1516,7 @@ impl ConnectionRegistry {
 
     /// Signals all joined watchers to refresh concurrently.
     pub fn trigger_refresh_all(&self) {
-        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.entries.lock_or_recover();
         for entry in map.values() {
             if let Some(tx) = &entry.refresh_tx {
                 let _ = tx.send(());
@@ -1530,12 +1525,12 @@ impl ConnectionRegistry {
     }
 
     pub fn current_generation(&self, profile_id: &str) -> u64 {
-        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.entries.lock_or_recover();
         map.get(profile_id).map(|e| e.generation).unwrap_or(0)
     }
 
     pub fn get_meta(&self, profile_id: &str) -> Option<ConnectionRuntimeMeta> {
-        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.entries.lock_or_recover();
         map.get(profile_id).map(|e| ConnectionRuntimeMeta {
             status: e.status,
             runtime_id: e.runtime_id.clone(),
@@ -1556,7 +1551,7 @@ impl ConnectionRegistry {
         expected_generation: u64,
         update: SourceOnlineUpdate,
     ) -> bool {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.entries.lock_or_recover();
         let Some(entry) = map.get_mut(profile_id) else {
             return false;
         };
@@ -1600,7 +1595,7 @@ impl ConnectionRegistry {
         capabilities: Option<Vec<String>>,
         keepalive_status: Option<WslKeepaliveStatus>,
     ) -> bool {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.entries.lock_or_recover();
         let entry = if expected_generation == 0 {
             map.entry(profile_id.to_string())
                 .or_insert_with(|| ProfileConnectionEntry::new(None))
@@ -1649,7 +1644,7 @@ impl ConnectionRegistry {
         observed_runtime_id: Option<String>,
         error: String,
     ) -> bool {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.entries.lock_or_recover();
         let entry = if expected_generation == 0 {
             map.entry(profile_id.to_string())
                 .or_insert_with(|| ProfileConnectionEntry::new(None))
@@ -1668,7 +1663,7 @@ impl ConnectionRegistry {
     }
 
     pub fn update_keepalive_status(&self, profile_id: &str, status: WslKeepaliveStatus) {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.entries.lock_or_recover();
         let entry = map
             .entry(profile_id.to_string())
             .or_insert_with(|| ProfileConnectionEntry::new(None));
@@ -1685,7 +1680,7 @@ impl ConnectionRegistry {
         project_id: Option<&str>,
         elicitation_key: Option<(&str, &str)>,
     ) -> Result<(String, String, u64), String> {
-        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.entries.lock_or_recover();
         let Some(entry) = map.get(profile_id) else {
             return Err("目标设备尚未加入工作空间或未连接".to_string());
         };
@@ -1748,7 +1743,7 @@ impl ConnectionRegistry {
 
     /// Collects all known `nodeId -> runtimeId` aliases reported by online sources (for legacy `wsl::demo` deeplinks).
     pub fn collect_node_runtime_aliases(&self) -> Vec<(String, String, String)> {
-        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.entries.lock_or_recover();
         let mut out = Vec::new();
         for (source_profile_id, entry) in map.iter() {
             if entry.status != ConnectionStatus::Online {
@@ -1768,7 +1763,7 @@ impl ConnectionRegistry {
     /// Builds ordered [`JoinedSourceSnapshot`]s for every joined profile (`profile.include_in_workspace == true`).
     /// Zero `bridge.rs` dependency: uses direct resolved `effective_url` (or `profile.url`).
     pub fn build_joined_source_snapshots(&self, cfg: &DesktopConfig) -> Vec<JoinedSourceSnapshot> {
-        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.entries.lock_or_recover();
         let mut sources = Vec::new();
         for profile in cfg.profiles.iter().filter(|p| p.include_in_workspace) {
             let entry = map.get(&profile.id);

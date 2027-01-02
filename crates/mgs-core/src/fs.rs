@@ -3,14 +3,15 @@
 //!
 //! Mirrors `src/core/fs.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
-use mgs_protocol::{MANGOSTEEN_DIR, MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MANGOSTEEN_DIR, MangosteenError, MangosteenResult};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -161,28 +162,19 @@ pub(crate) fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
 pub fn canonical_root(root: &Path) -> MangosteenResult<PathBuf> {
     let raw = root.to_string_lossy();
     if raw.is_empty() || has_path_control_chars(&raw) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            "项目路径无效",
-        ));
+        return Err(MangosteenError::invalid_path("项目路径无效"));
     }
     let resolved = canonicalize_clean(root).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            format!("项目目录不存在或无法访问: {}", root.display()),
-        )
+        MangosteenError::invalid_path(format!("项目目录不存在或无法访问: {}", root.display()))
     })?;
     let info = fs::metadata(&resolved).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            format!("项目目录不存在或无法访问: {}", root.display()),
-        )
+        MangosteenError::invalid_path(format!("项目目录不存在或无法访问: {}", root.display()))
     })?;
     if !info.is_dir() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            format!("项目路径不是目录: {}", root.display()),
-        ));
+        return Err(MangosteenError::invalid_path(format!(
+            "项目路径不是目录: {}",
+            root.display()
+        )));
     }
     Ok(resolved)
 }
@@ -208,17 +200,15 @@ pub fn resolve_safe_subpath(
             || raw.contains('\\')
             || looks_absolute_segment(raw)
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidPath,
-                format!("非法相对路径: {raw}"),
-            ));
+            return Err(MangosteenError::invalid_path(format!(
+                "非法相对路径: {raw}"
+            )));
         }
         for seg in raw.split('/') {
             if seg.is_empty() || seg == "." || seg == ".." {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidPath,
-                    format!("路径不允许包含空段或越界段: {raw}"),
-                ));
+                return Err(MangosteenError::invalid_path(format!(
+                    "路径不允许包含空段或越界段: {raw}"
+                )));
             }
             parts.push(seg);
         }
@@ -234,10 +224,9 @@ pub fn resolve_safe_subpath(
                         .strip_prefix(base)
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|_| cursor.display().to_string());
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::SymlinkNotAllowed,
-                        format!("不允许访问符号链接路径: {rel}"),
-                    ));
+                    return Err(MangosteenError::symlink_not_allowed(format!(
+                        "不允许访问符号链接路径: {rel}"
+                    )));
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
@@ -246,10 +235,9 @@ pub fn resolve_safe_subpath(
                     .strip_prefix(base)
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| cursor.display().to_string());
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidPath,
-                    format!("无法校验路径安全性: {rel}"),
-                ));
+                return Err(MangosteenError::invalid_path(format!(
+                    "无法校验路径安全性: {rel}"
+                )));
             }
         }
     }
@@ -257,10 +245,7 @@ pub fn resolve_safe_subpath(
     let normalized_cursor = PathBuf::from(normalize_platform_path(&cursor.to_string_lossy()));
     let normalized_base = PathBuf::from(normalize_platform_path(&base.to_string_lossy()));
     if !normalized_cursor.starts_with(&normalized_base) || normalized_cursor == normalized_base {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            "路径越出项目根目录",
-        ));
+        return Err(MangosteenError::invalid_path("路径越出项目根目录"));
     }
     Ok(normalized_cursor)
 }
@@ -303,97 +288,91 @@ pub fn read_bounded_text(file_path: &Path, max_bytes: usize) -> MangosteenResult
     let lstat = match fs::symlink_metadata(file_path) {
         Ok(st) => st,
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                format!("文件不存在: {}", file_basename(file_path)),
-            ));
+            return Err(MangosteenError::not_found(format!(
+                "文件不存在: {}",
+                file_basename(file_path)
+            )));
         }
         Err(err) => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("无法读取文件元数据 {}: {err}", file_basename(file_path)),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "无法读取文件元数据 {}: {err}",
+                file_basename(file_path)
+            )));
         }
     };
     if lstat.file_type().is_symlink() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::SymlinkNotAllowed,
-            format!("不允许读取符号链接: {}", file_path.display()),
-        ));
+        return Err(MangosteenError::symlink_not_allowed(format!(
+            "不允许读取符号链接: {}",
+            file_path.display()
+        )));
     }
     if !lstat.is_file() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            format!("目标不是普通文件: {}", file_path.display()),
-        ));
+        return Err(MangosteenError::invalid_path(format!(
+            "目标不是普通文件: {}",
+            file_path.display()
+        )));
     }
 
     let file = match open_read_no_follow(file_path) {
         Ok(f) => f,
         Err(err) if is_eloop(&err) => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::SymlinkNotAllowed,
-                format!("不允许读取符号链接: {}", file_path.display()),
-            ));
+            return Err(MangosteenError::symlink_not_allowed(format!(
+                "不允许读取符号链接: {}",
+                file_path.display()
+            )));
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                format!("文件不存在: {}", file_basename(file_path)),
-            ));
+            return Err(MangosteenError::not_found(format!(
+                "文件不存在: {}",
+                file_basename(file_path)
+            )));
         }
         Err(_) => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("读取或解码 UTF-8 文件失败: {}", file_basename(file_path)),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "读取或解码 UTF-8 文件失败: {}",
+                file_basename(file_path)
+            )));
         }
     };
 
     let stat = file.metadata().map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("读取或解码 UTF-8 文件失败: {}", file_basename(file_path)),
-        )
+        MangosteenError::corrupt_record(format!(
+            "读取或解码 UTF-8 文件失败: {}",
+            file_basename(file_path)
+        ))
     })?;
     if !stat.is_file() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            format!("目标不是普通文件: {}", file_path.display()),
-        ));
+        return Err(MangosteenError::invalid_path(format!(
+            "目标不是普通文件: {}",
+            file_path.display()
+        )));
     }
     if stat.len() > max_bytes as u64 {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!(
-                "文件超出最大长度限制 ({max_bytes} 字节): {}",
-                file_basename(file_path)
-            ),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "文件超出最大长度限制 ({max_bytes} 字节): {}",
+            file_basename(file_path)
+        )));
     }
 
     let mut buf = Vec::with_capacity(stat.len() as usize);
     let mut limited = file.take((max_bytes as u64).saturating_add(1));
     limited.read_to_end(&mut buf).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("读取或解码 UTF-8 文件失败: {}", file_basename(file_path)),
-        )
+        MangosteenError::corrupt_record(format!(
+            "读取或解码 UTF-8 文件失败: {}",
+            file_basename(file_path)
+        ))
     })?;
     if buf.len() > max_bytes {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!(
-                "文件超出最大长度限制 ({max_bytes} 字节): {}",
-                file_basename(file_path)
-            ),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "文件超出最大长度限制 ({max_bytes} 字节): {}",
+            file_basename(file_path)
+        )));
     }
     String::from_utf8(buf).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("读取或解码 UTF-8 文件失败: {}", file_basename(file_path)),
-        )
+        MangosteenError::corrupt_record(format!(
+            "读取或解码 UTF-8 文件失败: {}",
+            file_basename(file_path)
+        ))
     })
 }
 
@@ -404,10 +383,7 @@ pub fn read_json_strict<T: DeserializeOwned>(
 ) -> MangosteenResult<T> {
     let raw = read_bounded_text(file_path, max_bytes)?;
     serde_json::from_str(&raw).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("JSON 解析失败: {}", file_basename(file_path)),
-        )
+        MangosteenError::corrupt_record(format!("JSON 解析失败: {}", file_basename(file_path)))
     })
 }
 
@@ -486,16 +462,10 @@ pub fn atomic_write_buffer(
     options: AtomicWriteOptions,
 ) -> MangosteenResult<()> {
     let dir = file_path.parent().ok_or_else(|| {
-        MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            format!("无效的目标文件路径: {}", file_path.display()),
-        )
+        MangosteenError::invalid_path(format!("无效的目标文件路径: {}", file_path.display()))
     })?;
     fs::create_dir_all(dir).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建目录失败 {}: {err}", dir.display()),
-        )
+        MangosteenError::execution_failed(format!("创建目录失败 {}: {err}", dir.display()))
     })?;
 
     let mut tmp_os = file_path.as_os_str().to_os_string();
@@ -513,40 +483,40 @@ pub fn atomic_write_buffer(
 
     {
         let mut file = open_opts.open(&temp_path).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建临时文件失败 {}: {err}", temp_path.display()),
-            )
+            MangosteenError::execution_failed(format!(
+                "创建临时文件失败 {}: {err}",
+                temp_path.display()
+            ))
         })?;
         file.write_all(content).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("写入临时文件失败 {}: {err}", temp_path.display()),
-            )
+            MangosteenError::execution_failed(format!(
+                "写入临时文件失败 {}: {err}",
+                temp_path.display()
+            ))
         })?;
         if let Some(explicit_mode) = options.mode {
             fchmod_best_effort(&file, explicit_mode).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("设置文件权限失败 {}: {err}", temp_path.display()),
-                )
+                MangosteenError::execution_failed(format!(
+                    "设置文件权限失败 {}: {err}",
+                    temp_path.display()
+                ))
             })?;
         }
         if options.durable {
             file.sync_all().map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("落盘同步失败 {}: {err}", temp_path.display()),
-                )
+                MangosteenError::execution_failed(format!(
+                    "落盘同步失败 {}: {err}",
+                    temp_path.display()
+                ))
             })?;
         }
     }
 
     retry_win32_fs_sync(|| fs::rename(&temp_path, file_path)).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("原子替换文件失败 {}: {err}", file_path.display()),
-        )
+        MangosteenError::execution_failed(format!(
+            "原子替换文件失败 {}: {err}",
+            file_path.display()
+        ))
     })?;
     guard.disarm();
 
@@ -571,12 +541,8 @@ pub fn atomic_write_json<T: Serialize>(
     value: &T,
     options: AtomicWriteOptions,
 ) -> MangosteenResult<()> {
-    let mut json = serde_json::to_string_pretty(value).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("JSON 序列化失败: {err}"),
-        )
-    })?;
+    let mut json = serde_json::to_string_pretty(value)
+        .map_err(|err| MangosteenError::execution_failed(format!("JSON 序列化失败: {err}")))?;
     json.push('\n');
     atomic_write_file(file_path, &json, options)
 }
@@ -660,19 +626,19 @@ pub fn read_jsonl_trace_incremental(
             if let Ok(mut cache) = JSONL_TRACE_CACHE.lock() {
                 cache.entries.remove(file_path);
             }
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                format!("文件不存在: {}", file_basename(file_path)),
-            ));
+            return Err(MangosteenError::not_found(format!(
+                "文件不存在: {}",
+                file_basename(file_path)
+            )));
         }
         Err(err) => {
             if let Ok(mut cache) = JSONL_TRACE_CACHE.lock() {
                 cache.entries.remove(file_path);
             }
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("无法读取文件元数据 {}: {err}", file_basename(file_path)),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "无法读取文件元数据 {}: {err}",
+                file_basename(file_path)
+            )));
         }
     };
 
@@ -680,36 +646,33 @@ pub fn read_jsonl_trace_incremental(
         if let Ok(mut cache) = JSONL_TRACE_CACHE.lock() {
             cache.entries.remove(file_path);
         }
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::SymlinkNotAllowed,
-            format!("不允许读取符号链接: {}", file_path.display()),
-        ));
+        return Err(MangosteenError::symlink_not_allowed(format!(
+            "不允许读取符号链接: {}",
+            file_path.display()
+        )));
     }
     if !lstat.is_file() {
         if let Ok(mut cache) = JSONL_TRACE_CACHE.lock() {
             cache.entries.remove(file_path);
         }
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            format!("目标不是普通文件: {}", file_path.display()),
-        ));
+        return Err(MangosteenError::invalid_path(format!(
+            "目标不是普通文件: {}",
+            file_path.display()
+        )));
     }
     if lstat.len() > max_bytes as u64 {
         if let Ok(mut cache) = JSONL_TRACE_CACHE.lock() {
             cache.entries.remove(file_path);
         }
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!(
-                "文件超出最大长度限制 ({max_bytes} 字节): {}",
-                file_basename(file_path)
-            ),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "文件超出最大长度限制 ({max_bytes} 字节): {}",
+            file_basename(file_path)
+        )));
     }
 
     let file_id = FileIdentity::from_metadata(&lstat);
     let mut entry = {
-        let cache = JSONL_TRACE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = JSONL_TRACE_CACHE.lock_or_recover();
         cache
             .entries
             .get(file_path)
@@ -728,37 +691,34 @@ pub fn read_jsonl_trace_incremental(
         let read_res: MangosteenResult<()> = (|| {
             let mut file = open_read_no_follow(file_path).map_err(|err| {
                 if is_eloop(&err) {
-                    MangosteenError::new(
-                        MangosteenErrorCode::SymlinkNotAllowed,
-                        format!("不允许读取符号链接: {}", file_path.display()),
-                    )
+                    MangosteenError::symlink_not_allowed(format!(
+                        "不允许读取符号链接: {}",
+                        file_path.display()
+                    ))
                 } else {
-                    MangosteenError::new(
-                        MangosteenErrorCode::CorruptRecord,
-                        format!("读取或解码 UTF-8 文件失败: {}", file_basename(file_path)),
-                    )
+                    MangosteenError::corrupt_record(format!(
+                        "读取或解码 UTF-8 文件失败: {}",
+                        file_basename(file_path)
+                    ))
                 }
             })?;
             let stat = file.metadata().map_err(|_| {
-                MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
-                    format!("读取或解码 UTF-8 文件失败: {}", file_basename(file_path)),
-                )
+                MangosteenError::corrupt_record(format!(
+                    "读取或解码 UTF-8 文件失败: {}",
+                    file_basename(file_path)
+                ))
             })?;
             if !stat.is_file() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidPath,
-                    format!("目标不是普通文件: {}", file_path.display()),
-                ));
+                return Err(MangosteenError::invalid_path(format!(
+                    "目标不是普通文件: {}",
+                    file_path.display()
+                )));
             }
             if stat.len() > max_bytes as u64 {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::CorruptRecord,
-                    format!(
-                        "文件超出最大长度限制 ({max_bytes} 字节): {}",
-                        file_basename(file_path)
-                    ),
-                ));
+                return Err(MangosteenError::corrupt_record(format!(
+                    "文件超出最大长度限制 ({max_bytes} 字节): {}",
+                    file_basename(file_path)
+                )));
             }
             if stat.len() < entry.parsed_bytes {
                 entry.parsed_bytes = 0;
@@ -769,19 +729,19 @@ pub fn read_jsonl_trace_incremental(
             if delta_size > 0 {
                 file.seek(SeekFrom::Start(entry.parsed_bytes))
                     .map_err(|_| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::CorruptRecord,
-                            format!("读取或解码 UTF-8 文件失败: {}", file_basename(file_path)),
-                        )
+                        MangosteenError::corrupt_record(format!(
+                            "读取或解码 UTF-8 文件失败: {}",
+                            file_basename(file_path)
+                        ))
                     })?;
                 let mut buf = vec![0u8; delta_size];
                 let mut offset = 0usize;
                 while offset < delta_size {
                     let n = file.read(&mut buf[offset..]).map_err(|_| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::CorruptRecord,
-                            format!("读取或解码 UTF-8 文件失败: {}", file_basename(file_path)),
-                        )
+                        MangosteenError::corrupt_record(format!(
+                            "读取或解码 UTF-8 文件失败: {}",
+                            file_basename(file_path)
+                        ))
                     })?;
                     if n == 0 {
                         break;
@@ -793,10 +753,10 @@ pub fn read_jsonl_trace_incremental(
                 if complete_len > 0 {
                     let complete_text =
                         std::str::from_utf8(&slice[..complete_len]).map_err(|_| {
-                            MangosteenError::new(
-                                MangosteenErrorCode::CorruptRecord,
-                                format!("读取或解码 UTF-8 文件失败: {}", file_basename(file_path)),
-                            )
+                            MangosteenError::corrupt_record(format!(
+                                "读取或解码 UTF-8 文件失败: {}",
+                                file_basename(file_path)
+                            ))
                         })?;
                     for line in complete_text.lines() {
                         let trimmed = line.trim();
@@ -877,7 +837,7 @@ pub fn read_jsonl_trace_incremental(
         .unwrap_or_else(|| after_seq.max(last_all_seq));
 
     {
-        let mut cache = JSONL_TRACE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = JSONL_TRACE_CACHE.lock_or_recover();
         cache.clock = cache.clock.wrapping_add(1);
         entry.last_used = cache.clock;
         cache.entries.insert(file_path.to_path_buf(), entry);
@@ -977,12 +937,7 @@ pub fn is_process_alive(pid: u32) -> bool {
     matches!(probe_process_liveness(pid), ProcessLiveness::Alive)
 }
 
-fn now_millis_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis_i64;
 
 fn metadata_mtime_ms(meta: &fs::Metadata) -> i64 {
     meta.modified()
@@ -1106,16 +1061,16 @@ fn try_create_lock_file(
 
     {
         let mut f = opts.open(&tmp_path).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建锁初始化文件失败 {}: {err}", tmp_path.display()),
-            )
+            MangosteenError::execution_failed(format!(
+                "创建锁初始化文件失败 {}: {err}",
+                tmp_path.display()
+            ))
         })?;
         f.write_all(payload.as_bytes()).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("写入锁初始化文件失败 {}: {err}", tmp_path.display()),
-            )
+            MangosteenError::execution_failed(format!(
+                "写入锁初始化文件失败 {}: {err}",
+                tmp_path.display()
+            ))
         })?;
     }
 
@@ -1130,24 +1085,24 @@ fn try_create_lock_file(
             match fb.open(lock_path) {
                 Ok(mut f) => {
                     f.write_all(payload.as_bytes()).map_err(|werr| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            format!("写入锁文件失败 {}: {werr}", lock_path.display()),
-                        )
+                        MangosteenError::execution_failed(format!(
+                            "写入锁文件失败 {}: {werr}",
+                            lock_path.display()
+                        ))
                     })?;
                     Ok(Some(token))
                 }
                 Err(fb_err) if fb_err.kind() == ErrorKind::AlreadyExists => Ok(None),
-                Err(fb_err) => Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("创建锁文件失败 {}: {fb_err}", lock_path.display()),
-                )),
+                Err(fb_err) => Err(MangosteenError::execution_failed(format!(
+                    "创建锁文件失败 {}: {fb_err}",
+                    lock_path.display()
+                ))),
             }
         }
-        Err(err) => Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("发布锁文件失败 {}: {err}", lock_path.display()),
-        )),
+        Err(err) => Err(MangosteenError::execution_failed(format!(
+            "发布锁文件失败 {}: {err}",
+            lock_path.display()
+        ))),
     }
 }
 
@@ -1200,7 +1155,7 @@ static IN_PROCESS_HOLDERS: LazyLock<Mutex<LockHolderMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn get_in_process_lock(key: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    let mut map = IN_PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = IN_PROCESS_LOCKS.lock_or_recover();
     map.entry(key.to_path_buf())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
@@ -1237,8 +1192,7 @@ async fn acquire_advisory_lock(
         }
         let waited_ms = started_wait_at.elapsed().as_millis() as u64;
         if waited_ms >= wait_timeout_ms {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::LockTimeout,
+            return Err(MangosteenError::lock_timeout(
                 options
                     .busy_message
                     .clone()
@@ -1271,8 +1225,7 @@ fn acquire_advisory_lock_sync(lock_path: &Path) -> MangosteenResult<String> {
             continue;
         }
         if started.elapsed().as_millis() as u64 >= LOCK_WAIT_MS {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::LockTimeout,
+            return Err(MangosteenError::lock_timeout(
                 "文件正在被另一个工作台进程写入，请稍后重试",
             ));
         }
@@ -1300,10 +1253,7 @@ where
 {
     if let Some(parent) = lock_path.parent() {
         create_dir_all_with_mode(parent, 0o700).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建锁目录失败 {}: {err}", parent.display()),
-            )
+            MangosteenError::execution_failed(format!("创建锁目录失败 {}: {err}", parent.display()))
         })?;
     }
     let token = acquire_advisory_lock_sync(lock_path)?;
@@ -1360,10 +1310,7 @@ where
 
     if let Some(parent) = queue_key.parent() {
         create_dir_all_with_mode(parent, 0o700).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建锁目录失败 {}: {err}", parent.display()),
-            )
+            MangosteenError::execution_failed(format!("创建锁目录失败 {}: {err}", parent.display()))
         })?;
     }
 
@@ -1374,7 +1321,7 @@ where
     };
 
     {
-        let mut holders = IN_PROCESS_HOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut holders = IN_PROCESS_HOLDERS.lock_or_recover();
         holders.insert(queue_key.clone(), options.holder_meta.clone());
     }
     struct HolderCleanup(PathBuf);
@@ -1426,37 +1373,34 @@ pub fn list_dir_safe(dir_path: &Path) -> MangosteenResult<Vec<SafeDirEntry>> {
         Ok(st) => st,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidPath,
-                format!("无法读取目录 {}: {err}", dir_path.display()),
-            ));
+            return Err(MangosteenError::invalid_path(format!(
+                "无法读取目录 {}: {err}",
+                dir_path.display()
+            )));
         }
     };
     if lstat.file_type().is_symlink() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::SymlinkNotAllowed,
-            format!("不允许读取符号链接目录: {}", dir_path.display()),
-        ));
+        return Err(MangosteenError::symlink_not_allowed(format!(
+            "不允许读取符号链接目录: {}",
+            dir_path.display()
+        )));
     }
     if !lstat.is_dir() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidPath,
-            format!("路径不是目录: {}", dir_path.display()),
-        ));
+        return Err(MangosteenError::invalid_path(format!(
+            "路径不是目录: {}",
+            dir_path.display()
+        )));
     }
     let mut out = Vec::new();
     let entries = fs::read_dir(dir_path).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("读取目录失败 {}: {err}", dir_path.display()),
-        )
+        MangosteenError::execution_failed(format!("读取目录失败 {}: {err}", dir_path.display()))
     })?;
     for entry_res in entries {
         let entry = entry_res.map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("读取目录项失败 {}: {err}", dir_path.display()),
-            )
+            MangosteenError::execution_failed(format!(
+                "读取目录项失败 {}: {err}",
+                dir_path.display()
+            ))
         })?;
         let Ok(ft) = entry.file_type() else {
             continue;

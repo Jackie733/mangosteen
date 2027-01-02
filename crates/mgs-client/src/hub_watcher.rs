@@ -4,6 +4,7 @@
 //!
 //! 100% functional port of `apps/desktop/src-tauri/src/hub_watcher.rs`.
 
+use mgs_protocol::MutexExt;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
@@ -217,7 +218,7 @@ pub fn emit_workspace_changed_and_badge(
     profile_id: Option<String>,
     reason: Option<String>,
 ) {
-    let cfg = ctx.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let cfg = ctx.config.lock_or_recover().clone();
     let sources = ctx.registry.build_joined_source_snapshots(&cfg);
     let has_joined = cfg.profiles.iter().any(|p| p.include_in_workspace);
     if has_joined {
@@ -346,11 +347,7 @@ fn maybe_emit_notification(
     profile_name: &str,
     val: &Value,
 ) {
-    let enabled = ctx
-        .config
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .desktop_notifications_enabled;
+    let enabled = ctx.config.lock_or_recover().desktop_notifications_enabled;
     if !enabled {
         return;
     }
@@ -562,7 +559,7 @@ async fn sleep_or_interrupt(
 /// Each joined profile runs concurrently in its own Tokio task so one slow/offline device never blocks others.
 pub fn spawn_profile_watcher(ctx: HubWatcherContext, profile_id: String) -> u64 {
     let bound_runtime = {
-        let cfg = ctx.config.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = ctx.config.lock_or_recover();
         cfg.profiles
             .iter()
             .find(|p| p.id == profile_id)
@@ -588,7 +585,7 @@ pub fn spawn_profile_watcher(ctx: HubWatcherContext, profile_id: String) -> u64 
                 break;
             }
             let Some(profile) = ({
-                let cfg = ctx.config.lock().unwrap_or_else(|e| e.into_inner());
+                let cfg = ctx.config.lock_or_recover();
                 cfg.profiles.iter().find(|p| p.id == profile_id).cloned()
             }) else {
                 break;
@@ -907,7 +904,7 @@ pub fn spawn_profile_watcher(ctx: HubWatcherContext, profile_id: String) -> u64 
             };
 
             let identity_error: Option<String> = {
-                let mut cfg = ctx.config.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cfg = ctx.config.lock_or_recover();
                 if let Some(dup) = find_profile_by_runtime_id(&cfg, &verified_rt, Some(&profile.id))
                 {
                     Some(format!(
@@ -1086,7 +1083,7 @@ pub fn spawn_profile_watcher(ctx: HubWatcherContext, profile_id: String) -> u64 
                                     if !app_settings_synced.load(Ordering::Acquire)
                                         && !app_settings_syncing.swap(true, Ordering::AcqRel)
                                     {
-                                        let cfg_snap = ctx.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                        let cfg_snap = ctx.config.lock_or_recover().clone();
                                         let mcp_snap = load_desktop_mcp(&ctx.config_dir);
                                         if cfg_snap.output_language.is_some()
                                             || cfg_snap.webhook.is_some()
@@ -1111,7 +1108,7 @@ pub fn spawn_profile_watcher(ctx: HubWatcherContext, profile_id: String) -> u64 
                                                 .await;
                                                 if let Ok(owned_opt) = res {
                                                     if let Some(owned) = owned_opt {
-                                                        let _guard = ctx_c.config.lock().unwrap_or_else(|e| e.into_inner());
+                                                        let _guard = ctx_c.config.lock_or_recover();
                                                         let mut live_mcp = load_desktop_mcp(&ctx_c.config_dir);
                                                         if owned.is_empty() {
                                                             live_mcp.managed_by_profile.remove(&sync_pid);
@@ -1133,7 +1130,7 @@ pub fn spawn_profile_watcher(ctx: HubWatcherContext, profile_id: String) -> u64 
                                     if !feishu_conflict_checked.swap(true, Ordering::AcqRel)
                                         && let Some(cb) = &ctx.on_feishu_conflict_check
                                     {
-                                        let feishu_cfg = ctx.config.lock().unwrap_or_else(|e| e.into_inner()).feishu.clone();
+                                        let feishu_cfg = ctx.config.lock_or_recover().feishu.clone();
                                         if feishu_cfg.enabled && !feishu_cfg.app_id.trim().is_empty() {
                                             let fut = cb(effective_url.clone(), bearer.clone(), feishu_cfg.app_id);
                                             tokio::spawn(fut);
@@ -1295,7 +1292,7 @@ pub fn spawn_profile_watcher(ctx: HubWatcherContext, profile_id: String) -> u64 
 /// (`include_in_workspace == true`). Never auto-dials unjoined legacy profiles.
 pub fn spawn_joined_watchers(ctx: HubWatcherContext) -> Vec<(String, u64)> {
     let joined_ids: Vec<String> = {
-        let cfg = ctx.config.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = ctx.config.lock_or_recover();
         cfg.profiles
             .iter()
             .filter(|p| p.include_in_workspace)

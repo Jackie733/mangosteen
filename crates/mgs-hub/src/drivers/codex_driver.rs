@@ -100,16 +100,7 @@ fn to_image_paths(atts: &[DriverInputAttachment]) -> Vec<String> {
 }
 
 fn reasoning_effort_to_wire(effort: ReasoningEffort) -> &'static str {
-    match effort {
-        ReasoningEffort::Minimal => "minimal",
-        ReasoningEffort::Low => "low",
-        ReasoningEffort::Medium => "medium",
-        ReasoningEffort::High => "high",
-        ReasoningEffort::Xhigh => "xhigh",
-        ReasoningEffort::Max => "max",
-        ReasoningEffort::Ultra => "ultra",
-        ReasoningEffort::Auto => "auto",
-    }
+    effort.as_str()
 }
 
 /// Maps generic [`DriverAttachOptions`] into Codex-specific [`CodexAppServerOptions`].

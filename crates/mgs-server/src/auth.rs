@@ -2,11 +2,12 @@
 //!
 //! Mirrors `src/server/auth.ts` with 100% security, format, and behavioral parity.
 
+use mgs_protocol::MutexExt;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use axum::http::{HeaderMap, Method, Uri};
 use hmac::{Hmac, Mac};
@@ -15,7 +16,7 @@ use mgs_core::fs::{
 };
 use mgs_crypto::scrypt::{encode_scrypt_secret, verify_scrypt_secret};
 use mgs_hub::registry::resolve_hub_dir;
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use rand::{Rng, RngCore, rngs::OsRng};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -52,12 +53,7 @@ pub struct EnsureAuthCredentialsResult {
     pub password: Option<String>,
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 pub fn auth_file_path(hub_dir: Option<&Path>) -> PathBuf {
     let base = hub_dir.map(PathBuf::from).unwrap_or_else(resolve_hub_dir);
@@ -70,30 +66,26 @@ fn read_auth_file(hub_dir: &Path) -> MangosteenResult<Option<AuthFile>> {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("读取访问凭据元数据失败: {err}"),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "读取访问凭据元数据失败: {err}"
+            )));
         }
     };
     if !meta.file_type().is_file() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("拒绝读取非普通文件的访问凭据: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "拒绝读取非普通文件的访问凭据: {}",
+            file.display()
+        )));
     }
     let raw: serde_json::Value = read_json_strict(&file, AUTH_FILE_MAX_BYTES)?;
     let schema_version = raw.get("schemaVersion").and_then(|v| v.as_u64());
     let password_hash = raw.get("passwordHash").and_then(|v| v.as_str());
     let session_secret = raw.get("sessionSecret").and_then(|v| v.as_str());
     if schema_version != Some(1) || password_hash.is_none() || session_secret.is_none() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!(
-                "访问凭据损坏: {}；运行 mgs service password 重置",
-                file.display()
-            ),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "访问凭据损坏: {}；运行 mgs service password 重置",
+            file.display()
+        )));
     }
     Ok(Some(AuthFile {
         schema_version: 1,
@@ -103,12 +95,8 @@ fn read_auth_file(hub_dir: &Path) -> MangosteenResult<Option<AuthFile>> {
 }
 
 fn write_auth_file(hub_dir: &Path, file: &AuthFile) -> MangosteenResult<()> {
-    create_dir_all_with_mode(hub_dir, 0o700).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建 Hub 目录失败: {err}"),
-        )
-    })?;
+    create_dir_all_with_mode(hub_dir, 0o700)
+        .map_err(|err| MangosteenError::execution_failed(format!("创建 Hub 目录失败: {err}")))?;
     atomic_write_json(
         &auth_file_path(Some(hub_dir)),
         file,
@@ -131,12 +119,8 @@ fn generate_session_secret_hex() -> String {
 }
 
 fn encode_password_hash(password: &str) -> MangosteenResult<String> {
-    encode_scrypt_secret(password).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("生成密码哈希失败: {err}"),
-        )
-    })
+    encode_scrypt_secret(password)
+        .map_err(|err| MangosteenError::execution_failed(format!("生成密码哈希失败: {err}")))
 }
 
 /// Idempotently creates LAN credentials; returns the plaintext only on first creation.
@@ -207,8 +191,7 @@ fn sign_payload(payload: &str, secret_hex: &str) -> String {
 pub fn issue_session_token(hub_dir: Option<&Path>) -> MangosteenResult<String> {
     let base = hub_dir.map(PathBuf::from).unwrap_or_else(resolve_hub_dir);
     let Some(file) = read_auth_file(&base)? else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
+        return Err(MangosteenError::execution_failed(
             "尚未生成访问凭据；运行 mgs service password",
         ));
     };
@@ -326,7 +309,7 @@ struct CachedAuthState {
 
 fn load_cached_auth(hub_dir: &Path, cache: &Mutex<CachedAuthState>) -> Option<AuthFile> {
     let sig = read_auth_file_stat_sig(hub_dir);
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = cache.lock_or_recover();
     if guard.sig != sig {
         guard.sig = sig.clone();
         guard.auth = if sig.is_some() {
@@ -591,7 +574,7 @@ static LOGIN_FAILURES: LazyLock<Mutex<VecDeque<LoginFailureEntry>>> =
 
 pub fn login_lock_remaining_ms(remote_address: Option<&str>) -> i64 {
     let key = remote_address.unwrap_or("unknown");
-    let mut guard = LOGIN_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = LOGIN_FAILURES.lock_or_recover();
     let Some(pos) = guard.iter().position(|e| e.key == key) else {
         return 0;
     };
@@ -614,7 +597,7 @@ pub fn login_lock_remaining_ms(remote_address: Option<&str>) -> i64 {
 pub fn record_login_failure(remote_address: Option<&str>) {
     let key = remote_address.unwrap_or("unknown").to_string();
     let now = now_ms();
-    let mut guard = LOGIN_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = LOGIN_FAILURES.lock_or_recover();
     let prev = guard
         .iter()
         .position(|e| e.key == key)
@@ -646,7 +629,7 @@ pub fn record_login_failure(remote_address: Option<&str>) {
 
 pub fn clear_login_failures(remote_address: Option<&str>) {
     let key = remote_address.unwrap_or("unknown");
-    let mut guard = LOGIN_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = LOGIN_FAILURES.lock_or_recover();
     if let Some(pos) = guard.iter().position(|e| e.key == key) {
         guard.remove(pos);
     }

@@ -26,13 +26,13 @@ use mgs_hub::executor::{DeliverySummarizeOptions, ManualTaskChecksOptions};
 use mgs_hub::preview::{
     SandboxPreviewState, StartPreviewInput, StopPreviewReason, detect_default_preview_command,
 };
-use mgs_protocol::{MAX_CHECK_LOG_BYTES, MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MAX_CHECK_LOG_BYTES, MangosteenError, MangosteenResult};
 use regex::Regex;
 use serde_json::{Value, json};
 use url::Url;
 
 use super::shared::{
-    ProjectApiContext, bytes_response, json_response, parse_json_body, read_string_array,
+    ProjectApiContext, bytes_response, ok_json, parse_json_body, read_string_array,
 };
 
 static TASK_SUB_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -75,7 +75,7 @@ pub async fn handle_task_delivery_routes(
             },
         )
         .await?;
-        return Ok(Some(json_response(diff, StatusCode::OK)));
+        return Ok(Some(ok_json(diff)));
     }
 
     if *method == Method::GET && sub == "diff/file" {
@@ -123,11 +123,7 @@ pub async fn handle_task_delivery_routes(
         )
         .await
         .ok();
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
+        ctx.broadcast_task_updated(base, task_id);
         let detail = get_task(
             base,
             task_id,
@@ -150,9 +146,8 @@ pub async fn handle_task_delivery_routes(
                 ..Default::default()
             },
         )?;
-        return Ok(Some(json_response(
+        return Ok(Some(ok_json(
             json!({ "snapshot": snapshot, "detail": detail }),
-            StatusCode::OK,
         )));
     }
 
@@ -162,19 +157,15 @@ pub async fn handle_task_delivery_routes(
         let result_id = log_caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let file_path = task_checks_dir(base, task_id)?.join(format!("{result_id}.log"));
         if !file_path.exists() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::NotFound,
-                "未找到该检查项的原始日志",
-            ));
+            return Err(MangosteenError::not_found("未找到该检查项的原始日志"));
         }
         let log = read_bounded_text(&file_path, MAX_CHECK_LOG_BYTES)?;
-        return Ok(Some(json_response(json!({ "log": log }), StatusCode::OK)));
+        return Ok(Some(ok_json(json!({ "log": log }))));
     }
 
     if *method == Method::POST && sub == "deliver/suggest" {
         if is_general_workspace(base) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "通用会话未绑定代码项目，不支持生成交付文本",
             ));
         }
@@ -200,7 +191,7 @@ pub async fn handle_task_delivery_routes(
                 },
             )
             .await?;
-        return Ok(Some(json_response(res, StatusCode::OK)));
+        return Ok(Some(ok_json(res)));
     }
 
     if *method == Method::POST && sub == "deliver/merge" {
@@ -232,17 +223,7 @@ pub async fn handle_task_delivery_routes(
                 task_id,
                 "任务正在运行中，请等待当前运行完成或停止后再合入分支",
                 move || async move {
-                    ctx_clone
-                        .executor
-                        .evict_task_workers(&base_owned, &tid, Some("deliver_merge"));
-                    let _ = ctx_clone.preview_manager.stop_preview(
-                        &base_owned,
-                        &tid,
-                        StopPreviewReason::Cleanup,
-                    );
-                    if let Some(tm) = &ctx_clone.terminal_manager {
-                        let _ = tm.close_by_task(&base_owned, &tid);
-                    }
+                    ctx_clone.evict_and_stop_task(&base_owned, &tid, "deliver_merge");
                     let mut ids = ctx_clone.executor.get_active_task_ids_for_root(&base_owned);
                     ids.remove(&tid);
                     let merged = merge_task_to_main(
@@ -263,11 +244,7 @@ pub async fn handle_task_delivery_routes(
             )
             .await?;
 
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
+        ctx.broadcast_task_updated(base, task_id);
         let mut sibling_ids = HashSet::new();
         for item in &res.cascade_results {
             if item.task_id != task_id {
@@ -280,25 +257,15 @@ pub async fn handle_task_delivery_routes(
             }
         }
         for sibling_id in sibling_ids {
-            ctx.broadcast(json!({
-                "type": "task.updated",
-                "root": base.to_string_lossy(),
-                "taskId": sibling_id,
-            }));
+            ctx.broadcast_task_updated(base, &sibling_id);
         }
-        ctx.broadcast(json!({
-            "type": "project.updated",
-            "root": base.to_string_lossy(),
-        }));
+        ctx.broadcast_project_updated(base);
         let detail = get_task(base, task_id, &GetTaskOptions::default())?;
-        return Ok(Some(json_response(
-            json!({
-                "delivery": res.delivery,
-                "cascadeResults": res.cascade_results,
-                "detail": detail,
-            }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({
+            "delivery": res.delivery,
+            "cascadeResults": res.cascade_results,
+            "detail": detail,
+        }))));
     }
 
     if *method == Method::POST && sub == "deliver/commit" {
@@ -329,19 +296,7 @@ pub async fn handle_task_delivery_routes(
                 "任务正在运行中，请等待当前运行完成或停止后再整理提交",
                 move || async move {
                     if release {
-                        ctx_clone.executor.evict_task_workers(
-                            &base_owned,
-                            &tid,
-                            Some("deliver_commit"),
-                        );
-                        let _ = ctx_clone.preview_manager.stop_preview(
-                            &base_owned,
-                            &tid,
-                            StopPreviewReason::Cleanup,
-                        );
-                        if let Some(tm) = &ctx_clone.terminal_manager {
-                            let _ = tm.close_by_task(&base_owned, &tid);
-                        }
+                        ctx_clone.evict_and_stop_task(&base_owned, &tid, "deliver_commit");
                     }
                     commit_task_attached_branch(
                         &base_owned,
@@ -358,15 +313,8 @@ pub async fn handle_task_delivery_routes(
             )
             .await?;
 
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
-        ctx.broadcast(json!({
-            "type": "project.updated",
-            "root": base.to_string_lossy(),
-        }));
+        ctx.broadcast_task_updated(base, task_id);
+        ctx.broadcast_project_updated(base);
         let diff_stats = read_task_index(base)
             .ok()
             .and_then(|idx| idx.tasks.into_iter().find(|t| t.id == task_id))
@@ -379,13 +327,10 @@ pub async fn handle_task_delivery_routes(
                 ..Default::default()
             },
         )?;
-        return Ok(Some(json_response(
-            json!({
-                "delivery": res.delivery,
-                "detail": detail,
-            }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({
+            "delivery": res.delivery,
+            "detail": detail,
+        }))));
     }
 
     if *method == Method::POST && sub == "deliver/push" {
@@ -407,23 +352,13 @@ pub async fn handle_task_delivery_routes(
             },
         )
         .await?;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
-        ctx.broadcast(json!({
-            "type": "project.updated",
-            "root": base.to_string_lossy(),
-        }));
+        ctx.broadcast_task_updated(base, task_id);
+        ctx.broadcast_project_updated(base);
         let detail = get_task(base, task_id, &GetTaskOptions::default())?;
-        return Ok(Some(json_response(
-            json!({
-                "delivery": res.delivery,
-                "detail": detail,
-            }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({
+            "delivery": res.delivery,
+            "detail": detail,
+        }))));
     }
 
     if *method == Method::POST && sub == "deliver/pr" {
@@ -459,19 +394,7 @@ pub async fn handle_task_delivery_routes(
                 "任务正在运行中，请等待当前运行完成或停止后再创建或更新 PR",
                 move || async move {
                     if release_local_worktree {
-                        ctx_clone.executor.evict_task_workers(
-                            &base_owned,
-                            &tid,
-                            Some("deliver_pr"),
-                        );
-                        let _ = ctx_clone.preview_manager.stop_preview(
-                            &base_owned,
-                            &tid,
-                            StopPreviewReason::Cleanup,
-                        );
-                        if let Some(tm) = &ctx_clone.terminal_manager {
-                            let _ = tm.close_by_task(&base_owned, &tid);
-                        }
+                        ctx_clone.evict_and_stop_task(&base_owned, &tid, "deliver_pr");
                     }
                     let borrowed_gh = ctx_clone.github_deps.as_ref().map(borrow_gh_deps);
                     create_task_pr(
@@ -491,11 +414,7 @@ pub async fn handle_task_delivery_routes(
             )
             .await?;
 
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
+        ctx.broadcast_task_updated(base, task_id);
         let diff_stats = read_task_index(base)
             .ok()
             .and_then(|idx| idx.tasks.into_iter().find(|t| t.id == task_id))
@@ -508,14 +427,11 @@ pub async fn handle_task_delivery_routes(
                 ..Default::default()
             },
         )?;
-        return Ok(Some(json_response(
-            json!({
-                "delivery": res.delivery,
-                "pr": res.pr,
-                "detail": detail,
-            }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({
+            "delivery": res.delivery,
+            "pr": res.pr,
+            "detail": detail,
+        }))));
     }
 
     if *method == Method::POST && sub == "deliver/sync-pr" {
@@ -562,20 +478,9 @@ pub async fn handle_task_delivery_routes(
         .await?;
 
         if res.cleaned_worktree {
-            ctx.executor
-                .evict_task_workers(base, task_id, Some("sync_pr_cleanup"));
-            let _ = ctx
-                .preview_manager
-                .stop_preview(base, task_id, StopPreviewReason::Cleanup);
-            if let Some(tm) = &ctx.terminal_manager {
-                let _ = tm.close_by_task(base, task_id);
-            }
+            ctx.evict_and_stop_task(base, task_id, "sync_pr_cleanup");
         }
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
+        ctx.broadcast_task_updated(base, task_id);
         let diff_stats = read_task_index(base)
             .ok()
             .and_then(|idx| idx.tasks.into_iter().find(|t| t.id == task_id))
@@ -592,7 +497,7 @@ pub async fn handle_task_delivery_routes(
         if let Some(obj) = out.as_object_mut() {
             obj.insert("detail".into(), json!(detail));
         }
-        return Ok(Some(json_response(out, StatusCode::OK)));
+        return Ok(Some(ok_json(out)));
     }
 
     if *method == Method::POST && sub == "worktree/sync" {
@@ -611,20 +516,13 @@ pub async fn handle_task_delivery_routes(
                 },
             )
             .await?;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
-        return Ok(Some(json_response(
-            json!({
-                "synced": res.synced,
-                "conflict": res.conflict,
-                "head": res.head,
-                "message": res.message,
-            }),
-            StatusCode::OK,
-        )));
+        ctx.broadcast_task_updated(base, task_id);
+        return Ok(Some(ok_json(json!({
+            "synced": res.synced,
+            "conflict": res.conflict,
+            "head": res.head,
+            "message": res.message,
+        }))));
     }
 
     if *method == Method::POST && sub == "worktree/rollback" {
@@ -634,12 +532,7 @@ pub async fn handle_task_delivery_routes(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    "缺少目标检查点 commitHash",
-                )
-            })?
+            .ok_or_else(|| MangosteenError::invalid_input("缺少目标检查点 commitHash"))?
             .to_string();
         let base_owned = base.to_path_buf();
         let tid = task_id.to_string();
@@ -656,18 +549,11 @@ pub async fn handle_task_delivery_routes(
                 },
             )
             .await?;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
-        return Ok(Some(json_response(
-            json!({
-                "head": res.head,
-                "diffStats": res.diff_stats,
-            }),
-            StatusCode::OK,
-        )));
+        ctx.broadcast_task_updated(base, task_id);
+        return Ok(Some(ok_json(json!({
+            "head": res.head,
+            "diffStats": res.diff_stats,
+        }))));
     }
 
     if *method == Method::POST && sub == "worktree/cleanup" {
@@ -683,19 +569,7 @@ pub async fn handle_task_delivery_routes(
                 task_id,
                 "任务正在运行中，请先停止当前运行后再清理沙箱",
                 move || async move {
-                    ctx_clone.executor.evict_task_workers(
-                        &base_owned,
-                        &tid,
-                        Some("worktree_cleanup"),
-                    );
-                    let _ = ctx_clone.preview_manager.stop_preview(
-                        &base_owned,
-                        &tid,
-                        StopPreviewReason::Cleanup,
-                    );
-                    if let Some(tm) = &ctx_clone.terminal_manager {
-                        let _ = tm.close_by_task(&base_owned, &tid);
-                    }
+                    ctx_clone.evict_and_stop_task(&base_owned, &tid, "worktree_cleanup");
                     cleanup_task_worktree(
                         &base_owned,
                         &tid,
@@ -709,20 +583,13 @@ pub async fn handle_task_delivery_routes(
                 },
             )
             .await?;
-        ctx.broadcast(json!({
-            "type": "task.updated",
-            "root": base.to_string_lossy(),
-            "taskId": task_id,
-        }));
-        return Ok(Some(json_response(
-            json!({
-                "cleaned": res.cleaned,
-                "hadUnsavedWork": res.had_unsaved_work,
-                "contentAlreadyLanded": res.content_already_landed,
-                "reason": res.reason,
-            }),
-            StatusCode::OK,
-        )));
+        ctx.broadcast_task_updated(base, task_id);
+        return Ok(Some(ok_json(json!({
+            "cleaned": res.cleaned,
+            "hadUnsavedWork": res.had_unsaved_work,
+            "contentAlreadyLanded": res.content_already_landed,
+            "reason": res.reason,
+        }))));
     }
 
     if sub == "preview" {
@@ -740,10 +607,7 @@ pub async fn handle_task_delivery_routes(
                     .get_preview(base, task_id, &configured_command)?;
             if current.state == SandboxPreviewState::Running {
                 let touched = ctx.preview_manager.touch_preview(base, task_id)?;
-                return Ok(Some(json_response(
-                    json!({ "preview": touched.preview }),
-                    StatusCode::OK,
-                )));
+                return Ok(Some(ok_json(json!({ "preview": touched.preview }))));
             }
             if configured_command.is_empty()
                 && !is_general_workspace(base)
@@ -761,15 +625,11 @@ pub async fn handle_task_delivery_routes(
             {
                 current.command = detected;
             }
-            return Ok(Some(json_response(
-                json!({ "preview": current }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "preview": current }))));
         }
         if *method == Method::POST {
             if is_general_workspace(base) {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
+                return Err(MangosteenError::invalid_input(
                     "通用会话未绑定代码项目，不支持沙箱预览",
                 ));
             }
@@ -797,10 +657,7 @@ pub async fn handle_task_delivery_routes(
                     ..Default::default()
                 };
                 let _ = mgs_core::engine::update_project_config(base, patch).await?;
-                ctx.broadcast(json!({
-                    "type": "project.updated",
-                    "root": base.to_string_lossy(),
-                }));
+                ctx.broadcast_project_updated(base);
             }
             let effective_command = override_cmd.unwrap_or(configured_command);
             let state = read_task_state(base, task_id)?;
@@ -834,19 +691,13 @@ pub async fn handle_task_delivery_routes(
                     ready_timeout_ms: None,
                 })
                 .await?;
-            return Ok(Some(json_response(
-                json!({ "preview": preview }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "preview": preview }))));
         }
         if *method == Method::DELETE {
             let res = ctx
                 .preview_manager
                 .stop_preview(base, task_id, StopPreviewReason::Manual)?;
-            return Ok(Some(json_response(
-                json!({ "preview": res.preview }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "preview": res.preview }))));
         }
     }
 

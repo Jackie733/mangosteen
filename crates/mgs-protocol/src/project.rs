@@ -114,6 +114,57 @@ pub enum ReasoningEffort {
     Auto,
 }
 
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse_exact(raw: &str) -> Option<Self> {
+        match raw {
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::Xhigh),
+            "max" => Some(Self::Max),
+            "ultra" => Some(Self::Ultra),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub fn parse_ascii_ci(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("minimal") {
+            Some(Self::Minimal)
+        } else if raw.eq_ignore_ascii_case("low") {
+            Some(Self::Low)
+        } else if raw.eq_ignore_ascii_case("medium") {
+            Some(Self::Medium)
+        } else if raw.eq_ignore_ascii_case("high") {
+            Some(Self::High)
+        } else if raw.eq_ignore_ascii_case("xhigh") {
+            Some(Self::Xhigh)
+        } else if raw.eq_ignore_ascii_case("max") {
+            Some(Self::Max)
+        } else if raw.eq_ignore_ascii_case("ultra") {
+            Some(Self::Ultra)
+        } else if raw.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else {
+            None
+        }
+    }
+}
+
 pub const REASONING_EFFORTS: &[ReasoningEffort] = &[
     ReasoningEffort::Minimal,
     ReasoningEffort::Low,

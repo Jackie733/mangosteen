@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::{Url, form_urlencoded};
@@ -192,10 +192,7 @@ pub async fn send_webhook_notification(
         .unwrap_or("");
     if url.is_empty() {
         if options.strict {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "请先填写有效的 Webhook URL",
-            ));
+            return Err(MangosteenError::invalid_input("请先填写有效的 Webhook URL"));
         }
         return Ok(WebhookSendResult {
             sent: false,
@@ -205,8 +202,7 @@ pub async fn send_webhook_notification(
     }
     if !is_valid_webhook_url(url) {
         if options.strict {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "Webhook URL 必须以 http:// 或 https:// 开头",
             ));
         }
@@ -228,12 +224,7 @@ pub async fn send_webhook_notification(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(timeout_ms))
         .build()
-        .map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("发送 Webhook 失败：{err}"),
-            )
-        })?;
+        .map_err(|err| MangosteenError::execution_failed(format!("发送 Webhook 失败：{err}")))?;
 
     let resp = match client
         .post(url)
@@ -246,10 +237,9 @@ pub async fn send_webhook_notification(
         Err(err) => {
             let msg = err.to_string();
             if options.strict {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("发送 Webhook 失败：{msg}"),
-                ));
+                return Err(MangosteenError::execution_failed(format!(
+                    "发送 Webhook 失败：{msg}"
+                )));
             }
             return Ok(WebhookSendResult {
                 sent: false,
@@ -269,10 +259,7 @@ pub async fn send_webhook_notification(
             format!("Webhook 返回 HTTP {status_code}: {preview}")
         };
         if options.strict {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                msg,
-            ));
+            return Err(MangosteenError::execution_failed(msg));
         }
         return Ok(WebhookSendResult {
             sent: false,

@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::args::{FlagValue, ParsedArgs};
+use crate::daemon::{is_daemon_healthy, resolve_daemon_host};
+use crate::helpers::CliContext;
+use crate::hub_http::request_local_hub_json;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mgs_core::runtime_lease::ensure_runtime_id;
@@ -16,18 +20,12 @@ use mgs_crypto::mobile_auth::{
 };
 use mgs_crypto::noise::format_sas_code;
 use mgs_hub::registry::read_daemon_info_in_hub;
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use mgs_server::mobile::crypto_error_to_mangosteen;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use reqwest::Method;
 use serde_json::{Value, json};
-use url::Url;
-
-use crate::args::{FlagValue, ParsedArgs};
-use crate::daemon::is_daemon_healthy;
-use crate::helpers::CliContext;
-use crate::hub_http::request_local_hub_json;
 
 const MOBILE_USAGE: &str = "\
 用法：
@@ -52,14 +50,7 @@ async fn call_running_hub_mobile(
     if !is_daemon_healthy(&daemon, hub_dir).await {
         return Ok(None);
     }
-    let host = if !daemon.hostname.trim().is_empty() {
-        daemon.hostname.clone()
-    } else {
-        Url::parse(&daemon.url)
-            .ok()
-            .and_then(|u| u.host_str().map(ToString::to_string))
-            .unwrap_or_else(|| "127.0.0.1".to_string())
-    };
+    let host = resolve_daemon_host(&daemon);
     let data = request_local_hub_json(
         &host,
         daemon.port,
@@ -70,7 +61,7 @@ async fn call_running_hub_mobile(
         Duration::from_secs(8),
     )
     .await
-    .map_err(|err| MangosteenError::new(MangosteenErrorCode::ExecutionFailed, err.message))?;
+    .map_err(|err| MangosteenError::execution_failed(err.message))?;
     Ok(Some(data))
 }
 
@@ -298,8 +289,7 @@ pub async fn execute_mobile_command(
             )
             .await?
             else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NodeOffline,
+                return Err(MangosteenError::node_offline(
                     "本机 Mangosteen Runtime 未运行，请先执行 mgs start 或 mgs serve 后再配对",
                 ));
             };
@@ -319,8 +309,7 @@ pub async fn execute_mobile_command(
         "approve" => {
             let invite_id = positionals.get(1).map(|s| s.trim()).unwrap_or("");
             if invite_id.is_empty() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
+                return Err(MangosteenError::invalid_input(
                     "请提供 inviteId（例如 mgs mobile approve inv-...）",
                 ));
             }
@@ -346,8 +335,7 @@ pub async fn execute_mobile_command(
                 call_running_hub_mobile(Method::POST, &path, hub_dir, Some(&Value::Object(body)))
                     .await?
             else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NodeOffline,
+                return Err(MangosteenError::node_offline(
                     "本机 Mangosteen Runtime 未运行",
                 ));
             };
@@ -383,10 +371,7 @@ pub async fn execute_mobile_command(
         "reject" => {
             let invite_id = positionals.get(1).map(|s| s.trim()).unwrap_or("");
             if invite_id.is_empty() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    "请提供 inviteId",
-                ));
+                return Err(MangosteenError::invalid_input("请提供 inviteId"));
             }
             let path = format!(
                 "/api/hub/mobile/invites/{}/reject",
@@ -395,8 +380,7 @@ pub async fn execute_mobile_command(
             let Some(live) =
                 call_running_hub_mobile(Method::POST, &path, hub_dir, Some(&json!({}))).await?
             else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NodeOffline,
+                return Err(MangosteenError::node_offline(
                     "本机 Mangosteen Runtime 未运行",
                 ));
             };
@@ -413,8 +397,7 @@ pub async fn execute_mobile_command(
         "revoke" => {
             let client_id = positionals.get(1).map(|s| s.trim()).unwrap_or("");
             if client_id.is_empty() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
+                return Err(MangosteenError::invalid_input(
                     "请提供要撤销的设备 ID（运行 mgs mobile list 查看）",
                 ));
             }
@@ -464,8 +447,7 @@ pub async fn execute_mobile_command(
                 "set" => {
                     let relay_url = positionals.get(2).map(|s| s.trim()).unwrap_or("");
                     if relay_url.is_empty() {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
+                        return Err(MangosteenError::invalid_input(
                             "请提供盲中继地址，例如 mgs mobile relay set wss://relay.example.com/v1",
                         ));
                     }
@@ -545,10 +527,7 @@ pub async fn execute_mobile_command(
                     }
                     Ok(0)
                 }
-                _ => Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    MOBILE_USAGE,
-                )),
+                _ => Err(MangosteenError::invalid_input(MOBILE_USAGE)),
             }
         }
 
@@ -559,8 +538,7 @@ pub async fn execute_mobile_command(
                     let server_url = positionals.get(2).map(|s| s.trim()).unwrap_or("");
                     let device_key = parsed.flag_str("key").map(str::trim).unwrap_or("");
                     if server_url.is_empty() || device_key.is_empty() {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
+                        return Err(MangosteenError::invalid_input(
                             "用法：mgs mobile bark set https://bark.example.com --key <deviceKey> [--encrypt]",
                         ));
                     }
@@ -640,8 +618,7 @@ pub async fn execute_mobile_command(
                     )
                     .await?
                     else {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::NodeOffline,
+                        return Err(MangosteenError::node_offline(
                             "本机 Mangosteen Runtime 未运行",
                         ));
                     };
@@ -682,16 +659,10 @@ pub async fn execute_mobile_command(
                     }
                     Ok(0)
                 }
-                _ => Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    MOBILE_USAGE,
-                )),
+                _ => Err(MangosteenError::invalid_input(MOBILE_USAGE)),
             }
         }
 
-        _ => Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            MOBILE_USAGE,
-        )),
+        _ => Err(MangosteenError::invalid_input(MOBILE_USAGE)),
     }
 }

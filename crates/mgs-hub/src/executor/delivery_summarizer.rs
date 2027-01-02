@@ -3,6 +3,7 @@
 //!
 //! Mirrors `src/hub/executor/delivery_summarizer.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -80,7 +81,7 @@ impl DeliverySummarizer {
 
     pub fn track_summary_run(&self, token: Option<&str>, run_id: &str) {
         if let Some(tok) = token {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             st.run_ids.insert(tok.to_string(), run_id.to_string());
         }
     }
@@ -88,7 +89,7 @@ impl DeliverySummarizer {
     pub fn resolve_waiter(&self, token: Option<&str>, completion: SummaryCompletion) {
         let Some(tok) = token else { return };
         let tx = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             st.waiters.remove(tok)
         };
         if let Some(tx) = tx {
@@ -212,7 +213,7 @@ impl DeliverySummarizer {
             && let Some(ref fp) = fingerprint
         {
             let cached = {
-                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.state.lock_or_recover();
                 st.cache.get(&cache_key).cloned()
             };
             if let Some(c) = cached
@@ -257,7 +258,7 @@ impl DeliverySummarizer {
         let token = make_run_id();
         let (waiter_tx, waiter_rx) = oneshot::channel::<SummaryCompletion>();
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             st.waiters.insert(token.clone(), waiter_tx);
         }
 
@@ -295,7 +296,7 @@ impl DeliverySummarizer {
         let run_id = match start_outcome {
             Ok(Ok(rid)) => {
                 {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.lock_or_recover();
                     st.run_ids.insert(token.clone(), rid.clone());
                 }
                 self.deps.supervisor.remove_pending_start(&task_key);
@@ -307,7 +308,7 @@ impl DeliverySummarizer {
             Err(_) => {
                 summary_signal.cancel();
                 let failed_run_id = {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.lock_or_recover();
                     st.waiters.remove(&token);
                     st.run_ids.remove(&token)
                 };
@@ -323,7 +324,7 @@ impl DeliverySummarizer {
             }
             Ok(Err(_)) => {
                 let failed_run_id = {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.lock_or_recover();
                     st.waiters.remove(&token);
                     st.run_ids.remove(&token)
                 };
@@ -363,7 +364,7 @@ impl DeliverySummarizer {
             };
 
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             st.waiters.remove(&token);
             st.run_ids.remove(&token);
         }
@@ -396,7 +397,7 @@ impl DeliverySummarizer {
         };
 
         if let Some(ref fp) = fingerprint {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock_or_recover();
             st.cache_order.retain(|k| k != &cache_key);
             st.cache.insert(
                 cache_key.clone(),

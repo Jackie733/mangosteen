@@ -3,6 +3,7 @@
 //!
 //! Mirrors `src/core/task_worktree.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use mgs_git::{
     CaptureWorkingTreeOptions, CheckoutMainBranchInput, MergeTreeConflictOptions, SnapshotOptions,
@@ -23,9 +24,9 @@ use mgs_git::{
 };
 use mgs_protocol::{
     AgentAction, BranchRefSource, CascadeSyncItemResult, CascadeSyncStatus, CommitInfo,
-    MangosteenError, MangosteenErrorCode, MangosteenResult, ProjectMetadata,
-    ProjectShellPreference, RunStatus, TaskBranchMode, TaskDiffStats, TaskRewindAffectedFile,
-    TaskState, TaskStatus, TaskWorktreeSetupStatus, TaskWorktreeState,
+    MangosteenError, MangosteenResult, ProjectMetadata, ProjectShellPreference, RunStatus,
+    TaskBranchMode, TaskDiffStats, TaskRewindAffectedFile, TaskState, TaskStatus,
+    TaskWorktreeSetupStatus, TaskWorktreeState,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -355,12 +356,7 @@ pub struct SyncTaskWorktreeResult {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn now_millis_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis_i64;
 
 fn is_hex_sha(value: &str) -> bool {
     let len = value.len();
@@ -863,12 +859,10 @@ async fn initialize_worktree(
     project_meta: Option<&ProjectMetadata>,
     setup_opts: &SetupTaskWorktreeOptions,
 ) -> MangosteenResult<TaskWorktreeState> {
-    let wt_path_str = base_state.path.as_deref().ok_or_else(|| {
-        MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务没有活跃的 Worktree 沙箱",
-        )
-    })?;
+    let wt_path_str = base_state
+        .path
+        .as_deref()
+        .ok_or_else(|| MangosteenError::not_found("当前任务没有活跃的 Worktree 沙箱"))?;
     let wt_path = Path::new(wt_path_str);
     let copied_files = copy_git_ignored_configs_async(base, wt_path, project_meta).await;
 
@@ -926,6 +920,18 @@ async fn initialize_worktree(
     Ok(wt_state)
 }
 
+fn active_worktree_path(wt: &TaskWorktreeState) -> Option<&str> {
+    wt.enabled
+        .then_some(wt.path.as_deref())
+        .flatten()
+        .filter(|p| Path::new(p).exists())
+}
+
+fn require_active_worktree_path(wt: &TaskWorktreeState) -> MangosteenResult<&str> {
+    active_worktree_path(wt)
+        .ok_or_else(|| MangosteenError::not_found("当前任务没有活跃的 Worktree 沙箱"))
+}
+
 /// Runs config copying and worktree setup script(s) for an already-mounted task worktree
 /// under its worktree write lock, persisting `setupStatus`, `setupError`, and `copiedFiles`.
 pub async fn setup_task_worktree(
@@ -936,18 +942,7 @@ pub async fn setup_task_worktree(
     assert_task_id(task_id)?;
     let base = canonical_root(project_root)?;
     let state = read_task_state(&base, task_id)?;
-    let Some(ref wt_path) = state.worktree.path else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务没有活跃的 Worktree 沙箱",
-        ));
-    };
-    if !state.worktree.enabled || !Path::new(wt_path).exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务没有活跃的 Worktree 沙箱",
-        ));
-    }
+    let wt_path = require_active_worktree_path(&state.worktree)?;
     let code_root = canonical_root(Path::new(wt_path))?;
     let base_clone = base.clone();
     let tid = task_id.to_string();
@@ -1040,10 +1035,9 @@ async fn resolve_strict_base_ref_for_spawn(
         if opts.branch_source == Some(BranchRefSource::Remote) {
             let full_ref = format!("refs/remotes/{safe_remote}/{safe_branch}");
             let Some(oid) = rev_parse_commit(base, &full_ref).await else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NotFound,
-                    format!("未找到远端分支 {safe_remote}/{safe_branch}"),
-                ));
+                return Err(MangosteenError::not_found(format!(
+                    "未找到远端分支 {safe_remote}/{safe_branch}"
+                )));
             };
             return Ok(Some(ResolvedStrictBaseRef {
                 branch_name: safe_branch,
@@ -1054,10 +1048,9 @@ async fn resolve_strict_base_ref_for_spawn(
         if opts.branch_source == Some(BranchRefSource::Local) {
             let full_ref = format!("refs/heads/{safe_branch}");
             let Some(oid) = rev_parse_commit(base, &full_ref).await else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NotFound,
-                    format!("未找到本地分支 {safe_branch}"),
-                ));
+                return Err(MangosteenError::not_found(format!(
+                    "未找到本地分支 {safe_branch}"
+                )));
             };
             return Ok(Some(ResolvedStrictBaseRef {
                 branch_name: safe_branch,
@@ -1082,10 +1075,9 @@ async fn resolve_strict_base_ref_for_spawn(
                 oid: remote_oid,
             }));
         }
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            format!("未找到指定的基线分支 {safe_branch}"),
-        ));
+        return Err(MangosteenError::not_found(format!(
+            "未找到指定的基线分支 {safe_branch}"
+        )));
     }
 
     // 3. Implicit default: prefer main checkout's current branch, then configured/default branch, then HEAD.
@@ -1217,10 +1209,7 @@ pub async fn create_task_worktree(
     let wt_path = project_worktree_dir_in_hub(&hub_dir, &base, task_id)?;
     if let Some(parent) = wt_path.parent() {
         fs::create_dir_all(parent).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建 Worktree 父目录失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("创建 Worktree 父目录失败: {err}"))
         })?;
     }
     let canonical_wt_path = match (wt_path.parent(), wt_path.file_name()) {
@@ -1262,9 +1251,7 @@ pub async fn create_task_worktree(
                     if mode == TaskBranchMode::Attach {
                         let target_branch_raw = opts_inner.branch.as_deref().unwrap_or("").trim();
                         if target_branch_raw.is_empty() {
-                            return Err(MangosteenError::new(
-                                MangosteenErrorCode::InvalidInput,
-                                "续写已有分支模式必须指定目标分支名",
+                            return Err(MangosteenError::invalid_input("续写已有分支模式必须指定目标分支名",
                             ));
                         }
                         let target_branch = validate_git_branch_name(target_branch_raw)?;
@@ -1283,16 +1270,12 @@ pub async fn create_task_worktree(
                                 && w.path != canonical_wt_str
                         }) {
                             if occupant.is_main {
-                                return Err(MangosteenError::new(
-                                    MangosteenErrorCode::Conflict,
-                                    format!(
+                                return Err(MangosteenError::conflict(format!(
                                         "分支 {target_branch} 当前正在项目主目录中检出，无法同时在独立 Worktree 挂载；建议改用「主目录直跑」或「新建 Worktree」模式"
                                     ),
                                 ));
                             }
-                            return Err(MangosteenError::new(
-                                MangosteenErrorCode::Conflict,
-                                format!(
+                            return Err(MangosteenError::conflict(format!(
                                     "分支 {target_branch} 已被其他 Worktree（{}）占用，无法重复挂载；可前往对应任务继续或使用「新建 Worktree」派生子分支",
                                     occupant.path
                                 ),
@@ -1305,9 +1288,7 @@ pub async fn create_task_worktree(
 
                         if source == BranchRefSource::Remote {
                             if local_tip.is_some() {
-                                return Err(MangosteenError::new(
-                                    MangosteenErrorCode::RevisionConflict,
-                                    format!(
+                                return Err(MangosteenError::revision_conflict(format!(
                                         "本地已存在同名分支 {target_branch}，无法直接从 {safe_remote_inner}/{target_branch} 创建同名续写分支；请选择本地分支续写，或使用「新建 Worktree」"
                                     ),
                                 ));
@@ -1315,9 +1296,7 @@ pub async fn create_task_worktree(
                             let remote_ref =
                                 format!("refs/remotes/{safe_remote_inner}/{target_branch}");
                             if rev_parse_commit(&base_inner, &remote_ref).await.is_none() {
-                                return Err(MangosteenError::new(
-                                    MangosteenErrorCode::NotFound,
-                                    format!("未找到远端分支 {safe_remote_inner}/{target_branch}"),
+                                return Err(MangosteenError::not_found(format!("未找到远端分支 {safe_remote_inner}/{target_branch}"),
                                 ));
                             }
                             prepare_target_worktree_dir(&base_inner, &wt_path_inner).await;
@@ -1338,9 +1317,7 @@ pub async fn create_task_worktree(
                             )
                             .await
                             .map_err(|e| {
-                                MangosteenError::new(
-                                    MangosteenErrorCode::ExecutionFailed,
-                                    format!("挂载远端分支 {target_branch} 失败: {e}"),
+                                MangosteenError::execution_failed(format!("挂载远端分支 {target_branch} 失败: {e}"),
                                 )
                             })?;
                             if add_res.code != 0 {
@@ -1355,9 +1332,7 @@ pub async fn create_task_worktree(
                                         format!("exit {}", add_res.code)
                                     }
                                 };
-                                return Err(MangosteenError::new(
-                                    MangosteenErrorCode::ExecutionFailed,
-                                    format!(
+                                return Err(MangosteenError::execution_failed(format!(
                                         "挂载远端分支 {target_branch} 失败: {}",
                                         sanitize_output(&raw, 600).text
                                     ),
@@ -1365,9 +1340,7 @@ pub async fn create_task_worktree(
                             }
                         } else {
                             if local_tip.is_none() {
-                                return Err(MangosteenError::new(
-                                    MangosteenErrorCode::NotFound,
-                                    format!("本地分支 {target_branch} 不存在，无法续写"),
+                                return Err(MangosteenError::not_found(format!("本地分支 {target_branch} 不存在，无法续写"),
                                 ));
                             }
                             prepare_target_worktree_dir(&base_inner, &wt_path_inner).await;
@@ -1380,9 +1353,7 @@ pub async fn create_task_worktree(
                             )
                             .await
                             .map_err(|e| {
-                                MangosteenError::new(
-                                    MangosteenErrorCode::ExecutionFailed,
-                                    format!("挂载已有分支 {target_branch} 失败: {e}"),
+                                MangosteenError::execution_failed(format!("挂载已有分支 {target_branch} 失败: {e}"),
                                 )
                             })?;
                             if add_res.code != 0 {
@@ -1397,9 +1368,7 @@ pub async fn create_task_worktree(
                                         format!("exit {}", add_res.code)
                                     }
                                 };
-                                return Err(MangosteenError::new(
-                                    MangosteenErrorCode::ExecutionFailed,
-                                    format!(
+                                return Err(MangosteenError::execution_failed(format!(
                                         "挂载已有分支 {target_branch} 失败: {}",
                                         sanitize_output(&raw, 600).text
                                     ),
@@ -1561,9 +1530,7 @@ pub async fn create_task_worktree(
                         .await
                     }
                     .map_err(|e| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            format!("创建 Worktree 失败: {e}"),
+                        MangosteenError::execution_failed(format!("创建 Worktree 失败: {e}"),
                         )
                     })?;
 
@@ -1579,9 +1546,7 @@ pub async fn create_task_worktree(
                                 format!("exit {}", add_res.code)
                             }
                         };
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            format!("创建 Worktree 失败: {}", sanitize_output(&raw, 600).text),
+                        return Err(MangosteenError::execution_failed(format!("创建 Worktree 失败: {}", sanitize_output(&raw, 600).text),
                         ));
                     }
 
@@ -1752,10 +1717,7 @@ pub fn ensure_task_worktree_mounted<'a>(
                     |_lease| async move {
                         let latest = read_task_state(&base_clone, &tid)?;
                         if latest.worktree.path != expected_path {
-                            return Err(MangosteenError::new(
-                                MangosteenErrorCode::Conflict,
-                                "任务工作树已变更",
-                            ));
+                            return Err(MangosteenError::conflict("任务工作树已变更"));
                         }
                         let ready = if latest.worktree.setup_status
                             == Some(TaskWorktreeSetupStatus::Pending)
@@ -1794,15 +1756,14 @@ pub fn ensure_task_worktree_mounted<'a>(
         }
 
         if state.status == TaskStatus::Closed {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidTransition,
+            return Err(MangosteenError::invalid_transition(
                 "任务已关闭，请先重新打开后再挂载 Worktree",
             ));
         }
 
         let mount_key = format!("{}::{task_id}", base.display());
         let (tx_opt, mut rx) = {
-            let mut guard = in_flight_mounts().lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = in_flight_mounts().lock_or_recover();
             if let Some(existing) = guard.get(&mount_key) {
                 (None, existing.clone())
             } else {
@@ -1868,10 +1829,7 @@ pub fn ensure_task_worktree_mounted<'a>(
 
             let shared = Arc::new(result.clone());
             let _ = tx.send(Some(shared));
-            in_flight_mounts()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&mount_key);
+            in_flight_mounts().lock_or_recover().remove(&mount_key);
             return result;
         }
 
@@ -2452,10 +2410,7 @@ async fn list_task_overlap_files_fast(project_root: &Path, task_id: &str) -> Vec
     );
     let state_sig = hex::encode(Sha256::digest(sig_input.as_bytes()))[..24].to_string();
 
-    if let Some(cached) = overlap_files_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&cache_key)
+    if let Some(cached) = overlap_files_cache().lock_or_recover().get(&cache_key)
         && cached.signature == state_sig
     {
         return cached.files.clone();
@@ -2510,16 +2465,13 @@ async fn list_task_overlap_files_fast(project_root: &Path, task_id: &str) -> Vec
 
     let mut files: Vec<String> = touched.into_iter().collect();
     files.sort();
-    overlap_files_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .set(
-            cache_key,
-            OverlapFilesCacheEntry {
-                signature: state_sig,
-                files: files.clone(),
-            },
-        );
+    overlap_files_cache().lock_or_recover().set(
+        cache_key,
+        OverlapFilesCacheEntry {
+            signature: state_sig,
+            files: files.clone(),
+        },
+    );
     files
 }
 
@@ -2685,20 +2637,13 @@ pub async fn commit_task_wip_checkpoint(
         });
     }
     let state = read_task_state(&base, task_id)?;
-    let Some(ref wt_path) = state.worktree.path else {
+    let Some(wt_path) = active_worktree_path(&state.worktree) else {
         return Ok(CommitTaskWipCheckpointResult {
             committed: false,
             commit_hash: None,
             error: None,
         });
     };
-    if !state.worktree.enabled || !Path::new(wt_path).exists() {
-        return Ok(CommitTaskWipCheckpointResult {
-            committed: false,
-            commit_hash: None,
-            error: None,
-        });
-    }
     let wt = canonical_root(Path::new(wt_path))?;
     let label_owned = if label.is_empty() {
         "turn".to_string()
@@ -2814,10 +2759,9 @@ pub async fn commit_task_wip_checkpoint(
                         } else {
                             format!("：{clean_detail}")
                         };
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            format!("提交工作区改动失败，已保留 Worktree 以防止改动丢失{suffix}"),
-                        ));
+                        return Err(MangosteenError::execution_failed(format!(
+                            "提交工作区改动失败，已保留 Worktree 以防止改动丢失{suffix}"
+                        )));
                     }
                     Ok(CommitTaskWipCheckpointResult {
                         committed: false,
@@ -2852,12 +2796,9 @@ pub fn list_task_wip_checkpoints(
         return Ok(Vec::new());
     }
     let state = read_task_state(&base, task_id)?;
-    let Some(ref wt_path) = state.worktree.path else {
+    let Some(wt_path) = active_worktree_path(&state.worktree) else {
         return Ok(Vec::new());
     };
-    if !state.worktree.enabled || !Path::new(wt_path).exists() {
-        return Ok(Vec::new());
-    }
     let wt = canonical_root(Path::new(wt_path))?;
     let mut items_by_hash: HashMap<String, CommitInfo> = HashMap::new();
 
@@ -2966,29 +2907,14 @@ pub async fn rollback_task_to_wip_checkpoint(
 ) -> MangosteenResult<RollbackTaskWipResult> {
     let base = canonical_root(project_root)?;
     if is_general_workspace(&base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码项目，不支持 Worktree 回滚操作",
         ));
     }
     let state = read_task_state(&base, task_id)?;
-    let Some(ref wt_path) = state.worktree.path else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务没有活跃的 Worktree 沙箱",
-        ));
-    };
-    if !state.worktree.enabled || !Path::new(wt_path).exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务没有活跃的 Worktree 沙箱",
-        ));
-    }
+    let wt_path = require_active_worktree_path(&state.worktree)?;
     if !is_hex_sha(target_commit) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "无效的检查点 Commit SHA",
-        ));
+        return Err(MangosteenError::invalid_input("无效的检查点 Commit SHA"));
     }
     let wt = canonical_root(Path::new(wt_path))?;
 
@@ -3061,25 +2987,17 @@ pub async fn rollback_task_to_wip_checkpoint(
                 Some(&env),
             )
             .await
-            .map_err(|e| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("回滚检查点失败: {e}"),
-                )
-            })?;
+            .map_err(|e| MangosteenError::execution_failed(format!("回滚检查点失败: {e}")))?;
             if reset_res.code != 0 {
                 let detail = reset_res.stderr_lossy().trim().to_string();
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!(
-                        "回滚检查点失败: {}",
-                        if detail.is_empty() {
-                            format!("git reset exited {}", reset_res.code)
-                        } else {
-                            detail
-                        }
-                    ),
-                ));
+                return Err(MangosteenError::execution_failed(format!(
+                    "回滚检查点失败: {}",
+                    if detail.is_empty() {
+                        format!("git reset exited {}", reset_res.code)
+                    } else {
+                        detail
+                    }
+                )));
             }
             let clean_res = exec_git(
                 &wt,
@@ -3089,25 +3007,17 @@ pub async fn rollback_task_to_wip_checkpoint(
                 Some(&env),
             )
             .await
-            .map_err(|e| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("回滚检查点失败: {e}"),
-                )
-            })?;
+            .map_err(|e| MangosteenError::execution_failed(format!("回滚检查点失败: {e}")))?;
             if clean_res.code != 0 {
                 let detail = clean_res.stderr_lossy().trim().to_string();
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!(
-                        "回滚检查点失败: {}",
-                        if detail.is_empty() {
-                            format!("git clean exited {}", clean_res.code)
-                        } else {
-                            detail
-                        }
-                    ),
-                ));
+                return Err(MangosteenError::execution_failed(format!(
+                    "回滚检查点失败: {}",
+                    if detail.is_empty() {
+                        format!("git clean exited {}", clean_res.code)
+                    } else {
+                        detail
+                    }
+                )));
             }
 
             let head = rev_parse_commit(&wt, "HEAD")
@@ -3182,10 +3092,9 @@ async fn pin_worktree_snapshot_ref_async(
     if let Err(msg) = attempt
         && strict
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("固定快照备份失败，已中止回退以防止数据丢失: {msg}"),
-        ));
+        return Err(MangosteenError::execution_failed(format!(
+            "固定快照备份失败，已中止回退以防止数据丢失: {msg}"
+        )));
     }
     Ok(())
 }
@@ -3357,12 +3266,9 @@ pub async fn capture_task_run_checkpoint(
         return Ok(empty);
     }
     let state = read_task_state(&base, task_id)?;
-    let Some(ref wt_path) = state.worktree.path else {
+    let Some(wt_path) = active_worktree_path(&state.worktree) else {
         return Ok(empty);
     };
-    if !state.worktree.enabled || !Path::new(wt_path).exists() {
-        return Ok(empty);
-    }
     let wt = canonical_root(Path::new(wt_path))?;
     if !is_git_repo_dir_async(&wt).await {
         return Ok(empty);
@@ -3496,8 +3402,7 @@ pub async fn capture_task_review_snapshot(
         || after.as_ref().map(|a| a.fingerprint.as_str()) != fingerprint.as_deref()
         || snap.as_ref().map(|s| s.fingerprint.as_str()) != fingerprint.as_deref()
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::Conflict,
+        return Err(MangosteenError::conflict(
             "捕获期间代码有变化，请等待工作区稳定后重新审查",
         ));
     }
@@ -3664,12 +3569,9 @@ pub async fn preview_task_worktree_diff_against_commit(
         return Ok(empty);
     }
     let state = read_task_state(&base, task_id)?;
-    let Some(ref wt_path) = state.worktree.path else {
+    let Some(wt_path) = active_worktree_path(&state.worktree) else {
         return Ok(empty);
     };
-    if !state.worktree.enabled || !Path::new(wt_path).exists() {
-        return Ok(empty);
-    }
     let wt = canonical_root(Path::new(wt_path))?;
     let target_owned = target_commit.to_string();
     let wt_lock = wt.clone();
@@ -3821,24 +3723,12 @@ pub async fn capture_worktree_durable_backup(
 ) -> MangosteenResult<WorktreeDurableBackup> {
     let base = canonical_root(project_root)?;
     if is_general_workspace(&base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码项目，不支持 Worktree 备份",
         ));
     }
     let state = read_task_state(&base, task_id)?;
-    let Some(ref wt_path) = state.worktree.path else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务没有活跃的 Worktree 沙箱",
-        ));
-    };
-    if !state.worktree.enabled || !Path::new(wt_path).exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务没有活跃的 Worktree 沙箱",
-        ));
-    }
+    let wt_path = require_active_worktree_path(&state.worktree)?;
     let wt = canonical_root(Path::new(wt_path))?;
     let tid = task_id.to_string();
     let tag_owned = backup_ref_tag.to_string();
@@ -3861,8 +3751,7 @@ pub async fn capture_worktree_durable_backup(
             .flatten();
             let cur_head = git_run(&wt, &["rev-parse", "HEAD"]).unwrap_or_default();
             if !is_hex_sha(&cur_head) {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
+                return Err(MangosteenError::execution_failed(
                     "无法读取当前 Worktree HEAD，已中止回退以防止数据丢失",
                 ));
             }
@@ -3876,8 +3765,7 @@ pub async fn capture_worktree_durable_backup(
             )
             .await?;
             if !is_hex_sha(&snapshot_commit) {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
+                return Err(MangosteenError::execution_failed(
                     "生成回退前工作区快照失败，已中止回退",
                 ));
             }
@@ -3887,8 +3775,7 @@ pub async fn capture_worktree_durable_backup(
                     .any(|e| !is_excluded_git_path(&e.path, &[]))
             });
             if has_non_excluded_dirty && snapshot_commit == cur_head {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
+                return Err(MangosteenError::execution_failed(
                     "未能可靠快照当前未提交改动，已中止回退以防止数据丢失",
                 ));
             }
@@ -3898,8 +3785,7 @@ pub async fn capture_worktree_durable_backup(
                 Ok(r) if r.code == 0
             );
             if !verify_ok {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
+                return Err(MangosteenError::execution_failed(
                     "回退前快照对象校验失败，已中止回退",
                 ));
             }
@@ -3944,20 +3830,13 @@ pub async fn inspect_worktree_state_fingerprint(
         });
     }
     let state = read_task_state(&base, task_id)?;
-    let Some(ref wt_path) = state.worktree.path else {
+    let Some(wt_path) = active_worktree_path(&state.worktree) else {
         return Ok(WorktreeStateFingerprint {
             head: None,
             code_tree_hash: None,
             index_tree_oid: None,
         });
     };
-    if !state.worktree.enabled || !Path::new(wt_path).exists() {
-        return Ok(WorktreeStateFingerprint {
-            head: None,
-            code_tree_hash: None,
-            index_tree_oid: None,
-        });
-    }
     let wt = canonical_root(Path::new(wt_path))?;
     let wt_lock = wt.clone();
     with_code_root_lock(
@@ -4003,29 +3882,14 @@ pub async fn restore_task_worktree_to_checkpoint(
 ) -> MangosteenResult<RestoredWorktreeCheckpoint> {
     let base = canonical_root(project_root)?;
     if is_general_workspace(&base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码项目，不支持 Worktree 回退操作",
         ));
     }
     let state = read_task_state(&base, task_id)?;
-    let Some(ref wt_path) = state.worktree.path else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务没有活跃的 Worktree 沙箱",
-        ));
-    };
-    if !state.worktree.enabled || !Path::new(wt_path).exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务没有活跃的 Worktree 沙箱",
-        ));
-    }
+    let wt_path = require_active_worktree_path(&state.worktree)?;
     if !is_hex_sha(&opts.git_commit) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "无效的检查点 Commit SHA",
-        ));
+        return Err(MangosteenError::invalid_input("无效的检查点 Commit SHA"));
     }
     let wt = canonical_root(Path::new(wt_path))?;
     let base_clone = base.clone();
@@ -4046,8 +3910,7 @@ pub async fn restore_task_worktree_to_checkpoint(
                 Ok(r) if r.code == 0
             );
             if !verify_ok {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NotFound,
+                return Err(MangosteenError::not_found(
                     "目标检查点对应的 Git 快照已不存在，无法恢复代码",
                 ));
             }
@@ -4061,10 +3924,7 @@ pub async fn restore_task_worktree_to_checkpoint(
                     let res = exec_git(&wt_ref, &str_args, 30_000, None, Some(&env_ref))
                         .await
                         .map_err(|e| {
-                            MangosteenError::new(
-                                MangosteenErrorCode::ExecutionFailed,
-                                format!("恢复检查点失败: {e}"),
-                            )
+                            MangosteenError::execution_failed(format!("恢复检查点失败: {e}"))
                         })?;
                     if res.code != 0 {
                         let detail = format_exec_error(&res.stderr_lossy(), &res.stdout_lossy());
@@ -4077,10 +3937,9 @@ pub async fn restore_task_worktree_to_checkpoint(
                         } else {
                             detail
                         };
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            format!("恢复检查点失败: {msg}"),
-                        ));
+                        return Err(MangosteenError::execution_failed(format!(
+                            "恢复检查点失败: {msg}"
+                        )));
                     }
                     Ok(())
                 }
@@ -4513,10 +4372,7 @@ pub async fn recycle_idle_clean_worktrees(
             )
             .await?;
             if res.cleaned {
-                recycled_c
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(tid);
+                recycled_c.lock_or_recover().push(tid);
             }
             Ok(())
         });
@@ -4528,7 +4384,7 @@ pub async fn recycle_idle_clean_worktrees(
         };
     }
 
-    let out = recycled.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let out = recycled.lock_or_recover().clone();
     Ok(out)
 }
 
@@ -4704,19 +4560,14 @@ pub async fn cascade_fast_forward_clean_worktrees(
                         Some(&reset_env),
                     )
                     .await
-                    .map_err(|e| {
-                        MangosteenError::new(MangosteenErrorCode::ExecutionFailed, e.to_string())
-                    })?;
+                    .map_err(|e| MangosteenError::execution_failed(e.to_string()))?;
                     if reset_res.code != 0 {
                         let detail = reset_res.stderr_lossy().trim().to_string();
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            if detail.is_empty() {
-                                format!("git reset exited {}", reset_res.code)
-                            } else {
-                                detail
-                            },
-                        ));
+                        return Err(MangosteenError::execution_failed(if detail.is_empty() {
+                            format!("git reset exited {}", reset_res.code)
+                        } else {
+                            detail
+                        }));
                     }
                     Ok((true, 0u64))
                 },
@@ -4776,24 +4627,12 @@ pub async fn sync_task_worktree_with_main(
 ) -> MangosteenResult<SyncTaskWorktreeResult> {
     let base = canonical_root(project_root)?;
     if is_general_workspace(&base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码项目，不支持基线同步操作",
         ));
     }
     let state = read_task_state(&base, task_id)?;
-    let Some(ref wt_path) = state.worktree.path else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务没有活跃的 Worktree 沙箱",
-        ));
-    };
-    if !state.worktree.enabled || !Path::new(wt_path).exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务没有活跃的 Worktree 沙箱",
-        ));
-    }
+    let wt_path = require_active_worktree_path(&state.worktree)?;
     let wt = canonical_root(Path::new(wt_path))?;
     let branch_mode = resolve_task_branch_mode(&state.worktree);
     let declared_base_branch = state
@@ -4813,13 +4652,10 @@ pub async fn sync_task_worktree_with_main(
     )
     .await
     else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            match declared_base_branch {
-                Some(b) => format!("未找到任务声明的基线分支 {b}，无法同步"),
-                None => "无法解析主仓库基线提交，无法同步".to_string(),
-            },
-        ));
+        return Err(MangosteenError::not_found(match declared_base_branch {
+            Some(b) => format!("未找到任务声明的基线分支 {b}，无法同步"),
+            None => "无法解析主仓库基线提交，无法同步".to_string(),
+        }));
     };
 
     let base_c = base.clone();
@@ -4849,16 +4685,12 @@ pub async fn sync_task_worktree_with_main(
                     let reset_res = exec_git(&wt, &["reset", "--hard", &main_head], 30_000, None, None)
                         .await
                         .map_err(|e| {
-                            MangosteenError::new(
-                                MangosteenErrorCode::ExecutionFailed,
-                                format!("同步 {target_label} 失败：{e}"),
+                            MangosteenError::execution_failed(format!("同步 {target_label} 失败：{e}"),
                             )
                         })?;
                     if reset_res.code != 0 {
                         let detail = reset_res.stderr_lossy().trim().to_string();
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            format!(
+                        return Err(MangosteenError::execution_failed(format!(
                                 "同步 {target_label} 失败：{}",
                                 if detail.is_empty() {
                                     format!("git reset exited {}", reset_res.code)
@@ -4966,9 +4798,7 @@ pub async fn sync_task_worktree_with_main(
                 )
                 .await
                 .map_err(|e| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        format!("同步 {target_label} 失败：{e}"),
+                    MangosteenError::execution_failed(format!("同步 {target_label} 失败：{e}"),
                     )
                 })?;
 
@@ -5005,9 +4835,7 @@ pub async fn sync_task_worktree_with_main(
                         .chars()
                         .take(240)
                         .collect();
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        if collapsed.is_empty() {
+                    return Err(MangosteenError::execution_failed(if collapsed.is_empty() {
                             format!("同步 {target_label} 失败")
                         } else {
                             format!("同步 {target_label} 失败：{collapsed}")
@@ -5072,21 +4900,16 @@ pub async fn apply_snapshot_tree_to_worktree(
 ) -> MangosteenResult<()> {
     let oid = snapshot_tree_oid.trim();
     if oid.is_empty() || !is_hex_sha(oid) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "无效的工作区快照 Tree OID",
-        ));
+        return Err(MangosteenError::invalid_input("无效的工作区快照 Tree OID"));
     }
     if !new_wt_path.exists() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
+        return Err(MangosteenError::not_found(
             "目标 Worktree 目录不存在或不是有效的 Git 工作区",
         ));
     }
     let wt = canonical_root(new_wt_path)?;
     if !is_git_repo_dir_async(&wt).await {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
+        return Err(MangosteenError::not_found(
             "目标 Worktree 目录不存在或不是有效的 Git 工作区",
         ));
     }
@@ -5104,8 +4927,7 @@ pub async fn apply_snapshot_tree_to_worktree(
                 Ok(r) if r.code == 0
             );
             if !verify_ok {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NotFound,
+                return Err(MangosteenError::not_found(
                     "工作区快照对象不存在，无法应用未提交改动",
                 ));
             }
@@ -5119,10 +4941,7 @@ pub async fn apply_snapshot_tree_to_worktree(
             )
             .await
             .map_err(|e| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("应用未提交改动到新 Worktree 失败: {e}"),
-                )
+                MangosteenError::execution_failed(format!("应用未提交改动到新 Worktree 失败: {e}"))
             })?;
             if read_tree_res.code != 0 {
                 let raw =
@@ -5132,21 +4951,15 @@ pub async fn apply_snapshot_tree_to_worktree(
                 } else {
                     raw
                 };
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!(
-                        "应用未提交改动到新 Worktree 失败: {}",
-                        sanitize_output(&detail, 400).text
-                    ),
-                ));
+                return Err(MangosteenError::execution_failed(format!(
+                    "应用未提交改动到新 Worktree 失败: {}",
+                    sanitize_output(&detail, 400).text
+                )));
             }
             let reset_res = exec_git(&wt, &["reset", "--mixed", "HEAD"], 30_000, None, Some(&env))
                 .await
                 .map_err(|e| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        format!("重置新 Worktree 暂存区失败: {e}"),
-                    )
+                    MangosteenError::execution_failed(format!("重置新 Worktree 暂存区失败: {e}"))
                 })?;
             if reset_res.code != 0 {
                 let raw = format_exec_error(&reset_res.stderr_lossy(), &reset_res.stdout_lossy());
@@ -5155,13 +4968,10 @@ pub async fn apply_snapshot_tree_to_worktree(
                 } else {
                     raw
                 };
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!(
-                        "重置新 Worktree 暂存区失败: {}",
-                        sanitize_output(&detail, 400).text
-                    ),
-                ));
+                return Err(MangosteenError::execution_failed(format!(
+                    "重置新 Worktree 暂存区失败: {}",
+                    sanitize_output(&detail, 400).text
+                )));
             }
             Ok(())
         },

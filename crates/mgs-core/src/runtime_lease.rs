@@ -2,6 +2,7 @@
 //!
 //! Mirrors `src/core/runtime_lease.ts`.
 
+use mgs_protocol::MutexExt;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{ErrorKind, Write};
@@ -302,10 +303,9 @@ pub fn read_runtime_lock_record(
         Ok(st) => st,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("读取 Runtime 锁元数据失败: {err}"),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "读取 Runtime 锁元数据失败: {err}"
+            )));
         }
     };
     if stat.file_type().is_symlink() || !stat.is_file() {
@@ -344,10 +344,7 @@ fn try_publish_lock_file(
     link_file: &(dyn Fn(&Path, &Path) -> std::io::Result<()> + Send + Sync),
 ) -> MangosteenResult<bool> {
     let mut payload = serde_json::to_string_pretty(record).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("序列化 Runtime 锁失败: {err}"),
-        )
+        MangosteenError::execution_failed(format!("序列化 Runtime 锁失败: {err}"))
     })?;
     payload.push('\n');
 
@@ -370,16 +367,10 @@ fn try_publish_lock_file(
 
     {
         let mut f = opts.open(&tmp_path).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建 Runtime 锁临时文件失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("创建 Runtime 锁临时文件失败: {err}"))
         })?;
         f.write_all(payload.as_bytes()).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("写入 Runtime 锁临时文件失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("写入 Runtime 锁临时文件失败: {err}"))
         })?;
         let _ = fchmod_best_effort(&f, 0o600);
     }
@@ -395,25 +386,22 @@ fn try_publish_lock_file(
             match fb.open(lock_path) {
                 Ok(mut f) => {
                     f.write_all(payload.as_bytes()).map_err(|werr| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            format!("写入 Runtime 锁文件失败: {werr}"),
-                        )
+                        MangosteenError::execution_failed(format!(
+                            "写入 Runtime 锁文件失败: {werr}"
+                        ))
                     })?;
                     let _ = fchmod_best_effort(&f, 0o600);
                     Ok(true)
                 }
                 Err(fb_err) if fb_err.kind() == ErrorKind::AlreadyExists => Ok(false),
-                Err(fb_err) => Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("创建 Runtime 锁文件失败: {fb_err}"),
-                )),
+                Err(fb_err) => Err(MangosteenError::execution_failed(format!(
+                    "创建 Runtime 锁文件失败: {fb_err}"
+                ))),
             }
         }
-        Err(err) => Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("发布 Runtime 锁文件失败: {err}"),
-        )),
+        Err(err) => Err(MangosteenError::execution_failed(format!(
+            "发布 Runtime 锁文件失败: {err}"
+        ))),
     }
 }
 
@@ -558,11 +546,7 @@ impl RuntimeLeaseHandle {
     }
 
     pub fn record(&self) -> RuntimeLockRecord {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record
-            .clone()
+        self.inner.lock_or_recover().record.clone()
     }
 
     fn is_still_owned_by_self(&self, nonce: &str) -> bool {
@@ -580,12 +564,11 @@ impl RuntimeLeaseHandle {
 
     pub fn update_port(&self, port: u16) -> MangosteenResult<()> {
         if !is_valid_port(port) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("无效的 Runtime 端口: {port}"),
-            ));
+            return Err(MangosteenError::invalid_input(format!(
+                "无效的 Runtime 端口: {port}"
+            )));
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock_or_recover();
         if guard.released {
             return Ok(());
         }
@@ -601,7 +584,7 @@ impl RuntimeLeaseHandle {
     }
 
     pub fn release(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock_or_recover();
         if guard.released {
             return;
         }
@@ -643,12 +626,8 @@ pub async fn acquire_runtime_lease(
             .map(Path::to_path_buf)
             .unwrap_or_else(resolve_hub_base_dir),
     );
-    create_dir_all_with_mode(&resolved_hub_dir, 0o700).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建 hubDir 目录失败: {err}"),
-        )
-    })?;
+    create_dir_all_with_mode(&resolved_hub_dir, 0o700)
+        .map_err(|err| MangosteenError::execution_failed(format!("创建 hubDir 目录失败: {err}")))?;
 
     let lock_path = runtime_lock_path(Some(&resolved_hub_dir));
     let current_pid = options.current_pid.unwrap_or_else(std::process::id);
@@ -672,10 +651,9 @@ pub async fn acquire_runtime_lease(
         None => None,
         Some(p) if is_valid_port(p) => Some(p),
         Some(p) => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                format!("无效的 Runtime 端口: {p}"),
-            ));
+            return Err(MangosteenError::invalid_input(format!(
+                "无效的 Runtime 端口: {p}"
+            )));
         }
     };
 
@@ -711,19 +689,16 @@ pub async fn acquire_runtime_lease(
             Err(_) => continue,
         };
         if pre_stat.file_type().is_symlink() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::SymlinkNotAllowed,
-                format!(
-                    "拒绝使用符号链接作为 Runtime 锁文件: {}",
-                    lock_path.display()
-                ),
-            ));
+            return Err(MangosteenError::symlink_not_allowed(format!(
+                "拒绝使用符号链接作为 Runtime 锁文件: {}",
+                lock_path.display()
+            )));
         }
         if !pre_stat.is_file() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidPath,
-                format!("Runtime 锁路径不是普通文件: {}", lock_path.display()),
-            ));
+            return Err(MangosteenError::invalid_path(format!(
+                "Runtime 锁路径不是普通文件: {}",
+                lock_path.display()
+            )));
         }
 
         let existing = read_json_strict::<Value>(&lock_path, RUNTIME_LOCK_MAX_BYTES)
@@ -822,24 +797,24 @@ pub fn read_runtime_id(hub_dir: Option<&Path>) -> MangosteenResult<Option<String
         Ok(st) => st,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::CorruptRecord,
-                format!("无法读取 Runtime 身份文件: {}", file.display()),
-            ));
+            return Err(MangosteenError::corrupt_record(format!(
+                "无法读取 Runtime 身份文件: {}",
+                file.display()
+            )));
         }
     };
     if stat.file_type().is_symlink() || !stat.is_file() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("拒绝读取非普通文件的 Runtime 身份记录: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "拒绝读取非普通文件的 Runtime 身份记录: {}",
+            file.display()
+        )));
     }
     let raw: Value = read_json_strict(&file, RUNTIME_ID_MAX_BYTES)?;
     let Some(obj) = raw.as_object() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("Runtime 身份文件损坏: {}", file.display()),
-        ));
+        return Err(MangosteenError::corrupt_record(format!(
+            "Runtime 身份文件损坏: {}",
+            file.display()
+        )));
     };
     let version_ok = obj.get("schemaVersion").and_then(Value::as_u64) == Some(1);
     let id = obj
@@ -848,10 +823,10 @@ pub fn read_runtime_id(hub_dir: Option<&Path>) -> MangosteenResult<Option<String
         .filter(|s| UUID_RE.is_match(s));
     match (version_ok, id) {
         (true, Some(valid_id)) => Ok(Some(valid_id.to_string())),
-        _ => Err(MangosteenError::new(
-            MangosteenErrorCode::CorruptRecord,
-            format!("Runtime 身份文件损坏: {}", file.display()),
-        )),
+        _ => Err(MangosteenError::corrupt_record(format!(
+            "Runtime 身份文件损坏: {}",
+            file.display()
+        ))),
     }
 }
 
@@ -866,12 +841,8 @@ pub fn ensure_runtime_id(hub_dir: Option<&Path>) -> MangosteenResult<String> {
             .map(Path::to_path_buf)
             .unwrap_or_else(resolve_hub_base_dir),
     );
-    create_dir_all_with_mode(&resolved_hub_dir, 0o700).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("创建 hubDir 目录失败: {err}"),
-        )
-    })?;
+    create_dir_all_with_mode(&resolved_hub_dir, 0o700)
+        .map_err(|err| MangosteenError::execution_failed(format!("创建 hubDir 目录失败: {err}")))?;
     let record = RuntimeIdentityRecord {
         schema_version: 1,
         runtime_id: Uuid::new_v4().to_string(),

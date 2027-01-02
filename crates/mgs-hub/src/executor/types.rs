@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -76,12 +76,7 @@ pub const IDLE_WORKTREE_SWEEP_MS: u64 = 15 * 60_000;
 pub const DELIVERY_SUMMARY_TIMEOUT_MS: u64 = 60_000;
 pub const DELIVERY_SUMMARY_CACHE_MAX: usize = 64;
 
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+pub use mgs_protocol::now_ms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

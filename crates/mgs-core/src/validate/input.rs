@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use mgs_protocol::{
     MAX_HANDOFF_BYTES, MAX_PLAN_BYTES, MAX_REASON_CHARS, MAX_TITLE_CHARS, MangosteenError,
-    MangosteenErrorCode, MangosteenResult,
+    MangosteenResult,
 };
 use regex::Regex;
 
@@ -473,16 +473,12 @@ pub fn sanitize_harness_session_title(raw: &str) -> Option<String> {
 pub fn normalize_title(title: &str) -> MangosteenResult<String> {
     let clean = WHITESPACE_RE.replace_all(title, " ").trim().to_string();
     if clean.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "任务标题不能为空",
-        ));
+        return Err(MangosteenError::invalid_input("任务标题不能为空"));
     }
     if clean.chars().count() > MAX_TITLE_CHARS || has_control_chars(&clean) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("任务标题无效或超过 {MAX_TITLE_CHARS} 字符"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "任务标题无效或超过 {MAX_TITLE_CHARS} 字符"
+        )));
     }
     Ok(clean)
 }
@@ -490,16 +486,12 @@ pub fn normalize_title(title: &str) -> MangosteenResult<String> {
 pub fn normalize_reason(reason: &str, label: &str) -> MangosteenResult<String> {
     let clean = reason.trim();
     if clean.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("{label}不能为空"),
-        ));
+        return Err(MangosteenError::invalid_input(format!("{label}不能为空")));
     }
     if clean.chars().count() > MAX_REASON_CHARS || has_control_chars(clean) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("{label}无效或超过 {MAX_REASON_CHARS} 字符"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "{label}无效或超过 {MAX_REASON_CHARS} 字符"
+        )));
     }
     Ok(clean.to_string())
 }
@@ -533,10 +525,10 @@ pub fn validate_markdown_content(
 ) -> MangosteenResult<&str> {
     let max_bytes = kind.max_bytes();
     if !is_safe_text_str(content, max_bytes, allow_empty) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("{}.md 内容无效或超出 {max_bytes} 字节上限", kind.as_str()),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "{}.md 内容无效或超出 {max_bytes} 字节上限",
+            kind.as_str()
+        )));
     }
     Ok(content)
 }

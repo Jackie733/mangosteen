@@ -4,6 +4,7 @@
 //!
 //! Mirrors `src/hub/executor/turn_queue.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -23,10 +24,9 @@ use mgs_core::fs::{
 };
 use mgs_core::task_engine::ClearProviderSessionsOptions;
 use mgs_protocol::{
-    AgentAction, MangosteenError, MangosteenErrorCode, MangosteenResult, ModelTarget,
-    ResolvedOutputLanguage, RunDispatchReason, SlashCommandKind, SteerMode, TaskChecksSnapshot,
-    TaskInteractionMode, TaskMessage, TaskMessageCheckpoint, TaskMessageRole, TaskStatus,
-    detect_language_from_text,
+    AgentAction, MangosteenError, MangosteenResult, ModelTarget, ResolvedOutputLanguage,
+    RunDispatchReason, SlashCommandKind, SteerMode, TaskChecksSnapshot, TaskInteractionMode,
+    TaskMessage, TaskMessageCheckpoint, TaskMessageRole, TaskStatus, detect_language_from_text,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -409,8 +409,7 @@ impl TurnDispatcher {
         let base = canonical_root(root)?;
         let state = read_task_state(&base, task_id)?;
         if state.status == TaskStatus::Closed {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidTransition,
+            return Err(MangosteenError::invalid_transition(
                 "任务已关闭，请先重新打开后再继续对话",
             ));
         }
@@ -418,10 +417,7 @@ impl TurnDispatcher {
         let parsed = parse_slash_command(&input.text);
         if parsed.command == Some(SlashCommandKind::Ask) {
             let Some(ref consult) = self.deps.consult_task else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Forbidden,
-                    "当前节点不支持 /ask 跨模型会诊",
-                ));
+                return Err(MangosteenError::forbidden("当前节点不支持 /ask 跨模型会诊"));
             };
             let res = consult(
                 base,
@@ -446,14 +442,12 @@ impl TurnDispatcher {
 
         let is_general = is_general_workspace(&base);
         if is_general && parsed.command == Some(SlashCommandKind::Check) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "通用会话未绑定代码项目，不支持 /check 命令",
             ));
         }
         if is_general && parsed.command == Some(SlashCommandKind::Review) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "通用会话未绑定代码仓库，不支持 /review 命令",
             ));
         }
@@ -468,8 +462,7 @@ impl TurnDispatcher {
         if self.deps.supervisor.is_exclusive_op_active(&base, task_id)
             || self.deps.supervisor.is_draining(&base, task_id)
         {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::Conflict,
+            return Err(MangosteenError::conflict(
                 "任务正在执行清理、回退或恢复操作，请稍后再发送",
             ));
         }
@@ -892,7 +885,7 @@ impl TurnDispatcher {
         };
         let key = make_task_key(&base, task_id);
         {
-            let mut st = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.drain_state.lock_or_recover();
             if st.draining_tasks.contains(&key) {
                 st.drain_again_tasks.insert(key);
                 return;
@@ -902,12 +895,12 @@ impl TurnDispatcher {
 
         loop {
             {
-                let mut st = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.drain_state.lock_or_recover();
                 st.drain_again_tasks.remove(&key);
             }
             self.drain_next_queued_turn_once(&base, task_id, &key).await;
             let should_repeat = {
-                let st = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.drain_state.lock_or_recover();
                 st.drain_again_tasks.contains(&key)
                     && !self.deps.supervisor.is_lead_busy(&base, task_id)
             };
@@ -916,7 +909,7 @@ impl TurnDispatcher {
             }
         }
 
-        let mut st = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.drain_state.lock_or_recover();
         st.drain_again_tasks.remove(&key);
         st.draining_tasks.remove(&key);
     }

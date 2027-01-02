@@ -2,9 +2,9 @@
 //!
 //! Mirrors `src/server/project_api/project_routes.ts`.
 
+use mgs_protocol::MutexExt;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
@@ -26,15 +26,17 @@ use mgs_hub::mcp_config::{
     upsert_project_mcp_server,
 };
 use mgs_protocol::{
-    BranchRefSource, MangosteenError, MangosteenErrorCode, MangosteenResult, McpScope,
-    McpServerUpsertInput, PROJECT_SHELL_PREFERENCES, PrivacyMode, ProjectChecksConfig,
-    ProjectGitHubConfig, ProjectShellPreference, normalize_output_language,
+    BranchRefSource, MangosteenError, MangosteenResult, McpScope, McpServerUpsertInput,
+    PROJECT_SHELL_PREFERENCES, PrivacyMode, ProjectChecksConfig, ProjectGitHubConfig,
+    ProjectShellPreference, normalize_output_language,
 };
 use regex::Regex;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::shared::{ProjectApiContext, ProjectApiRequestContext, json_response, parse_json_body};
+use super::shared::{
+    ProjectApiContext, ProjectApiRequestContext, json_response, ok_json, parse_json_body,
+};
 
 const OVERLAP_CACHE_TTL_MS: i64 = 2_500;
 
@@ -43,12 +45,7 @@ static PROJECT_MCP_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid project mcp regex")
 });
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 pub async fn handle_project_routes(
     method: &Method,
@@ -110,13 +107,12 @@ pub async fn handle_project_routes(
             "activeRuns": ctx.executor.list_active_runs(Some(base)),
             "pendingElicitations": ctx.executor.list_pending_elicitations(Some(base)),
         });
-        return Ok(Some(json_response(payload, StatusCode::OK)));
+        return Ok(Some(ok_json(payload)));
     }
 
     if *method == Method::POST && pathname == "/api/project/init" {
         if is_general_workspace(base) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "内置通用会话空间无需手动初始化",
             ));
         }
@@ -144,10 +140,7 @@ pub async fn handle_project_routes(
         )
         .await?;
         ctx.ensure_watcher(base);
-        ctx.broadcast(json!({
-            "type": "project.updated",
-            "root": base.to_string_lossy(),
-        }));
+        ctx.broadcast_project_updated(base);
         return Ok(Some(json_response(
             json!({ "project": project }),
             StatusCode::CREATED,
@@ -156,8 +149,7 @@ pub async fn handle_project_routes(
 
     if *method == Method::PATCH && pathname == "/api/project" {
         if is_general_workspace(base) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "内置通用会话空间不支持修改项目配置",
             ));
         }
@@ -195,16 +187,14 @@ pub async fn handle_project_routes(
                         trimmed.to_string(),
                     ))
                     .map_err(|_| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
-                            format!("不支持的项目 Shell 类型: {trimmed}"),
-                        )
+                        MangosteenError::invalid_input(format!(
+                            "不支持的项目 Shell 类型: {trimmed}"
+                        ))
                     })?;
                     if !PROJECT_SHELL_PREFERENCES.contains(&parsed) {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
-                            format!("不支持的项目 Shell 类型: {trimmed}"),
-                        ));
+                        return Err(MangosteenError::invalid_input(format!(
+                            "不支持的项目 Shell 类型: {trimmed}"
+                        )));
                     }
                     patch.shell = Some(Some(parsed));
                 }
@@ -212,10 +202,7 @@ pub async fn handle_project_routes(
             if let Some(v) = map.get("checks") {
                 let checks: ProjectChecksConfig =
                     serde_json::from_value(v.clone()).map_err(|e| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::InvalidInput,
-                            format!("无效的检查项配置: {e}"),
-                        )
+                        MangosteenError::invalid_input(format!("无效的检查项配置: {e}"))
                     })?;
                 patch.checks = Some(checks);
             }
@@ -225,10 +212,7 @@ pub async fn handle_project_routes(
                 } else {
                     let github: ProjectGitHubConfig =
                         serde_json::from_value(v.clone()).map_err(|e| {
-                            MangosteenError::new(
-                                MangosteenErrorCode::InvalidInput,
-                                format!("无效的 GitHub 配置: {e}"),
-                            )
+                            MangosteenError::invalid_input(format!("无效的 GitHub 配置: {e}"))
                         })?;
                     patch.github = Some(Some(github));
                 }
@@ -256,27 +240,18 @@ pub async fn handle_project_routes(
             }
         }
         let project = update_project_config(base, patch).await?;
-        ctx.broadcast(json!({
-            "type": "project.updated",
-            "root": base.to_string_lossy(),
-        }));
-        return Ok(Some(json_response(
-            json!({ "project": project }),
-            StatusCode::OK,
-        )));
+        ctx.broadcast_project_updated(base);
+        return Ok(Some(ok_json(json!({ "project": project }))));
     }
 
     if *method == Method::GET && pathname == "/api/skills" {
         let skills = discover_project_skills(base, None)?;
-        return Ok(Some(json_response(
-            json!({ "skills": skills }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "skills": skills }))));
     }
 
     if *method == Method::GET && pathname == "/api/project/branches" {
         let branches = list_project_branches(base, ListProjectBranchesOptions::default()).await?;
-        return Ok(Some(json_response(branches, StatusCode::OK)));
+        return Ok(Some(ok_json(branches)));
     }
 
     if *method == Method::POST && pathname == "/api/project/branches/fetch" {
@@ -286,11 +261,8 @@ pub async fn handle_project_routes(
             .and_then(Value::as_str)
             .unwrap_or("origin");
         let branches = fetch_project_branches(base, remote).await?;
-        ctx.broadcast(json!({
-            "type": "project.updated",
-            "root": base.to_string_lossy(),
-        }));
-        return Ok(Some(json_response(branches, StatusCode::OK)));
+        ctx.broadcast_project_updated(base);
+        return Ok(Some(ok_json(branches)));
     }
 
     if *method == Method::POST && pathname == "/api/project/branches/create" {
@@ -306,10 +278,7 @@ pub async fn handle_project_routes(
             .map(str::trim)
             .unwrap_or("");
         if new_branch.is_empty() || from_branch.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "请提供新分支名与起点分支",
-            ));
+            return Err(MangosteenError::invalid_input("请提供新分支名与起点分支"));
         }
         let from_source = match body.get("fromSource").and_then(Value::as_str) {
             Some("remote") => BranchRefSource::Remote,
@@ -329,10 +298,7 @@ pub async fn handle_project_routes(
             },
         )
         .await?;
-        ctx.broadcast(json!({
-            "type": "project.updated",
-            "root": base.to_string_lossy(),
-        }));
+        ctx.broadcast_project_updated(base);
         return Ok(Some(json_response(
             json!({
                 "branch": created.branch,
@@ -350,10 +316,7 @@ pub async fn handle_project_routes(
             .map(str::trim)
             .unwrap_or("");
         if branch.is_empty() {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "请提供要切换的目标分支名",
-            ));
+            return Err(MangosteenError::invalid_input("请提供要切换的目标分支名"));
         }
         let source = match body.get("source").and_then(Value::as_str) {
             Some("remote") => BranchRefSource::Remote,
@@ -381,59 +344,41 @@ pub async fn handle_project_routes(
             },
         )
         .await?;
-        ctx.broadcast(json!({
-            "type": "project.updated",
-            "root": base.to_string_lossy(),
-        }));
-        return Ok(Some(json_response(
-            json!({
-                "branch": switched.branch,
-                "head": switched.head,
-                "switched": switched.switched,
-                "branches": switched.branches,
-            }),
-            StatusCode::OK,
-        )));
+        ctx.broadcast_project_updated(base);
+        return Ok(Some(ok_json(json!({
+            "branch": switched.branch,
+            "head": switched.head,
+            "switched": switched.switched,
+            "branches": switched.branches,
+        }))));
     }
 
     if *method == Method::GET && pathname == "/api/worktrees/overlaps" {
         if is_general_workspace(base) {
-            return Ok(Some(json_response(
-                json!({ "overlaps": {} }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "overlaps": {} }))));
         }
         let now = now_ms();
         {
-            let guard = ctx.overlap_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = ctx.overlap_cache.lock_or_recover();
             if let Some((at, overlaps)) = guard.get(base)
                 && now - *at < OVERLAP_CACHE_TTL_MS
             {
-                return Ok(Some(json_response(
-                    json!({ "overlaps": overlaps }),
-                    StatusCode::OK,
-                )));
+                return Ok(Some(ok_json(json!({ "overlaps": overlaps }))));
             }
         }
         let overlaps =
             detect_worktree_file_overlaps(base, DetectWorktreeFileOverlapsOptions::default())
                 .await?;
         {
-            let mut guard = ctx.overlap_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = ctx.overlap_cache.lock_or_recover();
             guard.insert(base.to_path_buf(), (now, overlaps.clone()));
         }
-        return Ok(Some(json_response(
-            json!({ "overlaps": overlaps }),
-            StatusCode::OK,
-        )));
+        return Ok(Some(ok_json(json!({ "overlaps": overlaps }))));
     }
 
     if *method == Method::POST && pathname == "/api/worktrees/recycle" {
         if is_general_workspace(base) {
-            return Ok(Some(json_response(
-                json!({ "recycled": [] }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "recycled": [] }))));
         }
         let body = parse_json_body(raw_body)?;
         let active_ids = ctx.executor.get_active_task_ids_for_root(base);
@@ -474,20 +419,13 @@ pub async fn handle_project_routes(
             },
         )
         .await?;
-        ctx.broadcast(json!({
-            "type": "project.updated",
-            "root": base.to_string_lossy(),
-        }));
-        return Ok(Some(json_response(
-            json!({ "recycled": recycled }),
-            StatusCode::OK,
-        )));
+        ctx.broadcast_project_updated(base);
+        return Ok(Some(ok_json(json!({ "recycled": recycled }))));
     }
 
     if pathname == "/api/project/mcp" {
         if is_general_workspace(base) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "内置通用会话空间不支持项目级 MCP 配置，请在全局设置中配置",
             ));
         }
@@ -504,30 +442,21 @@ pub async fn handle_project_routes(
                 .iter()
                 .map(|s| sanitize_mcp_server(s, McpScope::Global))
                 .collect();
-            return Ok(Some(json_response(
-                json!({
-                    "ok": true,
-                    "servers": servers,
-                    "globalServers": global_servers,
-                }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({
+                "ok": true,
+                "servers": servers,
+                "globalServers": global_servers,
+            }))));
         }
         if *method == Method::POST {
             let body: McpServerUpsertInput = serde_json::from_value(parse_json_body(raw_body)?)
                 .map_err(|e| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("无效的 MCP Server 配置: {e}"),
-                    )
+                    MangosteenError::invalid_input(format!("无效的 MCP Server 配置: {e}"))
                 })?;
             let created = create_project_mcp_server(base, &body, Some(&ctx.hub_dir))?;
             ctx.executor
                 .evict_project_workers(base, Some("project_mcp_created"));
-            ctx.broadcast(json!({
-                "type": "project.updated",
-                "root": base.to_string_lossy(),
-            }));
+            ctx.broadcast_project_updated(base);
             let servers: Vec<_> = created
                 .servers
                 .iter()
@@ -541,34 +470,24 @@ pub async fn handle_project_routes(
         if *method == Method::PUT {
             let body: McpServerUpsertInput = serde_json::from_value(parse_json_body(raw_body)?)
                 .map_err(|e| {
-                    MangosteenError::new(
-                        MangosteenErrorCode::InvalidInput,
-                        format!("无效的 MCP Server 配置: {e}"),
-                    )
+                    MangosteenError::invalid_input(format!("无效的 MCP Server 配置: {e}"))
                 })?;
             let updated = upsert_project_mcp_server(base, &body, Some(&ctx.hub_dir))?;
             ctx.executor
                 .evict_project_workers(base, Some("project_mcp_updated"));
-            ctx.broadcast(json!({
-                "type": "project.updated",
-                "root": base.to_string_lossy(),
-            }));
+            ctx.broadcast_project_updated(base);
             let servers: Vec<_> = updated
                 .servers
                 .iter()
                 .map(|s| sanitize_mcp_server(s, McpScope::Project))
                 .collect();
-            return Ok(Some(json_response(
-                json!({ "ok": true, "servers": servers }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({ "ok": true, "servers": servers }))));
         }
     }
 
     if let Some(caps) = PROJECT_MCP_ITEM_RE.captures(pathname) {
         if is_general_workspace(base) {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
+            return Err(MangosteenError::invalid_input(
                 "内置通用会话空间不支持项目级 MCP 配置",
             ));
         }
@@ -577,31 +496,24 @@ pub async fn handle_project_routes(
         if *method == Method::DELETE && sub_action.is_none() {
             let res = delete_project_mcp_server(base, server_id, Some(&ctx.hub_dir))?;
             if !res.removed {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NotFound,
-                    format!("未找到项目级 MCP Server: {server_id}"),
-                ));
+                return Err(MangosteenError::not_found(format!(
+                    "未找到项目级 MCP Server: {server_id}"
+                )));
             }
             ctx.executor
                 .evict_project_workers(base, Some("project_mcp_deleted"));
-            ctx.broadcast(json!({
-                "type": "project.updated",
-                "root": base.to_string_lossy(),
-            }));
+            ctx.broadcast_project_updated(base);
             let servers: Vec<_> = res
                 .config
                 .servers
                 .iter()
                 .map(|s| sanitize_mcp_server(s, McpScope::Project))
                 .collect();
-            return Ok(Some(json_response(
-                json!({
-                    "ok": true,
-                    "removed": true,
-                    "servers": servers,
-                }),
-                StatusCode::OK,
-            )));
+            return Ok(Some(ok_json(json!({
+                "ok": true,
+                "removed": true,
+                "servers": servers,
+            }))));
         }
         if *method == Method::POST && sub_action == Some("test") {
             let project_cfg = read_project_mcp_config(base, Some(&ctx.hub_dir))?;
@@ -611,10 +523,9 @@ pub async fn handle_project_routes(
             } else {
                 let global_cfg = read_global_mcp_config(Some(&ctx.hub_dir))?;
                 let Some(s) = global_cfg.servers.into_iter().find(|s| s.id == server_id) else {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::NotFound,
-                        format!("未找到 MCP Server: {server_id}"),
-                    ));
+                    return Err(MangosteenError::not_found(format!(
+                        "未找到 MCP Server: {server_id}"
+                    )));
                 };
                 (s, McpScope::Global)
             };
@@ -628,7 +539,7 @@ pub async fn handle_project_routes(
                 },
             )
             .await;
-            return Ok(Some(json_response(result, StatusCode::OK)));
+            return Ok(Some(ok_json(result)));
         }
     }
 

@@ -3,11 +3,12 @@
 //!
 //! Mirrors `src/server/mobile/mobile_bark.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -70,12 +71,7 @@ pub struct BarkHttpResponse {
 pub type BarkFetchFuture = Pin<Box<dyn Future<Output = Result<BarkHttpResponse, String>> + Send>>;
 pub type BarkFetchFn = Arc<dyn Fn(String, Value) -> BarkFetchFuture + Send + Sync>;
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms;
 
 fn desensitized_copy(category: MobilePushCategory) -> (&'static str, &'static str, &'static str) {
     match category {
@@ -215,10 +211,7 @@ impl MobileBarkDispatcher {
         );
         let now = now_ms();
         if !skip_dedup {
-            let mut map = self
-                .last_sent_by_key
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut map = self.last_sent_by_key.lock_or_recover();
             if let Some(&prev) = map.get(&dedup_key)
                 && now - prev < DEDUP_WINDOW_MS
             {

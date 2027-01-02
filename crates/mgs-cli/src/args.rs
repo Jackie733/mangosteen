@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use mgs_core::shell::default_hub_port;
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 
 /// Parsed value of a CLI flag: either a bare boolean (`--json`) or a string (`--port 4318`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,17 +69,11 @@ pub fn resolve_foreground_serve_port(port_flag: Option<&FlagValue>) -> Mangostee
         Some(FlagValue::Str(raw)) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("无效端口号: {raw}"),
-                ));
+                return Err(MangosteenError::invalid_input(format!("无效端口号: {raw}")));
             }
-            trimmed.parse::<u16>().map_err(|_| {
-                MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("无效端口号: {raw}"),
-                )
-            })
+            trimmed
+                .parse::<u16>()
+                .map_err(|_| MangosteenError::invalid_input(format!("无效端口号: {raw}")))
         }
     }
 }

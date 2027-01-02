@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use mgs_core::validate::{as_safe_int, is_safe_text};
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
+use mgs_protocol::{MangosteenError, MangosteenResult};
 use regex::Regex;
 use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
@@ -230,8 +230,7 @@ fn require_data(ok: bool) -> MangosteenResult<()> {
     if ok {
         Ok(())
     } else {
-        Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
+        Err(MangosteenError::execution_failed(
             "Gitee 返回的数据不完整或格式有误",
         ))
     }
@@ -250,12 +249,9 @@ fn page_count(
         return Ok(expected);
     };
     require_data(!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))?;
-    let value: usize = raw.parse().map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            "Gitee 返回的数据不完整或格式有误",
-        )
-    })?;
+    let value: usize = raw
+        .parse()
+        .map_err(|_| MangosteenError::execution_failed("Gitee 返回的数据不完整或格式有误"))?;
     require_data(value <= (mgs_core::validate::MAX_SAFE_INT as usize))?;
     require_data(expected.is_none() || expected == Some(value))?;
     Ok(Some(value))
@@ -276,12 +272,8 @@ fn parse_deadline(value: Option<&Value>) -> MangosteenResult<Option<i64>> {
 
     // Validate calendar date (rejects invalid dates like 2026-02-30).
     let date_prefix = &s[..10];
-    let parsed_date = NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d").map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            "Gitee 返回的数据不完整或格式有误",
-        )
-    })?;
+    let parsed_date = NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d")
+        .map_err(|_| MangosteenError::execution_failed("Gitee 返回的数据不完整或格式有误"))?;
     require_data(parsed_date.format("%Y-%m-%d").to_string() == date_prefix)?;
 
     // Date-only deadlines last through the specified day in China (+08:00), independent of Hub TZ.
@@ -290,12 +282,8 @@ fn parse_deadline(value: Option<&Value>) -> MangosteenResult<Option<i64>> {
     } else {
         s.to_string()
     };
-    let parsed = DateTime::parse_from_rfc3339(&rfc3339).map_err(|_| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            "Gitee 返回的数据不完整或格式有误",
-        )
-    })?;
+    let parsed = DateTime::parse_from_rfc3339(&rfc3339)
+        .map_err(|_| MangosteenError::execution_failed("Gitee 返回的数据不完整或格式有误"))?;
     Ok(Some(parsed.timestamp_millis()))
 }
 
@@ -401,10 +389,7 @@ fn collect_issue(
         None | Some(Value::Null) => 0,
         Some(v) => {
             let p = as_safe_int(v).ok_or_else(|| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    "Gitee 返回的数据不完整或格式有误",
-                )
+                MangosteenError::execution_failed("Gitee 返回的数据不完整或格式有误")
             })?;
             require_data(p >= 0 && (p as usize) < PRIORITIES.len())?;
             p as usize
@@ -413,8 +398,7 @@ fn collect_issue(
 
     let key = format!("{repo}#{number}");
     if snapshot.contains_key(&key) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
+        return Err(MangosteenError::execution_failed(
             "Gitee 分页结果重复，请重新查询",
         ));
     }
@@ -598,22 +582,15 @@ pub async fn query_gitee(
         AutomationAction::Digest { repos } => (true, repos),
         AutomationAction::Changes { repos } => (false, repos),
         AutomationAction::Ask { .. } => {
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::InvalidInput,
-                "未知的自动化操作",
-            ));
+            return Err(MangosteenError::invalid_input("未知的自动化操作"));
         }
     };
 
     if token.trim().is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            "请提供 Gitee 私人令牌",
-        ));
+        return Err(MangosteenError::invalid_input("请提供 Gitee 私人令牌"));
     }
     if repos.is_empty() || !repos.iter().all(|r| is_gitee_repo(r)) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "请填写有效的 Gitee 仓库路径（owner/repo）",
         ));
     }
@@ -628,10 +605,7 @@ pub async fn query_gitee(
         let cancel = cancel.clone();
         async move {
             if cancel.is_cancelled() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    "Gitee 查询超时或已取消",
-                ));
+                return Err(MangosteenError::execution_failed("Gitee 查询超时或已取消"));
             }
             let req = GiteeHttpRequest {
                 url: format!("https://gitee.com/api/v5/{path}"),
@@ -641,17 +615,13 @@ pub async fn query_gitee(
             };
             let resp = tokio::select! {
                 _ = cancel.cancelled() => {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        "Gitee 查询超时或已取消",
+                    return Err(MangosteenError::execution_failed("Gitee 查询超时或已取消",
                     ));
                 }
                 res = client.send(req) => {
                     res.map_err(|_| {
                         // Fetch errors and response bodies can contain credentials. Never persist them.
-                        MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            if cancel.is_cancelled() {
+                        MangosteenError::execution_failed(if cancel.is_cancelled() {
                                 "Gitee 查询超时或已取消"
                             } else {
                                 "无法连接 Gitee，请检查网络"
@@ -669,21 +639,18 @@ pub async fn query_gitee(
                 } else {
                     "请检查令牌、仓库路径和访问权限"
                 };
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("Gitee 查询失败（HTTP {}），{hint}", resp.status),
-                ));
+                return Err(MangosteenError::execution_failed(format!(
+                    "Gitee 查询失败（HTTP {}），{hint}",
+                    resp.status
+                )));
             }
 
             let data: Value = serde_json::from_slice(&resp.body).map_err(|_| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    if cancel.is_cancelled() {
-                        "Gitee 查询超时或已取消"
-                    } else {
-                        "无法读取 Gitee 返回的数据"
-                    },
-                )
+                MangosteenError::execution_failed(if cancel.is_cancelled() {
+                    "Gitee 查询超时或已取消"
+                } else {
+                    "无法读取 Gitee 返回的数据"
+                })
             })?;
             Ok((data, resp.headers))
         }
@@ -711,8 +678,7 @@ pub async fn query_gitee(
             let mut pages: Option<usize> = None;
             for page in 1usize.. {
                 if page > 100 {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
+                    return Err(MangosteenError::execution_failed(
                         "Gitee 返回的事项过多，请缩小查询范围",
                     ));
                 }

@@ -3,13 +3,13 @@
 //!
 //! Mirrors `src/core/task_delivery.ts`.
 
+use mgs_protocol::MutexExt;
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mgs_git::{
     CaptureWorkingTreeOptions, MergeIntoUncheckedOutBranchOptions, MergeTreeConflictOptions,
@@ -213,12 +213,7 @@ pub struct SyncTaskPrStatusResult {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn now_millis_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use mgs_protocol::now_ms as now_millis_i64;
 
 fn lock_owner(kind: &str, task_id: &str) -> CodeRootLockOwner {
     CodeRootLockOwner {
@@ -350,8 +345,7 @@ async fn squash_worktree_for_delivery(
         move |_lease| async move {
             let wt = wt_buf.as_path();
             let Some(cur_head) = rev_parse_commit(wt, "HEAD").await else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
+                return Err(MangosteenError::execution_failed(
                     "无法读取当前 Worktree HEAD",
                 ));
             };
@@ -372,27 +366,20 @@ async fn squash_worktree_for_delivery(
             if let Some(ref exp_ref) = expected_head_ref
                 && initial_head_ref != *exp_ref
             {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
-                    format!(
-                        "Worktree 当前检出分支与任务分支 {} 不一致，已中止压缩提交以防改写无关分支",
-                        expected_branch.unwrap_or("")
-                    ),
-                ));
+                return Err(MangosteenError::conflict(format!(
+                    "Worktree 当前检出分支与任务分支 {} 不一致，已中止压缩提交以防改写无关分支",
+                    expected_branch.unwrap_or("")
+                )));
             }
-            let pinned_target_ref: Option<String> = expected_head_ref.or_else(|| {
-                (!initial_head_ref.is_empty()).then_some(initial_head_ref)
-            });
+            let pinned_target_ref: Option<String> = expected_head_ref
+                .or_else(|| (!initial_head_ref.is_empty()).then_some(initial_head_ref));
             if let Some(ref pinned) = pinned_target_ref {
                 let ref_tip = rev_parse_commit(wt, pinned).await;
                 if ref_tip.as_deref() != Some(cur_head.as_str()) {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::RevisionConflict,
-                        format!(
-                            "目标分支 {} 引用与当前 HEAD 不一致，请重试",
-                            expected_branch.unwrap_or(pinned.as_str())
-                        ),
-                    ));
+                    return Err(MangosteenError::revision_conflict(format!(
+                        "目标分支 {} 引用与当前 HEAD 不一致，请重试",
+                        expected_branch.unwrap_or(pinned.as_str())
+                    )));
                 }
             }
 
@@ -540,8 +527,7 @@ async fn squash_worktree_for_delivery(
                         _ => String::new(),
                     };
                     if !is_full_oid(&tree_oid) {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
+                        return Err(MangosteenError::execution_failed(
                             "创建压缩交付提交失败：无法解析当前提交树",
                         ));
                     }
@@ -553,7 +539,9 @@ async fn squash_worktree_for_delivery(
                     )
                     .await
                     {
-                        Ok(r) if r.code == 0 => r.stdout_lossy().trim().eq_ignore_ascii_case("true"),
+                        Ok(r) if r.code == 0 => {
+                            r.stdout_lossy().trim().eq_ignore_ascii_case("true")
+                        }
                         _ => false,
                     };
 
@@ -578,10 +566,7 @@ async fn squash_worktree_for_delivery(
                     )
                     .await
                     .map_err(|e| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            format!("创建压缩交付提交失败：{e}"),
-                        )
+                        MangosteenError::execution_failed(format!("创建压缩交付提交失败：{e}"))
                     })?;
                     if synth_res.code != 0 {
                         let raw_err = {
@@ -593,19 +578,15 @@ async fn squash_worktree_for_delivery(
                             }
                         };
                         let detail = sanitize_output(&raw_err, 400).text;
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
-                            if detail.is_empty() {
-                                "创建压缩交付提交失败".to_string()
-                            } else {
-                                format!("创建压缩交付提交失败：{detail}")
-                            },
-                        ));
+                        return Err(MangosteenError::execution_failed(if detail.is_empty() {
+                            "创建压缩交付提交失败".to_string()
+                        } else {
+                            format!("创建压缩交付提交失败：{detail}")
+                        }));
                     }
                     let synth_oid = synth_res.stdout_lossy().trim().to_string();
                     if !is_full_oid(&synth_oid) {
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::ExecutionFailed,
+                        return Err(MangosteenError::execution_failed(
                             "创建压缩交付提交失败：返回了无效的提交哈希",
                         ));
                     }
@@ -619,13 +600,10 @@ async fn squash_worktree_for_delivery(
                                 _ => String::new(),
                             };
                         if cur_head_ref != *pinned {
-                            return Err(MangosteenError::new(
-                                MangosteenErrorCode::RevisionConflict,
-                                format!(
-                                    "Worktree 分支在提交期间已切换（预期 {}），已中止以防改写无关分支",
-                                    expected_branch.unwrap_or(pinned.as_str())
-                                ),
-                            ));
+                            return Err(MangosteenError::revision_conflict(format!(
+                                "Worktree 分支在提交期间已切换（预期 {}），已中止以防改写无关分支",
+                                expected_branch.unwrap_or(pinned.as_str())
+                            )));
                         }
                     }
 
@@ -633,7 +611,14 @@ async fn squash_worktree_for_delivery(
                     let update_res = if let Some(ref pinned) = pinned_target_ref {
                         exec_git(
                             wt,
-                            &["update-ref", "-m", &reflog_msg, pinned, &synth_oid, &cur_head],
+                            &[
+                                "update-ref",
+                                "-m",
+                                &reflog_msg,
+                                pinned,
+                                &synth_oid,
+                                &cur_head,
+                            ],
                             15_000,
                             None,
                             Some(&commit_env),
@@ -658,10 +643,9 @@ async fn squash_worktree_for_delivery(
                         .await
                     };
                     let update_res = update_res.map_err(|e| {
-                        MangosteenError::new(
-                            MangosteenErrorCode::RevisionConflict,
-                            format!("分支 HEAD 在提交期间发生变化，已中止以防覆盖并发改动：{e}"),
-                        )
+                        MangosteenError::revision_conflict(format!(
+                            "分支 HEAD 在提交期间发生变化，已中止以防覆盖并发改动：{e}"
+                        ))
                     })?;
                     if update_res.code != 0 {
                         let raw_err = {
@@ -673,16 +657,13 @@ async fn squash_worktree_for_delivery(
                             }
                         };
                         let detail = sanitize_output(&raw_err, 400).text;
-                        return Err(MangosteenError::new(
-                            MangosteenErrorCode::RevisionConflict,
-                            if detail.is_empty() {
-                                "分支 HEAD 在提交期间发生变化，已中止以防覆盖并发改动".to_string()
-                            } else {
-                                format!(
-                                    "分支 HEAD 在提交期间发生变化，已中止以防覆盖并发改动：{detail}"
-                                )
-                            },
-                        ));
+                        return Err(MangosteenError::revision_conflict(if detail.is_empty() {
+                            "分支 HEAD 在提交期间发生变化，已中止以防覆盖并发改动".to_string()
+                        } else {
+                            format!(
+                                "分支 HEAD 在提交期间发生变化，已中止以防覆盖并发改动：{detail}"
+                            )
+                        }));
                     }
                     return Ok(synth_oid);
                 }
@@ -690,21 +671,16 @@ async fn squash_worktree_for_delivery(
 
             // 2) Otherwise (manual non-WIP commits exist before the latest merge), only squash trailing
             //    contiguous `wip(taskId):` checkpoints after the latest merge commit, preserving manual history.
-            let latest_merge = match exec_git_default(
-                wt,
-                &["rev-list", "--merges", "-n", "1", &range],
-            )
-            .await
-            {
-                Ok(r) if r.code == 0 => r.stdout_lossy().trim().to_string(),
-                _ => String::new(),
-            };
+            let latest_merge =
+                match exec_git_default(wt, &["rev-list", "--merges", "-n", "1", &range]).await {
+                    Ok(r) if r.code == 0 => r.stdout_lossy().trim().to_string(),
+                    _ => String::new(),
+                };
             if latest_merge.is_empty() || latest_merge == cur_head {
                 return Ok(cur_head);
             }
             let after_range = format!("{latest_merge}..{cur_head}");
-            if let Ok(after_res) =
-                exec_git_default(wt, &["log", "--format=%s", &after_range]).await
+            if let Ok(after_res) = exec_git_default(wt, &["log", "--format=%s", &after_range]).await
                 && after_res.code == 0
             {
                 let subjects: Vec<String> = after_res
@@ -763,24 +739,18 @@ async fn merge_into_checked_out_dir(
             Ok(r) => r,
             Err(err) => {
                 let _ = exec_git_default(dir, &["merge", "--abort"]).await;
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!(
-                        "合入 {target_branch} 执行异常或超时，已尝试中止合并：{}",
-                        sanitize_output(&err.to_string(), 500).text
-                    ),
-                ));
+                return Err(MangosteenError::execution_failed(format!(
+                    "合入 {target_branch} 执行异常或超时，已尝试中止合并：{}",
+                    sanitize_output(&err.to_string(), 500).text
+                )));
             }
         },
         Err(err) => {
             let _ = exec_git_default(dir, &["merge", "--abort"]).await;
-            return Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!(
-                    "合入 {target_branch} 执行异常或超时，已尝试中止合并：{}",
-                    sanitize_output(&err.to_string(), 500).text
-                ),
-            ));
+            return Err(MangosteenError::execution_failed(format!(
+                "合入 {target_branch} 执行异常或超时，已尝试中止合并：{}",
+                sanitize_output(&err.to_string(), 500).text
+            )));
         }
     };
 
@@ -802,13 +772,10 @@ async fn merge_into_checked_out_dir(
         } else {
             format!("建议先同步 {target_branch} 后重试")
         };
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::Conflict,
-            format!(
-                "合入 {target_branch} 遇到冲突，已自动中止合并。{hint}：{}",
-                sanitize_output(&detail, 500).text
-            ),
-        ));
+        return Err(MangosteenError::conflict(format!(
+            "合入 {target_branch} 遇到冲突，已自动中止合并。{hint}：{}",
+            sanitize_output(&detail, 500).text
+        )));
     }
 
     let landed_commit = rev_parse_commit(dir, "HEAD").await;
@@ -821,13 +788,10 @@ async fn merge_into_checked_out_dir(
                 .as_deref()
                 .map(short_hash)
                 .unwrap_or_else(|| "unknown".to_string());
-            Err(MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!(
-                    "合入 {target_branch} 后未能验证提交 {} 已落地（HEAD={head_short}），已中止清理以防改动丢失",
-                    short_hash(task_head_oid)
-                ),
-            ))
+            Err(MangosteenError::execution_failed(format!(
+                "合入 {target_branch} 后未能验证提交 {} 已落地（HEAD={head_short}），已中止清理以防改动丢失",
+                short_hash(task_head_oid)
+            )))
         }
     }
 }
@@ -845,8 +809,7 @@ pub async fn merge_task_to_main(
 ) -> MangosteenResult<MergeTaskToMainResult> {
     let base = canonical_root(project_root)?;
     if is_general_workspace(&base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码项目，不支持合入分支操作",
         ));
     }
@@ -867,14 +830,12 @@ pub async fn merge_task_to_main(
         state.worktree.path.as_deref(),
         state.worktree.branch.clone(),
     ) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "当前任务没有可合入的独立 Worktree 沙箱",
         ));
     };
     if !state.worktree.enabled || !Path::new(wt_path_str).exists() || branch.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "当前任务没有可合入的独立 Worktree 沙箱",
         ));
     }
@@ -895,8 +856,7 @@ pub async fn merge_task_to_main(
 
     let main_snap = observe_git_snapshot(&base, SnapshotOptions::default()).await?;
     if main_snap.is_none() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "项目根目录不是有效的 Git 仓库",
         ));
     }
@@ -911,8 +871,7 @@ pub async fn merge_task_to_main(
     )
     .await?;
     if is_owned && initial_inspection.ahead_commits == 0 && !initial_inspection.dirty {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "当前沙箱相对目标分支没有代码改动可合入",
         ));
     }
@@ -938,9 +897,7 @@ pub async fn merge_task_to_main(
             let locked_main_snap =
                 observe_git_snapshot(&base_for_lock, SnapshotOptions::default()).await?;
             let Some(locked_main_snap) = locked_main_snap else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    "项目根目录不是有效的 Git 仓库",
+                return Err(MangosteenError::invalid_input("项目根目录不是有效的 Git 仓库",
                 ));
             };
 
@@ -971,9 +928,7 @@ pub async fn merge_task_to_main(
             let target_branch = validate_git_branch_name(&raw_target)?;
 
             if target_branch == branch_for_lock {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!(
+                return Err(MangosteenError::invalid_input(format!(
                         "目标分支与当前任务分支相同（{branch_for_lock}），请使用「整理提交 / 推送」或选择其他目标分支"
                     ),
                 ));
@@ -1002,9 +957,7 @@ pub async fn merge_task_to_main(
             } else if target_remote_tip.is_some() {
                 target_remote_ref
             } else {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::NotFound,
-                    format!("未找到目标分支 {target_branch}"),
+                return Err(MangosteenError::not_found(format!("未找到目标分支 {target_branch}"),
                 ));
             };
 
@@ -1030,9 +983,7 @@ pub async fn merge_task_to_main(
                 && is_ancestor_commit(&base_for_lock, &preflight_right_ref, &target_ref_for_diff)
                     .await
             {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("当前分支相对 {target_branch} 没有新的代码改动可合入"),
+                return Err(MangosteenError::invalid_input(format!("当前分支相对 {target_branch} 没有新的代码改动可合入"),
                 ));
             }
 
@@ -1045,9 +996,7 @@ pub async fn merge_task_to_main(
                 });
 
             if target_wt.as_ref().is_some_and(|w| w.is_main) && locked_main_snap.dirty {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
-                    format!(
+                return Err(MangosteenError::conflict(format!(
                         "主仓库当前正检出 {target_branch} 且存在未提交改动，请先清理或暂存主仓库后再合入"
                     ),
                 ));
@@ -1070,9 +1019,7 @@ pub async fn merge_task_to_main(
                         .as_ref()
                         .is_some_and(|ids| ids.contains(&occ.id))
                 {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::Conflict,
-                        format!(
+                    return Err(MangosteenError::conflict(format!(
                             "目标分支 {target_branch} 正在被运行中的任务「{}」使用，请等待其完成后再合入",
                             occ.title
                         ),
@@ -1084,9 +1031,7 @@ pub async fn merge_task_to_main(
                         Some(occ) => format!("任务「{}」", occ.title),
                         None => tw.path.clone(),
                     };
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::Conflict,
-                        format!(
+                    return Err(MangosteenError::conflict(format!(
                             "目标分支 {target_branch} 所在工作区（{who}）存在未提交改动，请先清理后再合入"
                         ),
                     ));
@@ -1120,9 +1065,7 @@ pub async fn merge_task_to_main(
                 } else {
                     String::new()
                 };
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::Conflict,
-                    format!(
+                return Err(MangosteenError::conflict(format!(
                         "合入 {target_branch} 存在冲突{file_hint}，未改写当前任务分支。建议先同步 {target_branch} 并在对话中让 Agent 解决冲突。"
                     ),
                 ));
@@ -1142,9 +1085,7 @@ pub async fn merge_task_to_main(
                 .await?;
                 let post_wip_dirty = observe_git_dirty_status(&wt_for_lock).await?;
                 if post_wip_dirty.as_ref().is_some_and(|d| d.dirty) {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::ExecutionFailed,
-                        "工作区仍存在未提交改动，已中止合入以防止数据丢失",
+                    return Err(MangosteenError::execution_failed("工作区仍存在未提交改动，已中止合入以防止数据丢失",
                     ));
                 }
                 wt_inspection = inspect_task_worktree(
@@ -1162,9 +1103,7 @@ pub async fn merge_task_to_main(
                 && is_ancestor_commit(&base_for_lock, &task_head_before_squash, &target_ref_for_diff)
                     .await
             {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("当前分支相对 {target_branch} 没有新的代码改动可合入"),
+                return Err(MangosteenError::invalid_input(format!("当前分支相对 {target_branch} 没有新的代码改动可合入"),
                 ));
             }
 
@@ -1290,10 +1229,9 @@ pub async fn merge_task_to_main(
         let push_res: MangosteenResult<()> = async {
             let remote_url = get_git_remote_url(&base, &remote_name).await?;
             if remote_url.is_none() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("未配置远程仓库 {remote_name}，无法执行推送"),
-                ));
+                return Err(MangosteenError::invalid_input(format!(
+                    "未配置远程仓库 {remote_name}，无法执行推送"
+                )));
             }
             let base_p = base.clone();
             let tb_p = target_branch.clone();
@@ -1379,8 +1317,7 @@ pub async fn commit_task_attached_branch(
 ) -> MangosteenResult<CommitTaskAttachedBranchResult> {
     let base = canonical_root(project_root)?;
     if is_general_workspace(&base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码项目，不支持分支提交操作",
         ));
     }
@@ -1389,14 +1326,12 @@ pub async fn commit_task_attached_branch(
         state.worktree.path.as_deref(),
         state.worktree.branch.clone(),
     ) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "当前任务没有活跃的 Worktree 沙箱",
         ));
     };
     if !state.worktree.enabled || !Path::new(wt_path_str).exists() || branch.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "当前任务没有活跃的 Worktree 沙箱",
         ));
     }
@@ -1449,14 +1384,12 @@ pub async fn commit_task_attached_branch(
     )
     .await?;
     if inspection.dirty {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
+        return Err(MangosteenError::execution_failed(
             "工作区仍存在未提交改动，已保留 Worktree 以防止改动丢失",
         ));
     }
     if inspection.ahead_commits == 0 {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "当前分支工作区没有新的改动可整理提交",
         ));
     }
@@ -1480,20 +1413,17 @@ pub async fn commit_task_attached_branch(
     );
     let post_dirty = post_dirty?;
     if post_dirty.as_ref().is_some_and(|d| d.dirty) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
+        return Err(MangosteenError::execution_failed(
             "整理提交后工作区仍存在未提交改动，已保留 Worktree 以防止改动丢失",
         ));
     }
     if branch_ref_tip.as_deref() != Some(head_hash.as_str()) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("目标分支 {branch} 未包含已整理提交，已中止释放 Worktree"),
-        ));
+        return Err(MangosteenError::execution_failed(format!(
+            "目标分支 {branch} 未包含已整理提交，已中止释放 Worktree"
+        )));
     }
     if state.worktree.base_head.as_deref() == Some(head_hash.as_str()) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
+        return Err(MangosteenError::execution_failed(
             "未能生成新的交付提交，已保留 Worktree 以防止改动丢失",
         ));
     }
@@ -1522,10 +1452,9 @@ pub async fn commit_task_attached_branch(
         let push_res: MangosteenResult<()> = async {
             let remote_url = get_git_remote_url(&base, &remote_name).await?;
             if remote_url.is_none() {
-                return Err(MangosteenError::new(
-                    MangosteenErrorCode::InvalidInput,
-                    format!("未配置远程仓库 {remote_name}，无法执行推送"),
-                ));
+                return Err(MangosteenError::invalid_input(format!(
+                    "未配置远程仓库 {remote_name}，无法执行推送"
+                )));
             }
             let wt_p = wt.clone();
             let br_p = branch.clone();
@@ -1614,21 +1543,18 @@ pub async fn push_task_delivery_to_remote(
 ) -> MangosteenResult<PushTaskDeliveryResult> {
     let base = canonical_root(project_root)?;
     if is_general_workspace(&base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码项目，不支持推送操作",
         ));
     }
     let state = read_task_state(&base, task_id)?;
     let Some(existing) = state.delivery.clone() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "仅已本地合入或已提交分支的任务支持推送到远端",
         ));
     };
     let Some(target_branch) = existing.target_branch.clone().filter(|s| !s.is_empty()) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "仅已本地合入或已提交分支的任务支持推送到远端",
         ));
     };
@@ -1636,8 +1562,7 @@ pub async fn push_task_delivery_to_remote(
         existing.mode,
         TaskDeliveryMode::LocalMerge | TaskDeliveryMode::BranchCommit
     ) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "仅已本地合入或已提交分支的任务支持推送到远端",
         ));
     }
@@ -1650,8 +1575,7 @@ pub async fn push_task_delivery_to_remote(
         && let Some(ref actual_hash) = existing.commit_hash
         && actual_hash != expected_hash
     {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::RevisionConflict,
+        return Err(MangosteenError::revision_conflict(
             "该推送操作对应的交付提交已过期，请重新打开交付状态后再操作",
         ));
     }
@@ -1666,10 +1590,9 @@ pub async fn push_task_delivery_to_remote(
     let remote_name = validate_git_remote_name(remote_raw)?;
     let remote_url = get_git_remote_url(&base, &remote_name).await?;
     if remote_url.is_none() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("未配置远程仓库 {remote_name}，无法执行推送"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "未配置远程仓库 {remote_name}，无法执行推送"
+        )));
     }
 
     // Validate that the confirmed delivery commit is still the exact branch tip for branch_commit
@@ -1686,9 +1609,7 @@ pub async fn push_task_delivery_to_remote(
             move |_lease| async move {
                 let branch_ref = format!("refs/heads/{tb_pre}");
                 let Some(branch_tip) = rev_parse_commit(&base_pre, &branch_ref).await else {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::NotFound,
-                        format!("本地分支 {tb_pre} 不存在，无法推送"),
+                    return Err(MangosteenError::not_found(format!("本地分支 {tb_pre} 不存在，无法推送"),
                     ));
                 };
                 if existing_pre.mode == TaskDeliveryMode::BranchCommit
@@ -1699,9 +1620,7 @@ pub async fn push_task_delivery_to_remote(
                         .short_hash
                         .clone()
                         .unwrap_or_else(|| short_hash(commit_hash));
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::RevisionConflict,
-                        format!(
+                    return Err(MangosteenError::revision_conflict(format!(
                             "分支 {tb_pre} 已包含后续新提交（当前交付为 {short}），已拒绝直接推送以防发布未整理 WIP；请先重新交付提交后再推送"
                         ),
                     ));
@@ -1713,9 +1632,7 @@ pub async fn push_task_delivery_to_remote(
                         .short_hash
                         .clone()
                         .unwrap_or_else(|| short_hash(commit_hash));
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::RevisionConflict,
-                        format!("目标分支 {tb_pre} 已不再包含原交付提交 {short}，已中止推送"),
+                    return Err(MangosteenError::revision_conflict(format!("目标分支 {tb_pre} 已不再包含原交付提交 {short}，已中止推送"),
                     ));
                 }
                 Ok(())
@@ -1810,8 +1727,7 @@ pub async fn create_task_pr(
     let base = canonical_root(project_root)?;
     let project_meta = read_project_meta(&base)?;
     if is_general_workspace_meta(Some(&project_meta)) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码项目，不支持创建 PR 操作",
         ));
     }
@@ -1820,14 +1736,12 @@ pub async fn create_task_pr(
         state.worktree.path.as_deref(),
         state.worktree.branch.clone(),
     ) else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "当前任务没有活跃的 Worktree 沙箱",
         ));
     };
     if !state.worktree.enabled || !Path::new(wt_path_str).exists() || branch.is_empty() {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "当前任务没有活跃的 Worktree 沙箱",
         ));
     }
@@ -1837,8 +1751,7 @@ pub async fn create_task_pr(
         .repo
         .filter(|_| remote.provider == Some(GitRemoteProvider::Github))
     else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "未检测到有效的 GitHub 远程仓库配置（其他托管平台请通过通用 MCP 操作 PR）",
         ));
     };
@@ -1913,8 +1826,7 @@ pub async fn create_task_pr(
 
     let pre_pr_dirty = observe_git_dirty_status(&wt).await?;
     if pre_pr_dirty.as_ref().is_some_and(|d| d.dirty) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
+        return Err(MangosteenError::execution_failed(
             "工作区仍存在未提交改动，无法创建/更新 PR",
         ));
     }
@@ -1929,8 +1841,7 @@ pub async fn create_task_pr(
     )
     .await?;
     if is_owned && inspection.ahead_commits == 0 && !inspection.dirty {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "当前沙箱没有可推送的代码改动",
         ));
     }
@@ -2116,28 +2027,20 @@ pub async fn sync_task_pr_status(
 ) -> MangosteenResult<SyncTaskPrStatusResult> {
     let base = canonical_root(project_root)?;
     if is_general_workspace(&base) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
+        return Err(MangosteenError::invalid_input(
             "通用会话未绑定代码项目，不支持同步 PR 状态",
         ));
     }
     let state = read_task_state(&base, task_id)?;
     let Some(existing_delivery) = state.delivery.clone() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务尚未关联 PR",
-        ));
+        return Err(MangosteenError::not_found("当前任务尚未关联 PR"));
     };
     let Some(existing_pr) = existing_delivery.pr.clone() else {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::NotFound,
-            "当前任务尚未关联 PR",
-        ));
+        return Err(MangosteenError::not_found("当前任务尚未关联 PR"));
     };
 
     if existing_pr.provider != GitRemoteProvider::Github {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::CapabilityUnsupported,
+        return Err(MangosteenError::capability_unsupported(
             "仅内置支持 GitHub PR 状态同步；其他托管平台请通过通用 MCP 查询",
         ));
     }
@@ -2212,8 +2115,7 @@ pub async fn sync_task_pr_status(
             let is_busy_now = make_is_busy_now(base.clone(), task_id.to_string());
             let work: BoxCleanupFuture = Box::pin(async move {
                 if is_busy_now() {
-                    return Err(MangosteenError::new(
-                        MangosteenErrorCode::RevisionConflict,
+                    return Err(MangosteenError::revision_conflict(
                         "当前任务正在运行，无法强制清理 Worktree",
                     ));
                 }
@@ -2447,7 +2349,7 @@ pub async fn sync_task_pr_status(
                         evaluate_and_clean_safely(None).await?
                     };
 
-                    *outcome_slot_inner.lock().unwrap_or_else(|e| e.into_inner()) = outcome;
+                    *outcome_slot_inner.lock_or_recover() = outcome;
                     Ok(())
                 });
 
@@ -2459,7 +2361,7 @@ pub async fn sync_task_pr_status(
 
             let outcome = match work_res {
                 Ok(()) => {
-                    let g = outcome_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let g = outcome_slot.lock_or_recover();
                     SafeCleanupOutcome {
                         cleaned: g.cleaned,
                         retain_reason: g.retain_reason,

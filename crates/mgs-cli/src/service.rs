@@ -12,27 +12,7 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use chrono::{SecondsFormat, Utc};
-use mgs_core::fs::{
-    AtomicWriteOptions, atomic_write_file, atomic_write_json, chmod_best_effort,
-    create_dir_all_with_mode, is_process_alive,
-};
-use mgs_core::runtime_lease::{
-    RUNTIME_CONFLICT_EXIT_CODE, read_runtime_id, read_runtime_lock_record,
-};
-use mgs_core::shell::default_hub_port;
-use mgs_hub::registry::{read_daemon_info_in_hub, resolve_hub_dir};
-use mgs_hub::types::DaemonInfo;
-use mgs_protocol::{MangosteenError, MangosteenErrorCode, MangosteenResult};
-use mgs_server::{ensure_auth_credentials, is_loopback_bind};
-use regex::Regex;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use tokio::net::TcpListener;
-use url::Url;
-
-use crate::daemon::{is_daemon_healthy, lan_url_for, send_process_signal};
+use crate::daemon::{is_daemon_healthy, lan_url_for, resolve_daemon_host, send_process_signal};
 use crate::helpers::{canonical_path_lossy, hub_bind_url};
 use crate::hub_http::get_local_hub_json;
 use crate::linger::{
@@ -44,6 +24,24 @@ use crate::user_service_core::{
     current_env_map, escape_systemd_value, escape_xml, resolve_service_proxy_env,
     validate_proxy_env_map, validate_service_text,
 };
+use chrono::{SecondsFormat, Utc};
+use mgs_core::fs::{
+    AtomicWriteOptions, atomic_write_file, atomic_write_json, chmod_best_effort,
+    create_dir_all_with_mode, is_process_alive,
+};
+use mgs_core::runtime_lease::{
+    RUNTIME_CONFLICT_EXIT_CODE, read_runtime_id, read_runtime_lock_record,
+};
+use mgs_core::shell::default_hub_port;
+use mgs_hub::registry::{read_daemon_info_in_hub, resolve_hub_dir};
+use mgs_hub::types::DaemonInfo;
+use mgs_protocol::{MangosteenError, MangosteenResult};
+use mgs_server::{ensure_auth_credentials, is_loopback_bind};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
 
 pub const SERVICE_MARKER: &str = "Mangosteen managed user Hub; schemaVersion=1";
 
@@ -168,18 +166,14 @@ pub struct UserServiceOptions {
 }
 
 fn fail<T>(message: impl Into<String>) -> MangosteenResult<T> {
-    Err(MangosteenError::new(
-        MangosteenErrorCode::ExecutionFailed,
-        message,
-    ))
+    Err(MangosteenError::execution_failed(message))
 }
 
 fn valid_port(port: u16) -> MangosteenResult<()> {
     if port == 0 {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效端口号: {port}"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "无效端口号: {port}"
+        )));
     }
     Ok(())
 }
@@ -187,10 +181,9 @@ fn valid_port(port: u16) -> MangosteenResult<()> {
 fn valid_host(host: &str) -> MangosteenResult<()> {
     validate_service_text(host, DEFAULT_SERVICE_TEXT_ERROR)?;
     if host.is_empty() || host.len() > 253 || !HOST_RE.is_match(host) {
-        return Err(MangosteenError::new(
-            MangosteenErrorCode::InvalidInput,
-            format!("无效监听地址: {host}（可用 127.0.0.1、0.0.0.0、局域网 IP 或主机名）"),
-        ));
+        return Err(MangosteenError::invalid_input(format!(
+            "无效监听地址: {host}（可用 127.0.0.1、0.0.0.0、局域网 IP 或主机名）"
+        )));
     }
     Ok(())
 }
@@ -207,10 +200,9 @@ pub async fn assert_port_available(port: u16, host: &str) -> MangosteenResult<()
             drop(listener);
             Ok(())
         }
-        Err(err) => Err(MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("端口 {host}:{port} 不可用；不会自动换端口: {err}"),
-        )),
+        Err(err) => Err(MangosteenError::execution_failed(format!(
+            "端口 {host}:{port} 不可用；不会自动换端口: {err}"
+        ))),
     }
 }
 
@@ -313,9 +305,9 @@ pub fn render_service_definition(s: &ServiceInstallation) -> MangosteenResult<St
         }
         ServiceManagerKind::Schtasks => {
             let args = service_args(s);
-            let (cmd, rest) = args.split_first().ok_or_else(|| {
-                MangosteenError::new(MangosteenErrorCode::ExecutionFailed, "服务启动命令不能为空")
-            })?;
+            let (cmd, rest) = args
+                .split_first()
+                .ok_or_else(|| MangosteenError::execution_failed("服务启动命令不能为空"))?;
             build_windows_task_xml(&WindowsTaskXmlOptions {
                 marker: SERVICE_MARKER,
                 description: &format!("Mangosteen user Hub ({})", s.id),
@@ -365,10 +357,7 @@ async fn exec_service_command(
 
 fn assert_regular_file(file: &Path) -> MangosteenResult<()> {
     let meta = fs::symlink_metadata(file).map_err(|err| {
-        MangosteenError::new(
-            MangosteenErrorCode::ExecutionFailed,
-            format!("无法读取文件元数据 {}: {err}", file.display()),
-        )
+        MangosteenError::execution_failed(format!("无法读取文件元数据 {}: {err}", file.display()))
     })?;
     if !meta.file_type().is_file() {
         return fail(format!("拒绝访问非普通文件或符号链接: {}", file.display()));
@@ -531,16 +520,16 @@ impl UserServiceManager {
         }
         assert_regular_file(&self.config_path)?;
         let raw_text = fs::read_to_string(&self.config_path).map_err(|_| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("服务安装记录损坏: {}", self.config_path.display()),
-            )
+            MangosteenError::execution_failed(format!(
+                "服务安装记录损坏: {}",
+                self.config_path.display()
+            ))
         })?;
         let s: ServiceInstallation = serde_json::from_str(&raw_text).map_err(|_| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("服务安装记录损坏: {}", self.config_path.display()),
-            )
+            MangosteenError::execution_failed(format!(
+                "服务安装记录损坏: {}",
+                self.config_path.display()
+            ))
         })?;
         if s.schema_version != 1 || s.manager != self.manager()? {
             return fail(format!(
@@ -598,12 +587,8 @@ impl UserServiceManager {
             ));
         }
         assert_regular_file(def_path)?;
-        let disk_content = fs::read_to_string(def_path).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("读取服务定义失败: {err}"),
-            )
-        })?;
+        let disk_content = fs::read_to_string(def_path)
+            .map_err(|err| MangosteenError::execution_failed(format!("读取服务定义失败: {err}")))?;
         if !is_owned_definition(&s, &disk_content)? {
             return fail(format!(
                 "拒绝修改不属于当前 Mangosteen 安装的服务定义: {}",
@@ -658,14 +643,11 @@ impl UserServiceManager {
         (self.run)(executable.to_string(), actual_args.clone())
             .await
             .map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!(
-                        "{executable} {}: {err}\n{}",
-                        actual_args.join(" "),
-                        self.session_hint()
-                    ),
-                )
+                MangosteenError::execution_failed(format!(
+                    "{executable} {}: {err}\n{}",
+                    actual_args.join(" "),
+                    self.session_hint()
+                ))
             })
     }
 
@@ -1038,15 +1020,13 @@ impl UserServiceManager {
         let exe_raw = match self.exec_path {
             Some(ref p) => p.clone(),
             None => std::env::current_exe().map_err(|_| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
+                MangosteenError::execution_failed(
                     "无法读取当前可执行文件路径；请保留固定安装目录后重装",
                 )
             })?,
         };
         let bun_path = mgs_core::fs::canonical_root(&exe_raw).map_err(|_| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
+            MangosteenError::execution_failed(
                 "Bun 或 Mangosteen 源码不完整/不可读；请保留固定源码目录及其依赖后重装",
             )
         })?;
@@ -1060,12 +1040,7 @@ impl UserServiceManager {
 
         let git = (self.run)("git".to_string(), vec!["--version".to_string()])
             .await
-            .map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("Git 不可用: {err}"),
-                )
-            })?;
+            .map_err(|err| MangosteenError::execution_failed(format!("Git 不可用: {err}")))?;
         if git.exit_code != 0 {
             return fail(format!(
                 "Git 不可用: {}",
@@ -1218,10 +1193,7 @@ impl UserServiceManager {
         }
 
         create_dir_all_with_mode(&self.hub_dir, 0o700).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("创建 Hub 目录失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("创建 Hub 目录失败: {err}"))
         })?;
         let gen_pw = if !is_loopback_bind(bind_host) {
             ensure_auth_credentials(Some(&self.hub_dir))?.password
@@ -1230,10 +1202,7 @@ impl UserServiceManager {
         };
         if let Some(parent) = def_path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
-                MangosteenError::new(
-                    MangosteenErrorCode::ExecutionFailed,
-                    format!("创建服务定义目录失败: {err}"),
-                )
+                MangosteenError::execution_failed(format!("创建服务定义目录失败: {err}"))
             })?;
         }
         let def_opts = if next.proxy_env.is_some() {
@@ -1312,12 +1281,8 @@ impl UserServiceManager {
 
         // Revalidate ownership after external commands, before removing either file.
         self.read_service_installation()?;
-        fs::remove_file(&s.definition_path).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("删除服务定义失败: {err}"),
-            )
-        })?;
+        fs::remove_file(&s.definition_path)
+            .map_err(|err| MangosteenError::execution_failed(format!("删除服务定义失败: {err}")))?;
         if s.manager == ServiceManagerKind::Systemd
             && let Err(err) = self.checked(s.manager, &["daemon-reload"]).await
         {
@@ -1342,10 +1307,7 @@ impl UserServiceManager {
             return Err(err);
         }
         fs::remove_file(&self.config_path).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("删除服务安装记录失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("删除服务安装记录失败: {err}"))
         })?;
         Ok(ServiceStatus::not_installed())
     }
@@ -1401,15 +1363,7 @@ async fn probe_local_hub_for_hold(
     if let Some(daemon) = read_daemon_info_in_hub(hub_dir)
         && is_process_alive(daemon.pid)
     {
-        let host = if !daemon.hostname.trim().is_empty() {
-            daemon.hostname.clone()
-        } else {
-            Url::parse(&daemon.url)
-                .ok()
-                .and_then(|u| u.host_str().map(ToString::to_string))
-                .unwrap_or_else(|| "127.0.0.1".to_string())
-        };
-        add_candidate(host, daemon.port, Some(daemon.pid));
+        add_candidate(resolve_daemon_host(&daemon), daemon.port, Some(daemon.pid));
     }
 
     if let Some(inst) = installation {

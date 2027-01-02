@@ -7,8 +7,7 @@ use std::sync::LazyLock;
 
 use mgs_core::runtime_lease::RUNTIME_PROTOCOL_VERSION;
 use mgs_protocol::{
-    MangosteenError, MangosteenErrorCode, MangosteenResult, PendingElicitationItem, SteerMode,
-    TaskSummary,
+    MangosteenError, MangosteenResult, PendingElicitationItem, SteerMode, TaskSummary,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -637,10 +636,7 @@ impl TunnelHttpResponse {
     pub async fn json<T: serde::de::DeserializeOwned>(self) -> MangosteenResult<T> {
         let bytes = self.body.collect_bytes().await?;
         serde_json::from_slice(&bytes).map_err(|err| {
-            MangosteenError::new(
-                MangosteenErrorCode::ExecutionFailed,
-                format!("解析隧道 JSON 响应失败: {err}"),
-            )
+            MangosteenError::execution_failed(format!("解析隧道 JSON 响应失败: {err}"))
         })
     }
 }
