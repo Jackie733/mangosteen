@@ -1025,17 +1025,17 @@ impl UserServiceManager {
                 )
             })?,
         };
-        let bun_path = mgs_core::fs::canonical_root(&exe_raw).map_err(|_| {
+        let bun_path = fs::canonicalize(&exe_raw).map_err(|_| {
             MangosteenError::execution_failed(
-                "Bun 或 Mangosteen 源码不完整/不可读；请保留固定源码目录及其依赖后重装",
+                "无法读取当前 mgs 可执行文件；请保留固定安装目录后重装",
             )
         })?;
         let cli_path = match self.cli_path {
-            Some(ref p) => canonical_path_lossy(p),
+            Some(ref p) => fs::canonicalize(p).unwrap_or_else(|_| canonical_path_lossy(p)),
             None => bun_path.clone(),
         };
         if fs::metadata(&cli_path).is_err() {
-            return fail("Bun 或 Mangosteen 源码不完整/不可读；请保留固定源码目录及其依赖后重装");
+            return fail("无法读取当前 mgs 可执行文件；请保留固定安装目录后重装");
         }
 
         let git = (self.run)("git".to_string(), vec!["--version".to_string()])

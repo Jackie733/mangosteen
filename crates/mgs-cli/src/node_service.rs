@@ -576,9 +576,9 @@ impl NodeServiceManager {
                     MangosteenError::execution_failed(format!("无法解析当前可执行路径: {err}"))
                 })?,
             };
-            let bun_path = mgs_core::fs::canonical_root(&exe_raw).unwrap_or(exe_raw);
+            let bun_path = fs::canonicalize(&exe_raw).unwrap_or(exe_raw);
             let cli_path = match self.cli_path {
-                Some(ref p) => canonical_path_lossy(p),
+                Some(ref p) => fs::canonicalize(p).unwrap_or_else(|_| canonical_path_lossy(p)),
                 None => bun_path.clone(),
             };
             let bun_dir = bun_path
